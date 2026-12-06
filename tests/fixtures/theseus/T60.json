@@ -1,0 +1,138 @@
+[
+  {
+    "thread": "T60",
+    "root_cause": "When a dependency of a selected package failed only on its USE deps, the port counted a 'missing dependency' backtrack (Portage's _add_dep skips it when dep.atom.without_use selects a package, so the output says backtrack: 0/20) and printed a bare 'no ebuilds to satisfy' line instead of _show_unsatisfied_dep's 'built with USE flags' report with the (dependency required by ...) parent chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( dev-libs/B:1[foo] dev-libs/B:2[foo] )"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a dependency of a selected package failed only on its USE deps, the port counted a 'missing dependency' backtrack (Portage's _add_dep skips it when dep.atom.without_use selects a package, so the output says backtrack: 0/20) and printed a bare 'no ebuilds to satisfy' line instead of _show_unsatisfied_dep's 'built with USE flags' report with the (dependency required by ...) parent chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( dev-libs/B:1[foo] dev-libs/B:2[foo] )"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a dependency of a selected package failed only on its USE deps, the port counted a 'missing dependency' backtrack (Portage's _add_dep skips it when dep.atom.without_use selects a package, so the output says backtrack: 0/20) and printed a bare 'no ebuilds to satisfy' line instead of _show_unsatisfied_dep's 'built with USE flags' report with the (dependency required by ...) parent chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( dev-libs/B:1[foo] dev-libs/B:2[foo] )"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "-p",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a dependency of a selected package failed only on its USE deps, the port counted a 'missing dependency' backtrack (Portage's _add_dep skips it when dep.atom.without_use selects a package, so the output says backtrack: 0/20) and printed a bare 'no ebuilds to satisfy' line instead of _show_unsatisfied_dep's 'built with USE flags' report with the (dependency required by ...) parent chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "+foo",
+          "RDEPEND": "dev-libs/B[foo?]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

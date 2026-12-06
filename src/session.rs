@@ -265,6 +265,19 @@ struct SessionResolveOutcome {
     missing_targets: Vec<crate::session_targets::MissingSetTarget>,
     /// The package whose dependency failed, for Portage's backtrack count.
     missing_parent: Option<String>,
+    /// The path from the failed dependency back to its argument.
+    unsatisfied_chain: Option<UnsatisfiedParents>,
+}
+
+/// The "(dependency required by ...)" chain of an unsatisfied dependency.
+#[derive(Debug, Clone)]
+struct UnsatisfiedParents {
+    /// The selected packages whose dependency failed, innermost first.
+    packages: Vec<String>,
+    /// The argument (or sets and argument) at the root, innermost first.
+    roots: Vec<String>,
+    /// The failed dependency atom as written (`unevaluated_atom`).
+    atom: Option<String>,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -605,6 +618,7 @@ impl Session {
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
                     missing_parent: None,
+                    unsatisfied_chain: None,
                 };
             }
         }
@@ -626,6 +640,7 @@ impl Session {
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
                     missing_parent: None,
+                    unsatisfied_chain: None,
                 };
             }
         };
@@ -670,6 +685,20 @@ impl Session {
                 Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
         }
         let missing_parent = resolved.missing_parent;
+        let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
+            let roots = targets
+                .targets
+                .iter()
+                .find(|target| target.atom == chain.argument)
+                .map(|target| target.roots.clone())
+                .filter(|roots| !roots.is_empty())
+                .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)]);
+            UnsatisfiedParents {
+                packages: chain.parents,
+                roots,
+                atom: chain.atom,
+            }
+        });
         let mut plan = resolved.plan;
         let mut outcome = resolved.outcome;
         outcome.mergelist = resolver_plan_merges(&plan);
@@ -699,6 +728,7 @@ impl Session {
             plan,
             missing_targets: targets.missing,
             missing_parent,
+            unsatisfied_chain,
         }
     }
 
@@ -729,8 +759,12 @@ impl Session {
             parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks);
         }
         let mut backtracked = 0;
+        let mut failure = first_failure.cloned();
         while let Some(cpv) = parent {
             if backtracked >= max_retries || runtime_masks.contains(&cpv) {
+                break;
+            }
+            if self.only_use_change_needed(request, failure.as_ref(), &runtime_masks) {
                 break;
             }
             backtracked += 1;
@@ -742,6 +776,7 @@ impl Session {
             if rerun.outcome.error.is_none() {
                 break;
             }
+            failure.clone_from(&rerun.outcome.error);
             parent = rerun.missing_parent.or_else(|| {
                 self.unrecorded_missing_parent(
                     request,
@@ -751,6 +786,39 @@ impl Session {
             });
         }
         backtracked
+    }
+
+    /// Whether the unsatisfied atom only fails on its USE deps: `_add_dep` in
+    /// Portage's depgraph.py selects `dep.atom.without_use` before recording
+    /// "missing dependency" backtrack info and does not backtrack when that
+    /// finds a package ("Do not backtrack if only USE have to be changed").
+    fn only_use_change_needed(
+        &self,
+        request: &EmergeRequest,
+        failure: Option<&ResolveFailure>,
+        runtime_masks: &[String],
+    ) -> bool {
+        let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
+            return false;
+        };
+        let Ok(mut parsed) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+            return false;
+        };
+        if parsed.blocker.is_some() || parsed.use_deps.take().is_none() {
+            return false;
+        }
+        let without_use = parsed.to_string();
+        let mut params = self.resolve_params(request);
+        params.dep_keys.clear();
+        let mut available = self.resolver_available(request);
+        for cpv in runtime_masks {
+            available.remove(cpv);
+        }
+        let installed = self.resolver_installed(request);
+        Resolver::new(&available, &installed, params)
+            .resolve(&[without_use.as_str()])
+            .error
+            .is_none()
     }
 
     /// The parent Portage would mask when this resolver rejected it up front
@@ -1534,9 +1602,25 @@ impl Session {
                 }
                 (registry.expand(set), TargetOrigin::Set(set.to_string()))
             } else {
-                (vec![argument], TargetOrigin::Argument)
+                (vec![argument.clone()], TargetOrigin::Argument)
             };
             for atom in atoms {
+                let roots = match &origin {
+                    TargetOrigin::Argument => vec![format!("\"{argument}\" [argument]")],
+                    TargetOrigin::Set(set) => {
+                        let path = registry
+                            .path_to(set, &atom)
+                            .unwrap_or_else(|| vec![set.clone()]);
+                        path.iter()
+                            .rev()
+                            .enumerate()
+                            .map(|(index, name)| {
+                                let kind = if index + 1 == path.len() { "argument" } else { "set" };
+                                format!("\"@{name}\" [{kind}]")
+                            })
+                            .collect()
+                    }
+                };
                 let expanded = match self.expand_raw_target(&atom) {
                     Ok(expanded) => expanded,
                     Err(_) if matches!(&origin, TargetOrigin::Set(set) if set == "selected" || set == "world") => {
@@ -1547,7 +1631,7 @@ impl Session {
                 if let Some(existing) = targets.iter_mut().find(|target| target.atom == expanded) {
                     existing.add_origin(origin.clone());
                 } else {
-                    targets.push(ExpandedTarget::new(expanded, origin.clone()));
+                    targets.push(ExpandedTarget::new(expanded, origin.clone()).with_roots(roots));
                 }
             }
         }
@@ -1752,8 +1836,7 @@ impl Session {
     pub fn pretend_streams(&self, request: &EmergeRequest) -> (String, String) {
         let started = std::time::Instant::now();
         let resolved = self.resolve_with_target_context(request);
-        let backtracked = if shows_dependency_spinner(&request.options)
-            && resolved.outcome.error.is_some()
+        let backtracked = if resolved.outcome.error.is_some()
             && !resolved.outcome.needs_autounmask()
         {
             self.portage_backtrack_count(
@@ -1768,6 +1851,9 @@ impl Session {
             elapsed: started.elapsed(),
             backtracked,
         };
+        // Backtracking for a missing dependency only makes later runs worse,
+        // so Portage displays the problems of its first run, traced here.
+        let unsatisfied = resolved.unsatisfied_chain.as_ref();
         let (mut stdout, stderr) = render_plan_streams(
             request,
             &resolved.outcome,
@@ -1775,6 +1861,7 @@ impl Session {
             &resolved.missing_targets,
             Some(&resolved.plan),
             stats,
+            unsatisfied,
         );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr)
@@ -7881,6 +7968,7 @@ fn render_plan_with_missing_targets(
         missing_targets,
         plan,
         ResolutionStats::default(),
+        None,
     );
     stdout + &stderr
 }
@@ -7943,6 +8031,7 @@ fn render_plan_streams(
     missing_targets: &[crate::session_targets::MissingSetTarget],
     plan: Option<&[ResolverPlanItem]>,
     stats: ResolutionStats,
+    unsatisfied: Option<&UnsatisfiedParents>,
 ) -> (String, String) {
     let mut out = String::new();
 
@@ -7955,7 +8044,7 @@ fn render_plan_streams(
         let mut problems = String::new();
         match err {
             ResolveFailure::Unsatisfied(target) => {
-                render_unsatisfied_target(&mut problems, request, session, target);
+                render_unsatisfied_target(&mut problems, request, session, target, unsatisfied);
             }
             _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
         }
@@ -8073,12 +8162,45 @@ fn render_unsatisfied_target(
     request: &EmergeRequest,
     session: &Session,
     target: &str,
+    unsatisfied: Option<&UnsatisfiedParents>,
 ) {
+    let parent = unsatisfied.and_then(|chain| chain.packages.first().map(String::as_str));
+    // `_show_unsatisfied_dep`'s `show_missing_use` branch lists the packages
+    // a USE change or IUSE would let satisfy the atom.
+    let missing_use = unsatisfied.and_then(|_| {
+        let available = session.resolver_available(request);
+        let installed = session.resolver_installed(request);
+        Resolver::new(&available, &installed, session.resolve_params(request))
+            .missing_use_report(target, parent)
+    });
+    let requested = target;
+    // It names a package's dependency by `atom.unevaluated_atom`, its USE
+    // conditionals unbound.
+    let target = unsatisfied
+        .and_then(|chain| chain.atom.as_deref())
+        .unwrap_or(requested);
+    let message_start = out.len();
     out.push_str(&format!(
         "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
     ));
+    if let Some(candidates) = missing_use {
+        // "there are no ebuilds built with USE flags to satisfy ..."
+        if let Some(at) = out[message_start..].find(" to satisfy") {
+            out.insert_str(message_start + at, " built with USE flags");
+        }
+        out.push_str("!!! One of the following packages is required to complete your request:\n");
+        for candidate in candidates {
+            out.push_str(&format!(
+                "- {}::{} ({})\n",
+                candidate.cpv, candidate.repo, candidate.reason
+            ));
+        }
+        render_unsatisfied_parents(out, session, unsatisfied);
+        return;
+    }
+    render_unsatisfied_parents(out, session, unsatisfied);
 
-    if let Some(matches) = misspell_suggestions(request, session, target) {
+    if let Some(matches) = misspell_suggestions(request, session, requested) {
         out.push_str("\nemerge: searching for similar names...");
         match matches.as_slice() {
             [] => out.push_str(" nothing similar found.\n"),
@@ -8088,6 +8210,39 @@ fn render_unsatisfied_target(
                 matches.join(", ")
             )),
         }
+    }
+}
+
+/// The "(dependency required by ...)" lines `_show_unsatisfied_dep` prints
+/// for a dependency of a selected package: each parent package, then the
+/// argument that pulled it in. Nothing for an argument atom itself.
+fn render_unsatisfied_parents(
+    out: &mut String,
+    session: &Session,
+    unsatisfied: Option<&UnsatisfiedParents>,
+) {
+    let Some(chain) = unsatisfied else {
+        return;
+    };
+    if chain.packages.is_empty() {
+        return;
+    }
+    for cpv in &chain.packages {
+        let metadata = session.available.metadata(cpv);
+        let repo = metadata
+            .and_then(|metadata| metadata.repo.clone())
+            .unwrap_or_default();
+        let type_name = if metadata.is_some_and(crate::depgraph::is_binary_metadata) {
+            "binary"
+        } else {
+            "ebuild"
+        };
+        out.push_str(&format!(
+            "(dependency required by \"{cpv}::{repo}\" [{type_name}])\n"
+        ));
+    }
+    for root in &chain.roots {
+        out.push_str(&format!("(dependency required by {root})\n"));
     }
 }
 

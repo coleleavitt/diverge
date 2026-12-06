@@ -15,6 +15,31 @@ use diverge::update::{UpdateCommand, parse_updates, update_dbentry};
 
 // ===== Sets: InternalPackageSet behavior =====
 
+/// The nested sets an atom of @world comes through, which Portage's
+/// `_show_unsatisfied_dep` prints as "(dependency required by "@selected"
+/// [set])" before the "@world" argument.
+#[test]
+fn set_registry_finds_the_nested_set_path_to_an_atom() {
+    let mut registry = SetRegistry::new();
+    registry.define_world();
+    registry.define_from_text("selected", "dev-libs/A\n");
+    registry.define_from_text("system", "sys-apps/B\n");
+
+    assert_eq!(
+        registry.path_to("world", "dev-libs/A"),
+        Some(vec!["world".to_string(), "selected".to_string()])
+    );
+    assert_eq!(
+        registry.path_to("world", "sys-apps/B"),
+        Some(vec!["world".to_string(), "system".to_string()])
+    );
+    assert_eq!(
+        registry.path_to("selected", "dev-libs/A"),
+        Some(vec!["selected".to_string()])
+    );
+    assert_eq!(registry.path_to("world", "dev-libs/C"), None);
+}
+
 /// Port of test_internal_package_set.py::InternalPackageSetTestCase::testInternalPackageSet
 /// Tests that SetRegistry stores atoms and handles member operations.
 #[test]
