@@ -730,6 +730,7 @@ impl ResolveParams {
             declared.extend(self.profile_policy.use_mask.iter().map(String::as_str));
             declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
         }
+        let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         for key in VALIDATED_DEP_KEYS {
             let Some(expression) = metadata.raw(key) else {
                 continue;
@@ -745,6 +746,9 @@ impl ResolveParams {
                         ));
                     }
                     continue;
+                }
+                if let Some(reason) = eapi_atom_violation(eapi, raw) {
+                    return Some(format!("{key}.syntax: {reason}"));
                 }
                 if let Some(flag) = conditional_use_dep_flags(raw)
                     .into_iter()
@@ -4905,6 +4909,45 @@ fn conditional_use_dep_flags(token: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Portage `Atom.__init__(..., eapi=...)`, as `Package._validate_deps`
+/// calls it through `use_reduce(token_class=Atom, eapi=...)`: an atom using
+/// syntax its EAPI lacks raises InvalidAtom, which masks the package.
+/// Slot deps need EAPI 1, strong blockers and USE deps EAPI 2, USE dep
+/// defaults (`(+)`/`(-)`) EAPI 4, sub-slots and slot operators EAPI 5;
+/// repository deps are allowed in no EAPI.
+fn eapi_atom_violation(eapi: &str, token: &str) -> Option<String> {
+    if !token.contains('/') || token.ends_with('?') {
+        return None;
+    }
+    let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()?;
+    let pre = |names: &[&str]| names.contains(&eapi);
+    let slot_deps = !pre(&["0"]);
+    let strong_blocks_and_use_deps = !pre(&["0", "1"]);
+    let use_dep_defaults = !pre(&["0", "1", "2", "3", "3_pre1", "3_pre2"]);
+    let slot_operator = !pre(&["0", "1", "2", "3", "4", "3_pre1", "3_pre2", "4_pre1"]);
+    if atom.repo.is_some() {
+        return Some(format!("Repository dependency not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if atom.slot.is_some() && !slot_deps {
+        return Some(format!("Slot dependency not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if atom.blocker == Some(crate::atom::Blocker::Strong) && !strong_blocks_and_use_deps {
+        return Some(format!("Strong blocks are not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if (atom.sub_slot().is_some() || atom.slot_operator().is_some()) && !slot_operator {
+        return Some(format!("Slot operator dependency not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if let Some(use_deps) = atom.use_deps.as_deref() {
+        if !strong_blocks_and_use_deps {
+            return Some(format!("USE dependency not allowed in EAPI {eapi}: '{token}'"));
+        }
+        if !use_dep_defaults && (use_deps.contains("(+)") || use_deps.contains("(-)")) {
+            return Some(format!("USE dependency defaults not allowed in EAPI {eapi}: '{token}'"));
+        }
+    }
+    None
+}
+
 fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
     atom.parsed_use_deps()
         .into_iter()
@@ -5726,5 +5769,24 @@ mod conditional_use_dep_tests {
         // config._get_implicit_iuse: ARCH is implicit before IUSE_EFFECTIVE.
         assert!(!invalid("4", &[], "RDEPEND", "x86? ( app-misc/child )"));
         assert!(invalid("5", &[], "RDEPEND", "x86? ( app-misc/child )"));
+    }
+
+    // Portage dep Atom.__init__ with eapi (tests/dep/testAtom eapi cases):
+    // atom syntax newer than the package's EAPI raises InvalidAtom.
+    #[test]
+    fn atom_syntax_newer_than_eapi_invalidates_package() {
+        assert!(invalid("2", &[], "DEPEND", "app-misc/child[flag(+)]"));
+        assert!(invalid("3", &[], "RDEPEND", "app-misc/child[-flag(-)]"));
+        assert!(!invalid("4", &[], "DEPEND", "app-misc/child[flag(+)]"));
+        assert!(invalid("1", &[], "DEPEND", "app-misc/child[flag]"));
+        assert!(!invalid("2", &[], "DEPEND", "app-misc/child[flag]"));
+        assert!(invalid("0", &[], "DEPEND", "app-misc/child:1"));
+        assert!(!invalid("1", &[], "DEPEND", "app-misc/child:1"));
+        assert!(invalid("1", &[], "DEPEND", "!!app-misc/child"));
+        assert!(!invalid("2", &[], "DEPEND", "!!app-misc/child"));
+        assert!(invalid("4", &[], "DEPEND", "app-misc/child:="));
+        assert!(invalid("4", &[], "DEPEND", "app-misc/child:0/1"));
+        assert!(!invalid("5", &[], "DEPEND", "app-misc/child:0/1="));
+        assert!(invalid("8", &[], "DEPEND", "app-misc/child::gentoo"));
     }
 }
