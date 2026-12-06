@@ -85,15 +85,25 @@ def dep_atom(r, pkgs, owner):
     return s
 
 
-def depstring(r, pkgs, owner, feats):
+def depstring(r, pkgs, owner, feats, iuse):
     terms = []
     for _ in range(r.choice([0, 1, 1, 2, 3])):
         kind = r.random()
         if kind < 0.6:
             terms.append(dep_atom(r, pkgs, owner))
         elif kind < 0.75:
+            # A conditional on a flag missing from IUSE makes the ebuild invalid
+            # (Portage masks it); keep a few of those on purpose.
+            pool = iuse if iuse and r.random() < 0.95 else FLAGS
+            if pool is FLAGS and iuse:
+                feats["invalid_conditional"] = True
+            if not iuse and r.random() < 0.9:
+                terms.append(dep_atom(r, pkgs, owner))
+                continue
+            if not iuse:
+                feats["invalid_conditional"] = True
             feats["use_conditional"] = True
-            terms.append(r.choice(["", "!"]) + r.choice(FLAGS) + "? ( " + dep_atom(r, pkgs, owner) + " )")
+            terms.append(r.choice(["", "!"]) + r.choice(pool) + "? ( " + dep_atom(r, pkgs, owner) + " )")
         elif kind < 0.9:
             feats["any_of"] = True
             terms.append("|| ( " + dep_atom(r, pkgs, owner) + " " + dep_atom(r, pkgs, owner) + " )")
@@ -128,7 +138,7 @@ def resolve_case(r):
                 feats["iuse"] = True
             for var in ("DEPEND", "RDEPEND", "BDEPEND", "PDEPEND"):
                 if r.random() < (0.5 if var == "RDEPEND" else 0.2):
-                    d = depstring(r, pkgs, cp, feats)
+                    d = depstring(r, pkgs, cp, feats, iuse)
                     if d:
                         meta[var] = d
             ebuilds[cp + "-" + v] = meta
@@ -172,8 +182,53 @@ def resolve_case(r):
     return case, feats
 
 
+EMERGE_COMMANDS = [
+    # (args before targets, takes targets)
+    (["--help"], False), (["-h"], False), ([], False), (["--version"], False), (["-V"], False),
+    (["--list-sets"], False), (["--info"], False), (["--bogus-option"], False), (["-Z"], False),
+    (["--search"], "term"), (["-s"], "term"), (["--searchdesc"], "term"), (["-S"], "term"),
+    (["--pretend"], True), (["-p"], True), (["-pv"], True), (["-pvt"], True), (["-pq"], True),
+    (["--pretend", "--tree"], True), (["--pretend", "--columns"], True), (["-pN"], True),
+    (["-pe"], True), (["-p", "--oneshot"], True), (["-p", "--nodeps"], True), (["-p", "--onlydeps"], True),
+    (["-puD"], "world"), (["-puDN"], "world"), (["-p", "--update", "--deep"], "world"),
+    (["-p", "--noreplace"], True), (["-pf"], True), (["-p", "--fetch-all-uri"], True),
+    (["--depclean", "--pretend"], False), (["-pc"], "installed"), (["-pP"], "installed"),
+    (["-pC"], "installed"), (["--unmerge", "--pretend"], "installed"), (["--deselect", "--pretend"], "installed"),
+    (["-p", "--color=n"], True), (["-p", "--verbose", "--verbose-conflicts"], True),
+    (["--pretend", "--ask=n"], True), (["-p", "--usepkg"], True),
+]
+
+
+def emerge_case(r):
+    tree, feats = resolve_case(r)
+    feats = {k: v for k, v in feats.items() if not k.startswith("opt_") and k != "kind_resolve"}
+    feats["kind_emerge"] = True
+    head, targets = r.choice(EMERGE_COMMANDS)
+    args = list(head)
+    pkgs = sorted({cpv.rsplit("-", 1)[0] if not cpv.split("-")[-1].startswith("r") else cpv.rsplit("-", 2)[0]
+                   for cpv in tree["ebuilds"]})
+    if targets is True:
+        args += r.sample(pkgs, r.choice([1, 1, 2]))
+        if r.random() < 0.1:
+            args.append(r.choice(["dev-libs/missing", "=" + pkgs[0], ">=" + pkgs[0] + "-9", "notacat"]))
+    elif targets == "term":
+        args.append(r.choice([p.split("/")[1] for p in pkgs] + ["nothing-matches", "lib", "%^fo", "@glib"]))
+    elif targets == "world":
+        args.append("@world")
+    elif targets == "installed":
+        inst = sorted({p for p in pkgs if any(c.startswith(p + "-") for c in tree["installed"])})
+        args += r.sample(inst, min(len(inst), 1)) if inst else [pkgs[0]]
+    feats["cmd_" + "_".join(a.lstrip("-").replace("-", "_").replace("=", "_") for a in head) if head else "cmd_none"] = True
+    tree["kind"] = "emerge"
+    tree["args"] = args
+    return tree, feats
+
+
 def make_case(r):
     k = r.random()
+    if k < 0.35:
+        return emerge_case(r)
+    k = (k - 0.35) / 0.65
     if k < 0.15:
         return {"kind": "vercmp", "a": version(r, 0.08), "b": version(r, 0.08)}, {"kind_vercmp": True}
     if k < 0.3:
