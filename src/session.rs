@@ -7880,7 +7880,7 @@ fn render_plan_with_missing_targets(
 }
 
 /// Whether emerge shows the "Calculating dependencies" spinner and its
-/// timing line (`_emerge/depgraph.py` `_spinner_start`: not with --quiet or
+/// timing line (depgraph.py `_spinner_start`: not with --quiet or
 /// --nodeps).
 fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
     !options.quiet.is_yes() && !options.nodeps
@@ -7889,7 +7889,7 @@ fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
 /// What emerge writes to stdout before the dependency calculation finishes:
 /// the "These are the packages that would be ..." header, then the spinner's
 /// "... done!" and the resolution timing (`_spinner_start`/`_spinner_stop` in
-/// `_emerge/depgraph.py`, non-tty spinner).
+/// Portage's depgraph.py, non-tty spinner).
 fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
     let options = &request.options;
     let mut out = String::new();
@@ -8072,13 +8072,8 @@ fn render_unsatisfied_target(
         "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
     ));
 
-    if request
-        .raw_targets
-        .iter()
-        .any(|raw| raw == target && is_unqualified_package_target(raw))
-    {
+    if let Some(matches) = misspell_suggestions(request, session, target) {
         out.push_str("\nemerge: searching for similar names...");
-        let matches = session.similar_package_names(target);
         match matches.as_slice() {
             [] => out.push_str(" nothing similar found.\n"),
             [single] => out.push_str(&format!("\nemerge: Maybe you meant {single}?\n")),
@@ -8088,6 +8083,39 @@ fn render_unsatisfied_target(
             )),
         }
     }
+}
+
+/// Portage's depgraph `_show_unsatisfied_dep`: for an argument atom whose
+/// category/package exists in no db, the similar names to suggest (unless
+/// --misspell-suggestions=n); `None` when no search happens.
+fn misspell_suggestions(
+    request: &EmergeRequest,
+    session: &Session,
+    target: &str,
+) -> Option<Vec<String>> {
+    if request.options.misspell_suggestions == crate::cli::YesNo::No
+        || !request.raw_targets.iter().any(|raw| raw == target)
+    {
+        return None;
+    }
+    let (category, package) = unsatisfied_target_cp(target)?;
+    if let Some(category) = category.as_deref() {
+        let cp = format!("{category}/{package}");
+        let exists = session
+            .installed
+            .cpv_all()
+            .iter()
+            .chain(session.available.cpv_all().iter())
+            .any(|cpv| crate::version::split_cpv(cpv).0 == cp);
+        if exists {
+            return None;
+        }
+    }
+    Some(session.similar_package_names(
+        category.as_deref(),
+        &package,
+        !request.options.usepkgonly,
+    ))
 }
 
 fn is_unqualified_package_target(target: &str) -> bool {
@@ -8100,42 +8128,183 @@ fn is_unqualified_package_target(target: &str) -> bool {
         && !target.contains(':')
 }
 
+/// The (category, package) of an unsatisfied argument atom; the category is
+/// `None` when the argument named no category (Portage's `null/` from a
+/// failed `cpv_expand`).
+fn unsatisfied_target_cp(target: &str) -> Option<(Option<String>, String)> {
+    let body = target.trim_start_matches(['!', '<', '>', '=', '~']);
+    let prefix = &target[..target.len() - body.len()];
+    let qualified = body
+        .split([':', '['])
+        .next()
+        .is_some_and(|name| name.contains('/'));
+    let atom_text = if qualified {
+        target.to_string()
+    } else {
+        format!("{prefix}null/{body}")
+    };
+    let atom = crate::atom::Atom::parse(&atom_text).ok()?;
+    let category = (qualified && atom.category != "null").then(|| atom.category.clone());
+    Some((category, atom.package.clone()))
+}
+
 impl Session {
-    fn similar_package_names(&self, target: &str) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut scored = Vec::new();
-        for cpv in self.available.cpv_all() {
-            let (cp, _) = crate::version::split_cpv(&cpv);
-            if !seen.insert(cp.clone()) {
-                continue;
-            }
-            let package = cp.rsplit('/').next().unwrap_or(&cp);
-            let distance = edit_distance(target, package);
-            let threshold = target.len().max(package.len()) / 3 + 1;
-            if distance <= threshold || package.contains(target) || target.contains(package) {
-                scored.push((distance, cp));
-            }
+    /// `_show_unsatisfied_dep`'s misspell search: `difflib.get_close_matches`
+    /// over the lower-cased category/package names of the installed and
+    /// (unless --usepkgonly) ebuild repositories, or over package names alone
+    /// when the argument had no category.
+    fn similar_package_names(
+        &self,
+        category: Option<&str>,
+        package: &str,
+        include_ebuilds: bool,
+    ) -> Vec<String> {
+        let mut all_cpv = self.installed.cpv_all();
+        if include_ebuilds {
+            all_cpv.extend(self.available.cpv_all());
         }
-        scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        scored.into_iter().take(3).map(|(_, cp)| cp).collect()
+        let mut orig_cp_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for cpv in all_cpv {
+            let cp = crate::version::split_cpv(&cpv).0;
+            orig_cp_map.entry(cp.to_lowercase()).or_default().insert(cp);
+        }
+        let matches: Vec<String> = match category {
+            Some(category) => {
+                let cp = format!("{category}/{package}").to_lowercase();
+                close_matches(&cp, orig_cp_map.keys().map(String::as_str))
+            }
+            None => {
+                let pkg = package.to_lowercase();
+                let mut pkg_to_cp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (other_cp, originals) in &orig_cp_map {
+                    let other_pkg = other_cp.rsplit('/').next().unwrap_or(other_cp);
+                    // A direct match differing in nothing but the category
+                    // would only repeat the argument: Portage drops it.
+                    if other_pkg == pkg
+                        && originals
+                            .iter()
+                            .all(|orig| orig.rsplit('/').next() == Some(package))
+                    {
+                        continue;
+                    }
+                    pkg_to_cp
+                        .entry(other_pkg.to_string())
+                        .or_default()
+                        .push(other_cp.clone());
+                }
+                close_matches(&pkg, pkg_to_cp.keys().map(String::as_str))
+                    .into_iter()
+                    .flat_map(|key| pkg_to_cp[&key].clone())
+                    .collect()
+            }
+        };
+        matches
+            .into_iter()
+            .flat_map(|cp| orig_cp_map[&cp].iter().cloned().collect::<Vec<_>>())
+            .collect()
     }
 }
 
-fn edit_distance(left: &str, right: &str) -> usize {
-    let right_chars: Vec<char> = right.chars().collect();
-    let mut previous: Vec<usize> = (0..=right_chars.len()).collect();
-    let mut current = vec![0; right_chars.len() + 1];
+/// Python's `difflib.get_close_matches(word, possibilities)` with its
+/// defaults (n=3, cutoff=0.6): the best three by `SequenceMatcher.ratio`,
+/// ties broken by the larger string (`heapq.nlargest` on (score, x)).
+fn close_matches<'a>(word: &str, possibilities: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let word: Vec<char> = word.chars().collect();
+    let mut scored: Vec<(f64, String)> = possibilities
+        .filter_map(|candidate| {
+            let chars: Vec<char> = candidate.chars().collect();
+            let total = chars.len() + word.len();
+            if total == 0 {
+                return None;
+            }
+            let ratio = 2.0 * matching_characters(&chars, &word) as f64 / total as f64;
+            (ratio >= 0.6).then(|| (ratio, candidate.to_string()))
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .partial_cmp(&left.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.1.cmp(&left.1))
+    });
+    scored.into_iter().take(3).map(|(_, x)| x).collect()
+}
 
-    for (left_index, left_char) in left.chars().enumerate() {
-        current[0] = left_index + 1;
-        for (right_index, right_char) in right_chars.iter().enumerate() {
-            let substitution = usize::from(left_char != *right_char);
-            current[right_index + 1] = (previous[right_index + 1] + 1)
-                .min(current[right_index] + 1)
-                .min(previous[right_index] + substitution);
+/// The total size of `SequenceMatcher(None, a, b).get_matching_blocks()`
+/// (no junk; autojunk only applies to sequences of 200+ items, which
+/// package names never reach).
+fn matching_characters(a: &[char], b: &[char]) -> usize {
+    let mut b2j: HashMap<char, Vec<usize>> = HashMap::new();
+    for (j, ch) in b.iter().enumerate() {
+        b2j.entry(*ch).or_default().push(j);
+    }
+    let mut queue = vec![(0, a.len(), 0, b.len())];
+    let mut total = 0;
+    while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+        // find_longest_match: the longest block, earliest in a, then in b.
+        let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0);
+        let mut j2len: HashMap<usize, usize> = HashMap::new();
+        for (i, ch) in a.iter().enumerate().take(ahi).skip(alo) {
+            let mut next: HashMap<usize, usize> = HashMap::new();
+            for &j in b2j.get(ch).map(Vec::as_slice).unwrap_or_default() {
+                if j < blo {
+                    continue;
+                }
+                if j >= bhi {
+                    break;
+                }
+                let k = j.checked_sub(1).and_then(|p| j2len.get(&p)).copied().unwrap_or(0) + 1;
+                next.insert(j, k);
+                if k > bestsize {
+                    besti = i + 1 - k;
+                    bestj = j + 1 - k;
+                    bestsize = k;
+                }
+            }
+            j2len = next;
         }
-        std::mem::swap(&mut previous, &mut current);
+        if bestsize > 0 {
+            total += bestsize;
+            if alo < besti && blo < bestj {
+                queue.push((alo, besti, blo, bestj));
+            }
+            if besti + bestsize < ahi && bestj + bestsize < bhi {
+                queue.push((besti + bestsize, ahi, bestj + bestsize, bhi));
+            }
+        }
+    }
+    total
+}
+
+
+#[cfg(test)]
+mod misspell_tests {
+    use super::{close_matches, unsatisfied_target_cp};
+
+    // Mirrors Python's difflib.get_close_matches, which Portage's depgraph
+    // `_show_unsatisfied_dep` uses for its misspell suggestions.
+    #[test]
+    fn close_matches_follow_difflib() {
+        let names = ["net-misc/qux", "net-misc/abc", "net-misc/libqur", "sys-fs/zzz"];
+        assert_eq!(
+            close_matches("net-misc/qur", names.into_iter()),
+            vec!["net-misc/qux", "net-misc/libqur", "net-misc/abc"]
+        );
+        // Equal scores: the larger string first (heapq.nlargest on (score, x)).
+        assert_eq!(
+            close_matches("qur", ["qux", "libqur", "qur"].into_iter()),
+            vec!["qur", "qux", "libqur"]
+        );
+        assert!(close_matches("xyzzyq", ["foo"].into_iter()).is_empty());
     }
 
-    previous[right_chars.len()]
+    #[test]
+    fn unsatisfied_target_category() {
+        assert_eq!(
+            unsatisfied_target_cp("<net-misc/qur-3:1"),
+            Some((Some("net-misc".to_string()), "qur".to_string()))
+        );
+        assert_eq!(unsatisfied_target_cp("qur"), Some((None, "qur".to_string())));
+    }
 }
