@@ -17,6 +17,11 @@ pub(crate) enum TargetOrigin {
 pub(crate) struct ExpandedTarget {
     pub atom: String,
     pub origins: BTreeSet<TargetOrigin>,
+    /// What Portage's `_show_unsatisfied_dep` names as the root of a failed
+    /// dependency chain through this target, innermost first: the argument as
+    /// typed (`"A" [argument]`), or the nested sets it came from
+    /// (`"@selected" [set]`, `"@world" [argument]`).
+    pub roots: Vec<String>,
 }
 
 impl ExpandedTarget {
@@ -24,7 +29,13 @@ impl ExpandedTarget {
         Self {
             atom,
             origins: BTreeSet::from([origin]),
+            roots: Vec::new(),
         }
+    }
+
+    pub fn with_roots(mut self, roots: Vec<String>) -> Self {
+        self.roots = roots;
+        self
     }
 
     pub fn add_origin(&mut self, origin: TargetOrigin) {

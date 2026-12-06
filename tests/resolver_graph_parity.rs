@@ -210,6 +210,12 @@ fn malformed_soname_metadata_fails_closed() {
 
 #[test]
 fn backtracking_pin_is_scoped_to_the_conflicting_slot() {
+    // Slot dependencies need EAPI 1 (Portage Atom.__init__ eapi check);
+    // the EAPI 0 default would mask every package that uses them.
+    let package = |slot: &str, fields: &[(&str, &str)]| PackageMetadata {
+        eapi: Some("1".to_string()),
+        ..package(slot, fields)
+    };
     let mut available = PackageDb::new();
     available.insert("dev-libs/a-1", package("0", &[]));
     available.insert("dev-libs/a-2", package("0", &[]));

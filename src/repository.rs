@@ -490,6 +490,8 @@ fn metadata_from_vars(vars: &HashMap<String, String>, repo_name: &str) -> Packag
 
 /// Raw metadata retained for dependency and visibility evaluation.
 const METADATA_KEYS: &[&str] = &[
+    // Raw IUSE keeps the `+`/`-` defaults that visibility checks against EAPI.
+    "IUSE",
     "DEPEND",
     "RDEPEND",
     "PDEPEND",

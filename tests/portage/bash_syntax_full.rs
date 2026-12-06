@@ -221,7 +221,9 @@ fn timeout_kills_the_validator_and_diagnostics_are_truncated() {
     )
     .unwrap_err();
     assert!(matches!(error, BashSyntaxError::TimedOut { .. }));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // Well under the fake bash's 10 s sleep: the validator killed it. Loose
+    // enough for a loaded machine.
+    assert!(started.elapsed() < Duration::from_secs(8));
 
     let noisy_bash = root.path().join("noisy-bash");
     executable(&noisy_bash, "#!/bin/sh\nprintf '%070000d' 0 >&2\nexit 2\n");

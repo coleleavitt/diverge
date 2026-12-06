@@ -1,0 +1,327 @@
+[
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "DEPEND": "dev-libs/B[foo(+)]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": ""
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "0",
+          "DEPEND": "dev-libs/B:0"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "1",
+          "DEPEND": "!!dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "4",
+          "DEPEND": "dev-libs/B:="
+        },
+        "dev-libs/B-1": {
+          "EAPI": "4",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "DEPEND": "dev-libs/B::test_repo"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an atom with USE deps, Portage's _wrapped_select_pkg_highest_available_imp will not fall back to a lower version (or, with --update, to the installed package) when the highest visible ebuild matching the atom without its USE deps fails them in a way a USE change can fix. Autounmask selects that ebuild with a USE change and the resolution fails, but diverge skipped it and resolved with the lower or installed match.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=n",
+        "--deep",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an atom with USE deps, Portage's _wrapped_select_pkg_highest_available_imp will not fall back to a lower version (or, with --update, to the installed package) when the highest visible ebuild matching the atom without its USE deps fails them in a way a USE change can fix. Autounmask selects that ebuild with a USE change and the resolution fails, but diverge skipped it and resolved with the lower or installed match.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo] !dev-libs/C"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=n",
+        "--deep",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an atom with USE deps, Portage's _wrapped_select_pkg_highest_available_imp will not fall back to a lower version (or, with --update, to the installed package) when the highest visible ebuild matching the atom without its USE deps fails them in a way a USE change can fix. Autounmask selects that ebuild with a USE change and the resolution fails, but diverge skipped it and resolved with the lower or installed match.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "|| ( dev-libs/B[foo] dev-libs/C )"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=n",
+        "--deep",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {},
+        "dev-libs/C-1": {}
+      },
+      "world": [
+        "dev-libs/A",
+        "dev-libs/C"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {},
+        "dev-libs/D-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/E-1": {
+          "RDEPEND": "dev-libs/D"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/B"
+        },
+        "dev-libs/B-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "2",
+          "RDEPEND": "!!dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "2"
+        },
+        "dev-libs/C-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

@@ -127,10 +127,11 @@ fn or_choice_falls_back_to_first_available() {
 
 #[test]
 fn use_conditional_dependency_is_evaluated() {
-    let available = db(&[
-        ("app-a/A-1", pkg(&[("RDEPEND", "foo? ( app-a/B )")])),
-        ("app-a/B-1", pkg(&[])),
-    ]);
+    // Portage Package._validate_deps masks a package whose `foo? ( )` group
+    // names a flag outside IUSE, so the conditional flag is declared here.
+    let mut a = pkg(&[("RDEPEND", "foo? ( app-a/B )")]);
+    a.iuse = vec!["foo".to_string()];
+    let available = db(&[("app-a/A-1", a), ("app-a/B-1", pkg(&[]))]);
     let installed = PackageDb::new();
 
     // foo disabled: B not pulled in.
