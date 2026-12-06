@@ -755,6 +755,18 @@ impl ResolveParams {
             declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
         }
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
+        // Portage eapi.py: iuse_defaults is false only for EAPI 0, so a
+        // `+flag`/`-flag` IUSE token there makes the ebuild invalid.
+        if eapi == "0"
+            && metadata.raw("IUSE").is_some_and(|iuse| {
+                iuse.split_whitespace()
+                    .any(|token| token.starts_with(['+', '-']))
+            })
+        {
+            return Some(
+                "IUSE.invalid: IUSE contains defaults, but EAPI doesn't allow them".to_string(),
+            );
+        }
         for key in VALIDATED_DEP_KEYS {
             let Some(expression) = metadata.raw(key) else {
                 continue;
@@ -6060,6 +6072,16 @@ mod conditional_use_dep_tests {
     }
 
     // Portage dep Atom.__init__ with eapi (tests/dep/testAtom eapi cases):
+    // Portage eapi.py iuse_defaults: EAPI 0 has no `+flag`/`-flag` IUSE
+    // defaults, so such an ebuild is invalid and masked.
+    #[test]
+    fn iuse_defaults_invalidate_eapi_0_package() {
+        assert!(invalid("0", &[], "IUSE", "+enabled"));
+        assert!(invalid("0", &[], "IUSE", "plain -disabled"));
+        assert!(!invalid("0", &[], "IUSE", "plain"));
+        assert!(!invalid("1", &[], "IUSE", "+enabled -disabled"));
+    }
+
     // atom syntax newer than the package's EAPI raises InvalidAtom.
     #[test]
     fn atom_syntax_newer_than_eapi_invalidates_package() {

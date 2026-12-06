@@ -1,87 +1,74 @@
 [
   {
     "thread": "T05",
-    "root_cause": "With --newuse/--changed-use the port compared full installed USE against full selected USE (which for empty-IUSE packages includes every global USE flag), so installed packages whose IUSE-scoped flags were unchanged were reinstalled, unlike Portage's _reinstall_for_flags.",
+    "root_cause": "Portage marks an ebuild invalid when its EAPI lacks IUSE defaults (EAPI 0) but IUSE has +flag/-flag tokens; the port stripped the markers at load and kept the ebuild visible, so it merged a package Portage cannot use.",
     "case": {
       "kind": "resolve",
       "ebuilds": {
-        "dev-libs/foo-1": {
-          "EAPI": "5",
-          "IUSE": "ssl"
-        },
-        "app-misc/bar-1": {
-          "EAPI": "5",
-          "RDEPEND": "dev-libs/foo[ssl]"
+        "dev-libs/A-2": {
+          "IUSE": "+foo"
         }
       },
       "installed": {
-        "dev-libs/foo-1": {
-          "EAPI": "5",
-          "IUSE": "ssl",
-          "USE": "ssl",
-          "KEYWORDS": "x86"
-        },
-        "app-misc/bar-1": {
-          "EAPI": "5",
-          "RDEPEND": "dev-libs/foo[ssl]",
+        "dev-libs/A-1": {
           "KEYWORDS": "x86"
         }
       },
       "world": [
-        "app-misc/bar"
+        "dev-libs/A"
       ],
-      "user_config": {
-        "make.conf": [
-          "USE=\"ssl\""
-        ]
-      },
+      "user_config": {},
       "args": [
-        "--newuse",
-        "--deep",
-        "@world"
+        "--update",
+        "dev-libs/A"
       ]
     }
   },
   {
     "thread": "T05",
-    "root_cause": "With --newuse/--changed-use the port compared full installed USE against full selected USE (which for empty-IUSE packages includes every global USE flag), so installed packages whose IUSE-scoped flags were unchanged were reinstalled, unlike Portage's _reinstall_for_flags.",
+    "root_cause": "Portage marks an ebuild invalid when its EAPI lacks IUSE defaults (EAPI 0) but IUSE has +flag/-flag tokens; the port stripped the markers at load and kept the ebuild visible, so it merged a package Portage cannot use.",
     "case": {
       "kind": "resolve",
       "ebuilds": {
-        "dev-libs/foo-1": {
-          "EAPI": "5",
-          "IUSE": "ssl"
-        },
-        "app-misc/bar-1": {
-          "EAPI": "5",
-          "RDEPEND": "dev-libs/foo[ssl]"
+        "dev-libs/A-1": {
+          "IUSE": "+foo"
         }
       },
       "installed": {
-        "dev-libs/foo-1": {
-          "EAPI": "5",
-          "IUSE": "ssl",
-          "USE": "ssl x86",
-          "KEYWORDS": "x86"
-        },
-        "app-misc/bar-1": {
-          "EAPI": "5",
-          "RDEPEND": "dev-libs/foo[ssl]",
+        "dev-libs/A-1": {
+          "IUSE": "foo",
+          "USE": "",
           "KEYWORDS": "x86"
         }
       },
       "world": [
-        "app-misc/bar"
+        "dev-libs/A"
       ],
-      "user_config": {
-        "make.conf": [
-          "USE=\"ssl\""
-        ]
-      },
+      "user_config": {},
       "args": [
+        "--update",
         "--newuse",
-        "--deep",
-        "@world"
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage marks an ebuild invalid when its EAPI lacks IUSE defaults (EAPI 0) but IUSE has +flag/-flag tokens; the port stripped the markers at load and kept the ebuild visible, so it merged a package Portage cannot use.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {},
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
       ]
     }
   }
