@@ -13,6 +13,11 @@
 //! the repository and the vdb, `EmergeRequest::parse` reads the arguments, and
 //! `Session::resolve` builds the plan. This file only projects diverge's
 //! answers into text; the behavior under test lives in `src/`.
+//!
+//! An `emerge` case runs diverge's binary as a process on the same tree (this
+//! executable in `--emerge` mode, which does what `src/main.rs` does), with
+//! the environment Portage's emerge gets, and reports stdout, the exit code
+//! and stderr.
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -140,7 +145,7 @@ impl Materializer {
         })
     }
 
-    fn materialize(&mut self, case: &Value) -> Result<PathBuf, String> {
+    fn materialize(&mut self, case: &Value) -> Result<Materialized, String> {
         writeln!(self.stdin, "{case}").map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
@@ -152,12 +157,28 @@ impl Materializer {
         if let Some(crash) = answer.get("crash").and_then(Value::as_str) {
             return Err(format!("materialize: {crash}"));
         }
-        answer
+        let eprefix = answer
             .get("eprefix")
             .and_then(Value::as_str)
             .map(PathBuf::from)
-            .ok_or_else(|| format!("materializer answered {line:?}"))
+            .ok_or_else(|| format!("materializer answered {line:?}"))?;
+        let env = answer
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|vars| {
+                vars.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Materialized { eprefix, env })
     }
+}
+
+/// A case written to disk, and the environment an emerge process gets for it.
+struct Materialized {
+    eprefix: PathBuf,
+    env: Vec<(String, String)>,
 }
 
 /// Removes a materialized tree when the case is done, whatever happened.
@@ -184,7 +205,7 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
                 .collect()
         })
         .unwrap_or_default();
-    let tree = Tree(materializer.materialize(case)?);
+    let tree = Tree(materializer.materialize(case)?.eprefix);
     let root: &Path = &tree.0;
 
     let request = EmergeRequest::parse(args.iter().map(String::as_str))
@@ -224,18 +245,94 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
     Ok(steps)
 }
 
+/// Writes `took <seconds> s` as `took ? s`, as the legacy adapter does:
+/// wall-clock timings are not behavior.
+fn mask_timings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("took ") {
+        let (head, tail) = rest.split_at(at + "took ".len());
+        out.push_str(head);
+        let digits = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(tail.len());
+        let number = &tail[..digits];
+        let valid = !number.is_empty()
+            && number.starts_with(|c: char| c.is_ascii_digit())
+            && number.matches('.').count() <= 1
+            && !number.ends_with('.');
+        if valid && tail[digits..].starts_with(" s") {
+            out.push('?');
+            rest = &tail[digits..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn case_args(case: &Value) -> Vec<String> {
+    case.get("args")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// diverge's binary as a user runs it, on the case's tree: this executable
+/// re-run in `--emerge` mode, which is `src/main.rs` exactly.
+fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
+    let tree = materializer.materialize(case)?;
+    let _cleanup = Tree(tree.eprefix.clone());
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let output = Command::new(exe)
+        .arg("--emerge")
+        .args(case_args(case))
+        .current_dir(&tree.eprefix)
+        .env_clear()
+        .envs(tree.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("spawn diverge: {e}"))?;
+    let prefix = tree.eprefix.to_string_lossy().into_owned();
+    let normalize =
+        |bytes: &[u8]| mask_timings(&String::from_utf8_lossy(bytes).replace(&prefix, "${EPREFIX}"));
+    // A signal death has no code; Python reports it as -signal.
+    let code = output.status.code().map_or_else(
+        || {
+            use std::os::unix::process::ExitStatusExt;
+            format!("-{}", output.status.signal().unwrap_or(0))
+        },
+        |code| code.to_string(),
+    );
+    Ok(vec![
+        step("stdout", vec![piece("stdout", normalize(&output.stdout))]),
+        step("exit", vec![piece("code", code)]),
+        step("stderr", vec![piece("stderr", normalize(&output.stderr))]),
+    ])
+}
+
 fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
     let result = serde_json::from_str::<Value>(line)
         .map_err(|e| format!("case is not JSON: {e}"))
         .and_then(|case| match case.get("kind").and_then(Value::as_str) {
             Some("vercmp") => run_vercmp(&case),
             Some("atom") => run_atom(&case),
-            Some("resolve") => {
+            Some(kind @ ("resolve" | "emerge")) => {
                 if materializer.is_none() {
                     *materializer = Some(Materializer::start()?);
                 }
                 let m = materializer.as_mut().ok_or("no materializer")?;
-                let r = run_resolve(&case, m);
+                let r = if kind == "resolve" {
+                    run_resolve(&case, m)
+                } else {
+                    run_emerge(&case, m)
+                };
                 if r.is_err() {
                     // A broken pipe or a stuck child is not carried into the next case.
                     *materializer = None;
@@ -250,7 +347,22 @@ fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
     }
 }
 
+/// `--emerge <args>`: what `src/main.rs` does, for `run_emerge`.
+fn emerge_main(args: Vec<String>) -> ! {
+    match diverge::run(args) {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("diverge: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
+    let mut argv = std::env::args().skip(1);
+    if argv.next().as_deref() == Some("--emerge") {
+        emerge_main(argv.collect());
+    }
     let stdin = io::stdin();
     let mut out = BufWriter::new(io::stdout().lock());
     let mut materializer = None;

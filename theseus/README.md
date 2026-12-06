@@ -17,6 +17,7 @@ is **diverge**.
 | target (build, test, cases, adapters) | `theseus.config.ts` |
 | legacy adapter: Portage's `vercmp`, `Atom`, `parse_opts` + `ResolverPlayground.run` | `theseus/legacy/portage_adapter.py` |
 | port adapter: `version::vercmp`, `Atom::parse_with_options`, `EmergeRequest::parse` + `Session::load` + `Session::resolve` | `examples/theseus_adapter.rs` |
+| black-box `emerge` cases: `bin/emerge` vs diverge's binary as processes | both adapters, `run_emerge` |
 | production traffic (hidden from workers) | `theseus/scenario/cases.py` |
 | workers' memory | `theseus/AGENTS.md` |
 | approved exemptions and lints | `parity/` |
@@ -48,6 +49,32 @@ Change from the Portage fixture: the playground symlinks `make.globals` and
 `sets/portage.conf` into Portage's `cnf/`. diverge refuses config paths that
 resolve outside the root (a security rule), so the port's copy of the tree
 holds the same files as plain copies.
+
+## How an emerge case runs (the black-box test)
+
+An `emerge` case has the same tree as a resolve case, plus a real command
+line: `--help`, `--version`, `--info`, `--list-sets`, `--search`/`-s`/`-S`,
+`-p` with `-v -t -q --columns -N -e -u -D --nodeps --onlydeps -f`, `@world`,
+`--depclean`/`-c`/`-P`/`-C`/`--deselect` with `--pretend`, and bad options.
+Only read-only commands for now.
+
+Portage's `bin/emerge` and diverge's binary each run as a process in the tree,
+with the same arguments and the same fixed environment. Nothing comes from the
+host: `PORTAGE_OVERRIDE_EPREFIX` and `PORTAGE_REPOSITORIES` as upstream's
+emerge tests set them, plus `NOCOLOR`, `TERM=dumb` and `LC_ALL=C.UTF-8`.
+The port side is the adapter re-running itself with `--emerge`, which does
+exactly what `src/main.rs` does. The steps are `stdout`, `exit` and
+`stderr`. Both sides write the tree's path as `${EPREFIX}` and wall-clock
+timings (`took 0.01 s`) as `took ? s`.
+
+## The test gate
+
+`theseus/run_tests.sh` is the port's test command: `cargo test --all-targets`,
+then any failing test binary rerun alone up to twice. Three workers building
+at once make the timing-sensitive tests (signal delivery, process deadlines)
+fail at random, and without the rerun the gate rejected correct fixes.
+`scheduler_signal_integration` also fails about one run in four on an idle
+machine, which deserves its own investigation.
 
 ## Running it
 
