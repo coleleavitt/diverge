@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""theseus production traffic for diverge: seeded emerge cases.
+
+    python3 theseus/scenario/cases.py <count> <seed>
+
+Prints <count> cases as JSON lines (the format in theseus/README.md). Hidden
+from worker worktrees: workers see fingerprints, never these cases.
+
+The mix: version comparisons and atom parses (cheap, wide), and mostly
+resolver requests against small generated repositories, with installed
+packages, slots and sub-slots, keywords, IUSE defaults, USE-conditional and
+|| deps, slot operators, USE deps, blockers, and emerge's update options.
+"""
+
+import json
+import random
+import sys
+
+CATS = ["app-misc", "dev-libs", "sys-apps", "media-libs"]
+NAMES = ["foo", "bar", "baz", "qux", "zlib", "ncurses", "glib", "libpng", "util", "core"]
+FLAGS = ["ssl", "gtk", "qt", "doc", "test", "static-libs", "ipv6", "X"]
+SUFFIXES = ["_alpha", "_beta", "_pre", "_rc", "_p"]
+
+
+def version(r, invalid_rate=0.0):
+    if r.random() < invalid_rate:
+        return r.choice(["1..2", "a1", "1.0-r", "1_foo", "", "1.0b2c", "-1", "1.0_rc1_", "01.2.3-r01"])
+    parts = [str(r.choice([0, 1, 1, 2, 3, 10, 2024, r.randrange(100)]))]
+    for _ in range(r.choice([0, 1, 1, 2, 3])):
+        parts.append(r.choice(["0", "1", "2", "9", "10", "01", "001", str(r.randrange(50))]))
+    v = ".".join(parts)
+    if r.random() < 0.15:
+        v += r.choice("abcz")
+    for _ in range(r.choice([0, 0, 0, 1, 1, 2])):
+        v += r.choice(SUFFIXES) + r.choice(["", "", "1", "2", "10", "0"])
+    if r.random() < 0.25:
+        v += "-r" + r.choice(["0", "1", "2", "10", "00"])
+    return v
+
+
+def use_dep(r):
+    out = []
+    for f in r.sample(FLAGS, r.choice([1, 1, 2])):
+        form = r.choice(["{f}", "-{f}", "{f}?", "!{f}?", "{f}=", "!{f}=", "{f}(+)", "-{f}(-)"])
+        out.append(form.format(f=f))
+    return "[" + ",".join(out) + "]"
+
+
+def atom(r, cp=None, invalid_rate=0.0):
+    if r.random() < invalid_rate:
+        return r.choice(["dev-libs", "=dev-libs/foo", "dev-libs/foo-1", ">=dev-libs/foo",
+                         "dev-libs/foo:", "dev-libs/foo[]", "!!!dev-libs/foo", "dev-libs/foo::",
+                         "dev-libs/foo:0/", "=dev-libs/foo-1**", "~dev-libs/foo-1-r1", "dev-libs/-foo"])
+    cp = cp or r.choice(CATS) + "/" + r.choice(NAMES)
+    s = cp
+    op = r.choice([None, None, None, "=", ">=", "<=", ">", "<", "~", "=*"])
+    if op:
+        v = version(r)
+        if op == "~":
+            v = v.split("-r")[0]
+        s = (op.rstrip("*") if op == "=*" else op) + cp + "-" + v + ("*" if op == "=*" else "")
+    if r.random() < 0.3:
+        s += ":" + r.choice(["0", "1", "2", "*", "=", "0=", "1/2", "1/2=", "2.1"])
+    if r.random() < 0.1:
+        s += "::" + r.choice(["gentoo", "test_repo", "my-overlay"])
+    if r.random() < 0.3:
+        s += use_dep(r)
+    if r.random() < 0.08:
+        s = r.choice(["!", "!!"]) + s
+    return s
+
+
+def dep_atom(r, pkgs, owner):
+    """An atom that usually names a generated package other than its owner."""
+    cp = r.choice([p for p in pkgs if p != owner] or pkgs)
+    s = cp
+    op = r.choice([None, None, None, ">=", "<", "="])
+    if op:
+        s = op + cp + "-" + r.choice(["1", "2", "1.5", "3"])
+    if r.random() < 0.2:
+        s += ":" + r.choice(["0", "1", "2", "=", "0=", "*"])
+    if r.random() < 0.15:
+        f = r.choice(FLAGS)
+        s += "[" + r.choice([f, "-" + f, f + "?", f + "(+)"]) + "]"
+    return s
+
+
+def depstring(r, pkgs, owner, feats):
+    terms = []
+    for _ in range(r.choice([0, 1, 1, 2, 3])):
+        kind = r.random()
+        if kind < 0.6:
+            terms.append(dep_atom(r, pkgs, owner))
+        elif kind < 0.75:
+            feats["use_conditional"] = True
+            terms.append(r.choice(["", "!"]) + r.choice(FLAGS) + "? ( " + dep_atom(r, pkgs, owner) + " )")
+        elif kind < 0.9:
+            feats["any_of"] = True
+            terms.append("|| ( " + dep_atom(r, pkgs, owner) + " " + dep_atom(r, pkgs, owner) + " )")
+        else:
+            feats["blocker"] = True
+            terms.append(r.choice(["!", "!!"]) + dep_atom(r, pkgs, owner))
+    s = " ".join(terms)
+    if ":=" in s or ":0=" in s:
+        feats["slot_operator"] = True
+    if "[" in s:
+        feats["use_dep"] = True
+    return s
+
+
+def resolve_case(r):
+    feats = {"kind_resolve": True}
+    cats = r.sample(CATS, 2)
+    pkgs = sorted({r.choice(cats) + "/" + n for n in r.sample(NAMES, r.randint(2, 6))})
+    ebuilds = {}
+    for cp in pkgs:
+        for v in sorted(set(r.choice(["1", "1.5", "2", "2-r1", "3"]) for _ in range(r.randint(1, 3)))):
+            meta = {"EAPI": r.choice(["7", "8", "8", "6"])}
+            if r.random() < 0.3:
+                meta["SLOT"] = r.choice(["0", "1", "2"]) + (r.choice(["/1", "/2"]) if r.random() < 0.4 else "")
+                feats["slots"] = True
+            if r.random() < 0.25:
+                meta["KEYWORDS"] = "~x86"
+                feats["unstable"] = True
+            iuse = r.sample(FLAGS, r.choice([0, 0, 1, 2]))
+            if iuse:
+                meta["IUSE"] = " ".join(r.choice(["", "+", "-"]) + f for f in iuse)
+                feats["iuse"] = True
+            for var in ("DEPEND", "RDEPEND", "BDEPEND", "PDEPEND"):
+                if r.random() < (0.5 if var == "RDEPEND" else 0.2):
+                    d = depstring(r, pkgs, cp, feats)
+                    if d:
+                        meta[var] = d
+            ebuilds[cp + "-" + v] = meta
+    installed = {}
+    for cpv in r.sample(sorted(ebuilds), r.randint(0, min(3, len(ebuilds)))):
+        meta = {k: v for k, v in ebuilds[cpv].items() if k in ("EAPI", "SLOT", "IUSE", "RDEPEND", "DEPEND")}
+        if "IUSE" in meta and r.random() < 0.6:
+            meta["USE"] = " ".join(f.lstrip("+-") for f in meta["IUSE"].split() if r.random() < 0.5)
+        installed[cpv] = meta
+        feats["installed"] = True
+    world = sorted({cpv.rsplit("-", 1)[0] if not cpv.split("-")[-1].startswith("r") else cpv.rsplit("-", 2)[0]
+                    for cpv in installed if r.random() < 0.6})
+    args = []
+    for o in ["--update", "--deep", "--newuse", "--emptytree", "--noreplace", "--oneshot",
+              "--selective", "--onlydeps", "--with-test-deps=y", "--changed-use"]:
+        if r.random() < (0.3 if o in ("--update", "--deep") else 0.08):
+            args.append(o)
+            feats["opt_" + o.lstrip("-").split("=")[0].replace("-", "_")] = True
+    if r.random() < 0.3:
+        a = r.choice(["--autounmask=n", "--autounmask=y", "--autounmask-keep-masks=y"])
+        args.append(a)
+        feats["opt_autounmask"] = True
+    targets = r.sample(pkgs, r.choice([1, 1, 1, 2]))
+    if r.random() < 0.2:
+        targets = [">=" + targets[0] + "-2"] + targets[1:]
+    if world and r.random() < 0.2:
+        targets = ["@world"]
+        feats["world"] = True
+    user_config = {}
+    if r.random() < 0.2:
+        user_config["make.conf"] = ['USE="' + " ".join(r.sample(FLAGS, 2)) + '"']
+        feats["make_conf_use"] = True
+    if r.random() < 0.1:
+        user_config["package.accept_keywords"] = [pkgs[0] + " ~x86"]
+        feats["accept_keywords"] = True
+    if r.random() < 0.1:
+        user_config["package.mask"] = [">=" + pkgs[-1] + "-2"]
+        feats["package_mask"] = True
+    case = {"kind": "resolve", "ebuilds": ebuilds, "installed": installed, "world": world,
+            "user_config": user_config, "args": args + targets}
+    return case, feats
+
+
+def make_case(r):
+    k = r.random()
+    if k < 0.15:
+        return {"kind": "vercmp", "a": version(r, 0.08), "b": version(r, 0.08)}, {"kind_vercmp": True}
+    if k < 0.3:
+        a = atom(r, invalid_rate=0.1)
+        f = {"kind_atom": True, "atom_use": "[" in a, "atom_slot": ":" in a.split("::")[0], "atom_repo": "::" in a}
+        return {"kind": "atom", "atom": a}, f
+    return resolve_case(r)
+
+
+def main():
+    count, seed = int(sys.argv[1]), int(sys.argv[2])
+    r = random.Random(seed)
+    for _ in range(count):
+        case, feats = make_case(r)
+        case["features"] = feats
+        print(json.dumps(case, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

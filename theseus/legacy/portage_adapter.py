@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""theseus legacy adapter: real Portage (research/portage) as the oracle.
+
+Reads one case per line (JSON) on stdin, writes one JSON line per case:
+
+    {"steps": [{"step": "<name>", "pieces": [{"label": "<name>", "text": "<exact>"}]}]}
+    {"crash": "<message>"}
+
+Case kinds (see theseus/README.md for the full format):
+
+    {"kind": "vercmp", "a": "1.0", "b": "1.0_rc1"}
+    {"kind": "atom", "atom": ">=dev-libs/A-1:2/3=[foo,-bar]::repo"}
+    {"kind": "resolve", "ebuilds": {...}, "installed": {...}, "world": [...],
+     "profile": {...}, "user_config": {...}, "args": ["--update", "dev-libs/A"]}
+
+A resolve case is materialized with Portage's own ResolverPlayground, the
+same fixture layout upstream's resolver tests use. With --materialize the
+adapter only writes that layout and prints its EPREFIX, so the port reads the
+very same files (the port adapter runs this mode; it never resolves here).
+"""
+
+import grp
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def portage_lib():
+    env = os.environ.get("DIVERGE_PORTAGE")
+    if env:
+        return os.path.join(env, "lib")
+    # Worktrees share the main checkout's research/ (it is gitignored).
+    common = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return os.path.join(os.path.dirname(common), "research", "portage", "lib")
+
+
+LIB = portage_lib()
+sys.path.insert(0, LIB)
+
+# The environment upstream's conftest.py prepares for ResolverPlayground.
+os.environ["PORTAGE_USERNAME"] = pwd.getpwuid(os.getuid()).pw_name
+os.environ["PORTAGE_GRPNAME"] = grp.getgrgid(os.getgid()).gr_name
+os.environ.setdefault("NOCOLOR", "true")
+
+import portage  # noqa: E402
+
+portage._internal_caller = True
+portage._disable_legacy_globals()
+portage.output.nocolor()
+
+from portage.const import PORTAGE_BIN_PATH  # noqa: E402
+
+os.environ["PATH"] = PORTAGE_BIN_PATH + ":" + os.environ.get("PATH", "")
+GPG_HOME = tempfile.mkdtemp(prefix="theseus_gpg_")
+shutil.copytree(os.path.join(LIB, "portage", "tests", ".gnupg"), GPG_HOME, dirs_exist_ok=True)
+os.chmod(GPG_HOME, 0o700)
+os.environ["PORTAGE_GNUPGHOME"] = GPG_HOME
+
+from portage.dep import Atom  # noqa: E402
+from portage.exception import InvalidAtom  # noqa: E402
+from portage.tests.resolver.ResolverPlayground import ResolverPlayground  # noqa: E402
+from portage.versions import vercmp  # noqa: E402
+from _emerge.main import parse_opts  # noqa: E402
+
+
+def piece(label, text):
+    return {"label": label, "text": text}
+
+
+def sign(n):
+    if n is None:
+        return "None"
+    return "0" if n == 0 else ("1" if n > 0 else "-1")
+
+
+def run_vercmp(case):
+    try:
+        out = sign(vercmp(case["a"], case["b"]))
+    except Exception as e:  # noqa: BLE001 - an exception is an observable answer
+        out = "error: " + type(e).__name__
+    return [{"step": "vercmp", "pieces": [piece("sign", out)]}]
+
+
+def opt(v):
+    return "" if v is None else str(v)
+
+
+def run_atom(case):
+    try:
+        a = Atom(case["atom"], allow_repo=True, allow_wildcard=False)
+    except InvalidAtom:
+        return [{"step": "atom", "pieces": [piece("valid", "false")]}]
+    blocker = ""
+    if a.blocker:
+        blocker = "!!" if a.blocker.overlap.forbid else "!"
+    pieces = [
+        piece("valid", "true"),
+        piece("str", str(a)),
+        piece("cp", a.cp),
+        piece("cpv", a.cpv),
+        piece("operator", opt(a.operator)),
+        piece("version", opt(a.version)),
+        piece("slot", opt(a.slot)),
+        piece("sub_slot", opt(a.sub_slot)),
+        piece("slot_operator", opt(a.slot_operator)),
+        piece("repo", opt(a.repo)),
+        piece("blocker", blocker),
+        piece("use", "" if a.use is None else str(a.use)),
+    ]
+    return [{"step": "atom", "pieces": pieces}]
+
+
+def playground(case):
+    return ResolverPlayground(
+        ebuilds=case.get("ebuilds", {}),
+        installed=case.get("installed", {}),
+        world=case.get("world", []),
+        profile=case.get("profile", {}),
+        user_config=case.get("user_config", {}),
+    )
+
+
+def request(args):
+    """emerge's own option parsing, as bin/emerge does it."""
+    action, opts, files = parse_opts(list(args), silent=True)
+    options = {k: v for k, v in opts.items()}
+    return action, options, files
+
+
+def run_resolve(case):
+    pg = playground(case)
+    try:
+        action, options, files = request(case.get("args", []))
+        steps = [
+            {
+                "step": "request",
+                "pieces": [
+                    piece("action", opt(action)),
+                    piece("atoms", "\n".join(files)),
+                ],
+            }
+        ]
+        real_stdout = sys.stdout
+        sys.stdout = sys.stderr  # the merge list display and problems go to stderr
+        try:
+            result = pg.run(files, options, action)
+        finally:
+            sys.stdout = real_stdout
+        mergelist = result.mergelist
+        steps.append({"step": "resolve", "pieces": [piece("success", "true" if result.success else "false")]})
+        steps.append(
+            {
+                "step": "mergelist",
+                "pieces": [piece("mergelist", "None" if mergelist is None else "\n".join(mergelist))],
+            }
+        )
+        unstable = sorted(result.unstable_keywords or [])
+        use_changes = []
+        for cpv in sorted(result.use_changes or {}):
+            flags = result.use_changes[cpv]
+            use_changes.append(
+                cpv + " " + " ".join(("" if on else "-") + f for f, on in sorted(flags.items()))
+            )
+        steps.append(
+            {
+                "step": "autounmask",
+                "pieces": [
+                    piece("unstable_keywords", "\n".join(unstable)),
+                    piece("use_changes", "\n".join(use_changes)),
+                    piece("p_mask_changes", "\n".join(sorted(result.needed_p_mask_changes or []))),
+                ],
+            }
+        )
+        return steps
+    finally:
+        pg.cleanup()
+
+
+KINDS = {"vercmp": run_vercmp, "atom": run_atom, "resolve": run_resolve}
+
+
+def materialize(case):
+    pg = playground(case)
+    # Keep the files; drop Portage's in-memory state. The port deletes the tree.
+    portage.const.EPREFIX = pg._orig_eprefix
+    # The playground links make.globals and sets/portage.conf into Portage's
+    # own cnf/. diverge refuses config paths that resolve outside the root (a
+    # deliberate hardening), so the port gets copies with the same bytes.
+    config = os.path.join(pg.eprefix, "usr", "share", "portage", "config")
+    for dirpath, _dirs, files in os.walk(config):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                target = os.path.realpath(path)
+                os.unlink(path)
+                shutil.copyfile(target, path)
+    return pg.eprefix
+
+
+def main():
+    mode_materialize = "--materialize" in sys.argv[1:]
+    out = sys.stdout
+    sys.stdout = sys.stderr  # nothing but answers on the real stdout
+    try:
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            try:
+                case = json.loads(line)
+                if mode_materialize:
+                    answer = {"eprefix": materialize(case)}
+                else:
+                    answer = {"steps": KINDS[case["kind"]](case)}
+            except Exception as e:  # noqa: BLE001
+                answer = {"crash": f"{type(e).__name__}: {e}"[:2000]}
+            out.write(json.dumps(answer) + "\n")
+            out.flush()
+    finally:
+        shutil.rmtree(GPG_HOME, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

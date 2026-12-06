@@ -1,0 +1,12 @@
+{
+  "name": "diverge-theseus",
+  "private": true,
+  "type": "module",
+  "description": "theseus shadow-parity harness for diverge (Portage emerge is the legacy)",
+  "dependencies": {
+    "theseus": "link:theseus"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

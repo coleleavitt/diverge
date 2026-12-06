@@ -5,3 +5,5 @@
 !/.claude/
 !/.claude/**
 jfc-transcript.md
+/node_modules/
+/.theseus/
