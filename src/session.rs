@@ -433,6 +433,10 @@ impl Session {
                     || request.options.changed_use
                     || reinstall_changed_use(&request.options),
             )
+            .with_changed_use_only(
+                !request.options.newuse
+                    && (request.options.changed_use || reinstall_changed_use(&request.options)),
+            )
             .with_changed_deps(request.options.changed_deps.is_yes())
             .with_dynamic_deps(request.options.dynamic_deps.is_yes() && !request.options.nodeps)
             .with_emptytree(request.options.emptytree)

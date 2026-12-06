@@ -303,6 +303,9 @@ pub struct ResolveParams {
     /// `--newuse`: reinstall an installed package when its enabled USE flags
     /// differ from the configured USE set.
     pub newuse: bool,
+    /// `--changed-use` without `--newuse`: IUSE changes alone do not
+    /// trigger a reinstall (`depgraph._reinstall_for_flags`).
+    pub changed_use_only: bool,
     /// Replace installed packages whose recorded dependency metadata differs
     /// from the current source metadata.
     pub changed_deps: bool,
@@ -377,6 +380,7 @@ impl Default for ResolveParams {
             deep: false,
             depth: None,
             newuse: false,
+            changed_use_only: false,
             changed_deps: false,
             dynamic_deps: false,
             emptytree: false,
@@ -538,6 +542,11 @@ impl ResolveParams {
     pub fn with_depth(mut self, depth: usize) -> Self {
         self.depth = Some(depth);
         self.deep = false;
+        self
+    }
+
+    pub fn with_changed_use_only(mut self, enabled: bool) -> Self {
+        self.changed_use_only = enabled;
         self
     }
 
@@ -745,6 +754,35 @@ impl ResolveParams {
                 }
             }
         }
+        let (force, masked) = self.use_force_mask_layers(&mut flags, cpv, metadata);
+        flags.extend(force);
+        flags.retain(|flag| !masked.contains(flag));
+        if !declared.is_empty() {
+            flags.retain(|flag| declared.contains(flag));
+        }
+        flags
+    }
+
+    /// The flags Portage treats as forced for a package (`use.force` plus
+    /// `use.mask` after every profile/repository layer), as used for
+    /// `forced_flags` in `depgraph._reinstall_for_flags`.
+    pub(crate) fn forced_flags_for(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> BTreeSet<String> {
+        let mut scratch = BTreeSet::new();
+        let (mut force, masked) = self.use_force_mask_layers(&mut scratch, cpv, metadata);
+        force.extend(masked);
+        force
+    }
+
+    fn use_force_mask_layers(
+        &self,
+        flags: &mut BTreeSet<String>,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut force = self.use_force.clone();
         let mut masked = self.use_mask.clone();
         let stable = self.stable_for(metadata);
@@ -753,7 +791,7 @@ impl ResolveParams {
         {
             for layer in &policy.use_policy {
                 apply_use_policy_layer(
-                    &mut flags,
+                    flags,
                     &mut force,
                     &mut masked,
                     layer,
@@ -765,7 +803,7 @@ impl ResolveParams {
         }
         for layer in &self.profile_policy.use_policy {
             apply_use_policy_layer(
-                &mut flags,
+                flags,
                 &mut force,
                 &mut masked,
                 layer,
@@ -806,12 +844,7 @@ impl ResolveParams {
                 );
             }
         }
-        flags.extend(force);
-        flags.retain(|flag| !masked.contains(flag));
-        if !declared.is_empty() {
-            flags.retain(|flag| declared.contains(flag));
-        }
-        flags
+        (force, masked)
     }
 
     fn stable_for(&self, metadata: &crate::dbapi::PackageMetadata) -> bool {
@@ -2006,23 +2039,52 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        if self.params.newuse {
-            let avail_use = self.selected_use(&available_cpv).unwrap_or_default();
-            let use_changed = installed.iter().any(|inst| {
-                let inst_use = self
-                    .installed
-                    .metadata(inst)
-                    .map(|m| m.use_enabled.iter().cloned().collect::<BTreeSet<_>>())
-                    .unwrap_or_default();
-                inst_use != avail_use
-            });
-            if use_changed {
-                return true;
-            }
+        if self.params.newuse
+            && installed
+                .iter()
+                .any(|inst| self.reinstall_for_flags(inst, &available_cpv))
+        {
+            return true;
         }
 
         // --deep alone recurses but only reinstalls when update/newuse fire.
         false
+    }
+
+    /// Mirrors `depgraph._reinstall_for_flags`: only flags inside IUSE count.
+    /// `--newuse` also reinstalls when IUSE itself changed (ignoring forced
+    /// and masked flags); `--changed-use` compares enabled IUSE flags only.
+    fn reinstall_for_flags(&self, installed_cpv: &str, available_cpv: &str) -> bool {
+        let (Some(orig), Some(cur)) = (
+            self.installed.metadata(installed_cpv),
+            self.available.metadata(available_cpv),
+        ) else {
+            return false;
+        };
+        let orig_iuse: BTreeSet<&str> = orig.iuse.iter().map(String::as_str).collect();
+        let cur_iuse: BTreeSet<&str> = cur.iuse.iter().map(String::as_str).collect();
+        let orig_use: BTreeSet<&str> = orig
+            .use_enabled
+            .iter()
+            .map(String::as_str)
+            .filter(|flag| orig_iuse.contains(flag))
+            .collect();
+        let cur_selected = self.selected_use(available_cpv).unwrap_or_default();
+        let cur_use: BTreeSet<&str> = cur_selected
+            .iter()
+            .map(String::as_str)
+            .filter(|flag| cur_iuse.contains(flag))
+            .collect();
+        if orig_use != cur_use {
+            return true;
+        }
+        if self.params.changed_use_only {
+            return false;
+        }
+        let forced = self.params.forced_flags_for(available_cpv, cur);
+        orig_iuse
+            .symmetric_difference(&cur_iuse)
+            .any(|flag| !forced.contains(*flag))
     }
 
     /// The effective sub-slot of an available cpv (defaults to its SLOT).
