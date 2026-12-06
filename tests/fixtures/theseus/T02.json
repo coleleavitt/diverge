@@ -210,5 +210,118 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {},
+        "dev-libs/C-1": {}
+      },
+      "world": [
+        "dev-libs/A",
+        "dev-libs/C"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {},
+        "dev-libs/D-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/E-1": {
+          "RDEPEND": "dev-libs/D"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/B"
+        },
+        "dev-libs/B-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a blocker could not be resolved (an installed package still needed by a required set or by an argument, a strong blocker, or two merges blocking each other), the port's backtracker rejected the blocking version and resolved with an older or the installed one, while Portage's _validate_blockers leaves the blocker unsolved and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "2",
+          "RDEPEND": "!!dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "2"
+        },
+        "dev-libs/C-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

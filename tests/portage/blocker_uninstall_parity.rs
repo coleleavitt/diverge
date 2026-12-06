@@ -111,3 +111,44 @@ fn required_sets_strong_blockers_and_kept_any_of_choices_leave_the_block() {
     let params = ResolveParams::default().with_protected_atoms(["app-misc/X"]);
     assert!(blocked(&Resolver::new(&available, &installed, params), "app-misc/A"));
 }
+
+/// Portage's `_validate_blockers` leaves such a blocker unsolved: it does not
+/// backtrack to an older (or the installed) version of the blocking package,
+/// and `_serialize_tasks` still lists the merges followed by the blocker.
+/// Installed packages an argument reaches stay in the graph like those of the
+/// required sets.
+#[test]
+fn unsolvable_blocker_fails_without_backtracking_to_older_versions() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[])),
+        ("app-misc/A-2", pkg(&[("RDEPEND", "!dev-libs/B")])),
+        ("app-misc/U-1", pkg(&[("RDEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[])),
+    ]);
+    let installed = db(&[
+        ("app-misc/A-1", pkg(&[])),
+        ("app-misc/U-1", pkg(&[("RDEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[])),
+    ]);
+
+    // B is a world entry.
+    let params = ResolveParams::default()
+        .with_update(true)
+        .with_protected_atoms(["app-misc/A", "dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+    assert_eq!(outcome.mergelist, ["app-misc/A-2", "!dev-libs/B"]);
+
+    // B is needed by the installed package an argument selects.
+    let params = ResolveParams::default().with_update(true);
+    let outcome =
+        Resolver::new(&available, &installed, params).resolve(&["app-misc/A", "app-misc/U"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+    assert_eq!(outcome.mergelist, ["app-misc/A-2", "!dev-libs/B"]);
+
+    // Two packages selected for merge block each other.
+    let installed = db(&[]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A", "dev-libs/B"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+}

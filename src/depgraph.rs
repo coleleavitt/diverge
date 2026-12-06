@@ -1050,18 +1050,24 @@ impl std::ops::Deref for ResolvePlanOutcome {
     }
 }
 
-impl ResolvePlanOutcome {
-    fn success(plan: Vec<ResolverPlanItem>) -> Self {
-        let mut mergelist = Vec::new();
-        for item in &plan {
-            match item {
-                ResolverPlanItem::Merge(item) => mergelist.push(item.cpv.clone()),
-                ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
-                    mergelist.push(format!("[uninstall]{cpv}"));
-                    mergelist.push(blocker.clone());
-                }
+/// The string merge list of a typed plan.
+fn plan_mergelist(plan: &[ResolverPlanItem]) -> Vec<String> {
+    let mut mergelist = Vec::new();
+    for item in plan {
+        match item {
+            ResolverPlanItem::Merge(item) => mergelist.push(item.cpv.clone()),
+            ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
+                mergelist.push(format!("[uninstall]{cpv}"));
+                mergelist.push(blocker.clone());
             }
         }
+    }
+    mergelist
+}
+
+impl ResolvePlanOutcome {
+    fn success(plan: Vec<ResolverPlanItem>) -> Self {
+        let mergelist = plan_mergelist(&plan);
         Self {
             outcome: ResolveOutcome {
                 mergelist,
@@ -1391,6 +1397,9 @@ struct SearchTrace {
     missing_argument: Option<String>,
     /// The unevaluated form of the dependency atom that failed.
     missing_atom: Option<String>,
+    /// For a pass that failed on unsolvable blockers: the merge list Portage
+    /// still serializes (the merges, then every unsolvable blocker).
+    blocked_mergelist: Option<Vec<String>>,
 }
 
 struct InstalledConstraint {
@@ -1401,6 +1410,10 @@ struct InstalledConstraint {
 /// Internal node state during graph construction.
 struct GraphBuilder<'a> {
     resolver: &'a Resolver<'a>,
+    /// The argument atoms of this resolution: Portage adds their matches to
+    /// the graph as root nodes, so the installed packages they reach stay
+    /// in the final graph like those of the required sets.
+    argument_atoms: Vec<Atom>,
     /// cpv -> dependency cpv -> every relationship between the pair.
     edges: DependencyEdges,
     /// cpvs selected for merge (available packages chosen).
@@ -2736,6 +2749,17 @@ impl<'a> Resolver<'a> {
                     {
                         return ResolvePlanOutcome::failure(failure);
                     }
+                    // Portage's _validate_blockers reports an unresolvable
+                    // blocker as a conflict; it never backtracks to an older
+                    // version (or the installed one) to avoid it.
+                    if matches!(&failure, ResolveFailure::Blocked { .. }) {
+                        let mut outcome = ResolvePlanOutcome::failure(failure)
+                            .with_missing_parent(missing_parent)
+                            .with_unsatisfied_chain(&trace);
+                        outcome.outcome.mergelist =
+                            trace.blocked_mergelist.clone().unwrap_or_default();
+                        return outcome;
+                    }
                     if attempt < self.params.backtrack_limit
                         && retry_or_choice(&trace, &mut rejected_choices)
                     {
@@ -2873,6 +2897,7 @@ impl<'a> Resolver<'a> {
     ) -> PassResult {
         let mut builder = GraphBuilder {
             resolver: self,
+            argument_atoms: targets.to_vec(),
             edges: BTreeMap::new(),
             selected: BTreeSet::new(),
             expanded_selected: BTreeMap::new(),
@@ -3007,10 +3032,13 @@ impl<'a> Resolver<'a> {
             };
         }
 
-        let trace = builder.trace.clone();
+        let mut trace = builder.trace.clone();
         match builder.finish() {
             Ok(mergelist) => PassResult::Resolved(mergelist),
-            Err(failure) => PassResult::Failed { failure, trace },
+            Err((failure, blocked_mergelist)) => {
+                trace.blocked_mergelist = blocked_mergelist;
+                PassResult::Failed { failure, trace }
+            }
         }
     }
 
@@ -4618,13 +4646,38 @@ impl GraphBuilder<'_> {
     /// Finalizes the graph: triggers slot-operator rebuilds, checks blockers,
     /// then topologically orders the selected packages so dependencies precede
     /// dependents.
-    fn finish(self) -> Result<Vec<ResolverPlanItem>, ResolveFailure> {
-        self.check_blockers()?;
-        self.check_required_use()?;
-        self.check_installed_constraints()?;
-        self.check_complete_graph()?;
-        let mut order = self.merge_order(&BTreeSet::new())?;
-        let mut uninstalls = self.blocker_uninstalls(&order)?;
+    ///
+    /// A pass failing on blockers also returns the merge list Portage's
+    /// `_serialize_tasks` still produces: the merges, then the unsolvable
+    /// blockers.
+    fn finish(self) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Vec<String>>)> {
+        if let Err(failure) = self.check_blockers() {
+            let mergelist = self.merge_order(&BTreeSet::new()).ok().map(|order| {
+                let mut mergelist = order;
+                for (blocker, _) in &self.blockers {
+                    let text = blocker.to_string();
+                    let conflicts = self
+                        .selected
+                        .iter()
+                        .any(|cpv| package_matches_atom(self.resolver.available, cpv, blocker));
+                    if conflicts && !mergelist.contains(&text) {
+                        mergelist.push(text);
+                    }
+                }
+                mergelist
+            });
+            return Err((failure, mergelist));
+        }
+        self.check_required_use().map_err(|failure| (failure, None))?;
+        self.check_installed_constraints()
+            .map_err(|failure| (failure, None))?;
+        self.check_complete_graph().map_err(|failure| (failure, None))?;
+        let mut order = self
+            .merge_order(&BTreeSet::new())
+            .map_err(|failure| (failure, None))?;
+        let (mut uninstalls, mut unsolved) = self
+            .blocker_uninstalls(&order)
+            .map_err(|failure| (failure, None))?;
         // Portage serializes a package whose blocker is resolved by an
         // uninstall after every other ready package, so the uninstall that
         // follows it comes as late as its dependents allow.
@@ -4633,8 +4686,12 @@ impl GraphBuilder<'_> {
             .map(|(owner, _, _)| owner.clone())
             .collect();
         if !deferred.is_empty() {
-            order = self.merge_order(&deferred)?;
-            uninstalls = self.blocker_uninstalls(&order)?;
+            order = self
+                .merge_order(&deferred)
+                .map_err(|failure| (failure, None))?;
+            (uninstalls, unsolved) = self
+                .blocker_uninstalls(&order)
+                .map_err(|failure| (failure, None))?;
         }
         let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
         let mut after: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
@@ -4654,6 +4711,16 @@ impl GraphBuilder<'_> {
             }));
             plan.append(&mut after.remove(&cpv).unwrap_or_default());
         }
+        if let Some((_, failure)) = unsolved.first() {
+            let failure = failure.clone();
+            let mut mergelist = plan_mergelist(&plan);
+            for (text, _) in unsolved {
+                if !mergelist.contains(&text) {
+                    mergelist.push(text);
+                }
+            }
+            return Err((failure, Some(mergelist)));
+        }
         Ok(plan)
     }
 
@@ -4670,10 +4737,19 @@ impl GraphBuilder<'_> {
         }
     }
 
+    /// Returns the uninstall operations and the unsolvable blockers (with the
+    /// failure each one reports).
+    #[allow(clippy::type_complexity)]
     fn blocker_uninstalls(
         &self,
         order: &[String],
-    ) -> Result<Vec<(String, bool, ResolverPlanItem)>, ResolveFailure> {
+    ) -> Result<
+        (
+            Vec<(String, bool, ResolverPlanItem)>,
+            Vec<(String, ResolveFailure)>,
+        ),
+        ResolveFailure,
+    > {
         let positions: BTreeMap<&str, usize> = order
             .iter()
             .enumerate()
@@ -4681,6 +4757,7 @@ impl GraphBuilder<'_> {
             .collect();
         let mut planned = BTreeSet::new();
         let mut operations = Vec::new();
+        let mut unsolved = Vec::new();
         for (blocker, owner) in &self.blockers {
             if !self.selected.contains(owner) {
                 continue;
@@ -4705,10 +4782,16 @@ impl GraphBuilder<'_> {
                     // blocker is strong or a required set still needs it.
                     let Some(last_owner) = self.uninstallable_blocked(&installed, &positions)?
                     else {
-                        return Err(ResolveFailure::Blocked {
-                            blocker: blocker.to_string(),
-                            blocked: format!("{installed} (from {owner})"),
-                        });
+                        // Portage keeps such a blocker unsolved and still
+                        // checks the remaining ones.
+                        unsolved.push((
+                            blocker.to_string(),
+                            ResolveFailure::Blocked {
+                                blocker: blocker.to_string(),
+                                blocked: format!("{installed} (from {owner})"),
+                            },
+                        ));
+                        continue;
                     };
                     planned.insert(installed.clone());
                     operations.push((
@@ -4742,7 +4825,7 @@ impl GraphBuilder<'_> {
                 ));
             }
         }
-        Ok(operations)
+        Ok((operations, unsolved))
     }
 
     /// For an installed package that blockers match and no selected package
@@ -4791,10 +4874,13 @@ impl GraphBuilder<'_> {
                 frontier.push(cpv.clone());
             }
         }
-        for text in &self.resolver.params.protected_atoms {
-            let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS) else {
-                continue;
-            };
+        let protected = self
+            .resolver
+            .params
+            .protected_atoms
+            .iter()
+            .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok());
+        for atom in protected.chain(self.argument_atoms.iter().cloned()) {
             for cpv in final_db.match_atom(&atom) {
                 if cpv == installed {
                     return Ok(true);

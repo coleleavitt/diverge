@@ -705,6 +705,11 @@ impl Session {
         });
         let mut plan = resolved.plan;
         let mut outcome = resolved.outcome;
+        // A resolution that failed on unsolvable blockers keeps the merge
+        // list Portage still serializes (merges, then the blockers).
+        let failed_mergelist = (outcome.error.is_some() && plan.is_empty())
+            .then(|| std::mem::take(&mut outcome.mergelist))
+            .filter(|mergelist| !mergelist.is_empty());
         outcome.mergelist = resolver_plan_merges(&plan);
         if outcome.error.is_none() {
             self.apply_idepend_dependencies(&available, &installed, &params, &mut outcome);
@@ -727,6 +732,9 @@ impl Session {
         }
         reconcile_resolver_plan(&mut plan, &outcome.mergelist);
         outcome.mergelist = resolver_plan_legacy_mergelist(&plan);
+        if let Some(mergelist) = failed_mergelist {
+            outcome.mergelist = mergelist;
+        }
         SessionResolveOutcome {
             outcome,
             plan,
