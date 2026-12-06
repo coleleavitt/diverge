@@ -85,10 +85,12 @@ fn an_argument_use_change_is_reported_before_the_dependency_it_exposes() {
              (dependency required by \"dev-libs/A[foo]\" [argument])\n"
         )
     );
-    // --autounmask=n keeps the plain failure on the argument.
+    // --autounmask=n keeps the failure on the argument (show_missing_use).
     assert_eq!(
         stderr(dir.path(), &["-p", "--autounmask=n", "dev-libs/A[foo]"]),
-        "\nemerge: there are no ebuilds to satisfy \"dev-libs/A[foo]\".\n"
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/A[foo]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - dev-libs/A-1::gentoo (Change USE: +foo)\n"
     );
 }
 

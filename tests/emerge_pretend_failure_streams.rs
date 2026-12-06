@@ -7,7 +7,9 @@
 //! before `display_problems` reports the failure on stderr. Each unsatisfied
 //! dependency of a selected package masks that parent and reruns, counting one
 //! backtrack (the "missing dependency" cases of
-//! `portage/tests/resolver/test_backtracking.py`).
+//! `portage/tests/resolver/test_backtracking.py`), unless the atom without its
+//! USE deps still selects a package (`_add_dep`: "Do not backtrack if only USE
+//! have to be changed").
 
 use std::fs;
 use std::path::Path;
@@ -113,5 +115,56 @@ fn a_missing_argument_does_not_backtrack() {
         "\nThese are the packages that would be merged, in reverse order:\n\n\
          Calculating dependencies  ... done!\n\
          Dependency resolution took ? s (backtrack: 0/20).\n\n"
+    );
+}
+
+#[test]
+fn a_dependency_failing_only_on_use_deps_does_not_backtrack() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-misc/top-1", "app-misc/middle");
+    add_ebuild(
+        dir.path(),
+        "app-misc/middle-1",
+        "|| ( app-misc/lib:0[foo] app-misc/lib:2[foo] )",
+    );
+    // app-misc/lib-1 exists but has no IUSE foo, so only a USE change could
+    // satisfy the dependency: Portage records no "missing dependency".
+    add_ebuild(dir.path(), "app-misc/lib-1", "");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/top"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies  ... done!\n\
+             Dependency resolution took ? s (backtrack: 0/20).\n\n"
+        )
+    );
+    // `_show_unsatisfied_dep`'s show_missing_use branch, then the parents.
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"app-misc/lib:0[foo]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - app-misc/lib-1::gentoo (Missing IUSE: foo)\n\
+         (dependency required by \"app-misc/middle-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/top-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/top\" [argument])\n"
+    );
+}
+
+#[test]
+fn an_unsatisfied_dependency_names_its_parents_and_the_argument_as_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-misc/top-1", "app-misc/missing");
+
+    // Portage reports the first run's problem even after backtracking, and
+    // names the argument as typed (`AtomArg`), not its expansion.
+    let (_, stderr) = streams(dir.path(), &["-p", "top"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"app-misc/missing\".\n\
+         (dependency required by \"app-misc/top-1::gentoo\" [ebuild])\n\
+         (dependency required by \"top\" [argument])\n"
     );
 }

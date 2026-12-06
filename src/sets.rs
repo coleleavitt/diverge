@@ -158,6 +158,45 @@ impl SetRegistry {
         atoms
     }
 
+    /// The nested sets leading from `name` to the set that lists `atom`
+    /// (outermost first, in `expand`'s depth-first order), e.g. `world`,
+    /// `selected`; `None` when the expansion does not list it.
+    pub fn path_to(&self, name: &str, atom: &str) -> Option<Vec<String>> {
+        let mut seen_sets = BTreeSet::new();
+        let mut path = Vec::new();
+        self.path_into(name, atom, &mut seen_sets, &mut path)
+            .then_some(path)
+    }
+
+    fn path_into(
+        &self,
+        name: &str,
+        atom: &str,
+        seen_sets: &mut BTreeSet<String>,
+        path: &mut Vec<String>,
+    ) -> bool {
+        if !seen_sets.insert(name.to_string()) {
+            return false;
+        }
+        let Some(members) = self.sets.get(name) else {
+            return false;
+        };
+        path.push(name.to_string());
+        for member in members {
+            match member {
+                SetMember::Atom(member) if member == atom => return true,
+                SetMember::Atom(_) => {}
+                SetMember::SetRef(set_name) => {
+                    if self.path_into(set_name, atom, seen_sets, path) {
+                        return true;
+                    }
+                }
+            }
+        }
+        path.pop();
+        false
+    }
+
     fn expand_into(
         &self,
         name: &str,
