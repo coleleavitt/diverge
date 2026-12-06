@@ -706,6 +706,59 @@ impl ResolveParams {
         self
     }
 
+    /// Portage `Package._validate_deps`: every dependency key is reduced with
+    /// `is_valid_flag=self.iuse.is_valid_flag`, so a `flag? ( ... )` group or
+    /// a conditional USE dependency (`[flag?]`, `[!flag?]`, `[flag=]`,
+    /// `[!flag=]`) naming a flag outside the package's IUSE (explicit or
+    /// implicit) raises InvalidDependString / InvalidAtom and masks the
+    /// package as invalid (`<KEY>.syntax`).
+    pub(crate) fn invalid_dependency_metadata(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Option<String> {
+        let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
+        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+            declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
+        } else {
+            // Portage config._get_implicit_iuse: ARCH, USE_EXPAND_HIDDEN
+            // flags, masked and forced flags, plus build, bootstrap and test.
+            declared.insert(self.arch.as_str());
+            declared.extend(["build", "bootstrap", "test"]);
+            declared.extend(self.profile_policy.use_expand.hidden.iter().map(String::as_str));
+            declared.extend(self.use_mask.iter().map(String::as_str));
+            declared.extend(self.use_force.iter().map(String::as_str));
+            declared.extend(self.profile_policy.use_mask.iter().map(String::as_str));
+            declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
+        }
+        for key in VALIDATED_DEP_KEYS {
+            let Some(expression) = metadata.raw(key) else {
+                continue;
+            };
+            for raw in expression.split_whitespace() {
+                if let Some(flag) = raw.strip_suffix('?')
+                    && !raw.contains('/')
+                {
+                    let flag = flag.strip_prefix('!').unwrap_or(flag);
+                    if !declared.contains(flag) {
+                        return Some(format!(
+                            "{key}.syntax: USE flag '{flag}' referenced in conditional '{raw}' is not in IUSE"
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(flag) = conditional_use_dep_flags(raw)
+                    .into_iter()
+                    .find(|flag| !declared.contains(flag))
+                {
+                    return Some(format!(
+                        "{key}.syntax: Conditional '{flag}' in atom '{raw}' is not in IUSE"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// Returns effective USE when only metadata is available. Package-specific
     /// stable force/mask rules require [`Self::effective_use_for`].
     pub fn effective_use(&self, metadata: &crate::dbapi::PackageMetadata) -> BTreeSet<String> {
@@ -1675,6 +1728,8 @@ impl<'a> Resolver<'a> {
             Some(format!("unsupported EAPI {eapi}"))
         } else if DEPRECATED_EAPIS.contains(&eapi) {
             Some(format!("deprecated EAPI {eapi}"))
+        } else if let Some(reason) = self.params.invalid_dependency_metadata(metadata) {
+            Some(reason)
         } else if let (Some(expected), Some(actual)) =
             (self.params.chost.as_deref(), metadata.raw("CHOST"))
             && !actual.is_empty()
@@ -4821,6 +4876,35 @@ impl GraphBuilder<'_> {
     }
 }
 
+/// Dependency keys Portage's `Package._dep_keys` validates.
+const VALIDATED_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
+/// Flags used by the conditional (`?` / `=`) tokens of an atom's USE
+/// dependency group, as Portage's `_use_dep.conditional` collects them.
+fn conditional_use_dep_flags(token: &str) -> Vec<&str> {
+    if !token.contains('/') {
+        return Vec::new();
+    }
+    let Some(start) = token.find('[') else {
+        return Vec::new();
+    };
+    let Some(end) = token[start..].find(']') else {
+        return Vec::new();
+    };
+    token[start + 1..start + end]
+        .split(',')
+        .filter_map(|item| {
+            let item = item.strip_prefix('!').unwrap_or(item);
+            let item = item.strip_suffix(['?', '='])?;
+            let item = item
+                .strip_suffix("(+)")
+                .or_else(|| item.strip_suffix("(-)"))
+                .unwrap_or(item);
+            (!item.is_empty()).then_some(item)
+        })
+        .collect()
+}
+
 fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
     atom.parsed_use_deps()
         .into_iter()
@@ -5610,5 +5694,37 @@ mod conditional_use_dep_tests {
         assert_eq!(bind("app-misc/child[flag=]", &[]).as_deref(), Some("[-flag]"));
         assert_eq!(bind("app-misc/child[!flag=]", &[]).as_deref(), Some("[flag]"));
         assert_eq!(bind("app-misc/child[!flag=]", &["flag"]).as_deref(), Some("[-flag]"));
+    }
+
+    fn invalid(eapi: &str, iuse: &[&str], key: &str, deps: &str) -> bool {
+        let metadata = PackageMetadata {
+            eapi: Some(eapi.to_string()),
+            iuse: iuse.iter().map(|flag| flag.to_string()).collect(),
+            deps: BTreeMap::from([(key.to_string(), deps.to_string())]),
+            ..PackageMetadata::default()
+        };
+        ResolveParams::default()
+            .invalid_dependency_metadata(&metadata)
+            .is_some()
+    }
+
+    // Portage Package._validate_deps reduces every dependency key with
+    // is_valid_flag=self.iuse.is_valid_flag: Atom(..., is_valid_flag) raises
+    // InvalidAtom for a conditional USE dependency outside IUSE and use_reduce
+    // raises InvalidDependString for a `flag? ( )` group, masking the package.
+    #[test]
+    fn conditional_flags_outside_iuse_invalidate_package() {
+        assert!(invalid("4", &[], "RDEPEND", "app-misc/child[flag?]"));
+        assert!(invalid("4", &[], "DEPEND", "app-misc/child[flag=]"));
+        assert!(invalid("4", &[], "PDEPEND", "app-misc/child[!flag(+)?]"));
+        assert!(invalid("4", &[], "RDEPEND", "flag? ( app-misc/child )"));
+        assert!(invalid("4", &[], "RDEPEND", "!flag? ( app-misc/child )"));
+        assert!(!invalid("4", &["flag"], "RDEPEND", "app-misc/child[flag?,!flag=]"));
+        assert!(!invalid("4", &["flag"], "RDEPEND", "flag? ( app-misc/child[flag] )"));
+        // Unconditional USE deps name the child's flags, not the parent's.
+        assert!(!invalid("4", &[], "RDEPEND", "app-misc/child[other,-flag(+)]"));
+        // config._get_implicit_iuse: ARCH is implicit before IUSE_EFFECTIVE.
+        assert!(!invalid("4", &[], "RDEPEND", "x86? ( app-misc/child )"));
+        assert!(invalid("5", &[], "RDEPEND", "x86? ( app-misc/child )"));
     }
 }
