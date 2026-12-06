@@ -1,0 +1,117 @@
+[
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "DEPEND": "dev-libs/B[foo(+)]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": ""
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "0",
+          "DEPEND": "dev-libs/B:0"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "1",
+          "DEPEND": "!!dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "4",
+          "DEPEND": "dev-libs/B:="
+        },
+        "dev-libs/B-1": {
+          "EAPI": "4",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Portage validates every dependency atom against the package's EAPI (Atom eapi checks in Package._validate_deps) and masks the package on USE-dep defaults before EAPI 4, USE deps/strong blockers before EAPI 2, slot deps in EAPI 0, sub-slots/slot operators before EAPI 5 and repo deps in any EAPI; the port accepted them, so e.g. an EAPI 2 dep on B[foo(+)] resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "DEPEND": "dev-libs/B::test_repo"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  }
+]

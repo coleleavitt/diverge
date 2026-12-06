@@ -478,6 +478,12 @@ impl Session {
         } else {
             params.with_deep(request.options.deep)
         };
+        let mut protected_atoms = self.world_atoms();
+        if let Some(profile) = &self.profile {
+            protected_atoms.extend(profile.system_set.clone());
+            protected_atoms.extend(profile.profile_set.clone());
+        }
+        params = params.with_protected_atoms(protected_atoms);
         if let Some(profile) = &self.profile {
             params = params
                 .with_soname_provided(profile.soname_provided())
