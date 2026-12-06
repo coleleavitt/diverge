@@ -113,5 +113,102 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an atom with USE deps, Portage's _wrapped_select_pkg_highest_available_imp will not fall back to a lower version (or, with --update, to the installed package) when the highest visible ebuild matching the atom without its USE deps fails them in a way a USE change can fix. Autounmask selects that ebuild with a USE change and the resolution fails, but diverge skipped it and resolved with the lower or installed match.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=n",
+        "--deep",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an atom with USE deps, Portage's _wrapped_select_pkg_highest_available_imp will not fall back to a lower version (or, with --update, to the installed package) when the highest visible ebuild matching the atom without its USE deps fails them in a way a USE change can fix. Autounmask selects that ebuild with a USE change and the resolution fails, but diverge skipped it and resolved with the lower or installed match.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo] !dev-libs/C"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=n",
+        "--deep",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an atom with USE deps, Portage's _wrapped_select_pkg_highest_available_imp will not fall back to a lower version (or, with --update, to the installed package) when the highest visible ebuild matching the atom without its USE deps fails them in a way a USE change can fix. Autounmask selects that ebuild with a USE change and the resolution fails, but diverge skipped it and resolved with the lower or installed match.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "|| ( dev-libs/B[foo] dev-libs/C )"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=n",
+        "--deep",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

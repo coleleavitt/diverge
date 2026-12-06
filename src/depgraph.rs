@@ -1641,7 +1641,90 @@ impl<'a> Resolver<'a> {
         });
         // match_atom already returns cpvs sorted ascending, so the best
         // (highest version) visible candidate is the last one.
-        matches.pop()
+        let best = matches.pop()?;
+        if self.use_change_preferred(atom, required_iuse, pins, rejected) {
+            return None;
+        }
+        Some(best)
+    }
+
+    /// Portage `depgraph._wrapped_select_pkg_highest_available_imp` collects
+    /// every visible package matching the atom with its USE deps ignored
+    /// (`matched_pkgs_ignore_use`, skipping packages missing a required flag
+    /// in IUSE). When the highest of them is an ebuild whose USE fails the
+    /// atom's USE deps, it does not fall back to a lower version (or, with
+    /// `--update`, to the installed one): the autounmask pass selects that
+    /// ebuild with a USE change and the resolution fails. A built package
+    /// cannot change USE, so only an unbuilt ebuild above every USE-matching
+    /// candidate (available or installed) counts.
+    fn use_change_preferred(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> bool {
+        let Some(use_deps) = atom.parsed_use_deps() else {
+            return false;
+        };
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let candidate_allowed = |cpv: &String| {
+            let key = package_slot_key(self.available, cpv);
+            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+                && rejected
+                    .get(&key)
+                    .is_none_or(|versions| !versions.contains(cpv))
+        };
+        let use_matching: BTreeSet<String> = self
+            .matching_visible_for(atom, required_iuse)
+            .into_iter()
+            .filter(candidate_allowed)
+            .collect();
+        let Some(adjustable) = self
+            .matching_visible_for(&structural, required_iuse)
+            .into_iter()
+            .filter(candidate_allowed)
+            .filter(|cpv| !use_matching.contains(cpv))
+            .filter(|cpv| {
+                self.available.metadata(cpv).is_some_and(|metadata| {
+                    // A flag outside IUSE cannot be adjusted: without a
+                    // default the package is skipped (missing IUSE), and a
+                    // default contradicting the dep sets can_adjust_use=False.
+                    !is_binary_metadata(metadata)
+                        && use_deps.tokens.iter().all(|token| {
+                            metadata.iuse.contains(&token.name)
+                                || match token.default {
+                                    Some(crate::matching::UseDefault::Enabled) => !token.negated,
+                                    Some(crate::matching::UseDefault::Disabled) => token.negated,
+                                    None => false,
+                                }
+                        })
+                })
+            })
+            .max_by(|left, right| crate::version::cpv_cmp(left, right))
+        else {
+            return false;
+        };
+        let installed_matching = if self.params.emptytree {
+            Vec::new()
+        } else {
+            self.installed
+                .match_atom(atom)
+                .into_iter()
+                .filter(|cpv| {
+                    self.installed.metadata(cpv).is_some_and(|metadata| {
+                        required_iuse
+                            .iter()
+                            .all(|flag| metadata.iuse.contains(flag))
+                    })
+                })
+                .collect()
+        };
+        !use_matching
+            .iter()
+            .chain(installed_matching.iter())
+            .any(|cpv| crate::version::cpv_cmp(cpv, &adjustable) != std::cmp::Ordering::Less)
     }
 
     /// Selects the best visible built package that provides a SONAME.
@@ -2077,6 +2160,13 @@ impl<'a> Resolver<'a> {
             || follows_slot)
         {
             return false;
+        }
+        // Without --update Portage's `avoid_update` keeps the installed
+        // match; with it, a higher ebuild needing a USE change wins.
+        if self.params.update
+            && self.use_change_preferred(atom, required_iuse, pins, rejected_versions)
+        {
+            return true;
         }
         let Some(available_cpv) =
             self.select_available_search_for(atom, required_iuse, pins, rejected_versions)
@@ -3427,8 +3517,17 @@ impl GraphBuilder<'_> {
             &self.pins,
             &self.rejected_versions,
         ) else {
-            // If an installed package satisfies it, accept that silently.
-            if self.resolver.installed_satisfies_for(atom, required_iuse) {
+            // If an installed package satisfies it, accept that silently,
+            // unless Portage's autounmask pass would select a higher ebuild
+            // with a USE change instead.
+            if self.resolver.installed_satisfies_for(atom, required_iuse)
+                && !self.resolver.use_change_preferred(
+                    atom,
+                    required_iuse,
+                    &self.pins,
+                    &self.rejected_versions,
+                )
+            {
                 self.installed_constraints.push(InstalledConstraint {
                     atom: atom.clone(),
                     stale_owner: stale_owner.map(str::to_string),

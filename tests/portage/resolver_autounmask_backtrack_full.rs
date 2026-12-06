@@ -394,3 +394,36 @@ fn autounmask_does_not_suggest_use_changes_that_leave_a_slot_conflict() {
         );
     }
 }
+
+/// Portage `depgraph._wrapped_select_pkg_highest_available_imp`: when the
+/// highest visible ebuild matching `dev-libs/B` lacks the USE that
+/// `dev-libs/B[foo]` needs, `--update` does not fall back to the installed
+/// `dev-libs/B-1[foo]`; the autounmask pass selects `dev-libs/B-2` with a USE
+/// change, so the resolution fails. Without `--update` (`avoid_update`) the
+/// installed package is kept.
+#[test]
+fn update_does_not_fall_back_to_installed_use_match_below_a_use_mismatch() {
+    let available = db(&[
+        (
+            "dev-libs/A-1",
+            with_eapi(pkg(&[("RDEPEND", "dev-libs/B[foo]")]), "2"),
+        ),
+        (
+            "dev-libs/B-2",
+            with_eapi(pkg_slot_use("0", &["foo"], &[], &[]), "2"),
+        ),
+    ]);
+    let installed = db(&[(
+        "dev-libs/B-1",
+        with_eapi(pkg_slot_use("0", &["foo"], &["foo"], &[]), "2"),
+    )]);
+
+    let update = ResolveParams::default().with_update(true).with_deep(true);
+    let outcome = Resolver::new(&available, &installed, update).resolve(&["dev-libs/A"]);
+    assert!(outcome.error.is_some(), "{outcome:?}");
+
+    let deep_only = ResolveParams::default().with_deep(true);
+    let outcome = Resolver::new(&available, &installed, deep_only).resolve(&["dev-libs/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, vec!["dev-libs/A-1".to_string()]);
+}
