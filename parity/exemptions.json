@@ -1,1 +1,12 @@
-[]
+[
+  {
+    "thread": "T22",
+    "family": "stdout / stdout / port_shorter",
+    "stratum": [
+      "iuse",
+      "kind_emerge"
+    ],
+    "reason": "emerge --version prints `Portage <portage.VERSION> (python <sys.version_info>, <profile>, <gcc-config>, <libc>, <uname -r> <uname -m>)`. In this repro that is 'Portage 3.0.79.dev6+g8b4aa64b8 (python 3.13.14-final-0, default/linux/x86/test_profile, gcc-15, unavailable, 7.3.0-rc7-... x86_64)'. Diverge prints 'diverge 0.1.0 (emerge-compatible)'. The first two fields describe the legacy implementation itself: the setuptools-scm dev version of the Portage checkout, including its git hash, and the version of the Python interpreter that runs it. Diverge is not Portage and does not run on Python. To match those bytes it would have to hardcode a fake Portage git describe string and a Python version. That is a name/version shortcut. It would also break the next time the reference checkout or the interpreter changes. The banner identifies the program, so this difference is deliberate. The other fields (profile, gcc, libc, kernel) could be emulated, but the line still can't match while its first fields name a different program. The same header starts --info output (fingerprint 009f0f05cc, same shape), so it should be covered by the same decision.",
+    "approved_by": "auto-approve (--auto-approve)"
+  }
+]

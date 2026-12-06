@@ -1,0 +1,75 @@
+[
+  {
+    "thread": "T05",
+    "root_cause": "Portage marks an ebuild invalid when its EAPI lacks IUSE defaults (EAPI 0) but IUSE has +flag/-flag tokens; the port stripped the markers at load and kept the ebuild visible, so it merged a package Portage cannot use.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage marks an ebuild invalid when its EAPI lacks IUSE defaults (EAPI 0) but IUSE has +flag/-flag tokens; the port stripped the markers at load and kept the ebuild visible, so it merged a package Portage cannot use.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "IUSE": "foo",
+          "USE": "",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--newuse",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage marks an ebuild invalid when its EAPI lacks IUSE defaults (EAPI 0) but IUSE has +flag/-flag tokens; the port stripped the markers at load and kept the ebuild visible, so it merged a package Portage cannot use.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {},
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  }
+]
