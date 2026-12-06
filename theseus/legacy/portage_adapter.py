@@ -12,6 +12,11 @@ Case kinds (see theseus/README.md for the full format):
     {"kind": "atom", "atom": ">=dev-libs/A-1:2/3=[foo,-bar]::repo"}
     {"kind": "resolve", "ebuilds": {...}, "installed": {...}, "world": [...],
      "profile": {...}, "user_config": {...}, "args": ["--update", "dev-libs/A"]}
+    {"kind": "emerge", <the same tree fields>, "args": ["-pv", "dev-libs/A"]}
+
+An emerge case runs bin/emerge as a process on the tree, with a fixed
+environment (emerge_env), and compares stdout, the exit code and stderr, with
+the tree's path written as ${EPREFIX}.
 
 A resolve case is materialized with Portage's own ResolverPlayground, the
 same fixture layout upstream's resolver tests use. With --materialize the
@@ -23,6 +28,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -186,11 +192,72 @@ def run_resolve(case):
         pg.cleanup()
 
 
-KINDS = {"vercmp": run_vercmp, "atom": run_atom, "resolve": run_resolve}
+EMERGE = os.path.join(os.path.dirname(LIB), "bin", "emerge")
+
+
+def emerge_env(eprefix, repositories):
+    """The whole environment both emerge processes get: nothing from the host.
+
+    PORTAGE_REPOSITORIES is what upstream's emerge tests pass (for example
+    tests/emerge/test_emerge_slot_abi.py): without it Portage also reads the
+    host's repos.conf defaults (/var/db/repos/gentoo).
+    """
+    return {
+        "PORTAGE_OVERRIDE_EPREFIX": eprefix,
+        "PORTAGE_REPOSITORIES": repositories,
+        "PATH": ":".join([PORTAGE_BIN_PATH, os.path.join(eprefix, "usr", "bin"), "/usr/bin", "/bin"]),
+        "PYTHONPATH": LIB,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        # emerge's argparse usage text lists options in frozenset order, which
+        # follows the per-process string hash seed: fix it so output repeats.
+        "PYTHONHASHSEED": "0",
+        "HOME": eprefix,
+        "TERM": "dumb",
+        "NOCOLOR": "true",
+        "LC_ALL": "C.UTF-8",
+        "PORTAGE_USERNAME": os.environ["PORTAGE_USERNAME"],
+        "PORTAGE_GRPNAME": os.environ["PORTAGE_GRPNAME"],
+        "PORTAGE_INST_UID": str(os.getuid()),
+        "PORTAGE_INST_GID": str(os.getgid()),
+    }
+
+
+def normalize(text, eprefix):
+    """The tree's path and wall-clock timings are not behavior."""
+    text = text.replace(eprefix, "${EPREFIX}")
+    return re.sub(r"took [0-9]+(\.[0-9]+)? s", "took ? s", text)
+
+
+def run_emerge(case):
+    """bin/emerge as a user runs it, on the case's tree."""
+    eprefix, repositories = materialize(case)
+    try:
+        proc = subprocess.run(
+            [sys.executable, EMERGE, *case.get("args", [])],
+            cwd=eprefix,
+            env=emerge_env(eprefix, repositories),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=50,
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
+        return [
+            {"step": "stdout", "pieces": [piece("stdout", normalize(out, eprefix))]},
+            {"step": "exit", "pieces": [piece("code", str(proc.returncode))]},
+            {"step": "stderr", "pieces": [piece("stderr", normalize(err, eprefix))]},
+        ]
+    finally:
+        shutil.rmtree(eprefix, ignore_errors=True)
+
+
+KINDS = {"vercmp": run_vercmp, "atom": run_atom, "resolve": run_resolve, "emerge": run_emerge}
 
 
 def materialize(case):
+    """Write the case's tree; returns (EPREFIX, the repositories config string)."""
     pg = playground(case)
+    repositories = pg.settings.repositories.config_string()
     # Keep the files; drop Portage's in-memory state. The port deletes the tree.
     portage.const.EPREFIX = pg._orig_eprefix
     # The playground links make.globals and sets/portage.conf into Portage's
@@ -204,7 +271,7 @@ def materialize(case):
                 target = os.path.realpath(path)
                 os.unlink(path)
                 shutil.copyfile(target, path)
-    return pg.eprefix
+    return pg.eprefix, repositories
 
 
 def main():
@@ -218,7 +285,8 @@ def main():
             try:
                 case = json.loads(line)
                 if mode_materialize:
-                    answer = {"eprefix": materialize(case)}
+                    eprefix, repositories = materialize(case)
+                    answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
                 else:
                     answer = {"steps": KINDS[case["kind"]](case)}
             except Exception as e:  # noqa: BLE001

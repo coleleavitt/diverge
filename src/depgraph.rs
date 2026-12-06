@@ -358,6 +358,9 @@ pub struct ResolveParams {
     pub repository_policy: RepositoryPolicySet,
     /// Dependency variables to follow, in priority order.
     pub dep_keys: Vec<String>,
+    /// Atoms of the required sets (`@world` and `@system`). An installed
+    /// package they keep cannot be uninstalled to resolve a blocker.
+    pub protected_atoms: Vec<String>,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -409,6 +412,7 @@ impl Default for ResolveParams {
                 "RDEPEND".to_string(),
                 "PDEPEND".to_string(),
             ],
+            protected_atoms: Vec::new(),
             use_overrides: BTreeMap::new(),
         }
     }
@@ -606,6 +610,17 @@ impl ResolveParams {
     }
 
     /// Enables validation of installed reverse dependencies against the plan.
+    /// Sets the required-set atoms (`@world` and `@system`) whose installed
+    /// packages, and everything they need, must survive blocker resolution.
+    pub fn with_protected_atoms<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.protected_atoms = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn with_complete_graph(mut self, enabled: bool) -> Self {
         self.complete_graph = enabled;
         self
@@ -713,6 +728,63 @@ impl ResolveParams {
     {
         self.use_mask = flags.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Portage `Package._validate_deps`: every dependency key is reduced with
+    /// `is_valid_flag=self.iuse.is_valid_flag`, so a `flag? ( ... )` group or
+    /// a conditional USE dependency (`[flag?]`, `[!flag?]`, `[flag=]`,
+    /// `[!flag=]`) naming a flag outside the package's IUSE (explicit or
+    /// implicit) raises InvalidDependString / InvalidAtom and masks the
+    /// package as invalid (`<KEY>.syntax`).
+    pub(crate) fn invalid_dependency_metadata(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Option<String> {
+        let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
+        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+            declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
+        } else {
+            // Portage config._get_implicit_iuse: ARCH, USE_EXPAND_HIDDEN
+            // flags, masked and forced flags, plus build, bootstrap and test.
+            declared.insert(self.arch.as_str());
+            declared.extend(["build", "bootstrap", "test"]);
+            declared.extend(self.profile_policy.use_expand.hidden.iter().map(String::as_str));
+            declared.extend(self.use_mask.iter().map(String::as_str));
+            declared.extend(self.use_force.iter().map(String::as_str));
+            declared.extend(self.profile_policy.use_mask.iter().map(String::as_str));
+            declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
+        }
+        let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
+        for key in VALIDATED_DEP_KEYS {
+            let Some(expression) = metadata.raw(key) else {
+                continue;
+            };
+            for raw in expression.split_whitespace() {
+                if let Some(flag) = raw.strip_suffix('?')
+                    && !raw.contains('/')
+                {
+                    let flag = flag.strip_prefix('!').unwrap_or(flag);
+                    if !declared.contains(flag) {
+                        return Some(format!(
+                            "{key}.syntax: USE flag '{flag}' referenced in conditional '{raw}' is not in IUSE"
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(reason) = eapi_atom_violation(eapi, raw) {
+                    return Some(format!("{key}.syntax: {reason}"));
+                }
+                if let Some(flag) = conditional_use_dep_flags(raw)
+                    .into_iter()
+                    .find(|flag| !declared.contains(flag))
+                {
+                    return Some(format!(
+                        "{key}.syntax: Conditional '{flag}' in atom '{raw}' is not in IUSE"
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// Returns effective USE when only metadata is available. Package-specific
@@ -924,6 +996,11 @@ pub struct ResolveOutcome {
 pub struct ResolvePlanOutcome {
     pub outcome: ResolveOutcome,
     pub plan: Vec<ResolverPlanItem>,
+    /// The selected package whose dependency could not be satisfied, when the
+    /// failure is a missing (or masked) dependency rather than a missing
+    /// argument. Portage's backtracker masks this parent and retries
+    /// (`_emerge/depgraph.py` "missing dependency" backtrack info).
+    pub missing_parent: Option<String>,
 }
 
 impl std::ops::Deref for ResolvePlanOutcome {
@@ -953,6 +1030,7 @@ impl ResolvePlanOutcome {
                 unstable_keywords: Vec::new(),
             },
             plan,
+            missing_parent: None,
         }
     }
 
@@ -964,7 +1042,13 @@ impl ResolvePlanOutcome {
                 unstable_keywords: Vec::new(),
             },
             plan: Vec::new(),
+            missing_parent: None,
         }
+    }
+
+    fn with_missing_parent(mut self, parent: Option<String>) -> Self {
+        self.missing_parent = parent;
+        self
     }
 
     fn from_outcome(outcome: ResolveOutcome) -> Self {
@@ -979,7 +1063,11 @@ impl ResolvePlanOutcome {
                 })
             })
             .collect();
-        Self { outcome, plan }
+        Self {
+            outcome,
+            plan,
+            missing_parent: None,
+        }
     }
 }
 
@@ -1235,6 +1323,8 @@ struct SearchTrace {
     forced_rebuild_missing: bool,
     forced_soname_rebuild_missing: bool,
     forced_rebuild_required_use: bool,
+    /// The selected package whose dependency failed first (innermost).
+    missing_parent: Option<String>,
 }
 
 struct InstalledConstraint {
@@ -1708,6 +1798,8 @@ impl<'a> Resolver<'a> {
             Some(format!("unsupported EAPI {eapi}"))
         } else if DEPRECATED_EAPIS.contains(&eapi) {
             Some(format!("deprecated EAPI {eapi}"))
+        } else if let Some(reason) = self.params.invalid_dependency_metadata(metadata) {
+            Some(reason)
         } else if let (Some(expected), Some(actual)) =
             (self.params.chost.as_deref(), metadata.raw("CHOST"))
             && !actual.is_empty()
@@ -2353,10 +2445,17 @@ impl<'a> Resolver<'a> {
         let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
         let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
+        // Portage runs a single depgraph per backtrack step, so the parent it
+        // masks is the one whose dependency failed first, before this
+        // resolver's own version retries.
+        let mut missing_parent: Option<String> = None;
         for attempt in 0..=self.params.backtrack_limit {
             match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
                 PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
                 PassResult::Failed { failure, trace } => {
+                    if missing_parent.is_none() {
+                        missing_parent.clone_from(&trace.missing_parent);
+                    }
                     if trace.forced_soname_rebuild_missing {
                         if attempt < self.params.backtrack_limit
                             && self.retry_parent_version(
@@ -2409,7 +2508,7 @@ impl<'a> Resolver<'a> {
                     {
                         return ResolvePlanOutcome::from_outcome(outcome);
                     }
-                    return ResolvePlanOutcome::failure(failure);
+                    return ResolvePlanOutcome::failure(failure).with_missing_parent(missing_parent);
                 }
                 PassResult::Conflict {
                     slot_key,
@@ -3407,13 +3506,23 @@ impl GraphBuilder<'_> {
                     );
                 }
             }
-            self.expand_atom(
+            if let Err(failure) = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
                 false,
                 None,
                 child_depth,
-            )?;
+            ) {
+                if self.trace.missing_parent.is_none()
+                    && matches!(
+                        failure,
+                        ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
+                    )
+                {
+                    self.trace.missing_parent = Some(cpv.to_string());
+                }
+                return Err(failure);
+            }
         }
 
         if self.resolver.params.soname_deps
@@ -4237,18 +4346,19 @@ impl GraphBuilder<'_> {
         self.check_required_use()?;
         self.check_installed_constraints()?;
         self.check_complete_graph()?;
-        let order = match topological_order(&self.selected, &self.edges) {
-            Err(ResolveFailure::CircularDependency(cycle))
-                if !self.slot_operator_conflicts.is_empty() =>
-            {
-                let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
-                conflicts.extend(self.slot_operator_conflicts.iter().cloned());
-                return Err(ResolveFailure::Unsolved { conflicts });
-            }
-            Err(failure) => return Err(failure),
-            Ok(order) => order,
-        };
-        let uninstalls = self.blocker_uninstalls(&order)?;
+        let mut order = self.merge_order(&BTreeSet::new())?;
+        let mut uninstalls = self.blocker_uninstalls(&order)?;
+        // Portage serializes a package whose blocker is resolved by an
+        // uninstall after every other ready package, so the uninstall that
+        // follows it comes as late as its dependents allow.
+        let deferred: BTreeSet<String> = uninstalls
+            .iter()
+            .map(|(owner, _, _)| owner.clone())
+            .collect();
+        if !deferred.is_empty() {
+            order = self.merge_order(&deferred)?;
+            uninstalls = self.blocker_uninstalls(&order)?;
+        }
         let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
         let mut after: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
         for (owner, strong, item) in uninstalls {
@@ -4268,6 +4378,19 @@ impl GraphBuilder<'_> {
             plan.append(&mut after.remove(&cpv).unwrap_or_default());
         }
         Ok(plan)
+    }
+
+    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, ResolveFailure> {
+        match topological_order(&self.selected, &self.edges, deferred) {
+            Err(ResolveFailure::CircularDependency(cycle))
+                if !self.slot_operator_conflicts.is_empty() =>
+            {
+                let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
+                conflicts.extend(self.slot_operator_conflicts.iter().cloned());
+                Err(ResolveFailure::Unsolved { conflicts })
+            }
+            result => result,
+        }
     }
 
     fn blocker_uninstalls(
@@ -4299,10 +4422,28 @@ impl GraphBuilder<'_> {
                     .max_by(|left, right| crate::version::cpv_cmp(left, right))
                     .cloned();
                 let Some(replacement) = replacement else {
-                    return Err(ResolveFailure::Blocked {
-                        blocker: blocker.to_string(),
-                        blocked: format!("{installed} (from {owner})"),
-                    });
+                    // Portage's _validate_blockers: an installed package that a
+                    // weak blocker matches and nothing replaces is uninstalled
+                    // after every package blocking it is merged, unless the
+                    // blocker is strong or a required set still needs it.
+                    let Some(last_owner) = self.uninstallable_blocked(&installed, &positions)?
+                    else {
+                        return Err(ResolveFailure::Blocked {
+                            blocker: blocker.to_string(),
+                            blocked: format!("{installed} (from {owner})"),
+                        });
+                    };
+                    planned.insert(installed.clone());
+                    operations.push((
+                        last_owner.clone(),
+                        false,
+                        ResolverPlanItem::Uninstall {
+                            cpv: installed,
+                            blocker: blocker.to_string(),
+                            replacement: last_owner,
+                        },
+                    ));
+                    continue;
                 };
                 let same_slot = package_slot_key(self.resolver.installed, &installed)
                     == package_slot_key(self.resolver.available, &replacement);
@@ -4325,6 +4466,108 @@ impl GraphBuilder<'_> {
             }
         }
         Ok(operations)
+    }
+
+    /// For an installed package that blockers match and no selected package
+    /// replaces, the selected owner after which it can be uninstalled: the last
+    /// one in merge order. `None` when a strong blocker matches it or the final
+    /// graph still needs it (mirrors `depgraph._validate_blockers`).
+    fn uninstallable_blocked(
+        &self,
+        installed: &str,
+        positions: &BTreeMap<&str, usize>,
+    ) -> Result<Option<String>, ResolveFailure> {
+        let mut last_owner: Option<&String> = None;
+        for (blocker, owner) in &self.blockers {
+            if !self.selected.contains(owner)
+                || !package_matches_atom(self.resolver.installed, installed, blocker)
+            {
+                continue;
+            }
+            if blocker.blocker == Some(Blocker::Strong) {
+                return Ok(None);
+            }
+            if last_owner.is_none_or(|last| positions.get(last.as_str()) < positions.get(owner.as_str()))
+            {
+                last_owner = Some(owner);
+            }
+        }
+        let Some(last_owner) = last_owner.cloned() else {
+            return Ok(None);
+        };
+        if self.final_graph_needs(installed)? {
+            return Ok(None);
+        }
+        Ok(Some(last_owner))
+    }
+
+    /// True when `installed` is a member of a required set or the final graph
+    /// (the selected packages plus everything installed that the required sets
+    /// reach) is satisfied through it: it is the best match of an atom on the
+    /// branch each `|| ( ... )` keeps.
+    fn final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
+        let final_db = self.final_package_db();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut frontier: Vec<String> = Vec::new();
+        for cpv in &self.selected {
+            if seen.insert(cpv.clone()) {
+                frontier.push(cpv.clone());
+            }
+        }
+        for text in &self.resolver.params.protected_atoms {
+            let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS) else {
+                continue;
+            };
+            for cpv in final_db.match_atom(&atom) {
+                if cpv == installed {
+                    return Ok(true);
+                }
+                if seen.insert(cpv.clone()) {
+                    frontier.push(cpv);
+                }
+            }
+        }
+        while let Some(cpv) = frontier.pop() {
+            if cpv == installed {
+                continue;
+            }
+            let Some(metadata) = final_db.metadata(&cpv) else {
+                continue;
+            };
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in &self.resolver.params.dep_keys {
+                let Some(expression) = metadata.raw(key) else {
+                    continue;
+                };
+                if expression.trim().is_empty() {
+                    continue;
+                }
+                let reduced = use_reduce(expression, &options)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+                let mut atoms = Vec::new();
+                collect_chosen_atoms(&reduced, &final_db, &mut atoms)?;
+                for atom in atoms {
+                    let Some(best) = final_db
+                        .match_atom(&atom)
+                        .into_iter()
+                        .max_by(|left, right| crate::version::cpv_cmp(left, right))
+                    else {
+                        continue;
+                    };
+                    if best == installed {
+                        return Ok(true);
+                    }
+                    if seen.insert(best.clone()) {
+                        frontier.push(best);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn final_package_db(&self) -> PackageDb {
@@ -4883,6 +5126,74 @@ impl GraphBuilder<'_> {
     }
 }
 
+/// Dependency keys Portage's `Package._dep_keys` validates.
+const VALIDATED_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
+/// Flags used by the conditional (`?` / `=`) tokens of an atom's USE
+/// dependency group, as Portage's `_use_dep.conditional` collects them.
+fn conditional_use_dep_flags(token: &str) -> Vec<&str> {
+    if !token.contains('/') {
+        return Vec::new();
+    }
+    let Some(start) = token.find('[') else {
+        return Vec::new();
+    };
+    let Some(end) = token[start..].find(']') else {
+        return Vec::new();
+    };
+    token[start + 1..start + end]
+        .split(',')
+        .filter_map(|item| {
+            let item = item.strip_prefix('!').unwrap_or(item);
+            let item = item.strip_suffix(['?', '='])?;
+            let item = item
+                .strip_suffix("(+)")
+                .or_else(|| item.strip_suffix("(-)"))
+                .unwrap_or(item);
+            (!item.is_empty()).then_some(item)
+        })
+        .collect()
+}
+
+/// Portage `Atom.__init__(..., eapi=...)`, as `Package._validate_deps`
+/// calls it through `use_reduce(token_class=Atom, eapi=...)`: an atom using
+/// syntax its EAPI lacks raises InvalidAtom, which masks the package.
+/// Slot deps need EAPI 1, strong blockers and USE deps EAPI 2, USE dep
+/// defaults (`(+)`/`(-)`) EAPI 4, sub-slots and slot operators EAPI 5;
+/// repository deps are allowed in no EAPI.
+fn eapi_atom_violation(eapi: &str, token: &str) -> Option<String> {
+    if !token.contains('/') || token.ends_with('?') {
+        return None;
+    }
+    let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()?;
+    let pre = |names: &[&str]| names.contains(&eapi);
+    let slot_deps = !pre(&["0"]);
+    let strong_blocks_and_use_deps = !pre(&["0", "1"]);
+    let use_dep_defaults = !pre(&["0", "1", "2", "3", "3_pre1", "3_pre2"]);
+    let slot_operator = !pre(&["0", "1", "2", "3", "4", "3_pre1", "3_pre2", "4_pre1"]);
+    if atom.repo.is_some() {
+        return Some(format!("Repository dependency not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if atom.slot.is_some() && !slot_deps {
+        return Some(format!("Slot dependency not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if atom.blocker == Some(crate::atom::Blocker::Strong) && !strong_blocks_and_use_deps {
+        return Some(format!("Strong blocks are not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if (atom.sub_slot().is_some() || atom.slot_operator().is_some()) && !slot_operator {
+        return Some(format!("Slot operator dependency not allowed in EAPI {eapi}: '{token}'"));
+    }
+    if let Some(use_deps) = atom.use_deps.as_deref() {
+        if !strong_blocks_and_use_deps {
+            return Some(format!("USE dependency not allowed in EAPI {eapi}: '{token}'"));
+        }
+        if !use_dep_defaults && (use_deps.contains("(+)") || use_deps.contains("(-)")) {
+            return Some(format!("USE dependency defaults not allowed in EAPI {eapi}: '{token}'"));
+        }
+    }
+    None
+}
+
 fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
     atom.parsed_use_deps()
         .into_iter()
@@ -4909,8 +5220,12 @@ fn bind_parent_use_deps(
             let (flag, negated, operator, default) = parse_conditional_use_dep(raw_token)?;
             let parent_enabled = parent_use.contains(flag);
             match operator {
+                // Portage _use_dep.evaluate_conditionals: `flag?` binds to
+                // `flag` when the parent has it enabled, `!flag?` binds to
+                // `-flag` when the parent has it disabled.
                 Some('?') if parent_enabled != negated => {
-                    bound.push(format!("{flag}{default}"));
+                    let prefix = if negated { "-" } else { "" };
+                    bound.push(format!("{prefix}{flag}{default}"));
                 }
                 Some('?') => {}
                 Some('=') => {
@@ -5303,11 +5618,14 @@ fn package_matches_atom_set(db: &PackageDb, atom: &Atom) -> bool {
 }
 
 /// Produces a deterministic topological ordering: dependencies before
-/// dependents, ties broken by cpv order. Returns a circular-dependency error
-/// if the graph has a cycle that was not already reported.
+/// dependents, ties broken by cpv order. `deferred` nodes (packages whose
+/// blockers are resolved by an uninstall) wait while any other node is ready.
+/// Returns a circular-dependency error if the graph has a cycle that was not
+/// already reported.
 fn topological_order(
     nodes: &BTreeSet<String>,
     edges: &DependencyEdges,
+    deferred: &BTreeSet<String>,
 ) -> Result<Vec<String>, ResolveFailure> {
     let mut emitted = Vec::new();
     let mut remaining: BTreeSet<String> = nodes.clone();
@@ -5345,6 +5663,9 @@ fn topological_order(
             .collect();
         if ready.iter().any(|cpv| preferred.contains(cpv)) {
             ready.retain(|cpv| preferred.contains(cpv));
+        }
+        if ready.iter().any(|cpv| !deferred.contains(cpv)) {
+            ready.retain(|cpv| !deferred.contains(cpv));
         }
 
         if !ready.is_empty() {
@@ -5584,6 +5905,42 @@ fn shortest_dependency_path(
     None
 }
 
+/// The non-blocker atoms a reduced dependency structure is satisfied through:
+/// each `|| ( ... )` contributes its first branch satisfied by `packages`
+/// (the branch Portage's dep_zapdeps keeps for an installed graph).
+fn collect_chosen_atoms(
+    nodes: &[Dep],
+    packages: &PackageDb,
+    out: &mut Vec<Atom>,
+) -> Result<(), ResolveFailure> {
+    let mut iter = nodes.iter();
+    while let Some(node) = iter.next() {
+        match node {
+            Dep::Token(token) if token == "||" => {
+                let Some(Dep::Group(choices)) = iter.next() else {
+                    return Err(ResolveFailure::InvalidDependency(
+                        "|| without a choice group".to_string(),
+                    ));
+                };
+                for choice in choices {
+                    if dependency_node_satisfied(choice, packages)? {
+                        collect_chosen_atoms(std::slice::from_ref(choice), packages, out)?;
+                        break;
+                    }
+                }
+            }
+            Dep::Token(token) => {
+                let (atom, blocker) = parse_dep_token(token)?;
+                if blocker.is_none() {
+                    out.push(atom);
+                }
+            }
+            Dep::Group(inner) => collect_chosen_atoms(inner, packages, out)?,
+        }
+    }
+    Ok(())
+}
+
 /// Flattens every non-blocker atom in a reduced dependency structure,
 /// including all branches of `|| ( ... )` groups. Used by depclean, where any
 /// installed package satisfying any branch must be protected.
@@ -5641,4 +5998,83 @@ fn slot_op_binding(token: &str, dep_cp: &str) -> Option<(String, String)> {
         return None;
     }
     Some((atom.slot()?.to_string(), atom.sub_slot()?.to_string()))
+}
+
+#[cfg(test)]
+mod conditional_use_dep_tests {
+    use super::*;
+
+    fn bind(dep: &str, parent_use: &[&str]) -> Option<String> {
+        let atom = Atom::parse_with_options(dep, DEPENDENCY_ATOM_OPTIONS).unwrap();
+        let mut atoms = vec![(atom, None)];
+        let parent: BTreeSet<String> = parent_use.iter().map(|flag| flag.to_string()).collect();
+        bind_parent_use_deps(&mut atoms, &parent).unwrap();
+        atoms.remove(0).0.use_deps
+    }
+
+    // Portage portage/dep/__init__.py _use_dep.evaluate_conditionals and
+    // tests/dep/test_use_reduce / testAtom: `!foo?` means `-foo` when the
+    // parent has foo disabled, `foo?` means `foo` when it is enabled.
+    #[test]
+    fn conditional_use_deps_bind_like_portage() {
+        assert_eq!(bind("app-misc/child[flag?]", &["flag"]).as_deref(), Some("[flag]"));
+        assert_eq!(bind("app-misc/child[flag?]", &[]), None);
+        assert_eq!(bind("app-misc/child[!flag?]", &[]).as_deref(), Some("[-flag]"));
+        assert_eq!(bind("app-misc/child[!flag?]", &["flag"]), None);
+        assert_eq!(bind("app-misc/child[!flag(+)?]", &[]).as_deref(), Some("[-flag(+)]"));
+        assert_eq!(bind("app-misc/child[flag=]", &[]).as_deref(), Some("[-flag]"));
+        assert_eq!(bind("app-misc/child[!flag=]", &[]).as_deref(), Some("[flag]"));
+        assert_eq!(bind("app-misc/child[!flag=]", &["flag"]).as_deref(), Some("[-flag]"));
+    }
+
+    fn invalid(eapi: &str, iuse: &[&str], key: &str, deps: &str) -> bool {
+        let metadata = PackageMetadata {
+            eapi: Some(eapi.to_string()),
+            iuse: iuse.iter().map(|flag| flag.to_string()).collect(),
+            deps: BTreeMap::from([(key.to_string(), deps.to_string())]),
+            ..PackageMetadata::default()
+        };
+        ResolveParams::default()
+            .invalid_dependency_metadata(&metadata)
+            .is_some()
+    }
+
+    // Portage Package._validate_deps reduces every dependency key with
+    // is_valid_flag=self.iuse.is_valid_flag: Atom(..., is_valid_flag) raises
+    // InvalidAtom for a conditional USE dependency outside IUSE and use_reduce
+    // raises InvalidDependString for a `flag? ( )` group, masking the package.
+    #[test]
+    fn conditional_flags_outside_iuse_invalidate_package() {
+        assert!(invalid("4", &[], "RDEPEND", "app-misc/child[flag?]"));
+        assert!(invalid("4", &[], "DEPEND", "app-misc/child[flag=]"));
+        assert!(invalid("4", &[], "PDEPEND", "app-misc/child[!flag(+)?]"));
+        assert!(invalid("4", &[], "RDEPEND", "flag? ( app-misc/child )"));
+        assert!(invalid("4", &[], "RDEPEND", "!flag? ( app-misc/child )"));
+        assert!(!invalid("4", &["flag"], "RDEPEND", "app-misc/child[flag?,!flag=]"));
+        assert!(!invalid("4", &["flag"], "RDEPEND", "flag? ( app-misc/child[flag] )"));
+        // Unconditional USE deps name the child's flags, not the parent's.
+        assert!(!invalid("4", &[], "RDEPEND", "app-misc/child[other,-flag(+)]"));
+        // config._get_implicit_iuse: ARCH is implicit before IUSE_EFFECTIVE.
+        assert!(!invalid("4", &[], "RDEPEND", "x86? ( app-misc/child )"));
+        assert!(invalid("5", &[], "RDEPEND", "x86? ( app-misc/child )"));
+    }
+
+    // Portage dep Atom.__init__ with eapi (tests/dep/testAtom eapi cases):
+    // atom syntax newer than the package's EAPI raises InvalidAtom.
+    #[test]
+    fn atom_syntax_newer_than_eapi_invalidates_package() {
+        assert!(invalid("2", &[], "DEPEND", "app-misc/child[flag(+)]"));
+        assert!(invalid("3", &[], "RDEPEND", "app-misc/child[-flag(-)]"));
+        assert!(!invalid("4", &[], "DEPEND", "app-misc/child[flag(+)]"));
+        assert!(invalid("1", &[], "DEPEND", "app-misc/child[flag]"));
+        assert!(!invalid("2", &[], "DEPEND", "app-misc/child[flag]"));
+        assert!(invalid("0", &[], "DEPEND", "app-misc/child:1"));
+        assert!(!invalid("1", &[], "DEPEND", "app-misc/child:1"));
+        assert!(invalid("1", &[], "DEPEND", "!!app-misc/child"));
+        assert!(!invalid("2", &[], "DEPEND", "!!app-misc/child"));
+        assert!(invalid("4", &[], "DEPEND", "app-misc/child:="));
+        assert!(invalid("4", &[], "DEPEND", "app-misc/child:0/1"));
+        assert!(!invalid("5", &[], "DEPEND", "app-misc/child:0/1="));
+        assert!(invalid("8", &[], "DEPEND", "app-misc/child::gentoo"));
+    }
 }

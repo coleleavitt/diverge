@@ -1,0 +1,71 @@
+[
+  {
+    "thread": "T18",
+    "root_cause": "When an argument atom matches no ebuild, emerge prints the merge header and the dependency spinner to stdout, then writes the 'no ebuilds to satisfy' error and the difflib misspell suggestions to stderr; diverge printed the error on stdout and suggested names only for unqualified targets, ranking them by its own edit distance.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {}
+      },
+      "installed": {
+        "dev-libs/baz-1": {}
+      },
+      "world": [
+        "dev-libs/baz"
+      ],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/bar"
+      ]
+    }
+  },
+  {
+    "thread": "T18",
+    "root_cause": "When an argument atom matches no ebuild, emerge prints the merge header and the dependency spinner to stdout, then writes the 'no ebuilds to satisfy' error and the difflib misspell suggestions to stderr; diverge printed the error on stdout and suggested names only for unqualified targets, ranking them by its own edit distance.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {},
+        "app-misc/foo-1": {},
+        "sys-apps/Bar-1": {},
+        "dev-libs/libbar-1": {}
+      },
+      "installed": {
+        "dev-libs/baz-1": {}
+      },
+      "world": [
+        "dev-libs/baz"
+      ],
+      "user_config": {},
+      "args": [
+        "-p",
+        ">=dev-libs/bar-1"
+      ]
+    }
+  },
+  {
+    "thread": "T18",
+    "root_cause": "When an argument atom matches no ebuild, emerge prints the merge header and the dependency spinner to stdout, then writes the 'no ebuilds to satisfy' error and the difflib misspell suggestions to stderr; diverge printed the error on stdout and suggested names only for unqualified targets, ranking them by its own edit distance.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {},
+        "app-misc/foo-1": {},
+        "sys-apps/Bar-1": {},
+        "dev-libs/libbar-1": {}
+      },
+      "installed": {
+        "dev-libs/baz-1": {}
+      },
+      "world": [
+        "dev-libs/baz"
+      ],
+      "user_config": {},
+      "args": [
+        "-p",
+        "bar"
+      ]
+    }
+  }
+]

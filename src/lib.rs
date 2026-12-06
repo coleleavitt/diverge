@@ -99,13 +99,10 @@ where
         return Ok(0);
     }
 
-    let config_root = command_line.options.config_root.as_deref().map_or_else(
-        || std::env::var_os("PORTAGE_CONFIGROOT").map_or_else(|| PathBuf::from("/"), PathBuf::from),
-        PathBuf::from,
-    );
-    let eroot = command_line.options.root.as_deref().map_or_else(
-        || std::env::var_os("ROOT").map_or_else(|| PathBuf::from("/"), PathBuf::from),
-        PathBuf::from,
+    let (config_root, eroot) = session_roots(
+        command_line.options.config_root.as_deref(),
+        command_line.options.root.as_deref(),
+        |name| std::env::var_os(name),
     );
 
     // Configured defaults cannot redirect the session selected by explicit argv.
@@ -139,8 +136,106 @@ where
     let resolution_failed = request.action == cli::EmergeAction::Merge
         && !request.options.resume
         && session.resolve(&request).error.is_some();
-    let output = session.dispatch(&request);
-    let dispatch_failed = output.lines().any(|line| line.starts_with("!!!"));
+    let (output, problems) = session.dispatch_streams(&request);
+    let dispatch_failed = output
+        .lines()
+        .chain(problems.lines())
+        .any(|line| line.starts_with("!!!"));
     print!("{output}");
+    eprint!("{problems}");
     Ok(i32::from(resolution_failed || dispatch_failed))
+}
+
+/// The config root and install root (EROOT) a run uses.
+///
+/// Mirrors Portage's `LocationsManager`: `EPREFIX` comes from
+/// `PORTAGE_OVERRIDE_EPREFIX` (empty or `/` means none), the config root is
+/// `--config-root`, else `PORTAGE_CONFIGROOT`, else `EPREFIX/`, and EROOT is
+/// `--root` (else `ROOT`, else `/`) with `EPREFIX` appended.
+fn session_roots(
+    config_root: Option<&str>,
+    root: Option<&str>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> (PathBuf, PathBuf) {
+    let eprefix = env("PORTAGE_OVERRIDE_EPREFIX")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p != std::path::Path::new("/"));
+    let config_root = config_root.map(PathBuf::from).unwrap_or_else(|| {
+        env("PORTAGE_CONFIGROOT")
+            .map(PathBuf::from)
+            .or_else(|| eprefix.clone())
+            .unwrap_or_else(|| PathBuf::from("/"))
+    });
+    let root = root
+        .map(PathBuf::from)
+        .or_else(|| env("ROOT").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let eroot = match &eprefix {
+        Some(prefix) => root.join(prefix.strip_prefix("/").unwrap_or(prefix)),
+        None => root,
+    };
+    (config_root, eroot)
+}
+
+#[cfg(test)]
+mod session_roots_tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::session_roots;
+
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[test]
+    fn defaults_to_the_host_root() {
+        let roots = session_roots(None, None, env(&[]));
+        assert_eq!(roots, (PathBuf::from("/"), PathBuf::from("/")));
+    }
+
+    #[test]
+    fn override_eprefix_moves_both_roots() {
+        // portage/package/ebuild/_config/LocationsManager.py: config_root
+        // defaults to EPREFIX + "/", eroot is ROOT + EPREFIX.
+        let roots = session_roots(None, None, env(&[("PORTAGE_OVERRIDE_EPREFIX", "/tmp/p")]));
+        assert_eq!(roots, (PathBuf::from("/tmp/p"), PathBuf::from("/tmp/p")));
+        let roots = session_roots(
+            None,
+            None,
+            env(&[
+                ("PORTAGE_OVERRIDE_EPREFIX", "/tmp/p"),
+                ("ROOT", "/mnt/target"),
+            ]),
+        );
+        assert_eq!(
+            roots,
+            (PathBuf::from("/tmp/p"), PathBuf::from("/mnt/target/tmp/p"))
+        );
+    }
+
+    #[test]
+    fn slash_or_empty_eprefix_is_no_prefix() {
+        for prefix in ["/", ""] {
+            let roots = session_roots(None, None, env(&[("PORTAGE_OVERRIDE_EPREFIX", prefix)]));
+            assert_eq!(roots, (PathBuf::from("/"), PathBuf::from("/")));
+        }
+    }
+
+    #[test]
+    fn explicit_roots_win_over_the_environment() {
+        let vars = [("PORTAGE_CONFIGROOT", "/cfg"), ("ROOT", "/r")];
+        assert_eq!(
+            session_roots(Some("/c"), Some("/x"), env(&vars)),
+            (PathBuf::from("/c"), PathBuf::from("/x"))
+        );
+        assert_eq!(
+            session_roots(None, None, env(&vars)),
+            (PathBuf::from("/cfg"), PathBuf::from("/r"))
+        );
+    }
 }

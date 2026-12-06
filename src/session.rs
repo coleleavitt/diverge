@@ -263,6 +263,15 @@ struct SessionResolveOutcome {
     outcome: ResolveOutcome,
     plan: Vec<ResolverPlanItem>,
     missing_targets: Vec<crate::session_targets::MissingSetTarget>,
+    /// The package whose dependency failed, for Portage's backtrack count.
+    missing_parent: Option<String>,
+}
+
+/// What `_spinner_stop` reports after dependency calculation.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolutionStats {
+    elapsed: std::time::Duration,
+    backtracked: usize,
 }
 
 impl Session {
@@ -473,6 +482,12 @@ impl Session {
         } else {
             params.with_deep(request.options.deep)
         };
+        let mut protected_atoms = self.world_atoms();
+        if let Some(profile) = &self.profile {
+            protected_atoms.extend(profile.system_set.clone());
+            protected_atoms.extend(profile.profile_set.clone());
+        }
+        params = params.with_protected_atoms(protected_atoms);
         if let Some(profile) = &self.profile {
             params = params
                 .with_soname_provided(profile.soname_provided())
@@ -570,6 +585,16 @@ impl Session {
     }
 
     fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
+        self.resolve_with_runtime_masks(request, &[])
+    }
+
+    /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
+    /// the depgraph with `runtime_pkg_mask` entries.
+    fn resolve_with_runtime_masks(
+        &self,
+        request: &EmergeRequest,
+        runtime_masks: &[String],
+    ) -> SessionResolveOutcome {
         let mut params = self.resolve_params(request);
         match self.repository_policy() {
             Ok(Some(policy)) => params = params.with_repository_policy(policy),
@@ -583,10 +608,14 @@ impl Session {
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
+                    missing_parent: None,
                 };
             }
         }
-        let available = self.resolver_available(request);
+        let mut available = self.resolver_available(request);
+        for cpv in runtime_masks {
+            available.remove(cpv);
+        }
         let installed = self.resolver_installed(request);
         let resolver = Resolver::new(&available, &installed, params.clone());
         let mut targets = match self.resolution_targets(request, &available) {
@@ -600,6 +629,7 @@ impl Session {
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
+                    missing_parent: None,
                 };
             }
         };
@@ -643,6 +673,7 @@ impl Session {
             resolved =
                 Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
         }
+        let missing_parent = resolved.missing_parent;
         let mut plan = resolved.plan;
         let mut outcome = resolved.outcome;
         outcome.mergelist = resolver_plan_merges(&plan);
@@ -671,7 +702,89 @@ impl Session {
             outcome,
             plan,
             missing_targets: targets.missing,
+            missing_parent,
         }
+    }
+
+    /// The `backtrack: N` count Portage reports for a failed resolution.
+    ///
+    /// `_emerge/depgraph.py` `_backtrack_depgraph`: an unsatisfied dependency
+    /// of a selected package records "missing dependency" backtrack info, the
+    /// `Backtracker` masks that parent and reruns, counting each rerun, until a
+    /// run needs no restart, `backtracked >= max_retries`, or the next node
+    /// exceeds `max_depth = max(1, (max_retries + 1) // 2)` mask steps.
+    fn portage_backtrack_count(
+        &self,
+        request: &EmergeRequest,
+        first_failure: Option<&ResolveFailure>,
+        first_missing_parent: Option<&str>,
+    ) -> usize {
+        let max_retries = request
+            .options
+            .backtrack
+            .map_or(20, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        if max_retries == 0 {
+            return 0;
+        }
+        let max_depth = max_retries.saturating_add(1).div_euclid(2).max(1);
+        let mut runtime_masks: Vec<String> = Vec::new();
+        let mut parent = first_missing_parent.map(str::to_string);
+        if parent.is_none() {
+            parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks);
+        }
+        let mut backtracked = 0;
+        while let Some(cpv) = parent {
+            if backtracked >= max_retries || runtime_masks.contains(&cpv) {
+                break;
+            }
+            backtracked += 1;
+            if runtime_masks.len() + 1 > max_depth {
+                break;
+            }
+            runtime_masks.push(cpv);
+            let rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
+            if rerun.outcome.error.is_none() {
+                break;
+            }
+            parent = rerun.missing_parent.or_else(|| {
+                self.unrecorded_missing_parent(
+                    request,
+                    rerun.outcome.error.as_ref(),
+                    &runtime_masks,
+                )
+            });
+        }
+        backtracked
+    }
+
+    /// The parent Portage would mask when this resolver rejected it up front
+    /// instead of selecting it and failing on its dependency: the best visible
+    /// package for an unsatisfied atom that still has visible candidates.
+    fn unrecorded_missing_parent(
+        &self,
+        request: &EmergeRequest,
+        failure: Option<&ResolveFailure>,
+        runtime_masks: &[String],
+    ) -> Option<String> {
+        let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
+            return None;
+        };
+        let parsed = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()?;
+        let mut params = self.resolve_params(request);
+        params.dep_keys.clear();
+        let mut available = self.resolver_available(request);
+        for cpv in runtime_masks {
+            available.remove(cpv);
+        }
+        let installed = self.resolver_installed(request);
+        let outcome = Resolver::new(&available, &installed, params).resolve(&[atom.as_str()]);
+        if outcome.error.is_some() {
+            return None;
+        }
+        outcome
+            .mergelist
+            .into_iter()
+            .find(|cpv| crate::version::split_cpv(cpv).0 == parsed.cp())
     }
 
     fn missing_world_node_blocks_plan(
@@ -1633,16 +1746,42 @@ impl Session {
     /// Renders a request as an emerge-style pretend plan (the `--pretend`/`-p`
     /// output), returning the human-readable report.
     pub fn pretend(&self, request: &EmergeRequest) -> String {
+        let (stdout, stderr) = self.pretend_streams(request);
+        stdout + &stderr
+    }
+
+    /// The pretend report split the way emerge writes it: the plan, preceded by
+    /// the dependency-calculation preamble, on stdout and the resolution
+    /// problems (`display_problems`) on stderr.
+    pub fn pretend_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let started = std::time::Instant::now();
         let resolved = self.resolve_with_target_context(request);
-        let mut output = render_plan_with_missing_targets(
+        let backtracked = if shows_dependency_spinner(&request.options)
+            && resolved.outcome.error.is_some()
+            && !resolved.outcome.needs_autounmask()
+        {
+            self.portage_backtrack_count(
+                request,
+                resolved.outcome.error.as_ref(),
+                resolved.missing_parent.as_deref(),
+            )
+        } else {
+            0
+        };
+        let stats = ResolutionStats {
+            elapsed: started.elapsed(),
+            backtracked,
+        };
+        let (mut stdout, stderr) = render_plan_streams(
             request,
             &resolved.outcome,
             self,
             &resolved.missing_targets,
             Some(&resolved.plan),
+            stats,
         );
-        output.push_str(&self.changed_deps_report(request));
-        output
+        stdout.push_str(&self.changed_deps_report(request));
+        (stdout, stderr)
     }
 
     /// Installs an already-built package image into this session's `eroot`:
@@ -3062,6 +3201,13 @@ impl Session {
     /// Dispatches a parsed request to the matching action renderer, returning
     /// the report text.
     pub fn dispatch(&self, request: &EmergeRequest) -> String {
+        let (stdout, stderr) = self.dispatch_streams(request);
+        stdout + &stderr
+    }
+
+    /// Dispatches a request, returning what emerge writes to stdout and to
+    /// stderr separately.
+    pub fn dispatch_streams(&self, request: &EmergeRequest) -> (String, String) {
         if !request.options.pretend
             && request.options.package_moves != crate::cli::YesNo::No
             && !matches!(
@@ -3080,12 +3226,101 @@ impl Session {
                         Ok(session) => out.push_str(&session.dispatch_action(request)),
                         Err(error) => out.push_str(&format!("!!! Global update error: {error}\n")),
                     }
-                    return out;
+                    return (out, String::new());
                 }
-                Err(error) => return format!("!!! Global update error: {error}\n"),
+                Err(error) => {
+                    return (format!("!!! Global update error: {error}\n"), String::new());
+                }
             }
         }
-        self.dispatch_action(request)
+        self.dispatch_action_streams(request)
+    }
+
+    fn dispatch_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+        if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
+            self.merge_action_streams(request)
+        } else {
+            (self.dispatch_action(request), String::new())
+        }
+    }
+
+    /// Runs a merge action, keeping emerge's split between the report on
+    /// stdout and the resolution problems it writes to stderr.
+    fn merge_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let stdout = if request.options.autounmask_only.is_yes() {
+            let unsupported = self.unsupported_merge_options(request, false);
+            if unsupported.is_empty() {
+                self.autounmask_only_action(request)
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        } else if is_resume_with_arguments(request) {
+            resume_unexpected_arguments(request)
+        } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
+            nothing_to_resume()
+        } else if let Some(report) = self.resume_fetch_report(request) {
+            report
+        } else if is_resume_pretend_request(request) {
+            self.resume_pretend_action(request)
+        } else if is_resume_local_binary_request(request) {
+            self.execute_merge_request(request)
+        } else if is_empty_resume_request(request) {
+            let unsupported = unsupported_resume_merge_options(
+                &request.options,
+                self.installed.is_empty(),
+            );
+            if unsupported.is_empty() {
+                self.execute_merge_request(request)
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        } else if request.options.pretend {
+            let unsupported = session_option_unwired(&request.options);
+            if unsupported.is_empty() {
+                return self.pretend_streams(request);
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
+            ask_requires_terminal()
+        } else if request.options.ask.is_yes() {
+            let unsupported = self.unsupported_merge_options(request, true);
+            if !unsupported.is_empty() {
+                return (
+                    format!(
+                        "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                        unsupported.join(", ")
+                    ),
+                    String::new(),
+                );
+            }
+            print!("{}", self.pretend(request));
+            match ask_user_to_continue(request) {
+                Ok(true) => self.execute_merge_request(request),
+                Ok(false) => "\nQuitting.\n".to_string(),
+                Err(err) => format!("!!! {err}\n"),
+            }
+        } else {
+            let unsupported = self.unsupported_merge_options(request, false);
+            if unsupported.is_empty() {
+                self.execute_merge_request(request)
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        };
+        (stdout, String::new())
     }
 
     fn dispatch_action(&self, request: &EmergeRequest) -> String {
@@ -3115,76 +3350,8 @@ impl Session {
         }
         match request.action {
             EmergeAction::Merge => {
-                if request.options.autounmask_only.is_yes() {
-                    let unsupported = self.unsupported_merge_options(request, false);
-                    if unsupported.is_empty() {
-                        self.autounmask_only_action(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                } else if is_resume_with_arguments(request) {
-                    resume_unexpected_arguments(request)
-                } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
-                    nothing_to_resume()
-                } else if let Some(report) = self.resume_fetch_report(request) {
-                    report
-                } else if is_resume_pretend_request(request) {
-                    self.resume_pretend_action(request)
-                } else if is_resume_local_binary_request(request) {
-                    self.execute_merge_request(request)
-                } else if is_empty_resume_request(request) {
-                    let unsupported = unsupported_resume_merge_options(
-                        &request.options,
-                        self.installed.is_empty(),
-                    );
-                    if unsupported.is_empty() {
-                        self.execute_merge_request(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                } else if request.options.pretend {
-                    let unsupported = session_option_unwired(&request.options);
-                    if unsupported.is_empty() {
-                        self.pretend(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
-                    ask_requires_terminal()
-                } else if request.options.ask.is_yes() {
-                    let unsupported = self.unsupported_merge_options(request, true);
-                    if !unsupported.is_empty() {
-                        return format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        );
-                    }
-                    print!("{}", self.pretend(request));
-                    match ask_user_to_continue(request) {
-                        Ok(true) => self.execute_merge_request(request),
-                        Ok(false) => "\nQuitting.\n".to_string(),
-                        Err(err) => format!("!!! {err}\n"),
-                    }
-                } else {
-                    let unsupported = self.unsupported_merge_options(request, false);
-                    if unsupported.is_empty() {
-                        self.execute_merge_request(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                }
+                let (stdout, stderr) = self.merge_action_streams(request);
+                stdout + &stderr
             }
             EmergeAction::Search => self.search(&request.raw_targets),
             EmergeAction::Depclean if request.options.pretend => self.depclean_report(request),
@@ -7711,20 +7878,93 @@ fn render_plan_with_missing_targets(
     missing_targets: &[crate::session_targets::MissingSetTarget],
     plan: Option<&[ResolverPlanItem]>,
 ) -> String {
+    let (stdout, stderr) = render_plan_streams(
+        request,
+        outcome,
+        session,
+        missing_targets,
+        plan,
+        ResolutionStats::default(),
+    );
+    stdout + &stderr
+}
+
+/// Whether emerge shows the "Calculating dependencies" spinner and its
+/// timing line (depgraph.py `_spinner_start`: not with --quiet or
+/// --nodeps).
+fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
+    !options.quiet.is_yes() && !options.nodeps
+}
+
+/// What emerge writes to stdout before the dependency calculation finishes:
+/// the "These are the packages that would be ..." header, then the spinner's
+/// "... done!" and the resolution timing (`_spinner_start`/`_spinner_stop` in
+/// Portage's depgraph.py, non-tty spinner).
+fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
+    let options = &request.options;
+    let mut out = String::new();
+    if options.quiet.is_yes() {
+        return out;
+    }
+    if options.pretend || options.ask.is_yes() || options.tree || options.verbose {
+        let action = if options.fetchonly || options.fetch_all_uri {
+            "fetched"
+        } else if options.buildpkgonly {
+            "built"
+        } else {
+            "merged"
+        };
+        let order = if options.tree && action != "fetched" {
+            if options.unordered_display {
+                ""
+            } else {
+                ", in reverse order"
+            }
+        } else {
+            ", in order"
+        };
+        out.push_str(&format!(
+            "\nThese are the packages that would be {action}{order}:\n\n"
+        ));
+    }
+    if shows_dependency_spinner(options) {
+        let max_retries = options.backtrack.unwrap_or(20);
+        out.push_str("Calculating dependencies  ... done!\n");
+        out.push_str(&format!(
+            "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
+            stats.elapsed.as_secs_f64(),
+            stats.backtracked,
+        ));
+    }
+    out
+}
+
+/// Renders the resolution outcome as emerge's (stdout, stderr) pair.
+fn render_plan_streams(
+    request: &EmergeRequest,
+    outcome: &ResolveOutcome,
+    session: &Session,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
+    plan: Option<&[ResolverPlanItem]>,
+    stats: ResolutionStats,
+) -> (String, String) {
     let mut out = String::new();
 
-    // A hard failure (not an autounmask suggestion) aborts the plan render.
+    // A hard failure (not an autounmask suggestion) aborts the plan render:
+    // emerge has already printed the preamble, and `display_problems` writes
+    // the failure to stderr.
     if let Some(err) = &outcome.error
         && !outcome.needs_autounmask()
     {
+        let mut problems = String::new();
         match err {
             ResolveFailure::Unsatisfied(target) => {
-                render_unsatisfied_target(&mut out, request, session, target);
+                render_unsatisfied_target(&mut problems, request, session, target);
             }
-            _ => out.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
+            _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
         }
-        render_missing_set_targets(&mut out, request, missing_targets);
-        return out;
+        render_missing_set_targets(&mut problems, request, missing_targets);
+        return (resolution_preamble(request, stats), problems);
     }
 
     out.push_str("\nThese are the packages that would be merged, in order:\n\n");
@@ -7761,7 +8001,7 @@ fn render_plan_with_missing_targets(
         }
     }
     render_missing_set_targets(&mut out, request, missing_targets);
-    out
+    (out, String::new())
 }
 
 fn render_merge_plan_line(
@@ -7842,13 +8082,8 @@ fn render_unsatisfied_target(
         "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
     ));
 
-    if request
-        .raw_targets
-        .iter()
-        .any(|raw| raw == target && is_unqualified_package_target(raw))
-    {
+    if let Some(matches) = misspell_suggestions(request, session, target) {
         out.push_str("\nemerge: searching for similar names...");
-        let matches = session.similar_package_names(target);
         match matches.as_slice() {
             [] => out.push_str(" nothing similar found.\n"),
             [single] => out.push_str(&format!("\nemerge: Maybe you meant {single}?\n")),
@@ -7858,6 +8093,39 @@ fn render_unsatisfied_target(
             )),
         }
     }
+}
+
+/// Portage's depgraph `_show_unsatisfied_dep`: for an argument atom whose
+/// category/package exists in no db, the similar names to suggest (unless
+/// --misspell-suggestions=n); `None` when no search happens.
+fn misspell_suggestions(
+    request: &EmergeRequest,
+    session: &Session,
+    target: &str,
+) -> Option<Vec<String>> {
+    if request.options.misspell_suggestions == crate::cli::YesNo::No
+        || !request.raw_targets.iter().any(|raw| raw == target)
+    {
+        return None;
+    }
+    let (category, package) = unsatisfied_target_cp(target)?;
+    if let Some(category) = category.as_deref() {
+        let cp = format!("{category}/{package}");
+        let exists = session
+            .installed
+            .cpv_all()
+            .iter()
+            .chain(session.available.cpv_all().iter())
+            .any(|cpv| crate::version::split_cpv(cpv).0 == cp);
+        if exists {
+            return None;
+        }
+    }
+    Some(session.similar_package_names(
+        category.as_deref(),
+        &package,
+        !request.options.usepkgonly,
+    ))
 }
 
 fn is_unqualified_package_target(target: &str) -> bool {
@@ -7870,42 +8138,183 @@ fn is_unqualified_package_target(target: &str) -> bool {
         && !target.contains(':')
 }
 
+/// The (category, package) of an unsatisfied argument atom; the category is
+/// `None` when the argument named no category (Portage's `null/` from a
+/// failed `cpv_expand`).
+fn unsatisfied_target_cp(target: &str) -> Option<(Option<String>, String)> {
+    let body = target.trim_start_matches(['!', '<', '>', '=', '~']);
+    let prefix = &target[..target.len() - body.len()];
+    let qualified = body
+        .split([':', '['])
+        .next()
+        .is_some_and(|name| name.contains('/'));
+    let atom_text = if qualified {
+        target.to_string()
+    } else {
+        format!("{prefix}null/{body}")
+    };
+    let atom = crate::atom::Atom::parse(&atom_text).ok()?;
+    let category = (qualified && atom.category != "null").then(|| atom.category.clone());
+    Some((category, atom.package.clone()))
+}
+
 impl Session {
-    fn similar_package_names(&self, target: &str) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut scored = Vec::new();
-        for cpv in self.available.cpv_all() {
-            let (cp, _) = crate::version::split_cpv(&cpv);
-            if !seen.insert(cp.clone()) {
-                continue;
-            }
-            let package = cp.rsplit('/').next().unwrap_or(&cp);
-            let distance = edit_distance(target, package);
-            let threshold = target.len().max(package.len()) / 3 + 1;
-            if distance <= threshold || package.contains(target) || target.contains(package) {
-                scored.push((distance, cp));
-            }
+    /// `_show_unsatisfied_dep`'s misspell search: `difflib.get_close_matches`
+    /// over the lower-cased category/package names of the installed and
+    /// (unless --usepkgonly) ebuild repositories, or over package names alone
+    /// when the argument had no category.
+    fn similar_package_names(
+        &self,
+        category: Option<&str>,
+        package: &str,
+        include_ebuilds: bool,
+    ) -> Vec<String> {
+        let mut all_cpv = self.installed.cpv_all();
+        if include_ebuilds {
+            all_cpv.extend(self.available.cpv_all());
         }
-        scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        scored.into_iter().take(3).map(|(_, cp)| cp).collect()
+        let mut orig_cp_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for cpv in all_cpv {
+            let cp = crate::version::split_cpv(&cpv).0;
+            orig_cp_map.entry(cp.to_lowercase()).or_default().insert(cp);
+        }
+        let matches: Vec<String> = match category {
+            Some(category) => {
+                let cp = format!("{category}/{package}").to_lowercase();
+                close_matches(&cp, orig_cp_map.keys().map(String::as_str))
+            }
+            None => {
+                let pkg = package.to_lowercase();
+                let mut pkg_to_cp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (other_cp, originals) in &orig_cp_map {
+                    let other_pkg = other_cp.rsplit('/').next().unwrap_or(other_cp);
+                    // A direct match differing in nothing but the category
+                    // would only repeat the argument: Portage drops it.
+                    if other_pkg == pkg
+                        && originals
+                            .iter()
+                            .all(|orig| orig.rsplit('/').next() == Some(package))
+                    {
+                        continue;
+                    }
+                    pkg_to_cp
+                        .entry(other_pkg.to_string())
+                        .or_default()
+                        .push(other_cp.clone());
+                }
+                close_matches(&pkg, pkg_to_cp.keys().map(String::as_str))
+                    .into_iter()
+                    .flat_map(|key| pkg_to_cp[&key].clone())
+                    .collect()
+            }
+        };
+        matches
+            .into_iter()
+            .flat_map(|cp| orig_cp_map[&cp].iter().cloned().collect::<Vec<_>>())
+            .collect()
     }
 }
 
-fn edit_distance(left: &str, right: &str) -> usize {
-    let right_chars: Vec<char> = right.chars().collect();
-    let mut previous: Vec<usize> = (0..=right_chars.len()).collect();
-    let mut current = vec![0; right_chars.len() + 1];
+/// Python's `difflib.get_close_matches(word, possibilities)` with its
+/// defaults (n=3, cutoff=0.6): the best three by `SequenceMatcher.ratio`,
+/// ties broken by the larger string (`heapq.nlargest` on (score, x)).
+fn close_matches<'a>(word: &str, possibilities: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let word: Vec<char> = word.chars().collect();
+    let mut scored: Vec<(f64, String)> = possibilities
+        .filter_map(|candidate| {
+            let chars: Vec<char> = candidate.chars().collect();
+            let total = chars.len() + word.len();
+            if total == 0 {
+                return None;
+            }
+            let ratio = 2.0 * matching_characters(&chars, &word) as f64 / total as f64;
+            (ratio >= 0.6).then(|| (ratio, candidate.to_string()))
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .partial_cmp(&left.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.1.cmp(&left.1))
+    });
+    scored.into_iter().take(3).map(|(_, x)| x).collect()
+}
 
-    for (left_index, left_char) in left.chars().enumerate() {
-        current[0] = left_index + 1;
-        for (right_index, right_char) in right_chars.iter().enumerate() {
-            let substitution = usize::from(left_char != *right_char);
-            current[right_index + 1] = (previous[right_index + 1] + 1)
-                .min(current[right_index] + 1)
-                .min(previous[right_index] + substitution);
+/// The total size of `SequenceMatcher(None, a, b).get_matching_blocks()`
+/// (no junk; autojunk only applies to sequences of 200+ items, which
+/// package names never reach).
+fn matching_characters(a: &[char], b: &[char]) -> usize {
+    let mut b2j: HashMap<char, Vec<usize>> = HashMap::new();
+    for (j, ch) in b.iter().enumerate() {
+        b2j.entry(*ch).or_default().push(j);
+    }
+    let mut queue = vec![(0, a.len(), 0, b.len())];
+    let mut total = 0;
+    while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+        // find_longest_match: the longest block, earliest in a, then in b.
+        let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0);
+        let mut j2len: HashMap<usize, usize> = HashMap::new();
+        for (i, ch) in a.iter().enumerate().take(ahi).skip(alo) {
+            let mut next: HashMap<usize, usize> = HashMap::new();
+            for &j in b2j.get(ch).map(Vec::as_slice).unwrap_or_default() {
+                if j < blo {
+                    continue;
+                }
+                if j >= bhi {
+                    break;
+                }
+                let k = j.checked_sub(1).and_then(|p| j2len.get(&p)).copied().unwrap_or(0) + 1;
+                next.insert(j, k);
+                if k > bestsize {
+                    besti = i + 1 - k;
+                    bestj = j + 1 - k;
+                    bestsize = k;
+                }
+            }
+            j2len = next;
         }
-        std::mem::swap(&mut previous, &mut current);
+        if bestsize > 0 {
+            total += bestsize;
+            if alo < besti && blo < bestj {
+                queue.push((alo, besti, blo, bestj));
+            }
+            if besti + bestsize < ahi && bestj + bestsize < bhi {
+                queue.push((besti + bestsize, ahi, bestj + bestsize, bhi));
+            }
+        }
+    }
+    total
+}
+
+
+#[cfg(test)]
+mod misspell_tests {
+    use super::{close_matches, unsatisfied_target_cp};
+
+    // Mirrors Python's difflib.get_close_matches, which Portage's depgraph
+    // `_show_unsatisfied_dep` uses for its misspell suggestions.
+    #[test]
+    fn close_matches_follow_difflib() {
+        let names = ["net-misc/qux", "net-misc/abc", "net-misc/libqur", "sys-fs/zzz"];
+        assert_eq!(
+            close_matches("net-misc/qur", names.into_iter()),
+            vec!["net-misc/qux", "net-misc/libqur", "net-misc/abc"]
+        );
+        // Equal scores: the larger string first (heapq.nlargest on (score, x)).
+        assert_eq!(
+            close_matches("qur", ["qux", "libqur", "qur"].into_iter()),
+            vec!["qur", "qux", "libqur"]
+        );
+        assert!(close_matches("xyzzyq", ["foo"].into_iter()).is_empty());
     }
 
-    previous[right_chars.len()]
+    #[test]
+    fn unsatisfied_target_category() {
+        assert_eq!(
+            unsatisfied_target_cp("<net-misc/qur-3:1"),
+            Some((Some("net-misc".to_string()), "qur".to_string()))
+        );
+        assert_eq!(unsatisfied_target_cp("qur"), Some((None, "qur".to_string())));
+    }
 }
