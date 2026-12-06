@@ -1,0 +1,100 @@
+[
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "RDEPEND": "!dev-libs/B"
+        },
+        "dev-libs/B-2": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {},
+        "dev-libs/B-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/B dev-libs/C:="
+        },
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "dev-libs/B-2": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C:0/1="
+        },
+        "dev-libs/B-1": {},
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/B dev-libs/C:="
+        },
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C:0/1="
+        },
+        "dev-libs/B-1": {},
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  }
+]

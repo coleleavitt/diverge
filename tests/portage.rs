@@ -13,6 +13,8 @@ mod autounmask_parity;
 mod backtracking_parity;
 #[path = "portage/bash_syntax_full.rs"]
 mod bash_syntax_full;
+#[path = "portage/blocker_uninstall_parity.rs"]
+mod blocker_uninstall_parity;
 #[path = "portage/binpkg_sets_parity.rs"]
 mod binpkg_sets_parity;
 #[path = "portage/cli_request_parity.rs"]
