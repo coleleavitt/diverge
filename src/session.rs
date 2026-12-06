@@ -38,6 +38,9 @@ const SESSION_DEPENDENCY_ATOM_OPTIONS: AtomParseOptions = AtomParseOptions {
 
 const PACKAGE_DEPENDENCY_KEYS: &[&str] = &["DEPEND", "RDEPEND", "PDEPEND", "BDEPEND", "IDEPEND"];
 
+/// Bound on the autounmask USE changes one resolution may accumulate.
+const MAX_AUTOUNMASK_USE_ROUNDS: usize = 64;
+
 /// Error raised while building or running a session.
 #[derive(Debug)]
 pub enum SessionError {
@@ -265,6 +268,16 @@ struct SessionResolveOutcome {
     missing_targets: Vec<crate::session_targets::MissingSetTarget>,
     /// The package whose dependency failed, for Portage's backtrack count.
     missing_parent: Option<String>,
+    /// The packages and argument that pulled in an unsatisfied atom.
+    missing_chain: crate::depgraph::MissingChain,
+}
+
+/// One entry of Portage's `_needed_use_config_changes`: the package, its
+/// USE adjustments and the dependency path that required them.
+struct NeededUseChange {
+    cpv: String,
+    changes: BTreeMap<String, bool>,
+    chain: crate::depgraph::MissingChain,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -595,7 +608,19 @@ impl Session {
         request: &EmergeRequest,
         runtime_masks: &[String],
     ) -> SessionResolveOutcome {
-        let mut params = self.resolve_params(request);
+        self.resolve_with_use_overrides(request, runtime_masks, &BTreeMap::new())
+    }
+
+    /// Resolves with autounmask USE changes applied on top of the configured
+    /// USE, the way Portage's depgraph evaluates a package whose
+    /// `_needed_use_config_changes` entry it recorded.
+    fn resolve_with_use_overrides(
+        &self,
+        request: &EmergeRequest,
+        runtime_masks: &[String],
+        use_overrides: &crate::depgraph::UseChanges,
+    ) -> SessionResolveOutcome {
+        let mut params = self.resolve_params(request).with_use_overrides(use_overrides);
         match self.repository_policy() {
             Ok(Some(policy)) => params = params.with_repository_policy(policy),
             Ok(None) => {}
@@ -609,6 +634,7 @@ impl Session {
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
                     missing_parent: None,
+                    missing_chain: crate::depgraph::MissingChain::default(),
                 };
             }
         }
@@ -630,6 +656,7 @@ impl Session {
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
                     missing_parent: None,
+                    missing_chain: crate::depgraph::MissingChain::default(),
                 };
             }
         };
@@ -674,6 +701,7 @@ impl Session {
                 Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
         }
         let missing_parent = resolved.missing_parent;
+        let missing_chain = resolved.missing_chain;
         let mut plan = resolved.plan;
         let mut outcome = resolved.outcome;
         outcome.mergelist = resolver_plan_merges(&plan);
@@ -703,6 +731,7 @@ impl Session {
             plan,
             missing_targets: targets.missing,
             missing_parent,
+            missing_chain,
         }
     }
 
@@ -1755,7 +1784,23 @@ impl Session {
     /// problems (`display_problems`) on stderr.
     pub fn pretend_streams(&self, request: &EmergeRequest) -> (String, String) {
         let started = std::time::Instant::now();
-        let resolved = self.resolve_with_target_context(request);
+        let mut resolved = self.resolve_with_target_context(request);
+        let (use_changes, use_overrides) = self.autounmask_use_changes(request, &mut resolved);
+        if !use_changes.is_empty() {
+            let stats = ResolutionStats {
+                elapsed: started.elapsed(),
+                backtracked: 0,
+            };
+            let params = self.resolve_params(request).with_use_overrides(&use_overrides);
+            return render_use_change_streams(
+                request,
+                &resolved,
+                self,
+                &params,
+                &use_changes,
+                stats,
+            );
+        }
         let backtracked = if shows_dependency_spinner(&request.options)
             && resolved.outcome.error.is_some()
             && !resolved.outcome.needs_autounmask()
@@ -1772,16 +1817,71 @@ impl Session {
             elapsed: started.elapsed(),
             backtracked,
         };
-        let (mut stdout, stderr) = render_plan_streams(
+        let (mut stdout, stderr) = render_plan_streams_with_chain(
             request,
             &resolved.outcome,
             self,
             &resolved.missing_targets,
             Some(&resolved.plan),
             stats,
+            &resolved.missing_chain,
         );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr)
+    }
+
+    /// Portage's autounmask USE path: when an atom with USE dependencies
+    /// matches a visible ebuild only after changing its USE,
+    /// `_select_pkg_highest_available_imp` selects it anyway and records the
+    /// change in `_needed_use_config_changes`; the graph then continues with
+    /// the changed USE. Returns the recorded changes, in order, and the
+    /// accumulated overrides; `resolved` becomes the resolution with them.
+    fn autounmask_use_changes(
+        &self,
+        request: &EmergeRequest,
+        resolved: &mut SessionResolveOutcome,
+    ) -> (Vec<NeededUseChange>, crate::depgraph::UseChanges) {
+        let mut needed: Vec<NeededUseChange> = Vec::new();
+        let mut overrides = crate::depgraph::UseChanges::new();
+        if request.options.autounmask == crate::cli::YesNo::No
+            || request.options.autounmask_use == crate::cli::YesNo::No
+        {
+            return (needed, overrides);
+        }
+        let available = self.resolver_available(request);
+        let installed = self.resolver_installed(request);
+        for _ in 0..MAX_AUTOUNMASK_USE_ROUNDS {
+            let Some(ResolveFailure::Unsatisfied(atom)) = resolved.outcome.error.as_ref() else {
+                break;
+            };
+            let Ok(parsed) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+                break;
+            };
+            let params = self.resolve_params(request).with_use_overrides(&overrides);
+            let resolver = Resolver::new(&available, &installed, params);
+            let Some((cpv, changes)) = resolver.use_change_candidate(&parsed) else {
+                break;
+            };
+            let entry = overrides.entry(cpv.clone()).or_default();
+            if changes.iter().all(|(flag, enabled)| entry.get(flag) == Some(enabled)) {
+                break;
+            }
+            entry.extend(changes.clone());
+            if let Some(existing) = needed.iter_mut().find(|change| change.cpv == cpv) {
+                existing.changes.extend(changes);
+            } else {
+                needed.push(NeededUseChange {
+                    cpv,
+                    changes,
+                    chain: resolved.missing_chain.clone(),
+                });
+            }
+            *resolved = self.resolve_with_use_overrides(request, &[], &overrides);
+        }
+        if !needed.is_empty() && resolved.outcome.error.is_none() {
+            resolved.outcome.error = Some(ResolveFailure::AutounmaskUseRequired);
+        }
+        (needed, overrides)
     }
 
     /// Installs an already-built package image into this session's `eroot`:
@@ -7948,6 +8048,28 @@ fn render_plan_streams(
     plan: Option<&[ResolverPlanItem]>,
     stats: ResolutionStats,
 ) -> (String, String) {
+    render_plan_streams_with_chain(
+        request,
+        outcome,
+        session,
+        missing_targets,
+        plan,
+        stats,
+        &crate::depgraph::MissingChain::default(),
+    )
+}
+
+/// [`render_plan_streams`] with the dependency path of an unsatisfied atom,
+/// which `_show_unsatisfied_dep` prints under the error.
+fn render_plan_streams_with_chain(
+    request: &EmergeRequest,
+    outcome: &ResolveOutcome,
+    session: &Session,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
+    plan: Option<&[ResolverPlanItem]>,
+    stats: ResolutionStats,
+    chain: &crate::depgraph::MissingChain,
+) -> (String, String) {
     let mut out = String::new();
 
     // A hard failure (not an autounmask suggestion) aborts the plan render:
@@ -7957,12 +8079,8 @@ fn render_plan_streams(
         && !outcome.needs_autounmask()
     {
         let mut problems = String::new();
-        match err {
-            ResolveFailure::Unsatisfied(target) => {
-                render_unsatisfied_target(&mut problems, request, session, target);
-            }
-            _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
-        }
+        let params = session.resolve_params(request);
+        render_resolution_failure(&mut problems, request, session, &params, err, chain);
         render_missing_set_targets(&mut problems, request, missing_targets);
         return (resolution_preamble(request, stats), problems);
     }
@@ -8002,6 +8120,252 @@ fn render_plan_streams(
     }
     render_missing_set_targets(&mut out, request, missing_targets);
     (out, String::new())
+}
+
+/// The failure `display_problems` reports: `_show_unsatisfied_dep` for an
+/// unsatisfied atom, with its dependency chain.
+fn render_resolution_failure(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    err: &ResolveFailure,
+    chain: &crate::depgraph::MissingChain,
+) {
+    match err {
+        ResolveFailure::Unsatisfied(target) => {
+            render_unsatisfied_target(out, request, session, target);
+            render_dependency_chain(out, session, params, chain);
+        }
+        _ => out.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
+    }
+}
+
+/// `_show_unsatisfied_dep`'s tail: one `(dependency required by "node"
+/// [type])` line per node of `_get_dep_chain(myparent, atom)`. Nothing is
+/// shown when the atom is an argument itself.
+fn render_dependency_chain(
+    out: &mut String,
+    session: &Session,
+    params: &ResolveParams,
+    chain: &crate::depgraph::MissingChain,
+) {
+    if chain.parents.is_empty() {
+        return;
+    }
+    for (cpv, atom) in &chain.parents {
+        out.push_str(&format!(
+            "(dependency required by \"{}\" [ebuild])\n",
+            dep_chain_package_name(session, params, cpv, atom)
+        ));
+    }
+    if let Some(target) = &chain.target {
+        out.push_str(&format!(
+            "(dependency required by \"{target}\" [argument])\n"
+        ));
+    }
+}
+
+/// `_get_dep_chain`'s package node: `cpv::repo`, followed by the USE flags
+/// whose conditionals decide whether the parent pulls in `atom`
+/// (`extract_affecting_use`, without masked or forced flags), each as
+/// `flag` or `-flag` by the parent's USE.
+fn dep_chain_package_name(session: &Session, params: &ResolveParams, cpv: &str, atom: &str) -> String {
+    let Some(metadata) = session.available.metadata(cpv) else {
+        return cpv.to_string();
+    };
+    let mut name = cpv.to_string();
+    if let Some(repo) = metadata.repo.as_deref() {
+        name.push_str(&format!("::{repo}"));
+    }
+    let Ok(target) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+        return name;
+    };
+    let target_key = structural_atom_key(&target);
+    let mut flags = BTreeSet::new();
+    for key in PACKAGE_DEPENDENCY_KEYS {
+        if let Some(value) = metadata.raw(key) {
+            flags.extend(extract_affecting_use(value, &target_key));
+        }
+    }
+    let forced = params.forced_flags_for(cpv, metadata);
+    flags.retain(|flag| !forced.contains(flag));
+    if flags.is_empty() {
+        return name;
+    }
+    let enabled = params.effective_use_for(cpv, metadata);
+    let usedep: Vec<String> = flags
+        .into_iter()
+        .map(|flag| {
+            if enabled.contains(&flag) {
+                flag
+            } else {
+                format!("-{flag}")
+            }
+        })
+        .collect();
+    name.push_str(&format!("[{}]", usedep.join(",")));
+    name
+}
+
+/// An atom without its USE dependencies or blocker, for comparing a
+/// dependency string's token with an evaluated atom.
+fn structural_atom_key(atom: &Atom) -> String {
+    let mut bare = atom.clone();
+    bare.use_deps = None;
+    bare.blocker = None;
+    bare.to_string()
+}
+
+/// `portage.dep.extract_affecting_use`: the flags of the USE conditionals
+/// enclosing `target_key` anywhere in `dep`.
+fn extract_affecting_use(dep: &str, target_key: &str) -> BTreeSet<String> {
+    let mut groups: Vec<Option<String>> = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut flags = BTreeSet::new();
+    for token in dep.split_whitespace() {
+        if token == "(" {
+            groups.push(pending.take());
+        } else if token == ")" {
+            groups.pop();
+        } else if token == "||" {
+            pending = None;
+        } else if let Some(conditional) = token.strip_suffix('?') {
+            pending = Some(conditional.trim_start_matches('!').to_string());
+        } else {
+            pending = None;
+            if token.starts_with('!') {
+                continue;
+            }
+            let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+                continue;
+            };
+            if structural_atom_key(&atom) == target_key {
+                flags.extend(groups.iter().flatten().cloned());
+            }
+        }
+    }
+    flags
+}
+
+/// `depgraph._display_autounmask` for USE changes, then the rest of
+/// `display_problems`: the merge list when the graph is complete, otherwise
+/// the failure that stopped it (with backtracking cut short by the change).
+fn render_use_change_streams(
+    request: &EmergeRequest,
+    resolved: &SessionResolveOutcome,
+    session: &Session,
+    params: &ResolveParams,
+    changes: &[NeededUseChange],
+    stats: ResolutionStats,
+) -> (String, String) {
+    let mut problems = String::new();
+    problems.push_str("\nThe following USE changes are necessary to proceed:\n");
+    problems.push_str(" (see \"package.use\" in the portage(5) man page for more details)\n");
+    let available = session.resolver_available(request);
+    let installed = session.resolver_installed(request);
+    let resolver = Resolver::new(&available, &installed, params.clone());
+    for change in changes {
+        let mut comment = Vec::new();
+        for (cpv, atom) in &change.chain.parents {
+            comment.push(format!(
+                "required by {}",
+                dep_chain_package_name(session, params, cpv, atom)
+            ));
+        }
+        if let Some(target) = &change.chain.target {
+            comment.push(format!("required by {target} (argument)"));
+        }
+        problems.push_str(&format!("# {}\n", comment.join("\n# ")));
+        problems.push_str(&use_change_line(session, &resolver, change));
+    }
+
+    match &resolved.outcome.error {
+        Some(ResolveFailure::AutounmaskUseRequired) | None => {
+            let mut outcome = resolved.outcome.clone();
+            outcome.error = None;
+            let (stdout, _) = render_plan_streams(
+                request,
+                &outcome,
+                session,
+                &resolved.missing_targets,
+                Some(&resolved.plan),
+                stats,
+            );
+            (stdout, problems)
+        }
+        Some(err) => {
+            // `_autounmask_backtrack_disabled`: the failed run would have
+            // backtracked on the missing dependency of a selected package.
+            if !resolved.missing_chain.parents.is_empty()
+                && request.options.backtrack != Some(0)
+                && !request.options.autounmask_backtrack.is_yes()
+            {
+                problems.push_str(
+                    "\n * In order to avoid wasting time, backtracking has terminated early\n \
+                     * due to the above autounmask change(s). The --autounmask-backtrack=y\n \
+                     * option can be used to force further backtracking, but there is no\n \
+                     * guarantee that it will produce a solution.\n",
+                );
+            }
+            render_resolution_failure(
+                &mut problems,
+                request,
+                session,
+                params,
+                err,
+                &resolved.missing_chain,
+            );
+            render_missing_set_targets(&mut problems, request, &resolved.missing_targets);
+            (resolution_preamble(request, stats), problems)
+        }
+    }
+}
+
+/// The package.use line `_display_autounmask` suggests: `>=cpv` when no
+/// visible version is newer, `>=cpv:slot` when none is newer in its slot,
+/// else `=cpv` (`check_if_latest(pkg, check_visibility=True)`).
+fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUseChange) -> String {
+    let adjustments: Vec<String> = change
+        .changes
+        .iter()
+        .map(|(flag, enabled)| {
+            if *enabled {
+                flag.clone()
+            } else {
+                format!("-{flag}")
+            }
+        })
+        .collect();
+    let adjustments = adjustments.join(" ");
+    let cpv = change.cpv.as_str();
+    let slot_of = |cpv: &str| {
+        session
+            .available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.slot.as_deref())
+            .map_or("0", |slot| slot.split('/').next().unwrap_or(slot))
+            .to_string()
+    };
+    let cp = crate::version::split_cpv(cpv).0;
+    let newer: Vec<String> = Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS)
+        .map(|atom| {
+            let visible = resolver.visible_matches(&atom);
+            visible
+                .iter()
+                .position(|other| other == cpv)
+                .map(|index| visible[index + 1..].to_vec())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let slot = slot_of(cpv);
+    if newer.is_empty() {
+        format!(">={cpv} {adjustments}\n")
+    } else if newer.iter().all(|other| slot_of(other) != slot) {
+        format!(">={cpv}:{slot} {adjustments}\n")
+    } else {
+        format!("={cpv} {adjustments}\n")
+    }
 }
 
 fn render_merge_plan_line(

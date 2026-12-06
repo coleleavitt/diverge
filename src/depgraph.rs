@@ -419,6 +419,18 @@ impl Default for ResolveParams {
 }
 
 impl ResolveParams {
+    /// Applies per-package USE changes on top of the configured USE (the
+    /// autounmask `_needed_use_config_changes`).
+    pub fn with_use_overrides(mut self, overrides: &UseChanges) -> Self {
+        for (cpv, changes) in overrides {
+            self.use_overrides
+                .entry(cpv.clone())
+                .or_default()
+                .extend(changes.iter().map(|(flag, enabled)| (flag.clone(), *enabled)));
+        }
+        self
+    }
+
     pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
         self.arch = arch.into();
         self
@@ -1013,6 +1025,20 @@ pub struct ResolvePlanOutcome {
     /// argument. Portage's backtracker masks this parent and retries
     /// (`_emerge/depgraph.py` "missing dependency" backtrack info).
     pub missing_parent: Option<String>,
+    /// For an unsatisfied atom: the packages and argument that pulled it in.
+    pub missing_chain: MissingChain,
+}
+
+/// The path from an argument to an unsatisfied dependency, as Portage's
+/// `depgraph._get_dep_chain` walks it for `_show_unsatisfied_dep` and the
+/// autounmask comments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MissingChain {
+    /// (parent cpv, the parent's dependency atom the failure came through),
+    /// innermost parent first.
+    pub parents: Vec<(String, String)>,
+    /// The argument atom whose expansion led to the failure.
+    pub target: Option<String>,
 }
 
 impl std::ops::Deref for ResolvePlanOutcome {
@@ -1043,6 +1069,7 @@ impl ResolvePlanOutcome {
             },
             plan,
             missing_parent: None,
+            missing_chain: MissingChain::default(),
         }
     }
 
@@ -1055,11 +1082,17 @@ impl ResolvePlanOutcome {
             },
             plan: Vec::new(),
             missing_parent: None,
+            missing_chain: MissingChain::default(),
         }
     }
 
     fn with_missing_parent(mut self, parent: Option<String>) -> Self {
         self.missing_parent = parent;
+        self
+    }
+
+    fn with_missing_chain(mut self, chain: MissingChain) -> Self {
+        self.missing_chain = chain;
         self
     }
 
@@ -1079,6 +1112,7 @@ impl ResolvePlanOutcome {
             outcome,
             plan,
             missing_parent: None,
+            missing_chain: MissingChain::default(),
         }
     }
 }
@@ -1337,6 +1371,28 @@ struct SearchTrace {
     forced_rebuild_required_use: bool,
     /// The selected package whose dependency failed first (innermost).
     missing_parent: Option<String>,
+    /// The dependency path to the unsatisfied atom of `missing_chain_failure`.
+    missing_chain: MissingChain,
+    missing_chain_failure: Option<ResolveFailure>,
+}
+
+impl SearchTrace {
+    /// The recorded dependency path when it belongs to `failure`.
+    fn chain_for(&self, failure: &ResolveFailure) -> MissingChain {
+        if self.missing_chain_failure.as_ref() == Some(failure) {
+            self.missing_chain.clone()
+        } else {
+            MissingChain::default()
+        }
+    }
+
+    fn chain_entry(&mut self, failure: &ResolveFailure) -> &mut MissingChain {
+        if self.missing_chain_failure.as_ref() != Some(failure) {
+            self.missing_chain = MissingChain::default();
+            self.missing_chain_failure = Some(failure.clone());
+        }
+        &mut self.missing_chain
+    }
 }
 
 struct InstalledConstraint {
@@ -1531,6 +1587,58 @@ impl<'a> Resolver<'a> {
             params,
             targets,
         }
+    }
+
+    /// The visible available packages matching `atom`, lowest version first.
+    pub fn visible_matches(&self, atom: &Atom) -> Vec<String> {
+        self.matching_visible(atom)
+    }
+
+    /// Portage's `_select_pkg_highest_available_imp` autounmask path with
+    /// `allow_use_changes` (`_emerge/depgraph.py`): the best visible ebuild
+    /// that matches `atom` once its USE flags change, with those changes
+    /// (flag -> enabled). Built packages cannot change USE, flags outside IUSE
+    /// cannot be changed, and masked/forced flags defeat the change.
+    pub fn use_change_candidate(&self, atom: &Atom) -> Option<(String, BTreeMap<String, bool>)> {
+        let tokens = atom.parsed_use_deps()?.tokens;
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let mut candidates = self.matching_visible(&structural);
+        while let Some(cpv) = candidates.pop() {
+            let Some(metadata) = self.available.metadata(&cpv) else {
+                continue;
+            };
+            if is_binary_metadata(metadata) {
+                continue;
+            }
+            let current = self.params.effective_use_for(&cpv, metadata);
+            let mut changes = BTreeMap::new();
+            let mut possible = true;
+            for token in &tokens {
+                if !metadata.iuse.contains(&token.name) {
+                    possible &= token.default.is_some();
+                    continue;
+                }
+                let wanted = !token.negated;
+                if current.contains(&token.name) != wanted {
+                    changes.insert(token.name.clone(), wanted);
+                }
+            }
+            if !possible || changes.is_empty() {
+                continue;
+            }
+            let mut params = self.params.clone();
+            params
+                .use_overrides
+                .entry(cpv.clone())
+                .or_default()
+                .extend(changes.clone());
+            let changed = params.effective_use_for(&cpv, metadata);
+            if self.available.matches_atom_with_use(&cpv, atom, &changed) {
+                return Some((cpv, changes));
+            }
+        }
+        None
     }
 
     /// Returns the effective USE set for one available package.
@@ -2520,7 +2628,10 @@ impl<'a> Resolver<'a> {
                     {
                         return ResolvePlanOutcome::from_outcome(outcome);
                     }
-                    return ResolvePlanOutcome::failure(failure).with_missing_parent(missing_parent);
+                    let chain = trace.chain_for(&failure);
+                    return ResolvePlanOutcome::failure(failure)
+                        .with_missing_parent(missing_parent)
+                        .with_missing_chain(chain);
                 }
                 PassResult::Conflict {
                     slot_key,
@@ -2653,6 +2764,9 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             if let Err(failure) = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0) {
+                if matches!(failure, ResolveFailure::Unsatisfied(_)) {
+                    builder.trace.chain_entry(&failure).target = Some(atom_to_request(atom));
+                }
                 return PassResult::Failed {
                     failure,
                     trace: builder.trace,
@@ -3532,6 +3646,12 @@ impl GraphBuilder<'_> {
                     )
                 {
                     self.trace.missing_parent = Some(cpv.to_string());
+                }
+                if matches!(failure, ResolveFailure::Unsatisfied(_)) {
+                    self.trace
+                        .chain_entry(&failure)
+                        .parents
+                        .push((cpv.to_string(), atom_to_request(&dependency.atom)));
                 }
                 return Err(failure);
             }

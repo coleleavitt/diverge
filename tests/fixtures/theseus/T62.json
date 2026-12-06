@@ -1,0 +1,67 @@
+[
+  {
+    "thread": "T62",
+    "root_cause": "When an atom with USE deps matched a visible ebuild only after a USE change, Portage selects it, records the change in _needed_use_config_changes and keeps resolving, then prints the USE change block (with its dep chain comment), the 'backtracking has terminated early' note and the remaining unsatisfied dependency with its '(dependency required by ...)' chain; diverge failed on the USE-dep atom itself and printed only 'no ebuilds to satisfy' without any chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "DEPEND": "foo? ( dev-libs/B )"
+        }
+      },
+      "args": [
+        "-pv",
+        "dev-libs/A[foo]"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When an atom with USE deps matched a visible ebuild only after a USE change, Portage selects it, records the change in _needed_use_config_changes and keeps resolving, then prints the USE change block (with its dep chain comment), the 'backtracking has terminated early' note and the remaining unsatisfied dependency with its '(dependency required by ...)' chain; diverge failed on the USE-dep atom itself and printed only 'no ebuilds to satisfy' without any chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/C[x]"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "RDEPEND": "x? ( dev-libs/D )"
+        },
+        "dev-libs/C-2": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "RDEPEND": "x? ( dev-libs/D )"
+        }
+      },
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When an atom with USE deps matched a visible ebuild only after a USE change, Portage selects it, records the change in _needed_use_config_changes and keeps resolving, then prints the USE change block (with its dep chain comment), the 'backtracking has terminated early' note and the remaining unsatisfied dependency with its '(dependency required by ...)' chain; diverge failed on the USE-dep atom itself and printed only 'no ebuilds to satisfy' without any chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "DEPEND": "dev-libs/Z"
+        }
+      },
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
