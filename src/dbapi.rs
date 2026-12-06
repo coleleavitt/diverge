@@ -16,14 +16,46 @@
 //! - `research/portage/lib/portage/dbapi/virtual.py` (`fakedbapi`)
 //! - `research/portage/lib/portage/tests/dbapi/test_fakedbapi.py`
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read};
+use std::num::NonZeroU64;
+use std::path::{Component, Path, PathBuf};
 
 use crate::atom::Atom;
-use crate::matching::{Candidate, match_from_list};
-use crate::version::cpv_cmp;
+use crate::dep::{DepError, SonameAtom, parse_soname_deps};
+use crate::matching::{Candidate as MatchCandidate, candidate_matches, match_from_list};
+use crate::version::{cpv_cmp, split_cpv};
+
+/// Maximum accepted size of one repository metadata-cache entry.
+pub const MAX_PORTDB_CACHE_ENTRY_BYTES: u64 = 1024 * 1024;
+
+const MAX_LAYOUT_CONF_BYTES: u64 = 64 * 1024;
+const MAX_CACHE_FIELDS: usize = 256;
+const PMS_AUX_KEYS: &[&str] = &[
+    "DEPEND",
+    "RDEPEND",
+    "SLOT",
+    "SRC_URI",
+    "RESTRICT",
+    "HOMEPAGE",
+    "LICENSE",
+    "DESCRIPTION",
+    "KEYWORDS",
+    "IDEPEND",
+    "INHERITED",
+    "IUSE",
+    "REQUIRED_USE",
+    "PDEPEND",
+    "BDEPEND",
+    "EAPI",
+    "PROPERTIES",
+    "DEFINED_PHASES",
+];
 
 /// Which package store a [`PackageDb`] represents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DbKind {
     /// Ebuilds available in a repository (the "porttree").
     Ebuild,
@@ -31,6 +63,311 @@ pub enum DbKind {
     Binary,
     /// Installed packages (the "vartree", `/var/db/pkg`).
     Installed,
+    /// A CPV-only compatibility entry whose source has not been classified.
+    Legacy,
+}
+
+/// Which root a resolver candidate belongs to when target and running roots differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RootRole {
+    Running,
+    Target,
+}
+
+/// Stable identity for one package candidate.
+///
+/// Repository and root are part of identity even when the CPV is equal. A
+/// `BUILD_ID` distinguishes binary package instances without changing the CPV.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackageIdentity {
+    pub cpv: String,
+    pub repository: Option<String>,
+    pub root: RootRole,
+    pub source: DbKind,
+    pub build_id: Option<NonZeroU64>,
+}
+
+impl PackageIdentity {
+    pub fn new(
+        cpv: impl Into<String>,
+        repository: impl Into<String>,
+        root: RootRole,
+        source: DbKind,
+    ) -> Self {
+        Self {
+            cpv: cpv.into(),
+            repository: Some(repository.into()),
+            root,
+            source,
+            build_id: None,
+        }
+    }
+
+    /// Adds the binary package instance identifier to this identity.
+    pub fn with_build_id(mut self, build_id: NonZeroU64) -> Self {
+        self.build_id = Some(build_id);
+        self
+    }
+
+    fn legacy(cpv: String, repository: Option<String>) -> Self {
+        Self {
+            cpv,
+            repository,
+            root: RootRole::Running,
+            source: DbKind::Legacy,
+            build_id: None,
+        }
+    }
+}
+
+/// Options that affect binary-package tree population.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinaryTreePopulateOptions {
+    pub getbinpkgs: bool,
+    pub getbinpkg_refresh: bool,
+    pub pretend: bool,
+    pub verbose: bool,
+    pub getbinpkg_exclude: Option<Vec<String>>,
+    pub getbinpkg_include: Option<Vec<String>>,
+}
+
+/// Remote-population parameters forwarded by [`BinaryPackageTree::populate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePopulateRequest {
+    pub refresh: bool,
+    pub pretend: bool,
+    pub verbose: bool,
+    pub exclude: Option<Vec<String>>,
+    pub include: Option<Vec<String>>,
+}
+
+/// A non-fatal binary-tree population diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryTreeWarning {
+    MissingBinrepo,
+}
+
+impl std::fmt::Display for BinaryTreeWarning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingBinrepo => formatter.write_str(
+                "!!! binrepos.conf is missing (or PORTAGE_BINHOST is unset), but use is requested.\n",
+            ),
+        }
+    }
+}
+
+/// Observable result of one binary-tree population pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinaryTreePopulateReport {
+    pub local_passes: usize,
+    pub additional_repositories: usize,
+    pub remote: Option<RemotePopulateRequest>,
+    pub trust_helper_required: bool,
+    pub warnings: Vec<BinaryTreeWarning>,
+}
+
+/// Binary-package database population state.
+///
+/// The filesystem and network adapters stay outside this type. Callers supply
+/// the stores obtained by each adapter, including an optional second local
+/// read performed after index locking. This keeps the Portage-observable
+/// ordering without reproducing its Python object graph.
+#[derive(Debug, Clone)]
+pub struct BinaryPackageTree {
+    pkgdir: PathBuf,
+    db: PackageDb,
+    multi_instance: bool,
+    request_signature: bool,
+    populated: bool,
+}
+
+impl BinaryPackageTree {
+    /// Creates a binary tree. The required path and feature set are explicit
+    /// Rust arguments rather than Portage's optional legacy constructor slots.
+    pub fn new<I, S>(pkgdir: impl AsRef<Path>, features: I) -> io::Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let pkgdir = pkgdir.as_ref();
+        if pkgdir.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pkgdir parameter is required",
+            ));
+        }
+        let pkgdir = if pkgdir.is_absolute() {
+            pkgdir.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(pkgdir)
+        };
+        let mut multi_instance = false;
+        let mut request_signature = false;
+        for feature in features {
+            match feature.as_ref() {
+                "binpkg-multi-instance" => multi_instance = true,
+                "binpkg-request-signature" => request_signature = true,
+                _ => {}
+            }
+        }
+        Ok(Self {
+            pkgdir,
+            db: PackageDb::new(),
+            multi_instance,
+            request_signature,
+            populated: false,
+        })
+    }
+
+    pub fn pkgdir(&self) -> &Path {
+        &self.pkgdir
+    }
+
+    pub fn db(&self) -> &PackageDb {
+        &self.db
+    }
+
+    pub fn multi_instance(&self) -> bool {
+        self.multi_instance
+    }
+
+    pub fn is_populated(&self) -> bool {
+        self.populated
+    }
+
+    /// Rebuilds the binary database in Portage population order.
+    ///
+    /// `local_after_lock` is the second local index read used when the first
+    /// pass detects an index update. It replaces the first snapshot so removed
+    /// packages cannot survive a concurrent reindex.
+    pub fn populate(
+        &mut self,
+        local: &PackageDb,
+        local_after_lock: Option<&PackageDb>,
+        additional: &[&PackageDb],
+        remote: Option<&PackageDb>,
+        options: &BinaryTreePopulateOptions,
+    ) -> BinaryTreePopulateReport {
+        let local = local_after_lock.unwrap_or(local);
+        self.db = local.clone();
+        for repository in additional {
+            self.db.merge_from(repository);
+        }
+
+        let mut report = BinaryTreePopulateReport {
+            local_passes: usize::from(local_after_lock.is_some()) + 1,
+            additional_repositories: additional.len(),
+            ..BinaryTreePopulateReport::default()
+        };
+        if options.getbinpkgs {
+            if let Some(remote) = remote {
+                self.db.merge_from(remote);
+                report.remote = Some(RemotePopulateRequest {
+                    refresh: options.getbinpkg_refresh,
+                    pretend: options.pretend,
+                    verbose: options.verbose,
+                    exclude: options.getbinpkg_exclude.clone(),
+                    include: options.getbinpkg_include.clone(),
+                });
+                report.trust_helper_required = self.request_signature && !options.pretend;
+            } else {
+                report.warnings.push(BinaryTreeWarning::MissingBinrepo);
+            }
+        }
+
+        self.populated = true;
+        report
+    }
+}
+
+/// On-disk format selected for a repository's pre-generated metadata cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortDbCacheFormat {
+    Md5Dict,
+    Pms,
+}
+
+/// Read-only view of a repository's selected pre-generated metadata cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortDbCache {
+    repo_root: PathBuf,
+    cache_root: PathBuf,
+    format: PortDbCacheFormat,
+}
+
+impl PortDbCache {
+    /// Selects the first supported `cache-formats` entry from `layout.conf`.
+    /// Without an explicit setting, an existing md5-dict cache wins over PMS.
+    pub fn open(repo_root: impl AsRef<Path>) -> io::Result<Option<Self>> {
+        let repo_root = fs::canonicalize(repo_root)?;
+        if !fs::metadata(&repo_root)?.is_dir() {
+            return Err(invalid_input("repository root is not a directory"));
+        }
+
+        let layout = read_bounded_rooted(
+            &repo_root,
+            &repo_root.join("metadata/layout.conf"),
+            MAX_LAYOUT_CONF_BYTES,
+        )?;
+        let configured = layout
+            .as_deref()
+            .and_then(configured_cache_formats)
+            .filter(|formats| !formats.is_empty());
+
+        let format = if let Some(formats) = configured {
+            formats.iter().find_map(|format| match format.as_str() {
+                "md5-dict" => Some(PortDbCacheFormat::Md5Dict),
+                "pms" => Some(PortDbCacheFormat::Pms),
+                _ => None,
+            })
+        } else if rooted_directory_exists(
+            &repo_root,
+            &cache_path(&repo_root, PortDbCacheFormat::Md5Dict),
+        )? {
+            Some(PortDbCacheFormat::Md5Dict)
+        } else if rooted_directory_exists(
+            &repo_root,
+            &cache_path(&repo_root, PortDbCacheFormat::Pms),
+        )? {
+            Some(PortDbCacheFormat::Pms)
+        } else {
+            None
+        };
+
+        let Some(format) = format else {
+            return Ok(None);
+        };
+        let cache_root = cache_path(&repo_root, format);
+        canonical_rooted_directory(&repo_root, &cache_root)?;
+        Ok(Some(Self {
+            repo_root,
+            cache_root,
+            format,
+        }))
+    }
+
+    pub fn format(&self) -> PortDbCacheFormat {
+        self.format
+    }
+
+    /// Reads one `category/package-version` cache entry.
+    pub fn get(&self, cpv: &str) -> io::Result<Option<BTreeMap<String, String>>> {
+        let relative = safe_cache_key(cpv)?;
+        let Some(cache_root) = canonical_rooted_directory(&self.repo_root, &self.cache_root)?
+        else {
+            return Ok(None);
+        };
+        let Some(bytes) = read_bounded_rooted(
+            &cache_root,
+            &cache_root.join(relative),
+            MAX_PORTDB_CACHE_ENTRY_BYTES,
+        )?
+        else {
+            return Ok(None);
+        };
+        parse_cache_entry(self.format, &bytes).map(Some)
+    }
 }
 
 /// One package's metadata, mirroring the `aux_get` keys emerge relies on.
@@ -46,11 +383,16 @@ pub struct PackageMetadata {
     pub use_enabled: Vec<String>,
     /// `KEYWORDS` tokens (e.g. `amd64`, `~x86`).
     pub keywords: Vec<String>,
-    /// Dependency strings, keyed by variable name (`DEPEND`, `RDEPEND`, ...).
+    /// Raw string metadata used by resolution (`DEPEND`, `LICENSE`, `CHOST`, ...).
     pub deps: BTreeMap<String, String>,
 }
 
 impl PackageMetadata {
+    /// Borrows one raw string metadata value.
+    pub fn raw(&self, key: &str) -> Option<&str> {
+        self.deps.get(key).map(String::as_str)
+    }
+
     /// Reads one `aux_get`-style metadata key into its raw string form.
     pub fn aux(&self, key: &str) -> Option<String> {
         match key {
@@ -64,38 +406,92 @@ impl PackageMetadata {
             "IUSE" => Some(self.iuse.join(" ")),
             "USE" => Some(self.use_enabled.join(" ")),
             "KEYWORDS" => Some(self.keywords.join(" ")),
-            other => self.deps.get(other).cloned(),
+            other => self.raw(other).map(str::to_string),
         }
+    }
+
+    /// Tests this package metadata and cpv against an already-parsed atom.
+    pub fn matches_atom(&self, cpv: &str, atom: &Atom) -> bool {
+        let candidate = MatchCandidate {
+            cpv: cpv.to_string(),
+            slot: self.slot.clone(),
+            sub_slot: self.sub_slot.clone(),
+            repo: self.repo.clone(),
+            use_enabled: self.use_enabled.iter().cloned().collect(),
+            iuse: self.iuse.iter().cloned().collect(),
+        };
+        !match_from_list(atom, &[candidate]).is_empty()
+    }
+
+    /// Parses this built package's `PROVIDES` metadata.
+    pub fn provides(&self) -> Result<Vec<SonameAtom>, DepError> {
+        self.raw("PROVIDES")
+            .map(parse_soname_deps)
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    /// Returns whether this built package provides a SONAME atom.
+    pub fn provides_soname(&self, atom: &SonameAtom) -> Result<bool, DepError> {
+        Ok(self.provides()?.contains(atom))
     }
 }
 
-/// One stored package: its `cpv` and metadata.
+/// One stored package candidate and its configured repository priority.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackageEntry {
-    pub cpv: String,
+pub struct PackageCandidate {
+    pub identity: PackageIdentity,
     pub metadata: PackageMetadata,
+    pub repository_priority: i32,
+    matcher: MatchCandidate,
 }
 
-impl PackageEntry {
-    /// Projects this entry into the [`Candidate`] view the matcher consumes.
-    fn as_candidate(&self) -> Candidate {
-        Candidate {
-            cpv: self.cpv.clone(),
+impl PackageCandidate {
+    pub fn new(
+        identity: PackageIdentity,
+        mut metadata: PackageMetadata,
+        repository_priority: i32,
+    ) -> Self {
+        metadata.repo.clone_from(&identity.repository);
+        let mut candidate = Self {
+            identity,
+            metadata,
+            repository_priority,
+            matcher: MatchCandidate::new(String::new()),
+        };
+        candidate.refresh_matcher();
+        candidate
+    }
+
+    /// Projects this entry into the [`crate::matching::Candidate`] matcher view.
+    fn as_candidate(&self) -> &MatchCandidate {
+        &self.matcher
+    }
+
+    fn refresh_matcher(&mut self) {
+        self.matcher = MatchCandidate {
+            cpv: self.identity.cpv.clone(),
             slot: self.metadata.slot.clone(),
             sub_slot: self.metadata.sub_slot.clone(),
             repo: self.metadata.repo.clone(),
             use_enabled: self.metadata.use_enabled.iter().cloned().collect(),
             iuse: self.metadata.iuse.iter().cloned().collect(),
-        }
+        };
     }
 }
 
-/// An in-memory package database. Insertion order is preserved for `cpv_all`
-/// before sorting; `match` returns cpvs sorted by version (ascending), like
-/// `fakedbapi.match`.
+/// An in-memory package database with a CPV-only compatibility projection.
+///
+/// Identity-aware methods retain candidates that share a CPV. Legacy methods
+/// select the candidate with the highest repository priority, then BUILD_ID,
+/// then insertion order. This keeps `metadata(cpv)` deterministic and keeps
+/// `match_atom` deduplicated like `fakedbapi.match`.
 #[derive(Debug, Clone, Default)]
 pub struct PackageDb {
-    entries: Vec<PackageEntry>,
+    entries: Vec<PackageCandidate>,
+    by_identity: BTreeMap<PackageIdentity, usize>,
+    by_cpv: BTreeMap<String, Vec<usize>>,
+    by_cp: BTreeMap<String, Vec<String>>,
+    cpv_order: Vec<String>,
 }
 
 impl PackageDb {
@@ -106,16 +502,63 @@ impl PackageDb {
     /// Inserts or replaces a package by cpv (mirrors `fakedbapi.cpv_inject`).
     pub fn insert(&mut self, cpv: impl Into<String>, metadata: PackageMetadata) {
         let cpv = cpv.into();
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.cpv == cpv) {
-            existing.metadata = metadata;
+        let old_position = if self.by_cpv.contains_key(&cpv) {
+            self.entries
+                .retain(|candidate| candidate.identity.cpv != cpv);
+            let position = self
+                .cpv_order
+                .iter()
+                .position(|existing| existing == &cpv)
+                .expect("indexed CPV is ordered");
+            self.cpv_order.remove(position);
+            self.rebuild_indexes();
+            Some(position)
         } else {
-            self.entries.push(PackageEntry { cpv, metadata });
+            None
+        };
+        let identity = PackageIdentity::legacy(cpv.clone(), metadata.repo.clone());
+        self.insert_candidate(PackageCandidate::new(identity, metadata, 0));
+        if let Some(position) = old_position {
+            let inserted = self.cpv_order.pop().expect("inserted CPV is ordered");
+            debug_assert_eq!(inserted, cpv);
+            self.cpv_order.insert(position, cpv);
+        }
+    }
+
+    /// Inserts or replaces one exact package identity while retaining sibling
+    /// repositories, roots, sources, and binary BUILD_ID instances.
+    pub fn insert_candidate(&mut self, mut candidate: PackageCandidate) {
+        candidate
+            .metadata
+            .repo
+            .clone_from(&candidate.identity.repository);
+        candidate.refresh_matcher();
+        if let Some(index) = self.by_identity.get(&candidate.identity).copied() {
+            self.entries[index] = candidate;
+            return;
+        }
+
+        let index = self.entries.len();
+        let cpv = candidate.identity.cpv.clone();
+        let new_cpv = !self.by_cpv.contains_key(&cpv);
+        self.by_identity.insert(candidate.identity.clone(), index);
+        self.by_cpv.entry(cpv.clone()).or_default().push(index);
+        self.entries.push(candidate);
+        if new_cpv {
+            self.by_cp
+                .entry(split_cpv(&cpv).0)
+                .or_default()
+                .push(cpv.clone());
+            self.cpv_order.push(cpv);
         }
     }
 
     /// Removes a package by cpv (mirrors `fakedbapi.cpv_remove`).
     pub fn remove(&mut self, cpv: &str) {
-        self.entries.retain(|e| e.cpv != cpv);
+        self.entries
+            .retain(|candidate| candidate.identity.cpv != cpv);
+        self.cpv_order.retain(|candidate| candidate != cpv);
+        self.rebuild_indexes();
     }
 
     /// Returns true when no packages are stored.
@@ -125,59 +568,155 @@ impl PackageDb {
 
     /// Number of stored packages.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.cpv_order.len()
     }
 
     /// All stored cpvs, sorted by category/package then version.
     pub fn cpv_all(&self) -> Vec<String> {
-        let mut all: Vec<String> = self.entries.iter().map(|e| e.cpv.clone()).collect();
+        let mut all = self.cpv_order.clone();
         all.sort_by(|a, b| cpv_cmp(a, b));
         all
     }
 
     /// Reads a metadata key for a cpv (mirrors `dbapi.aux_get`).
     pub fn aux_get(&self, cpv: &str, key: &str) -> Option<String> {
-        self.entries
-            .iter()
-            .find(|e| e.cpv == cpv)
-            .and_then(|e| e.metadata.aux(key))
+        self.selected_candidate(cpv)
+            .and_then(|candidate| candidate.metadata.aux(key))
     }
 
     /// Returns the metadata for a cpv, if present.
     pub fn metadata(&self, cpv: &str) -> Option<&PackageMetadata> {
-        self.entries
-            .iter()
-            .find(|e| e.cpv == cpv)
-            .map(|e| &e.metadata)
+        self.selected_candidate(cpv)
+            .map(|candidate| &candidate.metadata)
+    }
+
+    /// Number of exact package identities, including duplicate CPVs.
+    pub fn candidate_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Looks up one exact package identity.
+    pub fn candidate(&self, identity: &PackageIdentity) -> Option<&PackageCandidate> {
+        self.by_identity
+            .get(identity)
+            .map(|index| &self.entries[*index])
+    }
+
+    /// Iterates all exact package candidates in insertion order.
+    pub fn candidates(&self) -> impl Iterator<Item = &PackageCandidate> {
+        self.entries.iter()
+    }
+
+    /// Returns all identities for `cpv` in ascending configured preference.
+    pub fn candidates_for_cpv(&self, cpv: &str) -> Vec<&PackageCandidate> {
+        let mut candidates = self
+            .by_cpv
+            .get(cpv)
+            .into_iter()
+            .flatten()
+            .map(|index| &self.entries[*index])
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| compare_candidates(left, right));
+        candidates
     }
 
     /// Merges every entry from `other` into this db (later inserts win),
     /// used to overlay multiple configured repositories into one store.
     pub fn merge_from(&mut self, other: &PackageDb) {
-        for entry in &other.entries {
-            self.insert(entry.cpv.clone(), entry.metadata.clone());
+        for candidate in &other.entries {
+            if candidate.identity.source == DbKind::Legacy {
+                self.insert(candidate.identity.cpv.clone(), candidate.metadata.clone());
+            } else {
+                self.insert_candidate(candidate.clone());
+            }
         }
     }
 
     /// Iterates the stored `(cpv, metadata)` entries in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &PackageMetadata)> {
-        self.entries.iter().map(|e| (e.cpv.as_str(), &e.metadata))
+        self.cpv_order.iter().filter_map(|cpv| {
+            self.selected_candidate(cpv)
+                .map(|candidate| (cpv.as_str(), &candidate.metadata))
+        })
     }
 
     /// Port of `fakedbapi.match`: returns the cpvs matching `atom`, sorted by
     /// version ascending.
     pub fn match_atom(&self, atom: &Atom) -> Vec<String> {
-        let candidates: Vec<Candidate> = self
-            .entries
-            .iter()
-            .map(PackageEntry::as_candidate)
-            .collect();
-        let mut matched: Vec<String> = match_from_list(atom, &candidates)
-            .into_iter()
-            .map(|c| c.cpv.clone())
-            .collect();
+        let mut matched = if atom.category.contains('*') || atom.package.contains('*') {
+            self.cpv_order
+                .iter()
+                .filter_map(|cpv| self.selected_candidate(cpv))
+                .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
+                .map(|candidate| candidate.identity.cpv.clone())
+                .collect::<Vec<_>>()
+        } else {
+            self.by_cp
+                .get(&atom.cp())
+                .into_iter()
+                .flatten()
+                .filter_map(|cpv| self.selected_candidate(cpv))
+                .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
+                .map(|candidate| candidate.identity.cpv.clone())
+                .collect::<Vec<_>>()
+        };
         matched.sort_by(|a, b| cpv_cmp(a, b));
         matched
+    }
+
+    /// Returns every exact package candidate matching `atom`, ordered by CPV,
+    /// configured repository priority, repository, root, source, and BUILD_ID.
+    pub fn match_candidates(&self, atom: &Atom) -> Vec<&PackageCandidate> {
+        let matches = |candidate: &&PackageCandidate| candidate_matches(atom, &candidate.matcher);
+        let mut matched = if atom.category.contains('*') || atom.package.contains('*') {
+            self.entries.iter().filter(matches).collect::<Vec<_>>()
+        } else {
+            self.by_cp
+                .get(&atom.cp())
+                .into_iter()
+                .flatten()
+                .flat_map(|cpv| self.by_cpv.get(cpv).into_iter().flatten())
+                .map(|index| &self.entries[*index])
+                .filter(matches)
+                .collect::<Vec<_>>()
+        };
+        matched.sort_by(|left, right| compare_candidates(left, right));
+        matched
+    }
+
+    /// Returns built packages whose `PROVIDES` metadata matches `atom`.
+    /// Malformed provider metadata is rejected instead of silently ignored.
+    pub fn match_soname(&self, atom: &SonameAtom) -> Result<Vec<String>, DepError> {
+        let mut matched = Vec::new();
+        for cpv in &self.cpv_order {
+            let entry = self
+                .selected_candidate(cpv)
+                .expect("ordered CPV has a selected candidate");
+            if entry
+                .metadata
+                .provides_soname(atom)
+                .map_err(|error| DepError(format!("{cpv} PROVIDES: {error}")))?
+            {
+                matched.push(cpv.clone());
+            }
+        }
+        matched.sort_by(|a, b| cpv_cmp(a, b));
+        Ok(matched)
+    }
+
+    /// Tests one stored package against an atom using a caller-supplied USE set.
+    pub fn matches_atom_with_use(
+        &self,
+        cpv: &str,
+        atom: &Atom,
+        use_enabled: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let Some(entry) = self.selected_candidate(cpv) else {
+            return false;
+        };
+        let mut candidate = entry.as_candidate().clone();
+        candidate.use_enabled.clone_from(use_enabled);
+        !match_from_list(atom, &[candidate]).is_empty()
     }
 
     /// Convenience: parse `atom_str` and return the matching cpvs.
@@ -191,4 +730,208 @@ impl PackageDb {
         )?;
         Ok(self.match_atom(&atom))
     }
+
+    fn selected_candidate(&self, cpv: &str) -> Option<&PackageCandidate> {
+        self.by_cpv
+            .get(cpv)?
+            .iter()
+            .copied()
+            .max_by(|left, right| {
+                let left_candidate = &self.entries[*left];
+                let right_candidate = &self.entries[*right];
+                left_candidate
+                    .repository_priority
+                    .cmp(&right_candidate.repository_priority)
+                    .then_with(|| {
+                        left_candidate
+                            .identity
+                            .build_id
+                            .cmp(&right_candidate.identity.build_id)
+                    })
+                    .then_with(|| left.cmp(right))
+            })
+            .map(|index| &self.entries[index])
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.by_identity.clear();
+        self.by_cpv.clear();
+        self.by_cp.clear();
+        for (index, candidate) in self.entries.iter().enumerate() {
+            self.by_identity.insert(candidate.identity.clone(), index);
+            self.by_cpv
+                .entry(candidate.identity.cpv.clone())
+                .or_default()
+                .push(index);
+        }
+        for cpv in &self.cpv_order {
+            self.by_cp
+                .entry(split_cpv(cpv).0)
+                .or_default()
+                .push(cpv.clone());
+        }
+    }
+}
+
+fn compare_candidates(left: &PackageCandidate, right: &PackageCandidate) -> Ordering {
+    cpv_cmp(&left.identity.cpv, &right.identity.cpv)
+        .then_with(|| left.repository_priority.cmp(&right.repository_priority))
+        .then_with(|| left.identity.repository.cmp(&right.identity.repository))
+        .then_with(|| left.identity.root.cmp(&right.identity.root))
+        .then_with(|| left.identity.source.cmp(&right.identity.source))
+        .then_with(|| left.identity.build_id.cmp(&right.identity.build_id))
+}
+
+fn configured_cache_formats(layout: &[u8]) -> Option<Vec<String>> {
+    let layout = String::from_utf8_lossy(layout);
+    let mut formats = None;
+    for raw_line in layout.lines() {
+        let line = raw_line.split_once('#').map_or(raw_line, |(line, _)| line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "cache-formats" {
+            formats = Some(
+                value
+                    .split_whitespace()
+                    .map(|format| format.to_ascii_lowercase())
+                    .collect(),
+            );
+        }
+    }
+    formats
+}
+
+fn cache_path(repo_root: &Path, format: PortDbCacheFormat) -> PathBuf {
+    repo_root.join(match format {
+        PortDbCacheFormat::Md5Dict => "metadata/md5-cache",
+        PortDbCacheFormat::Pms => "metadata/cache",
+    })
+}
+
+fn rooted_directory_exists(repo_root: &Path, path: &Path) -> io::Result<bool> {
+    canonical_rooted_directory(repo_root, path).map(|path| path.is_some())
+}
+
+fn canonical_rooted_directory(repo_root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let canonical = fs::canonicalize(path)?;
+    if !canonical.starts_with(repo_root) {
+        return Err(invalid_data(format!(
+            "cache path escapes repository root: {}",
+            path.display()
+        )));
+    }
+    if !fs::metadata(&canonical)?.is_dir() {
+        return Err(invalid_data(format!(
+            "cache path is not a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(canonical))
+}
+
+fn read_bounded_rooted(root: &Path, path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let canonical = fs::canonicalize(path)?;
+    if !canonical.starts_with(root) {
+        return Err(invalid_data(format!(
+            "cache file escapes its root: {}",
+            path.display()
+        )));
+    }
+    let mut file = fs::File::open(&canonical)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid_data(format!(
+            "cache entry is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if metadata.len() > limit {
+        return Err(invalid_data(format!(
+            "cache file exceeds {limit} bytes: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid_data(format!(
+            "cache file exceeds {limit} bytes: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn safe_cache_key(cpv: &str) -> io::Result<PathBuf> {
+    let mut components = Path::new(cpv).components();
+    let (Some(Component::Normal(category)), Some(Component::Normal(package)), None) =
+        (components.next(), components.next(), components.next())
+    else {
+        return Err(invalid_input(format!("unsafe cache key: {cpv}")));
+    };
+    Ok(PathBuf::from(category).join(package))
+}
+
+fn parse_cache_entry(
+    format: PortDbCacheFormat,
+    bytes: &[u8],
+) -> io::Result<BTreeMap<String, String>> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = Vec::new();
+    for line in text.split_terminator('\n') {
+        if lines.len() == MAX_CACHE_FIELDS {
+            return Err(invalid_data(format!(
+                "cache entry exceeds {MAX_CACHE_FIELDS} fields"
+            )));
+        }
+        lines.push(line.strip_suffix('\r').unwrap_or(line));
+    }
+
+    match format {
+        PortDbCacheFormat::Md5Dict => parse_hashed_cache(&lines),
+        PortDbCacheFormat::Pms if lines.iter().all(|line| hashed_field(line).is_some()) => {
+            parse_hashed_cache(&lines)
+        }
+        PortDbCacheFormat::Pms => Ok(PMS_AUX_KEYS
+            .iter()
+            .zip(lines)
+            .map(|(key, value)| ((*key).to_string(), value.to_string()))
+            .collect()),
+    }
+}
+
+fn parse_hashed_cache(lines: &[&str]) -> io::Result<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    for line in lines {
+        let Some((key, value)) = hashed_field(line) else {
+            return Err(invalid_data("malformed hashed cache entry"));
+        };
+        fields.insert(key.to_string(), value.to_string());
+    }
+    Ok(fields)
+}
+
+fn hashed_field(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once('=')?;
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some((key, value))
+}
+
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }

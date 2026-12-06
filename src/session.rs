@@ -15,17 +15,28 @@
 //! - `research/portage/lib/portage/package/ebuild/config.py`
 //! - `research/portage/lib/portage/repository/config.py` (repos.conf)
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use crate::cli::{EmergeAction, EmergeRequest};
-use crate::config::{getconfig, varexpand};
-use crate::dbapi::PackageDb;
-use crate::depgraph::{ResolveOutcome, ResolveParams, Resolver};
-use crate::profile::StackedProfile;
+use crate::atom::{Atom, AtomParseOptions};
+use crate::cli::{EmergeAction, EmergeOptions, EmergeRequest};
+use crate::config::PortageConfig;
+use crate::dbapi::{PackageDb, PackageIdentity, RootRole};
+use crate::dep::{Dep, UseReduceOptions, use_reduce};
+use crate::depgraph::{ResolveFailure, ResolveOutcome, ResolveParams, Resolver, ResolverPlanItem};
+use crate::profile::{ProfileStack, StackedProfile};
 use crate::repository::Repository;
 use crate::vardb;
+
+const SESSION_DEPENDENCY_ATOM_OPTIONS: AtomParseOptions = AtomParseOptions {
+    allow_wildcard: false,
+    allow_repo: true,
+};
+
+const PACKAGE_DEPENDENCY_KEYS: &[&str] = &["DEPEND", "RDEPEND", "PDEPEND", "BDEPEND", "IDEPEND"];
 
 /// Error raised while building or running a session.
 #[derive(Debug)]
@@ -79,20 +90,179 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoConfig {
     pub name: String,
+    pub aliases: Vec<String>,
+    pub masters: Vec<String>,
     pub location: PathBuf,
     pub sync_type: Option<String>,
     pub sync_uri: Option<String>,
+    pub auto_sync: bool,
+    pub sync_openpgp_key_path: Option<PathBuf>,
+    pub sync_hooks_only_on_change: bool,
 }
 
 /// The result of executing a merge plan (see [`Session::merge_action`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeReport {
+    pub fetched: Vec<String>,
+    pub packaged: Vec<String>,
     /// cpvs successfully merged into the root (image installed + VDB recorded).
     pub merged: Vec<String>,
+    /// Installed cpvs removed at typed blocker/exclusive-slot plan points.
+    pub unmerged: Vec<String>,
     /// The cpv whose build failed, if any (stops the merge there).
     pub failed: Option<String>,
     /// cpvs not attempted after a failure (resume state).
     pub remaining: Vec<String>,
+}
+
+/// One fixed-argv command run after a successful package filesystem change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostTransactionCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// Injectable process boundary for root-scoped post-transaction hooks.
+pub trait PostTransactionCommandRunner {
+    fn run(&mut self, command: &PostTransactionCommand) -> Result<(), String>;
+}
+
+struct ProcessPostTransactionCommandRunner;
+
+impl PostTransactionCommandRunner for ProcessPostTransactionCommandRunner {
+    fn run(&mut self, command: &PostTransactionCommand) -> Result<(), String> {
+        if !command.program.is_file() {
+            return Ok(());
+        }
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .env_clear()
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .output()
+            .map_err(|error| format!("{}: {error}", command.program.display()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} exited with {}: {}",
+                command.program.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SessionEbuildSpawner {
+    inner: crate::executor::EbuildSpawner,
+    environment: BTreeMap<String, String>,
+    package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+}
+
+impl SessionEbuildSpawner {
+    fn with_process_control(
+        mut self,
+        control: crate::executor::spawn::ProcessGroupControl,
+    ) -> Self {
+        self.inner = self.inner.with_process_control(control);
+        self
+    }
+}
+
+impl crate::executor::PhaseSpawner for SessionEbuildSpawner {
+    fn run_phase(
+        &mut self,
+        phase: crate::executor::Phase,
+        environment: &BTreeMap<String, String>,
+    ) -> crate::executor::PhaseOutcome {
+        let mut configured = environment.clone();
+        configured.extend(self.environment.clone());
+        if let Err(message) =
+            apply_package_phase_environment(&mut configured, &self.package_environments)
+        {
+            return crate::executor::PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(message),
+            };
+        }
+        self.inner.run_phase(phase, &configured)
+    }
+}
+
+struct BorrowedSessionPhaseSpawner<'a> {
+    inner: &'a mut dyn crate::executor::PhaseSpawner,
+    environment: BTreeMap<String, String>,
+    package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+}
+
+impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
+    fn run_phase(
+        &mut self,
+        phase: crate::executor::Phase,
+        environment: &BTreeMap<String, String>,
+    ) -> crate::executor::PhaseOutcome {
+        let mut configured = environment.clone();
+        configured.extend(self.environment.clone());
+        if let Err(message) =
+            apply_package_phase_environment(&mut configured, &self.package_environments)
+        {
+            return crate::executor::PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(message),
+            };
+        }
+        self.inner.run_phase(phase, &configured)
+    }
+}
+
+fn apply_package_phase_environment(
+    environment: &mut BTreeMap<String, String>,
+    package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+) -> Result<(), String> {
+    let package_environments = package_environments.as_ref().map_err(Clone::clone)?;
+    let (Some(category), Some(pf)) = (environment.get("CATEGORY"), environment.get("PF")) else {
+        return Ok(());
+    };
+    if let Some(settings) = package_environments.get(&format!("{category}/{pf}")) {
+        environment.extend(settings.clone());
+    }
+    Ok(())
+}
+
+struct InstalledLifecycle {
+    context: crate::executor::PhaseContext,
+    run_prerm: bool,
+    run_postrm: bool,
+    staging_dir: PathBuf,
+}
+
+impl Drop for InstalledLifecycle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.staging_dir);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ResumeOptionState {
+    fetchonly: bool,
+    getbinpkg: bool,
+    usepkg: bool,
+    usepkgonly: bool,
+    buildpkg: bool,
+    buildpkgonly: bool,
+    keep_going: bool,
+    onlydeps: bool,
+    oneshot: bool,
+}
+
+struct SessionResolveOutcome {
+    outcome: ResolveOutcome,
+    plan: Vec<ResolverPlanItem>,
+    missing_targets: Vec<crate::session_targets::MissingSetTarget>,
 }
 
 impl Session {
@@ -105,12 +275,28 @@ impl Session {
         let config_root = config_root.as_ref().to_path_buf();
         let eroot = eroot.as_ref().to_path_buf();
 
-        let variables = load_config_variables(&config_root)?;
-        let repos = load_repo_configs(&config_root, &variables);
-        let available = load_repositories(&repos)?;
-        let installed =
-            vardb::load(vardb::vdb_path(&eroot)).map_err(|e| SessionError::Vardb(e.to_string()))?;
-        let profile = load_profile(&config_root)?;
+        let (profile, profile_paths) = load_profile(&config_root)?;
+        let config = PortageConfig::load(&config_root, &profile_paths)
+            .map_err(|error| SessionError::Config(error.to_string()))?;
+        let variables = config.variables.values.clone().into_iter().collect();
+        let repos = repo_configs_from_typed(&config_root, &config);
+        let profile = profile
+            .map(|profile| {
+                profile.with_repository_license_groups(
+                    repos.iter().map(|repo| repo.location.join("profiles")),
+                )
+            })
+            .transpose()
+            .map_err(|error| SessionError::Config(format!("profile: {error}")))?;
+        let root_role = if target_root_paths_differ(&config_root, &eroot) {
+            RootRole::Target
+        } else {
+            RootRole::Running
+        };
+        let available = load_repositories(&repos, root_role)?;
+        let installed = vardb::load(vardb::vdb_path(&eroot))
+            .map(|db| package_db_for_root(&db, root_role, crate::dbapi::DbKind::Installed))
+            .map_err(|e| SessionError::Vardb(e.to_string()))?;
 
         Ok(Self {
             config_root,
@@ -138,29 +324,59 @@ impl Session {
 
     /// The accepted keywords (`ACCEPT_KEYWORDS`) as a token list.
     pub fn accept_keywords(&self) -> Vec<String> {
-        self.variables
-            .get("ACCEPT_KEYWORDS")
-            .map(|v| v.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default()
+        self.configured_tokens("ACCEPT_KEYWORDS")
     }
 
     /// The globally enabled USE flags (`USE`) as a set.
     pub fn use_flags(&self) -> Vec<String> {
-        let mut flags: Vec<String> = self
+        self.configured_tokens("USE")
+    }
+
+    pub(crate) fn has_target_root(&self) -> bool {
+        target_root_paths_differ(&self.config_root, &self.eroot)
+    }
+
+    fn configured_tokens(&self, name: &str) -> Vec<String> {
+        let mut tokens = self
             .profile
             .as_ref()
-            .map(|p| p.incremental_tokens("USE"))
+            .map(|profile| profile.incremental_tokens(name))
             .unwrap_or_default();
-        if let Some(use_var) = self.variables.get("USE") {
-            for tok in use_var.split_whitespace() {
-                if let Some(stripped) = tok.strip_prefix('-') {
-                    flags.retain(|f| f != stripped);
-                } else if !flags.iter().any(|f| f == tok) {
-                    flags.push(tok.to_string());
+        if let Some(value) = self.variables.get(name) {
+            for token in value.split_whitespace() {
+                if token == "-*" {
+                    tokens.clear();
+                } else if let Some(removed) = token.strip_prefix('-') {
+                    tokens.retain(|existing| existing != removed);
+                } else if !tokens.iter().any(|existing| existing == token) {
+                    tokens.push(token.to_string());
                 }
             }
         }
-        flags
+        tokens
+    }
+
+    fn configured_token_operations(&self, name: &str) -> Vec<String> {
+        self.profile
+            .as_ref()
+            .and_then(|profile| profile.variables.get(name))
+            .into_iter()
+            .chain(self.variables.get(name))
+            .flat_map(|value| value.split_whitespace().map(str::to_string))
+            .collect()
+    }
+
+    fn has_configured_value(&self, name: &str) -> bool {
+        self.configured_value(name).is_some()
+    }
+
+    fn configured_value(&self, name: &str) -> Option<&str> {
+        self.variables.get(name).map(String::as_str).or_else(|| {
+            self.profile
+                .as_ref()
+                .and_then(|profile| profile.variables.get(name))
+                .map(String::as_str)
+        })
     }
 
     /// Builds the resolver parameters from this session's configuration and the
@@ -171,30 +387,1258 @@ impl Session {
             .as_ref()
             .map(|p| p.package_mask.clone())
             .unwrap_or_default();
-        ResolveParams::default()
+        let unmasks = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.package_unmask.clone())
+            .unwrap_or_default();
+        let use_force = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.use_force.clone())
+            .unwrap_or_default();
+        let use_mask = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.use_mask.clone())
+            .unwrap_or_default();
+        let mut accept_keywords = self.accept_keywords();
+        if request.options.autounmask_continue.is_yes() && autounmask_enabled(&request.options) {
+            accept_keywords.push(format!("~{}", self.arch()));
+        }
+        let mut use_tokens = self.configured_token_operations("USE");
+        if self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "test")
+            && !self.configured_flag_disabled("USE", "test")
+            && !use_tokens.iter().any(|flag| flag == "test")
+        {
+            use_tokens.push("test".to_string());
+        }
+        let mut params = ResolveParams::default()
             .with_arch(self.arch())
-            .with_use(self.use_flags())
+            .with_use_tokens(use_tokens)
             .with_update(request.options.update)
-            .with_deep(request.options.deep)
-            .with_newuse(request.options.newuse)
-            .with_autounmask(request.options.autounmask.is_yes())
-            .with_accept_keywords(self.accept_keywords())
+            .with_update_if_installed(request.options.update_if_installed)
+            .with_selective(
+                request.options.selective
+                    || request.options.newrepo
+                    || request.options.changed_deps.is_yes()
+                    || request.options.changed_slot.is_yes()
+                    || !request.options.reinstall_atoms.is_empty(),
+            )
+            .with_newuse(
+                request.options.newuse
+                    || request.options.changed_use
+                    || reinstall_changed_use(&request.options),
+            )
+            .with_changed_deps(request.options.changed_deps.is_yes())
+            .with_dynamic_deps(request.options.dynamic_deps.is_yes() && !request.options.nodeps)
+            .with_emptytree(request.options.emptytree)
+            .with_test_deps(request.options.with_test_deps.is_yes())
+            .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
+            .with_complete_graph(request.options.complete_graph)
+            .with_autounmask(autounmask_enabled(&request.options))
+            .with_accept_keywords(accept_keywords)
             .with_masks(masks)
+            .with_unmasks(unmasks)
+            .with_use_force(use_force)
+            .with_use_mask(use_mask);
+        let rebuild = crate::depgraph::RebuildPolicy::default()
+            .with_if_new_slot(request.options.rebuild_if_new_slot.is_yes())
+            .with_if_new_revision(request.options.rebuild_if_new_rev.is_yes())
+            .with_if_new_version(request.options.rebuild_if_new_ver.is_yes())
+            .with_if_unbuilt(request.options.rebuild_if_unbuilt.is_yes())
+            .with_exclude(request.options.rebuild_exclude.clone())
+            .with_ignore(request.options.rebuild_ignore.clone());
+        params = params.with_rebuild_policy(rebuild);
+        if let Some(limit) = request.options.backtrack {
+            params = params.with_backtrack_limit(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
+        let rebuilt_binaries = request.options.rebuilt_binaries.is_yes()
+            || (request.options.rebuilt_binaries == crate::cli::YesNo::Unset
+                && request.options.usepkgonly
+                && request.options.deep
+                && request.options.update);
+        if rebuilt_binaries {
+            params = params.with_rebuilt_binaries(request.options.rebuilt_binaries_timestamp);
+        }
+        params = if let Some(depth) = request.options.deep_depth {
+            params.with_depth(usize::try_from(depth).unwrap_or(usize::MAX))
+        } else {
+            params.with_deep(request.options.deep)
+        };
+        if let Some(profile) = &self.profile {
+            params = params
+                .with_soname_provided(profile.soname_provided())
+                .expect("stacked profile soname.provided rows are valid")
+                .with_package_provided(profile.package_provided())
+                .with_profile_policy(profile.policy());
+        }
+        if let Ok(Some(policy)) = self.repository_policy() {
+            params = params.with_repository_policy(policy);
+        }
+        if let Some(chost) = self.configured_value("CHOST") {
+            params = params.with_chost(chost);
+        }
+        if self.has_configured_value("ACCEPT_LICENSE") {
+            params = params.with_accept_license(self.configured_tokens("ACCEPT_LICENSE"));
+        }
+        if let Some(value) = request.options.accept_properties.as_deref() {
+            params = params.with_accept_properties(value.split_whitespace());
+        } else if self.has_configured_value("ACCEPT_PROPERTIES") {
+            params = params.with_accept_properties(self.configured_tokens("ACCEPT_PROPERTIES"));
+        }
+        if let Some(value) = request.options.accept_restrict.as_deref() {
+            params = params.with_accept_restrict(value.split_whitespace());
+        } else if self.has_configured_value("ACCEPT_RESTRICT") {
+            params = params.with_accept_restrict(self.configured_tokens("ACCEPT_RESTRICT"));
+        }
+        for name in self.configured_tokens("USE_EXPAND") {
+            params = params.with_use_expand(&name, self.configured_tokens(&name));
+        }
+        if request.options.nodeps {
+            params.dep_keys.clear();
+        } else {
+            params.dep_keys.push("IDEPEND".to_string());
+            if request.options.onlydeps {
+                if request.options.onlydeps_with_rdeps == crate::cli::YesNo::No {
+                    params
+                        .dep_keys
+                        .retain(|key| matches!(key.as_str(), "BDEPEND" | "DEPEND"));
+                }
+                let include_idepend = request.options.onlydeps_with_ideps.is_yes()
+                    || (request.options.onlydeps_with_ideps == crate::cli::YesNo::Unset
+                        && request.options.onlydeps_with_rdeps != crate::cli::YesNo::No);
+                if include_idepend && !params.dep_keys.iter().any(|key| key == "IDEPEND") {
+                    params.dep_keys.push("IDEPEND".to_string());
+                }
+                if request.options.onlydeps_with_ideps == crate::cli::YesNo::No {
+                    params.dep_keys.retain(|key| key != "IDEPEND");
+                }
+            }
+        }
+        params
+    }
+
+    fn configured_flag_disabled(&self, name: &str, flag: &str) -> bool {
+        let mut enabled = None;
+        for value in self
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.variables.get(name))
+            .into_iter()
+            .chain(self.variables.get(name))
+        {
+            for token in value.split_whitespace() {
+                if token == "-*" || token.strip_prefix('-') == Some(flag) {
+                    enabled = Some(false);
+                } else if token == flag {
+                    enabled = Some(true);
+                }
+            }
+        }
+        enabled == Some(false)
     }
 
     /// Resolves a request's targets (and `@set` expansions) into a plan.
     pub fn resolve(&self, request: &EmergeRequest) -> ResolveOutcome {
+        self.resolve_with_target_context(request).outcome
+    }
+
+    /// Resolves the plan while retaining repository/source/root identity.
+    pub fn resolve_identities(
+        &self,
+        request: &EmergeRequest,
+    ) -> Result<Vec<PackageIdentity>, ResolveFailure> {
+        let resolved = self.resolve_with_target_context(request);
+        if let Some(error) = resolved.outcome.error.clone() {
+            return Err(error);
+        }
+        let available = self.resolver_available(request);
         let params = self.resolve_params(request);
-        let resolver = Resolver::new(&self.available, &self.installed, params);
-        let targets: Vec<&str> = request.raw_targets.iter().map(String::as_str).collect();
-        resolver.resolve(&targets)
+        let mut outcome = resolved.outcome;
+        outcome.mergelist = resolver_plan_merges(&resolved.plan);
+        Ok(crate::session_targets::package_identities(
+            self, request, &available, &params, &outcome,
+        ))
+    }
+
+    fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
+        let mut params = self.resolve_params(request);
+        match self.repository_policy() {
+            Ok(Some(policy)) => params = params.with_repository_policy(policy),
+            Ok(None) => {}
+            Err(error) => {
+                return SessionResolveOutcome {
+                    outcome: ResolveOutcome {
+                        mergelist: Vec::new(),
+                        error: Some(ResolveFailure::InvalidPolicy(error)),
+                        unstable_keywords: Vec::new(),
+                    },
+                    plan: Vec::new(),
+                    missing_targets: Vec::new(),
+                };
+            }
+        }
+        let available = self.resolver_available(request);
+        let installed = self.resolver_installed(request);
+        let resolver = Resolver::new(&available, &installed, params.clone());
+        let mut targets = match self.resolution_targets(request, &available) {
+            Ok(targets) => targets,
+            Err(error) => {
+                return SessionResolveOutcome {
+                    outcome: ResolveOutcome {
+                        mergelist: Vec::new(),
+                        error: Some(error),
+                        unstable_keywords: Vec::new(),
+                    },
+                    plan: Vec::new(),
+                    missing_targets: Vec::new(),
+                };
+            }
+        };
+        let mut resolved = loop {
+            let target_refs: Vec<&str> = targets
+                .targets
+                .iter()
+                .map(|target| target.atom.as_str())
+                .collect();
+            let resolved = resolver.resolve_plan(&target_refs);
+            let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
+                break resolved;
+            };
+            let Some(index) = targets
+                .targets
+                .iter()
+                .position(|target| target.atom == *atom && target.allows_missing_ebuild())
+            else {
+                break resolved;
+            };
+            let target = targets.targets.remove(index);
+            let world_file_entry = self.is_world_file_target(&target);
+            targets.push_missing(&target, world_file_entry);
+        };
+        if resolved.error.is_none()
+            && !params.complete_graph
+            && self.conditional_complete_graph_required(
+                request,
+                &available,
+                &installed,
+                &params,
+                &resolved.plan,
+            )
+        {
+            params = params.with_complete_graph(true);
+            let target_refs: Vec<&str> = targets
+                .targets
+                .iter()
+                .map(|target| target.atom.as_str())
+                .collect();
+            resolved =
+                Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
+        }
+        let mut plan = resolved.plan;
+        let mut outcome = resolved.outcome;
+        outcome.mergelist = resolver_plan_merges(&plan);
+        if outcome.error.is_none() {
+            self.apply_idepend_dependencies(&available, &installed, &params, &mut outcome);
+        }
+        if outcome.error.is_none()
+            && self.missing_world_node_blocks_plan(&targets.missing, &outcome, &params)
+        {
+            outcome.mergelist.clear();
+        }
+        if outcome.error.is_none() && !request.options.onlydeps {
+            self.apply_rebuild_controls(request, &available, &params, &mut outcome);
+        }
+        if request.options.onlydeps && outcome.error.is_none() {
+            crate::session_targets::remove_requested_targets(
+                request,
+                &available,
+                &params,
+                &mut outcome,
+            );
+        }
+        reconcile_resolver_plan(&mut plan, &outcome.mergelist);
+        outcome.mergelist = resolver_plan_legacy_mergelist(&plan);
+        SessionResolveOutcome {
+            outcome,
+            plan,
+            missing_targets: targets.missing,
+        }
+    }
+
+    fn missing_world_node_blocks_plan(
+        &self,
+        missing: &[crate::session_targets::MissingSetTarget],
+        outcome: &ResolveOutcome,
+        params: &ResolveParams,
+    ) -> bool {
+        if missing.is_empty() || outcome.mergelist.is_empty() {
+            return false;
+        }
+        for target in missing {
+            let Ok(atom) = Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+            else {
+                continue;
+            };
+            for installed_cpv in self.installed.match_atom(&atom) {
+                let Some(metadata) = self.installed.metadata(&installed_cpv) else {
+                    continue;
+                };
+                let effective_use = params.effective_use_for(&installed_cpv, metadata);
+                let use_list: Vec<&str> = effective_use.iter().map(String::as_str).collect();
+                let options = UseReduceOptions {
+                    uselist: &use_list,
+                    ..UseReduceOptions::default()
+                };
+                for key in PACKAGE_DEPENDENCY_KEYS {
+                    let Some(value) = metadata.raw(key) else {
+                        continue;
+                    };
+                    let Ok(nodes) = use_reduce(value, &options) else {
+                        continue;
+                    };
+                    if built_slot_operator_breaks_plan(
+                        &nodes,
+                        &outcome.mergelist,
+                        &self.available,
+                        &self.installed,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn resolve_binary_merge(
+        &self,
+        request: &EmergeRequest,
+    ) -> Result<
+        (
+            ResolveOutcome,
+            Vec<ResolverPlanItem>,
+            HashMap<String, crate::depgraph::ResolvedPackageSource>,
+        ),
+        SessionError,
+    > {
+        use crate::depgraph::{
+            BinaryChangedDeps,
+            BinarySelectionMode,
+            BinarySelectionPolicy,
+            EbuildVisibility,
+        };
+
+        let include_remote =
+            request.options.getbinpkg.is_yes() || request.options.getbinpkgonly.is_yes();
+        let signature = self.binary_signature_policy();
+        let mut candidates =
+            crate::session_binpkg::binary_candidates(self, include_remote, signature)?;
+        if request.options.nobindeps {
+            let requested = self
+                .requested_cps(request)
+                .map_err(|error| SessionError::Config(error.to_string()))?;
+            candidates.retain(|candidate| {
+                requested.contains(&crate::version::split_cpv(&candidate.cpv).0)
+            });
+        }
+        let mode = if request.options.usepkgonly || request.options.getbinpkgonly.is_yes() {
+            BinarySelectionMode::Only
+        } else {
+            BinarySelectionMode::Prefer
+        };
+        let visibility = if request.options.use_ebuild_visibility == crate::cli::YesNo::No {
+            EbuildVisibility::Ignore
+        } else if request.options.use_ebuild_visibility.is_yes() {
+            EbuildVisibility::Enforce
+        } else {
+            EbuildVisibility::Automatic
+        };
+        let changed_deps = if request.options.binpkg_changed_deps == crate::cli::YesNo::No {
+            BinaryChangedDeps::Ignore
+        } else if request.options.binpkg_changed_deps.is_yes() {
+            BinaryChangedDeps::Enforce
+        } else {
+            BinaryChangedDeps::Automatic
+        };
+        let respect_use = request.options.binpkg_respect_use != crate::cli::YesNo::No;
+        let binary = BinarySelectionPolicy::new(mode, candidates)
+            .with_ebuild_visibility(visibility)
+            .with_changed_deps(changed_deps)
+            .with_respect_use(respect_use)
+            .with_include(request.options.usepkg_include.clone())
+            .with_exclude(request.options.usepkg_exclude.clone());
+        let available = self.resolver_available(request);
+        let installed = self.resolver_installed(request);
+        let params = self.resolve_params(request).with_binary_policy(binary);
+        let targets = self
+            .expand_request_targets(request)
+            .map_err(|error| SessionError::Config(error.to_string()))?;
+        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let resolver = Resolver::new(&available, &installed, params.clone());
+        let mut resolved_plan = resolver.resolve_plan(&targets);
+        let mut resolved = resolver.resolve_candidates(&targets);
+        resolved_plan.outcome.mergelist = resolver_plan_merges(&resolved_plan.plan);
+        if request.options.onlydeps && resolved_plan.outcome.error.is_none() {
+            crate::session_targets::remove_requested_targets(
+                request,
+                &available,
+                &params,
+                &mut resolved_plan.outcome,
+            );
+            let retained: HashSet<String> =
+                resolved_plan.outcome.mergelist.iter().cloned().collect();
+            resolved
+                .mergelist
+                .retain(|package| retained.contains(&package.cpv));
+        }
+        reconcile_resolver_plan(&mut resolved_plan.plan, &resolved_plan.outcome.mergelist);
+        resolved_plan.outcome.mergelist = resolver_plan_legacy_mergelist(&resolved_plan.plan);
+        let sources = resolved
+            .mergelist
+            .into_iter()
+            .map(|package| (package.cpv, package.source))
+            .collect();
+        Ok((resolved_plan.outcome, resolved_plan.plan, sources))
+    }
+
+    fn binary_signature_policy(&self) -> crate::gpkg::GpkgSignaturePolicy {
+        crate::gpkg::GpkgSignaturePolicy::from_portage(
+            None,
+            self.configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "binpkg-request-signature"),
+            self.configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "binpkg-ignore-signature"),
+        )
+    }
+
+    fn prepare_quickpkg_direct(&self, request: &EmergeRequest) -> Result<(), SessionError> {
+        if !request.options.quickpkg_direct.is_yes() || !request.options.usepkg {
+            return Ok(());
+        }
+        let source_root = request
+            .options
+            .quickpkg_direct_root
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config_root.clone());
+        let resolved = self.resolve_with_target_context(request);
+        if let Some(error) = resolved.outcome.error {
+            return Err(SessionError::Config(format!("resolution failed: {error}")));
+        }
+        let options = self.quickpkg_options()?;
+        let pkgdir = crate::session_binpkg::pkgdir_path(self);
+        for cpv in resolver_plan_merges(&resolved.plan) {
+            if !self.package_selected_by_filters(
+                &cpv,
+                &request.options.usepkg_include,
+                &request.options.usepkg_exclude,
+            ) {
+                continue;
+            }
+            match crate::quickpkg::package(&source_root, &pkgdir, &cpv, &options) {
+                Ok(_) | Err(crate::quickpkg::QuickpkgError::MissingVdbEntry(_)) => {}
+                Err(error) => return Err(SessionError::Io(error.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn quickpkg_options(&self) -> Result<crate::quickpkg::QuickpkgOptions, SessionError> {
+        let format_name = self
+            .configured_value("BINPKG_FORMAT")
+            .or_else(|| self.configured_value("PORTAGE_BINPKG_FORMAT"))
+            .unwrap_or("gpkg");
+        let default_compression = if matches!(format_name, "xpak" | "tbz2") {
+            "bzip2"
+        } else {
+            "none"
+        };
+        let defaults = self
+            .configured_value("QUICKPKG_DEFAULT_OPTS")
+            .map(shell_words::split)
+            .transpose()
+            .map_err(|error| SessionError::Config(format!("QUICKPKG_DEFAULT_OPTS: {error}")))?
+            .unwrap_or_default();
+        Ok(crate::quickpkg::QuickpkgOptions {
+            format: crate::quickpkg::QuickpkgFormat::parse(
+                format_name,
+                self.configured_value("BINPKG_COMPRESS")
+                    .unwrap_or(default_compression),
+            )
+            .map_err(|error| SessionError::Config(error.to_string()))?,
+            include_config: quickpkg_option_enabled(&defaults, "--include-config"),
+            include_unmodified_config: quickpkg_option_enabled(
+                &defaults,
+                "--include-unmodified-config",
+            ),
+            config_protect: self.configured_tokens("CONFIG_PROTECT"),
+            config_protect_mask: self.configured_tokens("CONFIG_PROTECT_MASK"),
+            xattrs: self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "xattr"),
+            xattr_exclude: self
+                .configured_value("PORTAGE_XATTR_EXCLUDE")
+                .into_iter()
+                .flat_map(str::split_whitespace)
+                .map(OsString::from)
+                .collect(),
+            emit: crate::session_binpkg::quickpkg_emit_options(self)?,
+        })
+    }
+
+    fn binary_repository_policy(
+        &self,
+        request: &EmergeRequest,
+    ) -> crate::binrepo::BinaryRepositoryPolicy {
+        crate::binrepo::BinaryRepositoryPolicy {
+            nobindeps: request.options.nobindeps,
+            require_visible_ebuild: request.options.use_ebuild_visibility != crate::cli::YesNo::No,
+            signature: self.binary_signature_policy(),
+        }
+    }
+
+    fn repository_policy(&self) -> Result<Option<crate::profile::RepositoryPolicySet>, String> {
+        let locations: Vec<&Path> = self
+            .repos
+            .iter()
+            .map(|repo| repo.location.as_path())
+            .filter(|location| location.join("profiles/repo_name").is_file())
+            .collect();
+        if locations.is_empty() {
+            return Ok(None);
+        }
+        crate::profile::RepositoryPolicySet::load(locations)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    fn available_without_excludes(&self, excludes: &[String]) -> PackageDb {
+        if excludes.is_empty() {
+            return self.available.clone();
+        }
+        let mut available = self.available.clone();
+        for cpv in self.available.cpv_all() {
+            if self.package_matches_option_atoms(&cpv, excludes) {
+                available.remove(&cpv);
+            }
+        }
+        available
+    }
+
+    fn resolver_available(&self, request: &EmergeRequest) -> PackageDb {
+        let available = self.available_without_excludes(&request.options.exclude);
+        let running = self.installed_for_root(RootRole::Running);
+        let mut normalized = PackageDb::new();
+        for candidate in available.candidates() {
+            let mut candidate = candidate.clone();
+            let eapi = candidate
+                .metadata
+                .eapi
+                .as_deref()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or_default();
+            if eapi < 8 {
+                candidate.metadata.deps.remove("IDEPEND");
+            }
+            if self.has_target_root()
+                && request.options.root_deps == Some(crate::cli::RootDeps::Runtime)
+                && eapi < 7
+            {
+                candidate.metadata.deps.remove("DEPEND");
+            }
+            if self.has_target_root() {
+                for key in ["BDEPEND", "IDEPEND"] {
+                    if candidate
+                        .metadata
+                        .raw(key)
+                        .is_some_and(|value| dependency_expression_satisfied(value, &running))
+                    {
+                        candidate.metadata.deps.remove(key);
+                    }
+                }
+                if eapi < 7
+                    && candidate
+                        .metadata
+                        .raw("DEPEND")
+                        .is_some_and(|value| dependency_expression_satisfied(value, &running))
+                {
+                    candidate.metadata.deps.remove("DEPEND");
+                }
+            }
+            normalized.insert_candidate(candidate);
+        }
+        if !request.options.useoldpkg_atoms.is_empty() {
+            for installed_cpv in self.installed.cpv_all() {
+                if !self
+                    .package_matches_option_atoms(&installed_cpv, &request.options.useoldpkg_atoms)
+                {
+                    continue;
+                }
+                let cp = crate::version::split_cpv(&installed_cpv).0;
+                let slot = self
+                    .installed
+                    .metadata(&installed_cpv)
+                    .and_then(|metadata| metadata.slot.as_deref())
+                    .unwrap_or("0");
+                for available_cpv in normalized.cpv_all() {
+                    if available_cpv != installed_cpv
+                        && crate::version::split_cpv(&available_cpv).0 == cp
+                        && normalized
+                            .metadata(&available_cpv)
+                            .and_then(|metadata| metadata.slot.as_deref())
+                            .unwrap_or("0")
+                            == slot
+                    {
+                        normalized.remove(&available_cpv);
+                    }
+                }
+                if normalized.metadata(&installed_cpv).is_none()
+                    && let Some(metadata) = self.installed.metadata(&installed_cpv)
+                {
+                    normalized.insert(installed_cpv, metadata.clone());
+                }
+            }
+        }
+        normalized
+    }
+
+    fn resolver_installed(&self, request: &EmergeRequest) -> PackageDb {
+        let mut installed = PackageDb::new();
+        for candidate in self.installed.candidates() {
+            if self.has_target_root() && candidate.identity.root != RootRole::Target {
+                continue;
+            }
+            let cpv = candidate.identity.cpv.as_str();
+            let source = self.available.metadata(cpv);
+            let reinstall =
+                self.package_matches_option_atoms(cpv, &request.options.reinstall_atoms);
+            let changed_repo = request.options.newrepo
+                && source.is_some_and(|source| source.repo != candidate.metadata.repo);
+            let changed_slot = request.options.changed_slot.is_yes()
+                && source.is_some_and(|source| {
+                    source.slot != candidate.metadata.slot
+                        || source.sub_slot != candidate.metadata.sub_slot
+                });
+            if reinstall || changed_repo || changed_slot {
+                continue;
+            }
+            let mut candidate = candidate.clone();
+            if request.options.ignore_built_slot_operator_deps.is_yes() {
+                for value in candidate.metadata.deps.values_mut() {
+                    *value = without_built_slot_operators(value);
+                }
+            }
+            installed.insert_candidate(candidate);
+        }
+        installed
+    }
+
+    fn conditional_complete_graph_required(
+        &self,
+        request: &EmergeRequest,
+        available: &PackageDb,
+        installed: &PackageDb,
+        params: &ResolveParams,
+        plan: &[ResolverPlanItem],
+    ) -> bool {
+        let check_use = request.options.complete_graph_if_new_use.is_yes();
+        let check_version = request.options.complete_graph_if_new_ver.is_yes();
+        let check_slot = request.options.rebuild_if_new_slot.is_yes();
+        if !check_use && !check_version && !check_slot {
+            return false;
+        }
+
+        resolver_plan_merges(plan).iter().any(|selected_cpv| {
+            let cp = crate::version::split_cpv(selected_cpv).0;
+            let Some(selected) = available.metadata(selected_cpv) else {
+                return false;
+            };
+            installed.iter().any(|(installed_cpv, current)| {
+                if crate::version::split_cpv(installed_cpv).0 != cp {
+                    return false;
+                }
+                let slot_changed =
+                    selected.slot != current.slot || selected.sub_slot != current.sub_slot;
+                let version_changed = selected_cpv != installed_cpv || slot_changed;
+                let use_changed = if check_use {
+                    let selected_iuse: BTreeSet<&str> =
+                        selected.iuse.iter().map(String::as_str).collect();
+                    let current_iuse: BTreeSet<&str> =
+                        current.iuse.iter().map(String::as_str).collect();
+                    selected_iuse != current_iuse
+                        || params
+                            .effective_use_for(selected_cpv, selected)
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|flag| selected_iuse.contains(flag))
+                            .collect::<BTreeSet<_>>()
+                            != current
+                                .use_enabled
+                                .iter()
+                                .map(String::as_str)
+                                .filter(|flag| current_iuse.contains(flag))
+                                .collect::<BTreeSet<_>>()
+                } else {
+                    false
+                };
+                (check_version && version_changed) || (check_slot && slot_changed) || use_changed
+            })
+        })
+    }
+
+    fn installed_for_root(&self, root: RootRole) -> PackageDb {
+        let mut installed = PackageDb::new();
+        for candidate in self.installed.candidates() {
+            if candidate.identity.root == root {
+                installed.insert_candidate(candidate.clone());
+            }
+        }
+        installed
+    }
+
+    fn apply_idepend_dependencies(
+        &self,
+        available: &PackageDb,
+        installed: &PackageDb,
+        params: &ResolveParams,
+        outcome: &mut ResolveOutcome,
+    ) {
+        let mut index = 0;
+        while index < outcome.mergelist.len() {
+            let parent = outcome.mergelist[index].clone();
+            let Some(metadata) = available.metadata(&parent) else {
+                index += 1;
+                continue;
+            };
+            let eapi = metadata
+                .eapi
+                .as_deref()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or_default();
+            if eapi < 8 || !params.dep_keys.iter().any(|key| key == "IDEPEND") {
+                index += 1;
+                continue;
+            }
+            let Some(value) = metadata.raw("IDEPEND") else {
+                index += 1;
+                continue;
+            };
+            let use_flags = params.effective_use_for(&parent, metadata);
+            let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+            let Ok(nodes) = use_reduce(
+                value,
+                &UseReduceOptions {
+                    uselist: &use_list,
+                    ..UseReduceOptions::default()
+                },
+            ) else {
+                index += 1;
+                continue;
+            };
+            let mut atoms = Vec::new();
+            collect_dependency_atoms(&nodes, &mut atoms);
+            let mut added = Vec::new();
+            for atom in atoms {
+                if atom.blocker.is_some() || !installed.match_atom(&atom).is_empty() {
+                    continue;
+                }
+                let atom_text = atom.to_string();
+                let resolved =
+                    Resolver::new(available, installed, params.clone()).resolve_plan(&[&atom_text]);
+                if resolved.error.is_none() {
+                    for cpv in resolver_plan_merges(&resolved.plan) {
+                        if !outcome.mergelist.contains(&cpv) && !added.contains(&cpv) {
+                            added.push(cpv);
+                        }
+                    }
+                }
+            }
+            if !added.is_empty() {
+                outcome.mergelist.splice(index..index, added);
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    fn package_matches_option_atoms(&self, cpv: &str, values: &[String]) -> bool {
+        let Some(metadata) = self
+            .available
+            .metadata(cpv)
+            .or_else(|| self.installed.metadata(cpv))
+        else {
+            return false;
+        };
+        values
+            .iter()
+            .flat_map(|value| value.split_whitespace())
+            .any(|value| {
+                option_atom_for_cpv(value, cpv)
+                    .is_some_and(|atom| metadata.matches_atom(cpv, &atom))
+            })
+    }
+
+    fn package_selected_by_filters(
+        &self,
+        cpv: &str,
+        includes: &[String],
+        excludes: &[String],
+    ) -> bool {
+        let include_tokens: Vec<&str> = includes
+            .iter()
+            .flat_map(|value| value.split_whitespace())
+            .collect();
+        let exclude_tokens: Vec<&str> = excludes
+            .iter()
+            .flat_map(|value| value.split_whitespace())
+            .collect();
+        let conflicts: HashSet<&str> = include_tokens
+            .iter()
+            .copied()
+            .filter(|token| exclude_tokens.contains(token))
+            .collect();
+        let included = include_tokens
+            .iter()
+            .copied()
+            .filter(|token| !conflicts.contains(token))
+            .collect::<Vec<_>>();
+        let excluded = exclude_tokens
+            .iter()
+            .copied()
+            .filter(|token| !conflicts.contains(token))
+            .collect::<Vec<_>>();
+        (included.is_empty()
+            || included.iter().any(|value| {
+                option_atom_for_cpv(value, cpv).is_some_and(|atom| {
+                    self.available
+                        .metadata(cpv)
+                        .or_else(|| self.installed.metadata(cpv))
+                        .is_some_and(|metadata| metadata.matches_atom(cpv, &atom))
+                })
+            }))
+            && !excluded.iter().any(|value| {
+                option_atom_for_cpv(value, cpv).is_some_and(|atom| {
+                    self.available
+                        .metadata(cpv)
+                        .or_else(|| self.installed.metadata(cpv))
+                        .is_some_and(|metadata| metadata.matches_atom(cpv, &atom))
+                })
+            })
+    }
+
+    fn apply_rebuild_controls(
+        &self,
+        request: &EmergeRequest,
+        available: &PackageDb,
+        params: &ResolveParams,
+        outcome: &mut ResolveOutcome,
+    ) {
+        let options = &request.options;
+        if !options.rebuild_if_new_rev.is_yes()
+            && !options.rebuild_if_new_ver.is_yes()
+            && !options.rebuild_if_unbuilt.is_yes()
+        {
+            return;
+        }
+
+        let changed = outcome.mergelist.clone();
+        let mut planned: HashSet<String> = outcome.mergelist.iter().cloned().collect();
+        let mut seen_parents = HashSet::new();
+        for (installed_cpv, installed_metadata) in self.installed.iter() {
+            let parent_cp = crate::version::split_cpv(installed_cpv).0;
+            let parent_slot = installed_metadata.slot.as_deref().unwrap_or("0");
+            if !seen_parents.insert((parent_cp.clone(), parent_slot.to_string()))
+                || outcome.mergelist.iter().any(|cpv| {
+                    crate::version::split_cpv(cpv).0 == parent_cp
+                        && available
+                            .metadata(cpv)
+                            .and_then(|metadata| metadata.slot.as_deref())
+                            .unwrap_or("0")
+                            == parent_slot
+                })
+                || self.package_matches_option_atoms(installed_cpv, &options.rebuild_exclude)
+            {
+                continue;
+            }
+
+            let rebuild = changed.iter().any(|dependency| {
+                !self.package_matches_option_atoms(dependency, &options.rebuild_ignore)
+                    && self.rebuild_dependency_changed(dependency, options, available)
+                    && installed_build_depends_on(
+                        installed_cpv,
+                        installed_metadata,
+                        dependency,
+                        available,
+                        params,
+                    )
+            });
+            if !rebuild {
+                continue;
+            }
+
+            let target = format!("{parent_cp}:{parent_slot}");
+            if available
+                .match_str(&target)
+                .is_ok_and(|matches| matches.is_empty())
+            {
+                continue;
+            }
+            let mut installed = self.installed.clone();
+            for cpv in self.installed.cpv_all() {
+                if crate::version::split_cpv(&cpv).0 == parent_cp
+                    && self
+                        .installed
+                        .metadata(&cpv)
+                        .and_then(|metadata| metadata.slot.as_deref())
+                        .unwrap_or("0")
+                        == parent_slot
+                {
+                    installed.remove(&cpv);
+                }
+            }
+            let resolver = Resolver::new(available, &installed, params.clone());
+            let rebuild_outcome = resolver.resolve_plan(&[target.as_str()]);
+            if let Some(error) = rebuild_outcome.error.clone() {
+                outcome.error = Some(error);
+                outcome.mergelist.clear();
+                return;
+            }
+            for cpv in resolver_plan_merges(&rebuild_outcome.plan) {
+                if planned.insert(cpv.clone()) {
+                    outcome.mergelist.push(cpv);
+                }
+            }
+        }
+    }
+
+    fn rebuild_dependency_changed(
+        &self,
+        cpv: &str,
+        options: &EmergeOptions,
+        available: &PackageDb,
+    ) -> bool {
+        if options.rebuild_if_unbuilt.is_yes() {
+            return true;
+        }
+        let cp = crate::version::split_cpv(cpv).0;
+        let slot = available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.slot.as_deref())
+            .unwrap_or("0");
+        let installed: Vec<&str> = self
+            .installed
+            .iter()
+            .filter(|(installed_cpv, metadata)| {
+                crate::version::split_cpv(installed_cpv).0 == cp
+                    && metadata.slot.as_deref().unwrap_or("0") == slot
+            })
+            .map(|(installed_cpv, _)| installed_cpv)
+            .collect();
+        if options.rebuild_if_new_rev.is_yes() && !installed.contains(&cpv) {
+            return true;
+        }
+        if options.rebuild_if_new_ver.is_yes() {
+            let selected = version_without_revision(cpv);
+            return !installed
+                .iter()
+                .any(|installed_cpv| version_without_revision(installed_cpv) == selected);
+        }
+        false
+    }
+
+    fn expand_request_targets(
+        &self,
+        request: &EmergeRequest,
+    ) -> Result<Vec<String>, ResolveFailure> {
+        self.expand_request_targets_with_origin(request)
+            .map(|targets| targets.into_iter().map(|target| target.atom).collect())
+    }
+
+    fn expand_request_targets_with_origin(
+        &self,
+        request: &EmergeRequest,
+    ) -> Result<Vec<crate::session_targets::ExpandedTarget>, ResolveFailure> {
+        use crate::session_targets::{ExpandedTarget, TargetOrigin};
+
+        let mut registry = crate::sets::SetRegistry::new();
+        registry.define_from_text("selected", &self.world_atoms().join("\n"));
+        registry.define_from_text(
+            "system",
+            &self
+                .profile
+                .as_ref()
+                .map(|profile| profile.system_set.join("\n"))
+                .unwrap_or_default(),
+        );
+        registry.define_world();
+        if request.sets.iter().any(|set| set == "security") {
+            let security = self
+                .security_updates()
+                .map_err(|error| ResolveFailure::InvalidPolicy(error.to_string()))?;
+            let atoms = security
+                .iter()
+                .flat_map(|(_, atoms)| atoms.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            registry.define_from_text("security", &atoms);
+        }
+        let sets_dir = self.config_root.join("etc/portage/sets");
+        if let Ok(entries) = std::fs::read_dir(sets_dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect();
+            files.sort();
+            for path in files {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    registry.define_from_text(name, &text);
+                }
+            }
+        }
+
+        let mut arguments = request.raw_args.clone();
+        if arguments.is_empty() {
+            arguments.extend(request.raw_targets.iter().cloned());
+            arguments.extend(request.sets.iter().map(|set| format!("@{set}")));
+        }
+        let mut targets: Vec<ExpandedTarget> = Vec::new();
+        for argument in arguments {
+            let (atoms, origin) = if let Some(set) = argument.strip_prefix('@') {
+                if !registry.contains(set) {
+                    return Err(ResolveFailure::Unsatisfied(format!("@{set}")));
+                }
+                (registry.expand(set), TargetOrigin::Set(set.to_string()))
+            } else {
+                (vec![argument], TargetOrigin::Argument)
+            };
+            for atom in atoms {
+                let expanded = match self.expand_raw_target(&atom) {
+                    Ok(expanded) => expanded,
+                    Err(_) if matches!(&origin, TargetOrigin::Set(set) if set == "selected" || set == "world") => {
+                        atom
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(existing) = targets.iter_mut().find(|target| target.atom == expanded) {
+                    existing.add_origin(origin.clone());
+                } else {
+                    targets.push(ExpandedTarget::new(expanded, origin.clone()));
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    fn resolution_targets(
+        &self,
+        request: &EmergeRequest,
+        available: &PackageDb,
+    ) -> Result<crate::session_targets::ResolutionTargets, ResolveFailure> {
+        let mut resolution = crate::session_targets::ResolutionTargets::default();
+        for target in self.expand_request_targets_with_origin(request)? {
+            if target.allows_missing_ebuild() {
+                if self.target_is_explicitly_excluded(&target.atom, &request.options.exclude) {
+                    continue;
+                }
+                let has_available = available
+                    .match_str(&target.atom)
+                    .is_ok_and(|matches| !matches.is_empty());
+                if !has_available {
+                    let world_file_entry = self.is_world_file_target(&target);
+                    resolution.push_missing(&target, world_file_entry);
+                    continue;
+                }
+            }
+            resolution.targets.push(target);
+        }
+        Ok(resolution)
+    }
+
+    fn target_is_explicitly_excluded(&self, target: &str, excludes: &[String]) -> bool {
+        if excludes.is_empty() {
+            return false;
+        }
+        let Ok(atom) = Atom::parse_with_options(target, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+            return false;
+        };
+        self.available
+            .cpv_all()
+            .into_iter()
+            .chain(self.installed.cpv_all())
+            .any(|cpv| {
+                self.available
+                    .metadata(&cpv)
+                    .or_else(|| self.installed.metadata(&cpv))
+                    .is_some_and(|metadata| metadata.matches_atom(&cpv, &atom))
+                    && self.package_matches_option_atoms(&cpv, excludes)
+            })
+    }
+
+    fn is_world_file_target(&self, target: &crate::session_targets::ExpandedTarget) -> bool {
+        target.comes_from_set("selected")
+            || (target.comes_from_set("world")
+                && self.world_atoms().iter().any(|atom| atom == &target.atom))
+    }
+
+    fn security_updates(&self) -> Result<Vec<(String, Vec<String>)>, SessionError> {
+        let mut directories = BTreeSet::new();
+        if let Some(path) = self.configured_value("GLSA_DIR") {
+            directories.insert(root_scoped_path(&self.eroot, Path::new(path)));
+        }
+        directories.extend(
+            self.repos
+                .iter()
+                .map(|repo| repo.location.join("metadata/glsa")),
+        );
+        let injected: BTreeSet<String> =
+            std::fs::read_to_string(self.eroot.join("var/lib/portage/glsa_injected"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+        let mut advisories = BTreeMap::new();
+        for directory in directories {
+            let security =
+                crate::sets::SecuritySet::from_directory(&directory).map_err(|error| {
+                    SessionError::Config(format!("{}: {error}", directory.display()))
+                })?;
+            for advisory in security.advisories() {
+                advisories
+                    .entry(advisory.id.clone())
+                    .or_insert_with(|| advisory.clone());
+            }
+        }
+
+        let mut updates = Vec::new();
+        for (id, advisory) in advisories {
+            if injected.contains(&id) {
+                continue;
+            }
+            let atoms = crate::sets::SecuritySet::new(vec![advisory])
+                .select_updates(&self.arch(), &self.available, &self.installed)
+                .map_err(|error| SessionError::Config(format!("GLSA {id}: {error}")))?
+                .into_iter()
+                .map(|atom| atom.to_string())
+                .collect::<Vec<_>>();
+            if !atoms.is_empty() {
+                updates.push((id, atoms));
+            }
+        }
+        Ok(updates)
+    }
+
+    fn persist_merged_security_advisories(
+        &self,
+        request: &EmergeRequest,
+        merged: &[String],
+    ) -> Result<(), SessionError> {
+        if !request.sets.iter().any(|set| set == "security") {
+            return Ok(());
+        }
+        let merged: HashSet<&str> = merged.iter().map(String::as_str).collect();
+        let path = self.eroot.join("var/lib/portage/glsa_injected");
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut injected: BTreeSet<String> = existing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        let before = injected.len();
+        for (id, atoms) in self.security_updates()? {
+            if atoms.iter().all(|atom| {
+                atom.strip_prefix('=')
+                    .is_some_and(|cpv| merged.contains(cpv))
+            }) {
+                injected.insert(id);
+            }
+        }
+        if injected.len() != before {
+            let mut content = injected.into_iter().collect::<Vec<_>>().join("\n");
+            content.push('\n');
+            write_selected_file(&path, &content)?;
+        }
+        Ok(())
+    }
+
+    fn requested_cps(&self, request: &EmergeRequest) -> Result<HashSet<String>, ResolveFailure> {
+        self.expand_request_targets(request)?
+            .into_iter()
+            .map(|target| {
+                Atom::parse_with_options(&target, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    .map(|atom| atom.cp())
+                    .map_err(|_| ResolveFailure::Unsatisfied(target))
+            })
+            .collect()
+    }
+
+    fn expand_raw_target(&self, target: &str) -> Result<String, ResolveFailure> {
+        if !is_unqualified_package_target(target) {
+            return Ok(target.to_string());
+        }
+
+        let matches = self.package_name_matches(target);
+        match matches.as_slice() {
+            [expanded] => Ok(expanded.clone()),
+            [] => Err(ResolveFailure::Unsatisfied(target.to_string())),
+            _ => Err(ResolveFailure::Unsatisfied(format!(
+                "ambiguous package name {target}: {}",
+                matches.join(", ")
+            ))),
+        }
+    }
+
+    fn package_name_matches(&self, target: &str) -> Vec<String> {
+        let (requested_name, requested_version) = crate::version::split_cpv(target);
+        let mut matches = BTreeSet::new();
+
+        for cpv in self.available.cpv_all() {
+            let (cp, version) = crate::version::split_cpv(&cpv);
+            let package = cp.rsplit('/').next().unwrap_or(&cp);
+            if package != requested_name {
+                continue;
+            }
+            match (&requested_version, version) {
+                (Some(requested), Some(actual)) if requested == &actual => {
+                    matches.insert(format!("={cpv}"));
+                }
+                (Some(_), _) => {}
+                (None, _) => {
+                    matches.insert(cp);
+                }
+            }
+        }
+
+        matches.into_iter().collect()
     }
 
     /// Renders a request as an emerge-style pretend plan (the `--pretend`/`-p`
     /// output), returning the human-readable report.
     pub fn pretend(&self, request: &EmergeRequest) -> String {
-        let outcome = self.resolve(request);
-        render_plan(request, &outcome, self)
+        let resolved = self.resolve_with_target_context(request);
+        let mut output = render_plan_with_missing_targets(
+            request,
+            &resolved.outcome,
+            self,
+            &resolved.missing_targets,
+            Some(&resolved.plan),
+        );
+        output.push_str(&self.changed_deps_report(request));
+        output
     }
 
     /// Installs an already-built package image into this session's `eroot`:
@@ -210,25 +1654,593 @@ impl Session {
         image: &Path,
         oneshot: bool,
     ) -> Result<crate::executor::MergeResult, SessionError> {
+        self.install_image_with_options(cpv, image, oneshot, false)
+    }
+
+    fn install_image_with_options(
+        &self,
+        cpv: &str,
+        image: &Path,
+        oneshot: bool,
+        noconfmem: bool,
+    ) -> Result<crate::executor::MergeResult, SessionError> {
+        if !self.mutation_allowed() {
+            return Err(SessionError::Io(
+                "refusing to merge into ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
+            ));
+        }
+        let _lock = self.package_transaction_lock()?;
+        let mut metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
+        self.add_image_soname_metadata(image, &mut metadata)?;
+        let fresh_installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        self.realize_slot_operator_dependencies(cpv, &fresh_installed, &mut metadata)?;
+        self.inject_libc_dependency(cpv, image, &fresh_installed, &mut metadata)?;
+        let cp = crate::version::split_cpv(cpv).0;
+        let slot = metadata.slot.as_deref().unwrap_or("0");
+        let vdb = crate::vardb::vdb_path(&self.eroot);
+        let blocked = self.installed_blockers(cpv, &metadata, &fresh_installed)?;
+        let replaced: Vec<(
+            String,
+            crate::dbapi::PackageMetadata,
+            Vec<crate::executor::ContentEntry>,
+        )> = fresh_installed
+            .iter()
+            .filter(|(installed_cpv, installed)| {
+                (crate::version::split_cpv(installed_cpv).0 == cp
+                    && installed.slot.as_deref().unwrap_or("0") == slot)
+                    || blocked.contains(*installed_cpv)
+            })
+            .map(|(installed_cpv, installed)| {
+                (
+                    installed_cpv.to_string(),
+                    installed.clone(),
+                    crate::vardb::read_contents(&vdb, installed_cpv),
+                )
+            })
+            .collect();
+        let replaced_cpvs: HashSet<&str> =
+            replaced.iter().map(|(cpv, _, _)| cpv.as_str()).collect();
+        let existing_owners: Vec<(String, Vec<String>)> = fresh_installed
+            .iter()
+            .filter(|(installed_cpv, _)| !replaced_cpvs.contains(*installed_cpv))
+            .map(|(installed_cpv, _)| {
+                (
+                    installed_cpv.to_string(),
+                    crate::vardb::read_contents(&vdb, installed_cpv)
+                        .into_iter()
+                        .map(|entry| entry.path().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        let outgoing: BTreeSet<String> = replaced
+            .iter()
+            .map(|(old_cpv, _, _)| old_cpv.clone())
+            .collect();
+        let mut preservation = if self.preserve_libs_enabled() && !outgoing.is_empty() {
+            let registry = crate::preserved_libs::PreservedLibsRegistry::load(&self.eroot)
+                .map_err(preserved_libs_error)?;
+            let index = self.installed_dynlib_index(
+                &fresh_installed,
+                Some(&registry),
+                &[(cpv, &metadata)],
+                &[],
+            )?;
+            let owner = crate::preserved_libs::PreservedLibOwner::new(
+                cpv,
+                slot,
+                next_install_counter(&fresh_installed)?,
+            )
+            .map_err(preserved_libs_error)?;
+            let plan = registry
+                .plan_preservation(&index, owner, &outgoing)
+                .map_err(preserved_libs_error)?;
+            Some((registry, plan))
+        } else {
+            None
+        };
+        let mut existing_registry = if self.preserve_libs_enabled() && outgoing.is_empty() {
+            Some(
+                crate::preserved_libs::PreservedLibsRegistry::load(&self.eroot)
+                    .map_err(preserved_libs_error)?,
+            )
+        } else {
+            None
+        };
+        let mut preserved_contents = Vec::new();
+        if let Some((_, plan)) = &preservation {
+            transfer_preserved_contents(&mut preserved_contents, &replaced, plan.retained_paths())?;
+            retain_needed_metadata(&mut metadata, &replaced, plan.retained_paths())?;
+        }
+        let old_contents: Vec<_> = replaced
+            .iter()
+            .flat_map(|(_, _, contents)| contents.iter().cloned())
+            .collect();
+        let replaced_paths: Vec<&str> = old_contents
+            .iter()
+            .map(crate::executor::ContentEntry::path)
+            .collect();
+        let original_config_memory = crate::vardb::read_config_memory(&vdb)
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
         let protect = self.config_protect();
-        let result = crate::executor::MergeTransaction::new(image, &self.eroot, &protect)
-            .run()
+        let features = self.configured_tokens("FEATURES");
+        let mut transaction = crate::executor::MergeTransaction::new(image, &self.eroot, &protect)
+            .with_installed_contents(&old_contents)
+            .with_replaced_paths(&replaced_paths)
+            .with_config_memory(&original_config_memory)
+            .with_collision_protect(
+                features
+                    .iter()
+                    .any(|feature| feature == "collision-protect"),
+            );
+        if features
+            .iter()
+            .any(|feature| feature == "config-protect-if-modified")
+        {
+            transaction = transaction.with_config_protect_if_modified(&old_contents);
+        }
+        if features.iter().any(|feature| feature == "xattr") {
+            transaction = transaction.with_xattrs(
+                self.configured_value("PORTAGE_XATTR_EXCLUDE")
+                    .into_iter()
+                    .flat_map(str::split_whitespace),
+            );
+        }
+        transaction =
+            transaction.with_fix_lafiles(features.iter().any(|feature| feature == "fixlafiles"));
+        for (owner, paths) in &existing_owners {
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            transaction = transaction.with_existing_owner(owner, &paths);
+        }
+        transaction = transaction.with_protect_owned(
+            features.iter().any(|feature| feature == "protect-owned")
+                || !self.has_configured_value("FEATURES"),
+        );
+        if noconfmem {
+            transaction = transaction.without_config_memory();
+        }
+        let mut pending = transaction
+            .run_pending()
             .map_err(|e| SessionError::Io(e.to_string()))?;
 
+        let mut recorded: HashSet<String> = pending
+            .result()
+            .contents
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect();
+        for entry in preserved_contents {
+            if recorded.insert(entry.path().to_string()) {
+                pending.result_mut().contents.push(entry);
+            }
+        }
+
+        if let Err(error) = crate::vardb::write_config_memory(&vdb, &pending.result().config_memory)
+        {
+            let rollback = pending.rollback().err().map(|error| error.to_string());
+            return Err(merge_recording_failure(
+                SessionError::Vardb(error.to_string()),
+                None,
+                rollback,
+            ));
+        }
+
         // Record into the VDB using the available metadata (or a default).
-        let metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
-        crate::vardb::record_install(
-            &crate::vardb::vdb_path(&self.eroot),
-            cpv,
-            &metadata,
-            &result.contents,
-        )
-        .map_err(|e| SessionError::Vardb(e.to_string()))?;
+        if let Err(error) =
+            crate::vardb::record_install(&vdb, cpv, &metadata, &pending.result().contents)
+        {
+            let memory_restore = crate::vardb::write_config_memory(&vdb, &original_config_memory)
+                .err()
+                .map(|error| error.to_string());
+            let rollback = pending.rollback().err().map(|error| error.to_string());
+            return Err(merge_recording_failure(
+                SessionError::Vardb(error.to_string()),
+                memory_restore,
+                rollback,
+            ));
+        }
+        let result = pending.commit();
+
+        let new_paths: HashSet<&str> = result.contents.iter().map(|entry| entry.path()).collect();
+        let protected_originals: HashSet<String> = result
+            .contents
+            .iter()
+            .filter_map(protected_original_path)
+            .collect();
+        let remaining_owned_paths: Vec<&str> = existing_owners
+            .iter()
+            .flat_map(|(_, paths)| paths.iter().map(String::as_str))
+            .collect();
+        for (old_cpv, _, old_contents) in &replaced {
+            let stale: Vec<_> = old_contents
+                .iter()
+                .filter(|entry| {
+                    !new_paths.contains(entry.path()) && !protected_originals.contains(entry.path())
+                })
+                .cloned()
+                .collect();
+            crate::executor::unmerge::unmerge_with_owners(
+                &self.eroot,
+                &stale,
+                &remaining_owned_paths,
+            )
+            .map_err(|err| SessionError::Io(err.to_string()))?;
+            if old_cpv != cpv {
+                crate::vardb::remove_install(&vdb, old_cpv)
+                    .map_err(|err| SessionError::Vardb(err.to_string()))?;
+            }
+        }
+
+        if let Some((registry, plan)) = &mut preservation {
+            for (old_cpv, old_metadata, _) in &replaced {
+                registry.unregister(&preserved_owner(old_cpv, old_metadata)?);
+            }
+            let applied = registry
+                .apply(std::mem::take(plan))
+                .map_err(preserved_libs_error)?;
+            self.remove_pruned_contents(&applied)?;
+            self.prune_preserved_libs(registry, &outgoing, &[])?;
+        } else if let Some(registry) = &mut existing_registry {
+            self.prune_preserved_libs(registry, &BTreeSet::new(), &[])?;
+        }
 
         if !oneshot {
             self.add_to_world(cpv)?;
         }
         Ok(result)
+    }
+
+    fn add_image_soname_metadata(
+        &self,
+        image: &Path,
+        metadata: &mut crate::dbapi::PackageMetadata,
+    ) -> Result<(), SessionError> {
+        use crate::dynlibs::{NeededElfEntry, SonameDepsProcessor};
+
+        let mut candidates = Vec::new();
+        if let Some(parent) = image.parent() {
+            candidates.push(parent.join("build-info/NEEDED.ELF.2"));
+        }
+        candidates.push(image.join("build-info/NEEDED.ELF.2"));
+        candidates.push(image.join("NEEDED.ELF.2"));
+        let Some(needed_path) = candidates.into_iter().find(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+        }) else {
+            return Ok(());
+        };
+        let build_info = needed_path.parent().unwrap_or(image);
+        let provides_exclude =
+            read_bounded_build_info(&build_info.join("PROVIDES_EXCLUDE"))?.unwrap_or_default();
+        let requires_exclude =
+            read_bounded_build_info(&build_info.join("REQUIRES_EXCLUDE"))?.unwrap_or_default();
+        let mut processor = SonameDepsProcessor::new(&provides_exclude, &requires_exclude)
+            .map_err(|error| SessionError::Io(format!("{}: {error}", needed_path.display())))?;
+        let needed = read_bounded_build_info(&needed_path)?.unwrap_or_default();
+        for line in needed.lines().filter(|line| !line.is_empty()) {
+            let entry = NeededElfEntry::parse(line)
+                .map_err(|error| SessionError::Io(format!("{}: {error}", needed_path.display())))?;
+            processor
+                .add(entry)
+                .map_err(|error| SessionError::Io(format!("{}: {error}", needed_path.display())))?;
+        }
+        let sonames = processor.process();
+        if needed.is_empty() {
+            metadata.deps.remove("NEEDED.ELF.2");
+        } else {
+            metadata
+                .deps
+                .insert("NEEDED.ELF.2".to_string(), needed.trim_end().to_string());
+        }
+        match sonames.provides_metadata() {
+            Some(value) => {
+                metadata
+                    .deps
+                    .insert("PROVIDES".to_string(), value.trim_end().to_string());
+            }
+            None => {
+                metadata.deps.remove("PROVIDES");
+            }
+        }
+        match sonames.requires_metadata() {
+            Some(value) => {
+                metadata
+                    .deps
+                    .insert("REQUIRES".to_string(), value.trim_end().to_string());
+            }
+            None => {
+                metadata.deps.remove("REQUIRES");
+            }
+        }
+        Ok(())
+    }
+
+    fn dependency_use_flags(&self, metadata: &crate::dbapi::PackageMetadata) -> BTreeSet<String> {
+        let mut enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+        let declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
+        enabled.extend(
+            self.use_flags()
+                .into_iter()
+                .filter(|flag| declared.is_empty() || declared.contains(flag.as_str())),
+        );
+        enabled
+    }
+
+    fn installed_blockers(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+        installed: &PackageDb,
+    ) -> Result<BTreeSet<String>, SessionError> {
+        let use_flags = self.dependency_use_flags(metadata);
+        let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        let mut blocked = BTreeSet::new();
+        for key in PACKAGE_DEPENDENCY_KEYS {
+            let Some(value) = metadata.raw(key) else {
+                continue;
+            };
+            let nodes = use_reduce(value, &options).map_err(|error| {
+                SessionError::Config(format!("invalid {key} for {cpv}: {error}"))
+            })?;
+            collect_installed_blockers(&nodes, installed, &mut blocked);
+        }
+        Ok(blocked)
+    }
+
+    fn realize_slot_operator_dependencies(
+        &self,
+        cpv: &str,
+        installed: &PackageDb,
+        metadata: &mut crate::dbapi::PackageMetadata,
+    ) -> Result<(), SessionError> {
+        let use_flags = self.dependency_use_flags(metadata);
+        let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        for key in PACKAGE_DEPENDENCY_KEYS {
+            let Some(value) = metadata.raw(key) else {
+                continue;
+            };
+            let mut nodes = use_reduce(value, &options).map_err(|error| {
+                SessionError::Config(format!("invalid {key} for {cpv}: {error}"))
+            })?;
+            realize_slot_operator_nodes(&mut nodes, installed);
+            metadata
+                .deps
+                .insert((*key).to_string(), crate::dep::paren_enclose(&nodes));
+        }
+        Ok(())
+    }
+
+    fn installed_libc_providers(&self, installed: &PackageDb) -> Result<Vec<String>, SessionError> {
+        let mut providers = BTreeSet::new();
+        for (virtual_cpv, metadata) in installed
+            .iter()
+            .filter(|(cpv, _)| crate::version::split_cpv(cpv).0 == "virtual/libc")
+        {
+            let use_flags = self.dependency_use_flags(metadata);
+            let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            let Some(rdepend) = metadata.raw("RDEPEND") else {
+                continue;
+            };
+            let nodes = use_reduce(rdepend, &options).map_err(|error| {
+                SessionError::Vardb(format!("invalid RDEPEND for {virtual_cpv}: {error}"))
+            })?;
+            collect_installed_provider_matches(&nodes, installed, &mut providers);
+        }
+        Ok(providers.into_iter().collect())
+    }
+
+    fn inject_libc_dependency(
+        &self,
+        cpv: &str,
+        image: &Path,
+        installed: &PackageDb,
+        metadata: &mut crate::dbapi::PackageMetadata,
+    ) -> Result<(), SessionError> {
+        let has_needed_metadata = metadata
+            .raw("NEEDED.ELF.2")
+            .is_some_and(|value| !value.trim().is_empty());
+        if !has_needed_metadata && !image_contains_elf(image)? {
+            return Ok(());
+        }
+
+        let providers = self.installed_libc_providers(installed)?;
+        let package = crate::version::split_cpv(cpv).0;
+        if providers
+            .iter()
+            .any(|provider| crate::version::split_cpv(provider).0 == package)
+        {
+            return Ok(());
+        }
+
+        let mut rdepend = metadata
+            .raw("RDEPEND")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        for provider in providers {
+            let atom = format!(">={provider}");
+            if !rdepend.split_whitespace().any(|existing| existing == atom) {
+                if !rdepend.is_empty() {
+                    rdepend.push(' ');
+                }
+                rdepend.push_str(&atom);
+            }
+        }
+        if !rdepend.is_empty() {
+            metadata.deps.insert("RDEPEND".to_string(), rdepend);
+        }
+        Ok(())
+    }
+
+    fn package_transaction_lock(
+        &self,
+    ) -> Result<crate::executor::locks::AdvisoryLock, SessionError> {
+        crate::vardb::prepare_vdb_root(&self.eroot)
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        crate::executor::locks::AdvisoryLock::acquire(
+            &self.eroot,
+            Path::new("var/db/pkg/.diverge-transaction.lock"),
+        )
+        .map_err(|error| SessionError::Io(format!("package transaction lock: {error}")))
+    }
+
+    fn preserve_libs_enabled(&self) -> bool {
+        self.configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "preserve-libs")
+    }
+
+    fn installed_dynlib_index(
+        &self,
+        installed: &PackageDb,
+        registry: Option<&crate::preserved_libs::PreservedLibsRegistry>,
+        extra_packages: &[(&str, &crate::dbapi::PackageMetadata)],
+        extra_entries: &[(String, crate::dynlibs::NeededElfEntry)],
+    ) -> Result<crate::dynlibs::InstalledDynlibIndex, SessionError> {
+        let mut default_paths = vec![
+            "/lib".to_string(),
+            "/lib64".to_string(),
+            "/usr/lib".to_string(),
+            "/usr/lib64".to_string(),
+        ];
+        if let Some(ldpath) = self.configured_value("LDPATH") {
+            default_paths.extend(
+                ldpath
+                    .split(|character: char| character == ':' || character.is_whitespace())
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        let mut index = crate::dynlibs::InstalledDynlibIndex::new(&default_paths);
+        for (owner, metadata) in installed.iter() {
+            add_needed_metadata(&mut index, owner, metadata)?;
+        }
+        if let Some(registry) = registry {
+            self.add_scanned_preserved_libs(&mut index, registry)?;
+        }
+        for (owner, entry) in extra_entries {
+            index
+                .add(Some(owner), entry.clone())
+                .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        }
+        for (owner, metadata) in extra_packages {
+            add_needed_metadata(&mut index, owner, metadata)?;
+        }
+        Ok(index)
+    }
+
+    fn add_scanned_preserved_libs(
+        &self,
+        index: &mut crate::dynlibs::InstalledDynlibIndex,
+        registry: &crate::preserved_libs::PreservedLibsRegistry,
+    ) -> Result<(), SessionError> {
+        let scanelf = Path::new("/usr/bin/scanelf");
+        if registry.is_empty() || !scanelf.is_file() {
+            return Ok(());
+        }
+        let root = self
+            .eroot
+            .canonicalize()
+            .map_err(|error| SessionError::Io(format!("{}: {error}", self.eroot.display())))?;
+        let owners: BTreeMap<String, String> = registry
+            .records()
+            .flat_map(|record| {
+                record
+                    .paths()
+                    .iter()
+                    .map(move |path| (path.as_str().to_string(), record.owner().cpv().to_string()))
+            })
+            .collect();
+        let physical: Vec<PathBuf> = owners
+            .keys()
+            .map(|path| root.join(path.trim_start_matches('/')))
+            .collect();
+        for paths in physical.chunks(256) {
+            let output = std::process::Command::new(scanelf)
+                .arg("-BF")
+                .arg("%a;%F;%S;%r;%n")
+                .args(paths)
+                .env_clear()
+                .output()
+                .map_err(|error| SessionError::Io(format!("{}: {error}", scanelf.display())))?;
+            if !output.status.success() {
+                return Err(SessionError::Io(format!(
+                    "{} exited with {}: {}",
+                    scanelf.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            let stdout = String::from_utf8(output.stdout)
+                .map_err(|error| SessionError::Io(format!("scanelf output: {error}")))?;
+            for line in stdout.lines().filter(|line| !line.is_empty()) {
+                let Ok(mut entry) = crate::dynlibs::NeededElfEntry::parse(line) else {
+                    continue;
+                };
+                if let Some(arch) = entry.arch.strip_prefix("EM_") {
+                    entry.arch = arch.to_string();
+                }
+                let Ok(relative) = Path::new(&entry.filename).strip_prefix(&root) else {
+                    continue;
+                };
+                let Some(relative) = relative.to_str() else {
+                    continue;
+                };
+                let virtual_path = format!("/{}", relative.trim_start_matches('/'));
+                entry.filename = virtual_path.clone();
+                index
+                    .add(owners.get(&virtual_path).map(String::as_str), entry)
+                    .map_err(|error| SessionError::Vardb(error.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_preserved_libs(
+        &self,
+        registry: &mut crate::preserved_libs::PreservedLibsRegistry,
+        removed_owners: &BTreeSet<String>,
+        extra_entries: &[(String, crate::dynlibs::NeededElfEntry)],
+    ) -> Result<(), SessionError> {
+        if registry.is_empty() {
+            return Ok(());
+        }
+        let installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        let index = self.installed_dynlib_index(&installed, Some(registry), &[], extra_entries)?;
+        let plan = registry
+            .plan_prune(&index, removed_owners)
+            .map_err(preserved_libs_error)?;
+        let applied = registry.apply(plan).map_err(preserved_libs_error)?;
+        self.remove_pruned_contents(&applied)
+    }
+
+    fn remove_pruned_contents(
+        &self,
+        applied: &crate::preserved_libs::PreservedLibsApply,
+    ) -> Result<(), SessionError> {
+        let vdb = crate::vardb::vdb_path(&self.eroot);
+        for (owner, paths) in applied.removed_paths() {
+            let relative = paths
+                .iter()
+                .map(|path| path.as_str().trim_start_matches('/').to_string())
+                .collect();
+            crate::vardb::remove_from_contents(&vdb, owner.cpv(), &relative)
+                .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Builds the CONFIG_PROTECT resolver from this session's variables
@@ -254,6 +2266,92 @@ impl Session {
         self.eroot.join("var/lib/portage/world")
     }
 
+    /// The selected-set favorites file (`<eroot>/var/lib/portage/world_sets`).
+    pub fn world_sets_path(&self) -> PathBuf {
+        self.eroot.join("var/lib/portage/world_sets")
+    }
+
+    /// Removes matching entries from the favorites files without unmerging the
+    /// corresponding installed packages.
+    fn deselect_action(&self, request: &EmergeRequest) -> String {
+        if !request.options.pretend && !self.mutation_allowed() {
+            return "!!! refusing to modify world in ROOT=/ (set DIVERGE_ALLOW_ROOT to override)\n"
+                .to_string();
+        }
+
+        let world_path = self.world_path();
+        let mut world = crate::sets::WorldFile::parse(
+            &std::fs::read_to_string(&world_path).unwrap_or_default(),
+        );
+        let mut output = String::new();
+        let mut changed = false;
+        for selected in world.atoms().to_vec() {
+            let Ok(selected_atom) = Atom::parse_with_options(
+                &selected,
+                AtomParseOptions {
+                    allow_wildcard: true,
+                    allow_repo: true,
+                },
+            ) else {
+                continue;
+            };
+            let matches = request.targets.iter().any(|target| {
+                target.intersects(&selected_atom)
+                    && !(target.slot.is_some() && selected_atom.slot.is_none())
+                    && !(target.repo.is_some() && selected_atom.repo.is_none())
+            });
+            if matches {
+                changed = true;
+                let action = if request.options.pretend {
+                    "Would remove"
+                } else {
+                    "Removing"
+                };
+                output.push_str(&format!(
+                    ">>> {action} {selected} from \"world\" favorites file...\n"
+                ));
+                if !request.options.pretend {
+                    world.remove(&selected);
+                }
+            }
+        }
+
+        let world_sets_path = self.world_sets_path();
+        let mut world_sets = crate::sets::WorldFile::parse(
+            &std::fs::read_to_string(&world_sets_path).unwrap_or_default(),
+        );
+        for set in &request.sets {
+            let selected = format!("@{set}");
+            if world_sets.atoms().contains(&selected) {
+                changed = true;
+                let action = if request.options.pretend {
+                    "Would remove"
+                } else {
+                    "Removing"
+                };
+                output.push_str(&format!(
+                    ">>> {action} {selected} from \"world_sets\" favorites file...\n"
+                ));
+                if !request.options.pretend {
+                    world_sets.remove(&selected);
+                }
+            }
+        }
+
+        if !request.options.pretend && changed {
+            if let Err(error) = write_selected_file(&world_path, &world.render()) {
+                return format!("!!! {error}\n");
+            }
+            if let Err(error) = write_selected_file(&world_sets_path, &world_sets.render()) {
+                return format!("!!! {error}\n");
+            }
+        }
+        if !changed {
+            output.push_str(">>> No matching atoms found in \"world\" favorites file...\n");
+        }
+        output
+    }
+
     /// Adds a cpv's `category/package` to the world file (read-modify-write),
     /// creating it if absent. Returns whether it was newly added.
     fn add_to_world(&self, cpv: &str) -> Result<bool, SessionError> {
@@ -273,6 +2371,39 @@ impl Session {
         Ok(added)
     }
 
+    fn remove_from_world(&self, removed_cpvs: &[String]) -> Result<(), SessionError> {
+        if removed_cpvs.is_empty() {
+            return Ok(());
+        }
+        let path = self.world_path();
+        let mut world =
+            crate::sets::WorldFile::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+        let mut changed = false;
+        for selected in world.atoms().to_vec() {
+            let Ok(atom) = Atom::parse_with_options(
+                &selected,
+                AtomParseOptions {
+                    allow_wildcard: true,
+                    allow_repo: true,
+                },
+            ) else {
+                continue;
+            };
+            if self
+                .installed
+                .match_atom(&atom)
+                .iter()
+                .any(|cpv| removed_cpvs.contains(cpv))
+            {
+                changed |= world.remove(&selected);
+            }
+        }
+        if changed {
+            write_selected_file(&path, &world.render())?;
+        }
+        Ok(())
+    }
+
     /// Unmerges an installed package: removes its recorded files from the root
     /// (using the merge result's contents) and deletes its VDB entry. Used by
     /// the unmerge action. Writes only under `self.eroot`.
@@ -281,25 +2412,785 @@ impl Session {
         cpv: &str,
         contents: &[crate::executor::ContentEntry],
     ) -> Result<(), SessionError> {
-        crate::executor::unmerge(&self.eroot, contents)
-            .map_err(|e| SessionError::Io(e.to_string()))?;
-        crate::vardb::remove_install(&crate::vardb::vdb_path(&self.eroot), cpv)
-            .map_err(|e| SessionError::Vardb(e.to_string()))?;
+        let mut phase_spawner = self.ebuild_spawner();
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.unmerge_package_with_lifecycle(cpv, contents, &mut phase_spawner, &mut command_runner)
+    }
+
+    /// Unmerges one package with injectable installed-phase and command seams.
+    pub fn unmerge_package_with_lifecycle(
+        &self,
+        cpv: &str,
+        contents: &[crate::executor::ContentEntry],
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<(), SessionError> {
+        if !self.mutation_allowed() {
+            return Err(SessionError::Io(
+                "refusing to unmerge from ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
+            ));
+        }
+        let _lock = self.package_transaction_lock()?;
+        self.unmerge_package_with_lifecycle_locked(
+            cpv,
+            contents,
+            &BTreeSet::from([cpv.to_string()]),
+            phase_spawner,
+            command_runner,
+        )
+    }
+
+    fn unmerge_package_with_lifecycle_locked(
+        &self,
+        cpv: &str,
+        contents: &[crate::executor::ContentEntry],
+        removing: &BTreeSet<String>,
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<(), SessionError> {
+        let installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        let mut preservation = if self.preserve_libs_enabled() {
+            let metadata = installed.metadata(cpv).ok_or_else(|| {
+                SessionError::Vardb(format!("installed metadata is missing for {cpv}"))
+            })?;
+            let registry = crate::preserved_libs::PreservedLibsRegistry::load(&self.eroot)
+                .map_err(preserved_libs_error)?;
+            let index = self.installed_dynlib_index(&installed, Some(&registry), &[], &[])?;
+            let owner = preserved_owner(cpv, metadata)?;
+            let plan = registry
+                .plan_preservation(&index, owner.clone(), removing)
+                .map_err(preserved_libs_error)?;
+            let retained_entries = retained_needed_entries(cpv, metadata, plan.retained_paths())?;
+            Some((registry, plan, owner, retained_entries))
+        } else {
+            None
+        };
+        let retained: BTreeSet<&str> = preservation
+            .as_ref()
+            .map(|(_, plan, _, _)| {
+                plan.retained_paths()
+                    .iter()
+                    .map(|path| path.as_str().trim_start_matches('/'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let removable_contents: Vec<_> = contents
+            .iter()
+            .filter(|entry| !retained.contains(entry.path()))
+            .cloned()
+            .collect();
+        let vdb = crate::vardb::vdb_path(&self.eroot);
+        let remaining_owned_paths: Vec<String> = installed
+            .iter()
+            .filter(|(installed_cpv, _)| !removing.contains(*installed_cpv))
+            .flat_map(|(installed_cpv, _)| crate::vardb::read_contents(&vdb, installed_cpv))
+            .map(|entry| entry.path().to_string())
+            .collect();
+        let remaining_owned_paths: Vec<&str> =
+            remaining_owned_paths.iter().map(String::as_str).collect();
+        let lifecycle = self.installed_lifecycle(cpv)?;
+        if let Some(lifecycle) = &lifecycle
+            && lifecycle.run_prerm
+        {
+            let phase = crate::executor::Phase::PkgPrerm;
+            let outcome = phase_spawner.run_phase(phase, &lifecycle.context.environment(phase));
+            if !outcome.success {
+                return Err(SessionError::Io(format!(
+                    "pkg_prerm failed for {cpv}; package was not removed: {}",
+                    phase_failure_message(&outcome)
+                )));
+            }
+        }
+
+        crate::executor::unmerge::unmerge_with_owners(
+            &self.eroot,
+            &removable_contents,
+            &remaining_owned_paths,
+        )
+        .map_err(|e| SessionError::Io(e.to_string()))?;
+        crate::vardb::remove_install(&vdb, cpv).map_err(|e| SessionError::Vardb(e.to_string()))?;
+
+        let mut failures = Vec::new();
+        if let Some((registry, plan, owner, retained_entries)) = &mut preservation {
+            registry.unregister(owner);
+            let preservation_result = registry
+                .apply(std::mem::take(plan))
+                .map_err(preserved_libs_error)
+                .and_then(|applied| self.remove_pruned_contents(&applied))
+                .and_then(|()| self.prune_preserved_libs(registry, removing, retained_entries));
+            if let Err(error) = preservation_result {
+                failures.push(format!("preserved-libs update failed: {error}"));
+            }
+        }
+        if let Some(lifecycle) = &lifecycle
+            && lifecycle.run_postrm
+        {
+            let phase = crate::executor::Phase::PkgPostrm;
+            let outcome = phase_spawner.run_phase(phase, &lifecycle.context.environment(phase));
+            if !outcome.success {
+                failures.push(format!(
+                    "pkg_postrm failed: {}",
+                    phase_failure_message(&outcome)
+                ));
+            }
+        }
+        if !contents.is_empty()
+            && let Err(error) = self.run_post_transaction_hooks(command_runner)
+        {
+            failures.push(format!("post-transaction hook failed: {error}"));
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(SessionError::Io(format!(
+                "{cpv} was removed from the filesystem and VDB; {}",
+                failures.join("; ")
+            )))
+        }
+    }
+
+    fn installed_lifecycle(&self, cpv: &str) -> Result<Option<InstalledLifecycle>, SessionError> {
+        use crate::executor::{BuildDirs, PhaseContext};
+
+        let Some(metadata) = self.installed.metadata(cpv) else {
+            return Ok(None);
+        };
+        let defined = metadata.raw("DEFINED_PHASES").unwrap_or_default();
+        let phase_is_defined = |name: &str| {
+            defined.trim().is_empty()
+                || defined
+                    .split_whitespace()
+                    .any(|phase| phase == name || phase.strip_prefix("pkg_") == Some(name))
+        };
+        let run_prerm = phase_is_defined("prerm");
+        let run_postrm = phase_is_defined("postrm");
+        if !run_prerm && !run_postrm {
+            return Ok(None);
+        }
+
+        let Some((category, pf)) = cpv.split_once('/') else {
+            return Err(SessionError::Vardb(format!("invalid installed cpv: {cpv}")));
+        };
+        if !safe_path_component(category) || !safe_path_component(pf) {
+            return Err(SessionError::Vardb(format!("unsafe installed cpv: {cpv}")));
+        }
+        let package_dir = crate::vardb::vdb_path(&self.eroot).join(category).join(pf);
+        let installed_ebuild = package_dir.join(format!("{pf}.ebuild"));
+        match std::fs::symlink_metadata(&installed_ebuild) {
+            Ok(file) if file.file_type().is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(SessionError::Io(format!(
+                    "{}: {error}",
+                    installed_ebuild.display()
+                )));
+            }
+        }
+
+        let build_dir = self.eroot.join("var/tmp/portage").join(cpv);
+        let staging_dir = create_lifecycle_staging_dir(&build_dir)?;
+        let staged_ebuild = staging_dir.join(format!("{pf}.ebuild"));
+        if let Err(error) = std::fs::copy(&installed_ebuild, &staged_ebuild) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(SessionError::Io(format!(
+                "{}: {error}",
+                installed_ebuild.display()
+            )));
+        }
+        let environment = package_dir.join("environment.bz2");
+        match std::fs::symlink_metadata(&environment) {
+            Ok(file) if file.file_type().is_file() => {
+                if let Err(error) = std::fs::copy(&environment, staging_dir.join("environment.bz2"))
+                {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    return Err(SessionError::Io(format!(
+                        "{}: {error}",
+                        environment.display()
+                    )));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(SessionError::Io(format!(
+                    "{}: {error}",
+                    environment.display()
+                )));
+            }
+        }
+        Ok(Some(InstalledLifecycle {
+            context: PhaseContext {
+                ebuild: staged_ebuild,
+                cpv: cpv.to_string(),
+                eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
+                root: self.eroot.clone(),
+                dirs: BuildDirs::new(build_dir, &staging_dir),
+                use_flags: metadata.use_enabled.clone(),
+            },
+            run_prerm,
+            run_postrm,
+            staging_dir,
+        }))
+    }
+
+    fn run_post_transaction_hooks(
+        &self,
+        runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<(), String> {
+        let base_env = || {
+            vec![
+                (
+                    OsString::from("PATH"),
+                    OsString::from("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                ),
+                (
+                    OsString::from("ROOT"),
+                    self.eroot.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("EROOT"),
+                    self.eroot.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("PORTAGE_CONFIGROOT"),
+                    self.config_root.as_os_str().to_os_string(),
+                ),
+            ]
+        };
+        if self.eroot.join("etc/env.d").is_dir() {
+            runner.run(&PostTransactionCommand {
+                program: PathBuf::from("/usr/bin/env-update"),
+                args: vec![OsString::from("--no-ldconfig")],
+                env: base_env(),
+            })?;
+        }
+        if self.eroot.join("etc/ld.so.conf").is_file() {
+            runner.run(&PostTransactionCommand {
+                program: PathBuf::from("/usr/bin/ldconfig"),
+                args: vec![OsString::from("-r"), self.eroot.as_os_str().to_os_string()],
+                env: base_env(),
+            })?;
+        }
+        if self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "noinfo")
+        {
+            return Ok(());
+        }
+
+        for info_dir in self.info_directories() {
+            let entries = match std::fs::read_dir(&info_dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("{}: {error}", info_dir.display())),
+            };
+            let mut files = Vec::new();
+            let mut keep = false;
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("{}: {error}", info_dir.display()))?;
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b".keepinfodir") {
+                    keep = true;
+                    break;
+                }
+                let file_type = entry
+                    .file_type()
+                    .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+                if file_type.is_file() && !is_info_index_file(&name) {
+                    files.push(entry.path());
+                }
+            }
+            if keep {
+                continue;
+            }
+            files.sort();
+            let dir_file = info_dir.join("dir");
+            for file in files {
+                let mut dir_arg = OsString::from("--dir-file=");
+                dir_arg.push(&dir_file);
+                runner.run(&PostTransactionCommand {
+                    program: PathBuf::from("/usr/bin/install-info"),
+                    args: vec![dir_arg, file.into_os_string()],
+                    env: vec![
+                        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+                        (OsString::from("LANG"), OsString::from("C")),
+                        (OsString::from("LANGUAGE"), OsString::from("C")),
+                    ],
+                })?;
+            }
+        }
         Ok(())
+    }
+
+    fn info_directories(&self) -> Vec<PathBuf> {
+        let mut configured = Vec::new();
+        for name in ["INFOPATH", "INFODIR"] {
+            if let Some(value) = self.configured_value(name) {
+                configured.extend(value.split(':').filter(|value| !value.is_empty()));
+            }
+        }
+        if configured.is_empty() {
+            configured.push("/usr/share/info");
+        }
+        configured
+            .into_iter()
+            .filter_map(|path| validated_root_scoped_path(&self.eroot, Path::new(path)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn ebuild_spawner(&self) -> SessionEbuildSpawner {
+        SessionEbuildSpawner {
+            inner: crate::executor::EbuildSpawner::new()
+                .with_eclass_locations(self.repos.iter().map(|repo| repo.location.clone())),
+            environment: self.phase_environment(),
+            package_environments: self
+                .package_phase_environments()
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    fn ebuild_spawner_for_request(&self, request: &EmergeRequest) -> SessionEbuildSpawner {
+        let mut spawner = self.ebuild_spawner();
+        spawner.environment = self.phase_environment_for_request(request);
+        spawner
+    }
+
+    fn package_phase_environments(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>, SessionError> {
+        let config = self.typed_config()?;
+        let mut initial: BTreeMap<String, String> = self
+            .variables
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        initial.extend(self.phase_environment());
+        let mut environments = BTreeMap::new();
+        for cpv in self.available.cpv_all() {
+            let Some(metadata) = self.available.metadata(&cpv) else {
+                continue;
+            };
+            let files = config
+                .package_environment
+                .rules
+                .iter()
+                .filter(|rule| metadata.matches_atom(&cpv, &rule.atom))
+                .flat_map(|rule| rule.files.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            if files.is_empty() {
+                continue;
+            }
+            let settings = config
+                .package_environment
+                .settings(files, &initial)
+                .map_err(|error| SessionError::Config(error.to_string()))?;
+            environments.insert(cpv, settings);
+        }
+        Ok(environments)
+    }
+
+    fn typed_config(&self) -> Result<PortageConfig, SessionError> {
+        PortageConfig::load(&self.config_root, profile_paths(&self.config_root)?)
+            .map_err(|error| SessionError::Config(error.to_string()))
+    }
+
+    pub(crate) fn mirror_policy(&self) -> Result<crate::config::MirrorPolicy, SessionError> {
+        self.typed_config().map(|config| config.mirrors)
+    }
+
+    /// Returns validated bashrc paths selected for a package without sourcing them.
+    pub fn selected_bashrcs(&self, cpv: &str) -> Result<Vec<PathBuf>, SessionError> {
+        let config = self.typed_config()?;
+        let mut selected = config.bashrc.global.into_iter().collect::<Vec<_>>();
+        selected.extend(config.bashrc.profile);
+        if let Some(metadata) = self
+            .available
+            .metadata(cpv)
+            .or_else(|| self.installed.metadata(cpv))
+        {
+            for rule in config.bashrc.package {
+                if metadata.matches_atom(cpv, &rule.atom) {
+                    selected.extend(rule.files);
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    fn phase_environment(&self) -> BTreeMap<String, String> {
+        let (default_uid, default_gid) = root_owner_ids(&self.eroot);
+        BTreeMap::from([
+            (
+                "FEATURES".to_string(),
+                self.configured_tokens("FEATURES").join(" "),
+            ),
+            (
+                "PORTAGE_BUILD_UID".to_string(),
+                self.configured_value("PORTAGE_BUILD_UID")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_uid.to_string()),
+            ),
+            (
+                "PORTAGE_BUILD_GID".to_string(),
+                self.configured_value("PORTAGE_BUILD_GID")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_gid.to_string()),
+            ),
+        ])
+    }
+
+    fn phase_environment_for_request(&self, request: &EmergeRequest) -> BTreeMap<String, String> {
+        let mut environment = self.phase_environment();
+        if request.options.fail_clean != crate::cli::YesNo::Unset {
+            let mut features = self.configured_tokens("FEATURES");
+            features.retain(|feature| feature != "fail-clean");
+            if request.options.fail_clean.is_yes() {
+                features.push("fail-clean".to_string());
+            }
+            environment.insert("FEATURES".to_string(), features.join(" "));
+        }
+        environment
+    }
+
+    fn build_identity(&self) -> Result<(u32, u32), SessionError> {
+        let environment = self.phase_environment();
+        let parse = |key: &str| {
+            let value = environment.get(key).expect("build identity is populated");
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(SessionError::Config(format!(
+                    "{key} must be a numeric uid/gid, got {value:?}"
+                )));
+            }
+            value.parse::<u32>().map_err(|_| {
+                SessionError::Config(format!("{key} is outside the supported uid/gid range"))
+            })
+        };
+        Ok((parse("PORTAGE_BUILD_UID")?, parse("PORTAGE_BUILD_GID")?))
+    }
+
+    fn prepare_build_dirs(&self, cpvs: &[String], build_root: &Path) -> Result<(), SessionError> {
+        let (uid, gid) = self.build_identity()?;
+        for cpv in cpvs {
+            let dirs = crate::executor::BuildDirs::new(build_root.join(cpv), build_root.join(cpv));
+            for path in [&dirs.build_dir, &dirs.work_dir, &dirs.temp_dir] {
+                std::fs::create_dir_all(path)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+            }
+            ensure_build_dir_ownership(&dirs, uid, gid)?;
+        }
+        Ok(())
+    }
+
+    fn execute_merge_request(&self, request: &EmergeRequest) -> String {
+        let changed_deps_report = self.changed_deps_report(request);
+        match self.prepare_autounmask(request) {
+            Ok(Some(output)) => return output,
+            Ok(None) => {}
+            Err(error) => return format!("!!! {error}\n"),
+        }
+        let jobs = requested_job_count(&request.options);
+        // One control can track only one live process group, so reuse it only
+        // for serial execution and allocate per task when builds are parallel.
+        let serial_control = (jobs == 1).then(crate::executor::spawn::ProcessGroupControl::default);
+        let merge_control = serial_control.clone().unwrap_or_default();
+        let mut merge_spawner = self
+            .ebuild_spawner_for_request(request)
+            .with_process_control(merge_control);
+        let template = self.ebuild_spawner_for_request(request);
+        let mut factory = move |_cpv: &str, _cancellation| {
+            let control = serial_control.clone().unwrap_or_default();
+            crate::executor::ScheduledTask::new(Box::new(
+                template.clone().with_process_control(control.clone()),
+            ))
+            .with_process_control(control)
+        };
+        let result = self.merge_action_with_scheduler_controls(
+            request,
+            &mut merge_spawner,
+            &mut factory,
+            &mut |_| {},
+            |_| None,
+        );
+        let successful = result.as_ref().is_ok_and(|report| report.failed.is_none());
+        let mut output = render_merge(result);
+        output.push_str(&changed_deps_report);
+        if successful
+            && self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "news")
+        {
+            match self.news_counts() {
+                Ok(counts) => output.push_str(&crate::news::render_news_notifications(&counts)),
+                Err(error) => output.push_str(&format!("!!! News update failed: {error}\n")),
+            }
+        }
+        output
+    }
+
+    fn changed_deps_report(&self, request: &EmergeRequest) -> String {
+        if !request.options.changed_deps_report.is_yes()
+            || request.options.changed_deps.is_yes()
+            || request.options.dynamic_deps != crate::cli::YesNo::No
+        {
+            return String::new();
+        }
+        let mut baseline_request = request.clone();
+        baseline_request.options.changed_deps_report = crate::cli::YesNo::No;
+        let baseline = self.resolve(&baseline_request);
+        if baseline.error.is_some() {
+            return String::new();
+        }
+        let baseline: HashSet<String> = baseline.mergelist.into_iter().collect();
+        let mut probe = baseline_request;
+        probe.options.changed_deps = crate::cli::YesNo::Yes;
+        let changed = self.resolve(&probe);
+        if changed.error.is_some() {
+            return String::new();
+        }
+        let packages = changed
+            .mergelist
+            .into_iter()
+            .filter(|cpv| self.installed.metadata(cpv).is_some() && !baseline.contains(cpv))
+            .collect::<Vec<_>>();
+        if packages.is_empty() {
+            return String::new();
+        }
+        let mut output =
+            String::from("\n!!! Detected ebuild dependency change(s) without revision bump:\n\n");
+        for cpv in packages {
+            let repo = self
+                .installed
+                .metadata(&cpv)
+                .and_then(|metadata| metadata.repo.as_deref())
+                .unwrap_or("unknown");
+            output.push_str(&format!("    {cpv}::{repo}\n"));
+        }
+        output
+    }
+
+    fn prepare_autounmask(&self, request: &EmergeRequest) -> Result<Option<String>, SessionError> {
+        if request.options.autounmask == crate::cli::YesNo::No
+            || (!request.options.autounmask_write.is_yes()
+                && !request.options.autounmask_continue.is_yes())
+            || is_empty_resume_request(request)
+        {
+            return Ok(None);
+        }
+        let outcome = self.autounmask_probe(request);
+        if !outcome.needs_autounmask() {
+            return Ok(None);
+        }
+        let path = self.write_autounmask_keywords(&outcome.unstable_keywords)?;
+        if request.options.autounmask_continue.is_yes() {
+            return Ok(None);
+        }
+        let mut output = render_plan(request, &outcome, self);
+        output.push_str(&format!(
+            ">>> Autounmask changes written to {}.\n",
+            path.display()
+        ));
+        Ok(Some(output))
+    }
+
+    fn autounmask_only_action(&self, request: &EmergeRequest) -> String {
+        let outcome = self.autounmask_probe(request);
+        let mut output = render_plan(request, &outcome, self);
+        if !request.options.pretend
+            && request.options.autounmask_write.is_yes()
+            && outcome.needs_autounmask()
+        {
+            match self.write_autounmask_keywords(&outcome.unstable_keywords) {
+                Ok(path) => output.push_str(&format!(
+                    ">>> Autounmask changes written to {}.\n",
+                    path.display()
+                )),
+                Err(error) => return format!("!!! {error}\n"),
+            }
+        }
+        output
+    }
+
+    fn autounmask_probe(&self, request: &EmergeRequest) -> ResolveOutcome {
+        if request.options.autounmask == crate::cli::YesNo::No {
+            return self.resolve(request);
+        }
+        let mut probe = request.clone();
+        probe.options.autounmask = crate::cli::YesNo::Yes;
+        probe.options.autounmask_continue = crate::cli::YesNo::No;
+        self.resolve(&probe)
+    }
+
+    fn write_autounmask_keywords(&self, cpvs: &[String]) -> Result<PathBuf, SessionError> {
+        if !self.mutation_allowed() {
+            return Err(SessionError::Io(
+                "refusing to write autounmask changes for ROOT=/ (set DIVERGE_ALLOW_ROOT to override)"
+                    .to_string(),
+            ));
+        }
+        let base = self.config_root.join("etc/portage/package.accept_keywords");
+        let path = if base.is_dir() {
+            base.join("zz-diverge-autounmask")
+        } else {
+            base
+        };
+        let mut content = std::fs::read_to_string(&path).unwrap_or_default();
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        for cpv in cpvs {
+            let line = format!("={cpv} ~{}", self.arch());
+            if !content.lines().any(|existing| existing.trim() == line) {
+                content.push_str(&line);
+                content.push('\n');
+            }
+        }
+        write_selected_file(&path, &content)?;
+        Ok(path)
     }
 
     /// Dispatches a parsed request to the matching action renderer, returning
     /// the report text.
     pub fn dispatch(&self, request: &EmergeRequest) -> String {
+        if !request.options.pretend
+            && request.options.package_moves != crate::cli::YesNo::No
+            && !matches!(
+                request.action,
+                EmergeAction::Help
+                    | EmergeAction::Info
+                    | EmergeAction::Sync
+                    | EmergeAction::Version
+            )
+        {
+            match self.apply_global_updates() {
+                Ok(0) => {}
+                Ok(count) => {
+                    let mut out = format!(">>> Applied {count} global update command(s).\n");
+                    match self.refreshed_installed() {
+                        Ok(session) => out.push_str(&session.dispatch_action(request)),
+                        Err(error) => out.push_str(&format!("!!! Global update error: {error}\n")),
+                    }
+                    return out;
+                }
+                Err(error) => return format!("!!! Global update error: {error}\n"),
+            }
+        }
+        self.dispatch_action(request)
+    }
+
+    fn dispatch_action(&self, request: &EmergeRequest) -> String {
+        if request.action != EmergeAction::Sync && !request.options.sync_submodule.is_empty() {
+            return "!!! --sync-submodule is only valid with --sync.\n".to_string();
+        }
+        if request.options.ask.is_yes()
+            && !request.options.pretend
+            && matches!(
+                request.action,
+                EmergeAction::Depclean
+                    | EmergeAction::Deselect
+                    | EmergeAction::Unmerge
+                    | EmergeAction::Prune
+                    | EmergeAction::Clean
+                    | EmergeAction::RageClean
+            )
+        {
+            if !std::io::stdin().is_terminal() {
+                return ask_requires_terminal();
+            }
+            match ask_user_to_continue(request) {
+                Ok(true) => {}
+                Ok(false) => return "\nQuitting.\n".to_string(),
+                Err(err) => return format!("!!! {err}\n"),
+            }
+        }
         match request.action {
-            EmergeAction::Merge => self.pretend(request),
+            EmergeAction::Merge => {
+                if request.options.autounmask_only.is_yes() {
+                    let unsupported = self.unsupported_merge_options(request, false);
+                    if unsupported.is_empty() {
+                        self.autounmask_only_action(request)
+                    } else {
+                        format!(
+                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                            unsupported.join(", ")
+                        )
+                    }
+                } else if is_resume_with_arguments(request) {
+                    resume_unexpected_arguments(request)
+                } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
+                    nothing_to_resume()
+                } else if let Some(report) = self.resume_fetch_report(request) {
+                    report
+                } else if is_resume_pretend_request(request) {
+                    self.resume_pretend_action(request)
+                } else if is_resume_local_binary_request(request) {
+                    self.execute_merge_request(request)
+                } else if is_empty_resume_request(request) {
+                    let unsupported = unsupported_resume_merge_options(
+                        &request.options,
+                        self.installed.is_empty(),
+                    );
+                    if unsupported.is_empty() {
+                        self.execute_merge_request(request)
+                    } else {
+                        format!(
+                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                            unsupported.join(", ")
+                        )
+                    }
+                } else if request.options.pretend {
+                    let unsupported = session_option_unwired(&request.options);
+                    if unsupported.is_empty() {
+                        self.pretend(request)
+                    } else {
+                        format!(
+                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                            unsupported.join(", ")
+                        )
+                    }
+                } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
+                    ask_requires_terminal()
+                } else if request.options.ask.is_yes() {
+                    let unsupported = self.unsupported_merge_options(request, true);
+                    if !unsupported.is_empty() {
+                        return format!(
+                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                            unsupported.join(", ")
+                        );
+                    }
+                    print!("{}", self.pretend(request));
+                    match ask_user_to_continue(request) {
+                        Ok(true) => self.execute_merge_request(request),
+                        Ok(false) => "\nQuitting.\n".to_string(),
+                        Err(err) => format!("!!! {err}\n"),
+                    }
+                } else {
+                    let unsupported = self.unsupported_merge_options(request, false);
+                    if unsupported.is_empty() {
+                        self.execute_merge_request(request)
+                    } else {
+                        format!(
+                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                            unsupported.join(", ")
+                        )
+                    }
+                }
+            }
             EmergeAction::Search => self.search(&request.raw_targets),
-            EmergeAction::Depclean => self.depclean_report(request),
+            EmergeAction::Depclean if request.options.pretend => self.depclean_report(request),
+            EmergeAction::Depclean => render_removal(self.depclean_action(request), "removed"),
+            EmergeAction::Deselect => self.deselect_action(request),
             EmergeAction::ListSets => self.list_sets(),
             EmergeAction::Info => self.info(),
             EmergeAction::Version => version_banner(),
             EmergeAction::Moo => MOO.to_string(),
-            EmergeAction::Sync => self.sync_action(&mut crate::sync::LocalSync),
+            EmergeAction::Sync => self.sync_action_configured(request),
             EmergeAction::Regen | EmergeAction::Metadata => self.regen_action(),
             EmergeAction::Config => {
                 // Run pkg_config via the real process spawner against the vdb's
@@ -307,30 +3198,75 @@ impl Session {
                 let mut spawner = crate::executor::CommandSpawner::new("ebuild.sh");
                 self.config_action(&request.raw_targets, &mut spawner)
             }
-            EmergeAction::Unmerge => {
-                render_removal(self.unmerge_action(&request.raw_targets), "unmerged")
+            EmergeAction::Unmerge if request.options.pretend => {
+                render_removal_preview(&self.unmerge_candidates(&request.raw_targets))
+            }
+            EmergeAction::Unmerge => render_removal(
+                self.unmerge_action_with_deselect(
+                    &request.raw_targets,
+                    request.options.deselect != crate::cli::YesNo::No,
+                ),
+                "unmerged",
+            ),
+            EmergeAction::Clean | EmergeAction::RageClean if request.options.pretend => {
+                render_removal_preview(&self.clean_list())
             }
             EmergeAction::Clean | EmergeAction::RageClean => {
                 render_removal(self.clean_action(), "cleaned")
             }
-            EmergeAction::Prune => render_removal(self.prune_action(), "pruned"),
-            EmergeAction::CheckNews => {
-                let items = self.check_news();
-                if items.is_empty() {
-                    "No unread news items relevant to this system.\n".to_string()
-                } else {
-                    let mut out = format!(
-                        "{} unread news item(s) relevant to this system:\n",
-                        items.len()
-                    );
-                    for name in &items {
-                        out.push_str(&format!("  {name}\n"));
-                    }
-                    out
-                }
+            EmergeAction::Prune if request.options.pretend => {
+                render_removal_preview(&self.prune_list())
             }
+            EmergeAction::Prune => render_removal(self.prune_action(), "pruned"),
+            EmergeAction::CheckNews => match self.news_counts() {
+                Ok(counts) => {
+                    crate::news::render_check_news(&counts, request.options.quiet.is_yes())
+                }
+                Err(error) => format!("!!! News update failed: {error}\n"),
+            },
             other => format!("Action {other:?} is not yet implemented.\n"),
         }
+    }
+
+    fn refreshed_installed(&self) -> Result<Self, SessionError> {
+        let root = if self.has_target_root() {
+            RootRole::Target
+        } else {
+            RootRole::Running
+        };
+        let installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
+            .map(|db| package_db_for_root(&db, root, crate::dbapi::DbKind::Installed))
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        Ok(Self {
+            config_root: self.config_root.clone(),
+            eroot: self.eroot.clone(),
+            variables: self.variables.clone(),
+            available: self.available.clone(),
+            installed,
+            profile: self.profile.clone(),
+            repos: self.repos.clone(),
+        })
+    }
+
+    fn unsupported_merge_options(
+        &self,
+        request: &EmergeRequest,
+        ignore_ask: bool,
+    ) -> Vec<&'static str> {
+        let mut unsupported =
+            unsupported_real_merge_options(&request.options, self.installed.is_empty());
+        if ignore_ask {
+            unsupported.retain(|option| *option != "--ask");
+        }
+        if self.merge_options_unobservable(request) {
+            unsupported.retain(|option| *option != "--complete-graph");
+        }
+        unsupported
+    }
+
+    fn merge_options_unobservable(&self, request: &EmergeRequest) -> bool {
+        let outcome = self.resolve(request);
+        outcome.error.is_none() && outcome.mergelist.is_empty()
     }
 
     /// Port of `emerge --sync`: syncs each configured repository that has a
@@ -388,12 +3324,687 @@ impl Session {
             }
         }
 
+        if synced > 0 && self.append_global_update_report(&mut out) {
+            failed += 1;
+        }
+
         if synced == 0 && failed == 0 {
             out.push_str("No repositories with a configured sync source.\n");
         } else {
             out.push_str(&format!("\nActions: {synced} synced, {failed} failed.\n"));
         }
         out
+    }
+
+    fn sync_action_configured(&self, request: &EmergeRequest) -> String {
+        use crate::sync::{SyncConfig, SyncDispatcher, SyncOptions, SyncType};
+
+        let mut out = String::new();
+        let mut synced = 0usize;
+        let mut failed = 0usize;
+        let repo_options = load_repo_option_maps(&self.config_root);
+        let selected = match self.selected_sync_repositories(request) {
+            Ok(selected) => selected,
+            Err(error) => return format!("!!! {error}\n"),
+        };
+        let mut outcomes = (0..selected.len()).map(|_| None).collect::<Vec<_>>();
+        let mut jobs = Vec::new();
+        for (index, repo) in selected.iter().copied().enumerate() {
+            let uri = repo
+                .sync_uri
+                .as_ref()
+                .expect("selected repositories have a sync URI");
+            let sync_type = match repo
+                .sync_type
+                .as_deref()
+                .unwrap_or("local")
+                .parse::<SyncType>()
+            {
+                Ok(sync_type) => sync_type,
+                Err(error) => {
+                    outcomes[index] = Some(Err(error.to_string()));
+                    continue;
+                }
+            };
+            let config = SyncConfig {
+                name: repo.name.clone(),
+                location: repo.location.clone(),
+                uri: uri.clone(),
+                sync_type,
+            };
+            let options =
+                match self.configured_sync_options(request, repo, sync_type, &repo_options) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        outcomes[index] = Some(Err(error.to_string()));
+                        continue;
+                    }
+                };
+            jobs.push(ConfiguredSyncJob {
+                index,
+                name: repo.name.clone(),
+                masters: repo.masters.clone(),
+                config,
+                options,
+            });
+        }
+        let parallel = self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "parallel-fetch");
+        let max_jobs = if parallel {
+            requested_job_count(&request.options)
+        } else {
+            1
+        };
+        for (index, result) in run_configured_sync_jobs(jobs, max_jobs) {
+            outcomes[index] = Some(result);
+        }
+
+        for (repo, result) in selected.iter().zip(outcomes) {
+            out.push_str(&format!(
+                ">>> Syncing repository '{}' into '{}'...\n",
+                repo.name,
+                repo.location.display()
+            ));
+            match result.expect("every selected repository has a result") {
+                Ok(outcome) => {
+                    synced += 1;
+                    if outcome.updated {
+                        out.push_str(&format!(
+                            ">>> Repository '{}' updated ({} file(s) changed).\n",
+                            repo.name,
+                            outcome.changed_files.len()
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            ">>> Repository '{}' is already up to date.\n",
+                            repo.name
+                        ));
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    out.push_str(&format!("!!! Sync error in '{}': {error}\n", repo.name));
+                }
+            }
+        }
+        if synced > 0
+            && request.options.package_moves != crate::cli::YesNo::No
+            && self.append_global_update_report(&mut out)
+        {
+            failed += 1;
+        }
+        if synced + failed > 0 {
+            let backend = SyncDispatcher::configured(
+                SyncOptions::default().with_post_sync_hooks(&self.config_root),
+            );
+            if let Err(error) = backend.run_global_post_sync_hooks() {
+                failed += 1;
+                out.push_str(&format!("!!! Global post-sync hook error: {error}\n"));
+            }
+        }
+        if synced == 0 && failed == 0 {
+            out.push_str("No repositories with a configured sync source.\n");
+        } else {
+            out.push_str(&format!("\nActions: {synced} synced, {failed} failed.\n"));
+        }
+        out
+    }
+
+    fn selected_sync_repositories<'a>(
+        &'a self,
+        request: &EmergeRequest,
+    ) -> Result<Vec<&'a RepoConfig>, String> {
+        let explicit = !request.raw_targets.is_empty();
+        let selected = self
+            .repos
+            .iter()
+            .filter(|repo| {
+                if explicit {
+                    request.raw_targets.iter().any(|target| {
+                        target == &repo.name || repo.aliases.iter().any(|alias| alias == target)
+                    })
+                } else {
+                    repo.auto_sync
+                }
+            })
+            .collect::<Vec<_>>();
+
+        if explicit {
+            let missing = request
+                .raw_targets
+                .iter()
+                .filter(|target| {
+                    !selected.iter().any(|repo| {
+                        *target == &repo.name || repo.aliases.iter().any(|alias| alias == *target)
+                    })
+                })
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "The specified repo(s) were not found: {}",
+                    missing.into_iter().collect::<Vec<_>>().join(" ")
+                ));
+            }
+            let disabled = selected
+                .iter()
+                .filter(|repo| repo.sync_type.is_none() || repo.sync_uri.is_none())
+                .map(|repo| repo.name.as_str())
+                .collect::<Vec<_>>();
+            if !disabled.is_empty() {
+                return Err(format!(
+                    "The specified repo(s) have sync disabled: {}",
+                    disabled.join(" ")
+                ));
+            }
+        }
+
+        Ok(selected
+            .into_iter()
+            .filter(|repo| repo.sync_type.is_some() && repo.sync_uri.is_some())
+            .collect())
+    }
+
+    fn configured_sync_options(
+        &self,
+        request: &EmergeRequest,
+        repo: &RepoConfig,
+        sync_type: crate::sync::SyncType,
+        repo_options: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<crate::sync::SyncOptions, SessionError> {
+        use crate::sync::{
+            GitSignatureVerification,
+            MirrorConfig,
+            RsyncVerification,
+            SyncOptions,
+            SyncType,
+        };
+
+        let setting = |key: &str| repo_option(repo_options, &repo.name, key);
+        let mut options = SyncOptions::default()
+            .with_post_sync_hooks(&self.config_root)
+            .with_hooks_only_on_change(repo.sync_hooks_only_on_change)
+            .with_submodules(request.options.sync_submodule.clone());
+        if parse_sync_bool(setting("volatile"), "volatile")? {
+            options = options.with_volatile(true);
+        }
+
+        let mut mirrors = setting("sync-uri")
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mirror_policy = self.mirror_policy()?;
+        if let Some(group) = mirror_policy.custom.get(&repo.name) {
+            for uri in group {
+                if !mirrors.contains(uri) {
+                    mirrors.push(uri.clone());
+                }
+            }
+        }
+        if let Some(group) = mirror_policy.third_party.get(&repo.name) {
+            for uri in group {
+                if !mirrors.contains(uri) {
+                    mirrors.push(uri.clone());
+                }
+            }
+        }
+        if !mirrors.is_empty() {
+            options = options.with_mirrors(
+                MirrorConfig::new(mirrors)
+                    .map_err(|error| SessionError::Config(error.to_string()))?,
+            );
+        }
+
+        if let Some(value) = setting("sync-umask") {
+            options = options.with_repository_umask(parse_sync_umask(value)?);
+        }
+        let retries = setting("sync-retries")
+            .or_else(|| setting("sync-rsync-retries"))
+            .or_else(|| self.configured_value("PORTAGE_RSYNC_RETRIES"));
+        if let Some(value) = retries
+            && value.trim() != "-1"
+        {
+            options = options.with_retries(parse_sync_number(value, "sync retries")?);
+        }
+        let configured_timeout = setting("sync-timeout")
+            .or_else(|| setting("sync-rsync-timeout"))
+            .map(str::to_string)
+            .or_else(|| {
+                self.configured_value("PORTAGE_RSYNC_OPTS")
+                    .and_then(rsync_timeout_option)
+            });
+        if let Some(value) = configured_timeout {
+            let seconds = parse_sync_number(&value, "sync timeout")?;
+            if seconds == 0 {
+                return Err(SessionError::Config(
+                    "sync timeout must be greater than zero".to_string(),
+                ));
+            }
+            options = options.with_timeout(std::time::Duration::from_secs(u64::from(seconds)));
+        }
+
+        let verification = match sync_type {
+            SyncType::Git => parse_sync_bool(
+                setting("sync-git-verify-commit-signature"),
+                "sync-git-verify-commit-signature",
+            )?,
+            SyncType::Rsync => parse_sync_bool(
+                setting("sync-rsync-verify-metamanifest"),
+                "sync-rsync-verify-metamanifest",
+            )?,
+            SyncType::WebRsync | SyncType::ZipFile => parse_sync_bool(
+                setting("sync-webrsync-verify-signature"),
+                "sync-webrsync-verify-signature",
+            )?,
+            SyncType::Local => false,
+        };
+        if verification {
+            let key = repo.sync_openpgp_key_path.as_ref().ok_or_else(|| {
+                SessionError::Config(format!(
+                    "{} requires sync-openpgp-key-path",
+                    match sync_type {
+                        SyncType::Git => "Git signature verification",
+                        SyncType::Rsync => "rsync Manifest verification",
+                        SyncType::WebRsync | SyncType::ZipFile => {
+                            "webrsync signature verification"
+                        }
+                        SyncType::Local => unreachable!(),
+                    }
+                ))
+            })?;
+            let key = if key.is_absolute() && self.config_root != Path::new("/") {
+                self.config_root
+                    .join(key.strip_prefix("/").unwrap_or(key.as_path()))
+            } else if key.is_relative() {
+                self.config_root.join(key)
+            } else {
+                key.clone()
+            };
+            options = options.with_openpgp_key(key);
+            options =
+                options.with_openpgp_policy(self.configured_openpgp_policy(repo, repo_options)?);
+            options = match sync_type {
+                SyncType::Git => {
+                    options.with_git_signature_verification(GitSignatureVerification::HeadCommit)
+                }
+                SyncType::Rsync => options.with_rsync_verification(RsyncVerification::Glep74),
+                SyncType::WebRsync | SyncType::ZipFile => options,
+                SyncType::Local => unreachable!(),
+            };
+        }
+        Ok(options)
+    }
+
+    fn configured_openpgp_policy(
+        &self,
+        repo: &RepoConfig,
+        repo_options: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<crate::sync::OpenPgpPolicy, SessionError> {
+        use crate::sync::{OpenPgpPolicy, OpenPgpRefreshPolicy};
+
+        let setting = |key: &str| repo_option(repo_options, &repo.name, key);
+        let fingerprints = setting("sync-openpgp-key-fingerprints")
+            .or_else(|| setting("sync-openpgp-key-fingerprint"))
+            .map(|value| value.split_whitespace().collect::<Vec<_>>())
+            .filter(|values| !values.is_empty());
+        let state_directory = setting("sync-openpgp-state-directory")
+            .map(PathBuf::from)
+            .map(|path| root_scoped_setting_path(&self.eroot, &path))
+            .unwrap_or_else(|| self.eroot.join("var/lib/portage/sync"));
+        let mut policy = match fingerprints {
+            Some(fingerprints) => OpenPgpPolicy::new(fingerprints, state_directory),
+            None => OpenPgpPolicy::from_imported_keys(state_directory),
+        }
+        .map_err(|error| SessionError::Config(error.to_string()))?;
+        if let Some(value) = setting("sync-openpgp-max-signature-age") {
+            policy = policy.with_max_signature_age(parse_sync_duration(
+                value,
+                "sync-openpgp-max-signature-age",
+            )?);
+        }
+        if let Some(value) = setting("sync-openpgp-max-timestamp-age") {
+            policy = policy.with_max_timestamp_age(parse_sync_duration(
+                value,
+                "sync-openpgp-max-timestamp-age",
+            )?);
+        }
+        if let Some(value) = setting("sync-openpgp-future-skew") {
+            policy =
+                policy.with_future_skew(parse_sync_duration(value, "sync-openpgp-future-skew")?);
+        }
+
+        let refresh_mode = setting("sync-openpgp-key-refresh").unwrap_or("false-nowarn");
+        if !matches!(refresh_mode, "no" | "false" | "false-nowarn") {
+            let refresh = if refresh_mode == "wkd" {
+                let identities = setting("sync-openpgp-key-refresh-wkd-identities")
+                    .into_iter()
+                    .flat_map(str::split_whitespace)
+                    .collect::<Vec<_>>();
+                OpenPgpRefreshPolicy::wkd(identities)
+            } else {
+                let keyserver = setting("sync-openpgp-keyserver").ok_or_else(|| {
+                    SessionError::Config(format!(
+                        "{} OpenPGP refresh requires sync-openpgp-keyserver",
+                        repo.name
+                    ))
+                })?;
+                OpenPgpRefreshPolicy::keyserver(keyserver)
+            }
+            .map_err(|error| SessionError::Config(error.to_string()))?;
+            let retries = setting("sync-openpgp-key-refresh-retry-count")
+                .map(|value| parse_sync_number(value, "OpenPGP refresh retry count"))
+                .transpose()?
+                .unwrap_or_default();
+            let timeout = setting("sync-openpgp-key-refresh-retry-overall-timeout")
+                .map(|value| parse_sync_duration(value, "OpenPGP refresh timeout"))
+                .transpose()?
+                .unwrap_or_else(|| std::time::Duration::from_secs(30));
+            policy = policy.with_refresh(refresh.with_retries(retries).with_timeout(timeout));
+        }
+        Ok(policy)
+    }
+
+    fn append_global_update_report(&self, out: &mut String) -> bool {
+        if !self.mutation_allowed() {
+            out.push_str(
+                ">>> Global package updates skipped for ROOT=/; set DIVERGE_ALLOW_ROOT=1 to apply them.\n",
+            );
+            return false;
+        }
+        match self.apply_global_updates() {
+            Ok(0) => false,
+            Ok(count) => {
+                out.push_str(&format!(">>> Applied {count} global update command(s).\n"));
+                false
+            }
+            Err(error) => {
+                out.push_str(&format!("!!! Global update error: {error}\n"));
+                true
+            }
+        }
+    }
+
+    fn apply_global_updates(&self) -> Result<usize, SessionError> {
+        use crate::update::UpdateCommand;
+
+        let commands = self.global_update_commands()?;
+        if commands.is_empty() {
+            return Ok(0);
+        }
+        if !self.mutation_allowed() {
+            return Err(SessionError::Io(
+                "refusing to apply package moves to ROOT=/ (set DIVERGE_ALLOW_ROOT to override)"
+                    .to_string(),
+            ));
+        }
+        let _lock = self.package_transaction_lock()?;
+
+        let vdb = crate::vardb::vdb_path(&self.eroot);
+        let pkgdir = self
+            .variables
+            .get("PKGDIR")
+            .map(|path| root_scoped_path(&self.eroot, Path::new(path)))
+            .unwrap_or_else(|| self.eroot.join("var/cache/binpkgs"));
+        for (repo, command) in &commands {
+            let repo_match = |installed_repo: &str| installed_repo == repo;
+            let result = match command {
+                UpdateCommand::Move { from, to } => {
+                    crate::update::move_ent(&vdb, from, to, Some(&repo_match)).and_then(|_| {
+                        crate::update::move_binary_ent(&pkgdir, from, to, Some(&repo_match))
+                    })
+                }
+                UpdateCommand::SlotMove {
+                    cp,
+                    from_slot,
+                    to_slot,
+                } => crate::update::move_slot_ent(&vdb, cp, from_slot, to_slot, Some(&repo_match))
+                    .and_then(|_| {
+                        crate::update::move_binary_slot_ent(
+                            &pkgdir,
+                            cp,
+                            from_slot,
+                            to_slot,
+                            Some(&repo_match),
+                        )
+                    }),
+            };
+            result.map_err(|error| {
+                SessionError::Io(format!("global update for repository '{repo}': {error}"))
+            })?;
+        }
+        crate::vardb::apply_dependency_updates(&vdb, &commands)
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        self.apply_binary_dependency_updates(&pkgdir, &commands)?;
+        let installed =
+            crate::vardb::load(&vdb).map_err(|error| SessionError::Vardb(error.to_string()))?;
+        self.apply_global_world_updates(&commands, &installed)?;
+        Ok(commands.len())
+    }
+
+    fn global_update_commands(
+        &self,
+    ) -> Result<Vec<(String, crate::update::UpdateCommand)>, SessionError> {
+        let mut commands = Vec::new();
+        for repo in &self.repos {
+            let updates = repo.location.join("profiles/updates");
+            let entries = match std::fs::read_dir(&updates) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(SessionError::Io(format!("{}: {error}", updates.display())));
+                }
+            };
+            let mut files = Vec::new();
+            for entry in entries {
+                let entry = entry
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", updates.display())))?;
+                if entry
+                    .file_type()
+                    .map_err(|error| {
+                        SessionError::Io(format!("{}: {error}", entry.path().display()))
+                    })?
+                    .is_file()
+                {
+                    files.push(entry.path());
+                }
+            }
+            files.sort();
+            for path in files {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+                let parsed = crate::update::parse_updates(&text).map_err(|error| {
+                    SessionError::Config(format!("{}: {error}", path.display()))
+                })?;
+                commands.extend(
+                    parsed
+                        .into_iter()
+                        .map(|command| (repo.name.clone(), command)),
+                );
+            }
+        }
+        Ok(commands)
+    }
+
+    fn apply_binary_dependency_updates(
+        &self,
+        pkgdir: &Path,
+        commands: &[(String, crate::update::UpdateCommand)],
+    ) -> Result<(), SessionError> {
+        if !pkgdir.is_dir() {
+            return Ok(());
+        }
+        let compress_index = self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "compress-index")
+            || pkgdir.join("Packages.gz").is_file();
+        let index = crate::binrepo::repair_packages_index(pkgdir, compress_index)
+            .map_err(|error| SessionError::Io(format!("{}: {error}", pkgdir.display())))?;
+        let root = pkgdir
+            .canonicalize()
+            .map_err(|error| SessionError::Io(format!("{}: {error}", pkgdir.display())))?;
+        let signing = self.global_update_signing_config()?;
+        let xpak_options = crate::binrepo::BinpkgEmitOptions {
+            compress_index,
+            ..crate::binrepo::BinpkgEmitOptions::default()
+        };
+
+        for package in index.packages {
+            let relative = Path::new(
+                package
+                    .path()
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", pkgdir.display())))?,
+            );
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            {
+                return Err(SessionError::Io(format!(
+                    "unsafe binary package path '{}'",
+                    relative.display()
+                )));
+            }
+            let path = root.join(relative).canonicalize().map_err(|error| {
+                SessionError::Io(format!("{}: {error}", root.join(relative).display()))
+            })?;
+            if !path.starts_with(&root) || !path.is_file() {
+                return Err(SessionError::Io(format!(
+                    "unsafe binary package path '{}'",
+                    relative.display()
+                )));
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+            let is_xpak = crate::tbz2::Tbz2::is_format(&bytes);
+            let mut metadata = if is_xpak {
+                crate::tbz2::Tbz2::metadata_from_bytes(&bytes)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?
+            } else {
+                crate::gpkg::Gpkg::decode(&bytes)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?
+                    .metadata
+            };
+            let repository = metadata
+                .get("repository")
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .map(str::trim)
+                .unwrap_or_default();
+            let updates: Vec<_> = commands
+                .iter()
+                .filter(|(repo, _)| repo == repository)
+                .map(|(_, command)| command.clone())
+                .collect();
+            if updates.is_empty() {
+                continue;
+            }
+            let mut changed = BTreeMap::new();
+            for key in PACKAGE_DEPENDENCY_KEYS {
+                let Some(value) = metadata.get(*key) else {
+                    continue;
+                };
+                let value = std::str::from_utf8(value).map_err(|error| {
+                    SessionError::Io(format!("{} {key}: {error}", path.display()))
+                })?;
+                let updated = crate::update::update_dbentries(&updates, value);
+                if updated != value {
+                    changed.insert((*key).to_string(), updated.into_bytes());
+                }
+            }
+            if changed.is_empty() {
+                continue;
+            }
+            if is_xpak {
+                crate::binrepo::update_xpak_metadata(pkgdir, &path, &changed, &xpak_options)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+            } else {
+                metadata.extend(changed);
+                crate::gpkg::Gpkg::update_metadata_file(&path, metadata, signing.as_ref())
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+            }
+        }
+        crate::binrepo::repair_packages_index(pkgdir, compress_index)
+            .map_err(|error| SessionError::Io(format!("{}: {error}", pkgdir.display())))?;
+        Ok(())
+    }
+
+    fn global_update_signing_config(
+        &self,
+    ) -> Result<Option<crate::gpkg::GpkgSigningConfig>, SessionError> {
+        if !self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "binpkg-signing")
+        {
+            return Ok(None);
+        }
+        let required = |name: &str| {
+            self.configured_value(name)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    SessionError::Config(format!("{name} is required for binpkg-signing"))
+                })
+        };
+        Ok(Some(crate::gpkg::GpkgSigningConfig {
+            command_template: required("BINPKG_GPG_SIGNING_BASE_COMMAND")?,
+            gpg_home: PathBuf::from(required("BINPKG_GPG_SIGNING_GPG_HOME")?),
+            key: required("BINPKG_GPG_SIGNING_KEY")?,
+            digest: self
+                .configured_value("BINPKG_GPG_SIGNING_DIGEST")
+                .unwrap_or("SHA512")
+                .to_string(),
+        }))
+    }
+
+    fn apply_global_world_updates(
+        &self,
+        commands: &[(String, crate::update::UpdateCommand)],
+        installed: &PackageDb,
+    ) -> Result<(), SessionError> {
+        let path = self.world_path();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(SessionError::Io(format!("{}: {error}", path.display()))),
+        };
+        let world = crate::sets::WorldFile::parse(&content);
+        let mut updated = crate::sets::WorldFile::default();
+        let mut changed = false;
+        for selected in world.atoms() {
+            let mut replacement = selected.clone();
+            for repo in &self.repos {
+                let repo_commands: Vec<_> = commands
+                    .iter()
+                    .filter(|(name, _)| name == &repo.name)
+                    .map(|(_, command)| command.clone())
+                    .collect();
+                let candidate = crate::update::update_dbentries(&repo_commands, selected);
+                if candidate == *selected {
+                    continue;
+                }
+                let belongs_to_repo = installed
+                    .match_str(&candidate)
+                    .ok()
+                    .and_then(|mut matches| matches.pop())
+                    .and_then(|cpv| installed.metadata(&cpv))
+                    .and_then(|metadata| metadata.repo.as_deref())
+                    == Some(repo.name.as_str());
+                if belongs_to_repo {
+                    replacement = candidate;
+                    break;
+                }
+            }
+            changed |= replacement != *selected;
+            updated.add(replacement);
+        }
+        if changed {
+            write_selected_file(&path, &updated.render())?;
+        }
+        Ok(())
     }
 
     /// Port of `emerge --regen`/`--metadata`: regenerates the md5-cache for each
@@ -432,29 +4043,85 @@ impl Session {
     /// removed cpvs. (`--depclean` itself stays preview via `depclean_report`;
     /// this is the destructive clean path.)
     pub fn clean_action(&self) -> Result<Vec<String>, SessionError> {
+        let mut phase_spawner = self.ebuild_spawner();
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.clean_action_with_lifecycle(&mut phase_spawner, &mut command_runner)
+    }
+
+    /// Runs clean with injectable lifecycle adapters.
+    pub fn clean_action_with_lifecycle(
+        &self,
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<Vec<String>, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
                 "refusing to clean ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
             ));
         }
+        self.unmerge_cpvs_with_lifecycle(&self.clean_list(), phase_spawner, command_runner)
+    }
+
+    fn clean_list(&self) -> Vec<String> {
         let mut protected = self.world_atoms();
         if let Some(profile) = &self.profile {
             protected.extend(profile.system_set.clone());
+            protected.extend(profile.profile_set.clone());
         }
         let protected_refs: Vec<&str> = protected.iter().map(String::as_str).collect();
         let resolver = Resolver::new(&self.available, &self.installed, ResolveParams::default());
-        let cleanlist = resolver.depclean(&protected_refs);
-        self.unmerge_cpvs(&cleanlist)
+        resolver.depclean(&protected_refs)
+    }
+
+    /// Executes `emerge --depclean`, preserving explicitly requested sets.
+    pub fn depclean_action(&self, request: &EmergeRequest) -> Result<Vec<String>, SessionError> {
+        let mut phase_spawner = self.ebuild_spawner();
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.depclean_action_with_lifecycle(request, &mut phase_spawner, &mut command_runner)
+    }
+
+    /// Runs depclean with injectable lifecycle adapters.
+    pub fn depclean_action_with_lifecycle(
+        &self,
+        request: &EmergeRequest,
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<Vec<String>, SessionError> {
+        if !self.mutation_allowed() {
+            return Err(SessionError::Io(
+                "refusing to depclean ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
+            ));
+        }
+        self.unmerge_cpvs_with_lifecycle(
+            &self.depclean_list(request)?,
+            phase_spawner,
+            command_runner,
+        )
     }
 
     /// Port of `emerge --prune`: keep only the highest installed version per
     /// `cp` (slot-aware), unmerging the lower ones. Gated against `ROOT=/`.
     pub fn prune_action(&self) -> Result<Vec<String>, SessionError> {
+        let mut phase_spawner = self.ebuild_spawner();
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.prune_action_with_lifecycle(&mut phase_spawner, &mut command_runner)
+    }
+
+    /// Runs prune with injectable lifecycle adapters.
+    pub fn prune_action_with_lifecycle(
+        &self,
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<Vec<String>, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
                 "refusing to prune ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
             ));
         }
+        self.unmerge_cpvs_with_lifecycle(&self.prune_list(), phase_spawner, command_runner)
+    }
+
+    fn prune_list(&self) -> Vec<String> {
         // Group installed cpvs by (cp, slot); keep the highest version in each.
         let mut by_key: std::collections::BTreeMap<(String, String), Vec<String>> =
             std::collections::BTreeMap::new();
@@ -478,97 +4145,192 @@ impl Session {
             prunelist.extend(cpvs);
         }
         prunelist.sort_by(|a, b| crate::version::cpv_cmp(a, b));
-        self.unmerge_cpvs(&prunelist)
+        prunelist
     }
 
     /// Unmerges a list of exact cpvs (reading each one's recorded CONTENTS).
-    fn unmerge_cpvs(&self, cpvs: &[String]) -> Result<Vec<String>, SessionError> {
+    fn unmerge_cpvs_with_lifecycle(
+        &self,
+        cpvs: &[String],
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<Vec<String>, SessionError> {
+        let _lock = self.package_transaction_lock()?;
         let vdb = crate::vardb::vdb_path(&self.eroot);
+        let removing: BTreeSet<String> = cpvs.iter().cloned().collect();
         let mut removed = Vec::new();
         for cpv in cpvs {
             let contents = crate::vardb::read_contents(&vdb, cpv);
-            self.unmerge_package(cpv, &contents)?;
+            self.unmerge_package_with_lifecycle_locked(
+                cpv,
+                &contents,
+                &removing,
+                phase_spawner,
+                command_runner,
+            )?;
             removed.push(cpv.clone());
         }
         Ok(removed)
     }
 
-    /// Port of `emerge --check-news`: returns the GLEP 42 news items relevant to
-    /// this system (by installed packages, keyword, and profile) that the user
-    /// has not yet read. News items live at `<repo>/metadata/news/<item>/` and
-    /// the read set at `<eroot>/var/lib/gentoo/news/news-<repo>.read`.
+    fn unmerge_resolver_package(
+        &self,
+        cpv: &str,
+        removing: &BTreeSet<String>,
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<(), SessionError> {
+        let _lock = self.package_transaction_lock()?;
+        let vdb = crate::vardb::vdb_path(&self.eroot);
+        let installed =
+            crate::vardb::load(&vdb).map_err(|error| SessionError::Vardb(error.to_string()))?;
+        if installed.metadata(cpv).is_none() {
+            return Ok(());
+        }
+        let contents = crate::vardb::read_contents(&vdb, cpv);
+        self.unmerge_package_with_lifecycle_locked(
+            cpv,
+            &contents,
+            removing,
+            phase_spawner,
+            command_runner,
+        )
+    }
+
+    /// Returns unread GLEP 42 item names after refreshing root-scoped state.
     pub fn check_news(&self) -> Vec<String> {
-        use crate::news::{NewsEnvironment, NewsItem, ReadTracker};
-        let env = NewsEnvironment {
+        self.news_updates()
+            .map(|updates| {
+                updates
+                    .into_iter()
+                    .flat_map(|(_, update)| update.unread.into_iter().map(|item| item.name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn news_counts(&self) -> Result<Vec<(String, usize)>, SessionError> {
+        self.news_updates().map(|updates| {
+            updates
+                .into_iter()
+                .map(|(repository, update)| (repository, update.unread_count()))
+                .collect()
+        })
+    }
+
+    fn news_updates(&self) -> Result<Vec<(String, crate::news::NewsUpdate)>, SessionError> {
+        let active_profile = active_profile_path(&self.config_root);
+        let profile = active_profile.as_ref().and_then(|active| {
+            self.repos.iter().find_map(|repository| {
+                crate::news::normalize_profile_path(&repository.location, active).ok()
+            })
+        });
+        let environment = crate::news::NewsEnvironment {
             installed: self.installed.cpv_all(),
             keyword: self.arch(),
-            profile: self
-                .profile
-                .as_ref()
-                .and_then(|_| {
-                    std::fs::read_link(self.config_root.join("etc/portage/make.profile")).ok()
-                })
-                .map(|p| p.to_string_lossy().into_owned()),
+            profile,
         };
-
-        let mut relevant_unread = Vec::new();
-        for repo in &self.repos {
-            let news_dir = repo.location.join("metadata").join("news");
-            let Ok(entries) = std::fs::read_dir(&news_dir) else {
-                continue;
-            };
-            // The per-repo read set.
-            let read_path = self
-                .eroot
-                .join("var/lib/gentoo/news")
-                .join(format!("news-{}.read", repo.name));
-            let tracker = std::fs::read_to_string(&read_path)
-                .map(|c| ReadTracker::parse(&c))
-                .unwrap_or_default();
-
-            let mut names: Vec<String> = entries
-                .filter_map(Result::ok)
-                .filter(|e| e.path().is_dir())
-                .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                .collect();
-            names.sort();
-            for name in names {
-                if tracker.is_read(&name) {
-                    continue;
-                }
-                // The news item text lives at <dir>/<name>/<name>.en.txt.
-                let item_path = news_dir.join(&name).join(format!("{name}.en.txt"));
-                let Ok(text) = std::fs::read_to_string(&item_path) else {
-                    continue;
-                };
-                let item = NewsItem::parse(&text);
-                if item.is_valid() && item.is_relevant(&env) {
-                    relevant_unread.push(name);
-                }
-            }
+        let mut updates = Vec::new();
+        for repository in &self.repos {
+            let manager = crate::news::NewsManager::new(
+                &self.eroot,
+                repository.name.clone(),
+                &repository.location,
+            )
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+            let update = manager
+                .update(&environment, self.mutation_allowed())
+                .map_err(|error| SessionError::Io(error.to_string()))?;
+            updates.push((repository.name.clone(), update));
         }
-        relevant_unread
+        Ok(updates)
     }
 
     /// Port of `emerge --unmerge`/`-C`: removes each target's installed files
     /// (read from the VDB `CONTENTS`) and its VDB entry, against `ROOT`. Refused
     /// when [`Self::mutation_allowed`] is false. Returns the removed cpvs.
     pub fn unmerge_action(&self, targets: &[String]) -> Result<Vec<String>, SessionError> {
+        self.unmerge_action_with_deselect(targets, true)
+    }
+
+    /// Runs unmerge with injectable lifecycle adapters.
+    pub fn unmerge_action_with_lifecycle(
+        &self,
+        targets: &[String],
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<Vec<String>, SessionError> {
+        self.unmerge_action_with_deselect_and_lifecycle(
+            targets,
+            true,
+            phase_spawner,
+            command_runner,
+        )
+    }
+
+    fn unmerge_action_with_deselect(
+        &self,
+        targets: &[String],
+        deselect: bool,
+    ) -> Result<Vec<String>, SessionError> {
+        let mut phase_spawner = self.ebuild_spawner();
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.unmerge_action_with_deselect_and_lifecycle(
+            targets,
+            deselect,
+            &mut phase_spawner,
+            &mut command_runner,
+        )
+    }
+
+    fn unmerge_action_with_deselect_and_lifecycle(
+        &self,
+        targets: &[String],
+        deselect: bool,
+        phase_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+    ) -> Result<Vec<String>, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
                 "refusing to unmerge from ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
             ));
         }
-        let vdb = crate::vardb::vdb_path(&self.eroot);
-        let mut removed = Vec::new();
-        for target in targets {
-            for cpv in self.installed.match_str(target).unwrap_or_default() {
-                let contents = crate::vardb::read_contents(&vdb, &cpv);
-                self.unmerge_package(&cpv, &contents)?;
-                removed.push(cpv);
-            }
+        let removed = self.unmerge_cpvs_with_lifecycle(
+            &self.unmerge_candidates(targets),
+            phase_spawner,
+            command_runner,
+        )?;
+        if deselect {
+            self.remove_from_world(&removed)?;
         }
         Ok(removed)
+    }
+
+    fn unmerge_list(&self, targets: &[String]) -> Vec<String> {
+        let mut matched = Vec::new();
+        let mut seen = HashSet::new();
+        for target in targets {
+            let matches = self.installed.match_str(target).unwrap_or_else(|_| {
+                if self.installed.metadata(target).is_some() {
+                    vec![target.clone()]
+                } else {
+                    Vec::new()
+                }
+            });
+            for cpv in matches {
+                if seen.insert(cpv.clone()) {
+                    matched.push(cpv);
+                }
+            }
+        }
+        matched
+    }
+
+    /// Expands raw unmerge targets and orders dependents before dependencies.
+    pub fn unmerge_candidates(&self, targets: &[String]) -> Vec<String> {
+        let mut params = ResolveParams::default().with_use(self.use_flags());
+        params.dep_keys.push("IDEPEND".to_string());
+        self.order_removals(self.unmerge_list(targets), &params)
     }
 
     /// True when mutating this session's `eroot` is permitted. The host root
@@ -594,18 +4356,194 @@ impl Session {
         spawner: &mut dyn crate::executor::PhaseSpawner,
         image_for: impl Fn(&str) -> Option<std::path::PathBuf>,
     ) -> Result<MergeReport, SessionError> {
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.merge_action_with_post_transaction_runner(
+            request,
+            spawner,
+            &mut command_runner,
+            image_for,
+        )
+    }
+
+    /// Executes a merge with an injectable post-transaction command boundary.
+    pub fn merge_action_with_post_transaction_runner(
+        &self,
+        request: &EmergeRequest,
+        spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+        image_for: impl Fn(&str) -> Option<std::path::PathBuf>,
+    ) -> Result<MergeReport, SessionError> {
+        let mut scheduler_ready = |_| {};
+        self.merge_action_impl(
+            request,
+            spawner,
+            command_runner,
+            None,
+            &mut scheduler_ready,
+            image_for,
+        )
+    }
+
+    /// Executes the same merge pipeline with independently owned phase
+    /// spawners for dependency-ready source builds. Image merges remain
+    /// serialized through `merge_spawner`.
+    pub fn merge_action_with_jobs(
+        &self,
+        request: &EmergeRequest,
+        merge_spawner: &mut dyn crate::executor::PhaseSpawner,
+        spawner_factory: &mut dyn FnMut(&str) -> Box<dyn crate::executor::PhaseSpawner + Send>,
+        image_for: impl Fn(&str) -> Option<std::path::PathBuf>,
+    ) -> Result<MergeReport, SessionError> {
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        let mut spawner_factory =
+            |cpv: &str, _| crate::executor::ScheduledTask::new(spawner_factory(cpv));
+        let mut scheduler_ready = |_| {};
+        self.merge_action_impl(
+            request,
+            merge_spawner,
+            &mut command_runner,
+            Some(&mut spawner_factory),
+            &mut scheduler_ready,
+            image_for,
+        )
+    }
+
+    /// Executes the parallel merge pipeline with per-package cancellation
+    /// callbacks. `scheduler_ready` receives the cooperative cancellation token
+    /// before each dependency-ready build batch starts.
+    pub fn merge_action_with_scheduler_controls(
+        &self,
+        request: &EmergeRequest,
+        merge_spawner: &mut dyn crate::executor::PhaseSpawner,
+        spawner_factory: &mut dyn FnMut(
+            &str,
+            crate::executor::CancellationToken,
+        ) -> crate::executor::ScheduledTask,
+        scheduler_ready: &mut dyn FnMut(crate::executor::CancellationToken),
+        image_for: impl Fn(&str) -> Option<std::path::PathBuf>,
+    ) -> Result<MergeReport, SessionError> {
+        let mut command_runner = ProcessPostTransactionCommandRunner;
+        self.merge_action_impl(
+            request,
+            merge_spawner,
+            &mut command_runner,
+            Some(spawner_factory),
+            scheduler_ready,
+            image_for,
+        )
+    }
+
+    fn merge_action_impl(
+        &self,
+        request: &EmergeRequest,
+        spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+        mut spawner_factory: Option<
+            &mut dyn FnMut(
+                &str,
+                crate::executor::CancellationToken,
+            ) -> crate::executor::ScheduledTask,
+        >,
+        scheduler_ready: &mut dyn FnMut(crate::executor::CancellationToken),
+        image_for: impl Fn(&str) -> Option<std::path::PathBuf>,
+    ) -> Result<MergeReport, SessionError> {
         use crate::executor::phase::{BuildDirs, PhaseContext};
         use crate::executor::{RunMode, Scheduler};
 
+        if !request.options.sync_submodule.is_empty() {
+            return Err(SessionError::Config(
+                "--sync-submodule is only valid with --sync".to_string(),
+            ));
+        }
+        let unwired = session_option_unwired(&request.options);
+        if !unwired.is_empty() {
+            return Err(SessionError::Config(format!(
+                "merge option(s) parsed but not yet wired for execution: {}",
+                unwired.join(", ")
+            )));
+        }
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
                 "refusing to merge into ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
             ));
         }
+        if self.has_target_root()
+            && self
+                .resolve_identities(request)
+                .map_err(|error| SessionError::Config(format!("resolution failed: {error}")))?
+                .iter()
+                .any(|identity| identity.root == RootRole::Running)
+        {
+            return Err(SessionError::Config(
+                "multi-root execution is not available for running-root dependencies; use --pretend"
+                    .to_string(),
+            ));
+        }
+        self.prepare_quickpkg_direct(request)?;
+        let mut session_spawner = BorrowedSessionPhaseSpawner {
+            inner: spawner,
+            environment: self.phase_environment_for_request(request),
+            package_environments: self
+                .package_phase_environments()
+                .map_err(|error| error.to_string()),
+        };
+        let spawner: &mut dyn crate::executor::PhaseSpawner = &mut session_spawner;
 
-        let outcome = self.resolve(request);
+        let binary_selection_requested = request.options.usepkg
+            || request.options.usepkgonly
+            || request.options.getbinpkg.is_yes()
+            || request.options.getbinpkgonly.is_yes();
+        let (outcome, resolver_plan, resolved_sources) = if is_empty_resume_request(request) {
+            let mergelist = self.resume_cpvs(request)?;
+            let plan = mergelist
+                .iter()
+                .map(|cpv| {
+                    ResolverPlanItem::Merge(crate::depgraph::MergeItem {
+                        cpv: cpv.clone(),
+                        already_installed: false,
+                    })
+                })
+                .collect();
+            (
+                ResolveOutcome {
+                    mergelist,
+                    error: None,
+                    unstable_keywords: Vec::new(),
+                },
+                plan,
+                HashMap::new(),
+            )
+        } else if binary_selection_requested {
+            self.resolve_binary_merge(request)?
+        } else {
+            let resolved = self.resolve_with_target_context(request);
+            (resolved.outcome, resolved.plan, HashMap::new())
+        };
+        if let Some(ResolveFailure::Unsatisfied(atom)) = &outcome.error
+            && (request.options.usepkgonly || request.options.getbinpkgonly.is_yes())
+        {
+            return Err(SessionError::Config(format!(
+                "no binary package for {atom}"
+            )));
+        }
         if let Some(err) = &outcome.error {
             return Err(SessionError::Config(format!("resolution failed: {err}")));
+        }
+        let mergelist = resolver_plan_merges(&resolver_plan);
+        let requested_cps = self
+            .requested_cps(request)
+            .map_err(|err| SessionError::Config(format!("resolution failed: {err}")))?;
+        if request.options.fetchonly || request.options.fetch_all_uri {
+            let resolve_params = self.resolve_params(request);
+            return crate::session_fetch::fetch_only(
+                self,
+                &resolve_params,
+                ResolveOutcome {
+                    mergelist,
+                    error: None,
+                    unstable_keywords: outcome.unstable_keywords,
+                },
+            );
         }
 
         // The per-package build dir layout (`PORTAGE_BUILDDIR`), under which the
@@ -614,10 +4552,14 @@ impl Session {
         let build_dirs = |cpv: &str| BuildDirs::new(build_root.join(cpv), build_root.join(cpv));
 
         // Build phases for every package via the scheduler.
-        let use_flags = self.use_flags();
+        let resolve_params = self.resolve_params(request);
+        let ebuilds = self.ebuild_paths(&mergelist);
+        let dependencies = self.planned_dependencies(&mergelist, request);
         struct Plan {
-            use_flags: Vec<String>,
+            resolve_params: ResolveParams,
             available: PackageDb,
+            ebuilds: HashMap<String, PathBuf>,
+            dependencies: HashMap<String, Vec<String>>,
             root: PathBuf,
             build_root: PathBuf,
         }
@@ -629,53 +4571,1021 @@ impl Session {
                     .and_then(|m| m.eapi.clone())
                     .unwrap_or_else(|| "0".to_string());
                 let build = self.build_root.join(cpv);
+                let ebuild = self
+                    .ebuilds
+                    .get(cpv)
+                    .cloned()
+                    .unwrap_or_else(|| build.join("ebuild"));
+                let ebuild_dir = ebuild
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| build.clone());
                 PhaseContext {
-                    ebuild: build.join("ebuild"),
+                    ebuild,
                     cpv: cpv.to_string(),
                     eapi,
                     root: self.root.clone(),
-                    dirs: BuildDirs::new(build.clone(), build),
-                    use_flags: self.use_flags.clone(),
+                    dirs: BuildDirs::new(build.clone(), ebuild_dir),
+                    use_flags: self
+                        .available
+                        .metadata(cpv)
+                        .map(|metadata| {
+                            self.resolve_params
+                                .effective_use_for(cpv, metadata)
+                                .into_iter()
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 }
+            }
+
+            fn dependencies(&self, cpv: &str) -> &[String] {
+                self.dependencies.get(cpv).map_or(&[], Vec::as_slice)
             }
         }
         let plan = Plan {
-            use_flags,
+            resolve_params,
             available: self.available.clone(),
+            ebuilds,
+            dependencies,
             root: self.eroot.clone(),
             build_root: build_root.clone(),
         };
 
-        // Build (run setup..install phases) for each package, then merge.
-        let mut scheduler = Scheduler::new(RunMode::BuildOnly, spawner);
-        let schedule = scheduler.run(&outcome.mergelist, &plan);
-
-        let mut report = MergeReport {
-            merged: Vec::new(),
-            failed: schedule.first_failure().map(str::to_string),
-            remaining: schedule.remaining.clone(),
+        let resume_buildpkg = self.resume_buildpkg(request)?;
+        let resume_buildpkgonly = self.resume_buildpkgonly(request)?;
+        let resume_getbinpkg = self.resume_getbinpkg(request)?;
+        let resume_keep_going = self.resume_keep_going(request)?;
+        let resume_onlydeps = self.resume_onlydeps(request)?;
+        let resume_oneshot = self.resume_oneshot(request)?;
+        let resume_usepkg = self.resume_usepkg(request)?;
+        let resume_usepkgonly = self.resume_usepkgonly(request)?;
+        let getbinpkgonly = request.options.getbinpkgonly.is_yes();
+        let getbinpkg = resume_getbinpkg || request.options.getbinpkg.is_yes() || getbinpkgonly;
+        let effective_usepkgonly = request.options.usepkgonly || resume_usepkgonly || getbinpkgonly;
+        let effective_buildpkgonly = request.options.buildpkgonly || resume_buildpkgonly;
+        let keep_going = request.options.keep_going || resume_keep_going;
+        let usepkg = request.options.usepkg
+            || resume_usepkg
+            || request.options.usepkgonly
+            || resume_usepkgonly
+            || getbinpkg;
+        let mut binary_images = HashMap::new();
+        if usepkg {
+            let repository_policy = self.binary_repository_policy(request);
+            for cpv in &mergelist {
+                let selected_source = resolved_sources.get(cpv);
+                if !resolved_sources.is_empty()
+                    && !selected_source.is_some_and(|source| source.is_binary())
+                {
+                    continue;
+                }
+                let usepkg_selected = self.package_selected_by_filters(
+                    cpv,
+                    &request.options.usepkg_include,
+                    &request.options.usepkg_exclude,
+                ) && !(request.options.usepkg_exclude_live.is_yes()
+                    && self
+                        .available
+                        .metadata(cpv)
+                        .and_then(|metadata| metadata.raw("PROPERTIES"))
+                        .is_some_and(|properties| {
+                            properties.split_whitespace().any(|value| value == "live")
+                        }));
+                if !usepkg_selected {
+                    if effective_usepkgonly {
+                        return Err(SessionError::Config(format!("no binary package for {cpv}")));
+                    }
+                    continue;
+                }
+                let remote_allowed = getbinpkg
+                    && self.package_selected_by_filters(
+                        cpv,
+                        &request.options.getbinpkg_include,
+                        &request.options.getbinpkg_exclude,
+                    );
+                let selected_remote = matches!(
+                    selected_source,
+                    Some(crate::depgraph::ResolvedPackageSource::Binary { remote: true, .. })
+                );
+                if selected_remote && !remote_allowed {
+                    if effective_usepkgonly {
+                        return Err(SessionError::Config(format!("no binary package for {cpv}")));
+                    }
+                    continue;
+                }
+                let cp = crate::version::split_cpv(cpv).0;
+                let role = if requested_cps.contains(&cp) {
+                    crate::binrepo::BinaryPackageRole::Argument
+                } else {
+                    crate::binrepo::BinaryPackageRole::Dependency
+                };
+                let ebuild = if self.available.metadata(cpv).is_some() {
+                    crate::binrepo::EbuildAvailability::Visible
+                } else {
+                    crate::binrepo::EbuildAvailability::Unavailable
+                };
+                let mut input = crate::binrepo::BinarySelectionInput::new(cpv, role, ebuild);
+                if let Some(build_id) = selected_source
+                    .and_then(crate::depgraph::ResolvedPackageSource::build_id)
+                    .and_then(std::num::NonZeroU64::new)
+                {
+                    input = input.with_build_id(build_id);
+                }
+                if let Some(image) = crate::session_binpkg::extract_selected_binary_package(
+                    self,
+                    input,
+                    repository_policy,
+                    remote_allowed,
+                )? {
+                    binary_images.insert(cpv.clone(), image);
+                } else if effective_usepkgonly {
+                    return Err(SessionError::Config(format!("no binary package for {cpv}")));
+                }
+            }
+        }
+        let source_mergelist = mergelist
+            .iter()
+            .filter(|cpv| !binary_images.contains_key(*cpv))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.prepare_build_dirs(&source_mergelist, &build_root)?;
+        let mut report = if source_mergelist.is_empty() {
+            MergeReport::default()
+        } else {
+            crate::session_fetch::fetch_only(
+                self,
+                &plan.resolve_params,
+                ResolveOutcome {
+                    mergelist: source_mergelist,
+                    error: None,
+                    unstable_keywords: Vec::new(),
+                },
+            )?
         };
 
-        // Merge each successfully-built package's image into the root. The
-        // install image defaults to the build's `D` (image dir) — populated by
-        // a real `src_install` — and `image_for` can override it (e.g. tests or
-        // binary-package extraction).
-        let oneshot = request.options.oneshot;
-        for record in &schedule.records {
-            if !record.success {
+        let buildpkg = request.options.buildpkg || resume_buildpkg || effective_buildpkgonly;
+        let buildpkgonly = effective_buildpkgonly;
+        let oneshot = request.options.oneshot
+            || request.options.onlydeps
+            || resume_onlydeps
+            || resume_oneshot
+            || request.sets.iter().any(|set| set == "security");
+        let planned_uninstalls: BTreeSet<String> = if buildpkgonly {
+            BTreeSet::new()
+        } else {
+            resolver_plan
+                .iter()
+                .filter_map(|item| match item {
+                    ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv.clone()),
+                    ResolverPlanItem::Merge(_) => None,
+                })
+                .collect()
+        };
+        let mut unavailable_cpvs = HashSet::new();
+        let jobs = self.tmpdir_gated_job_count(&request.options, &build_root);
+        let parallel_factory = if planned_uninstalls.is_empty() {
+            spawner_factory.as_mut()
+        } else {
+            None
+        };
+        let (scheduler_error, scheduler_cancellation) = if let Some(factory) = parallel_factory {
+            self.run_parallel_merge_loop(
+                request,
+                &mergelist,
+                &plan,
+                &binary_images,
+                &build_root,
+                &requested_cps,
+                buildpkg,
+                buildpkgonly,
+                oneshot,
+                keep_going,
+                jobs,
+                spawner,
+                command_runner,
+                &mut **factory,
+                scheduler_ready,
+                &image_for,
+                &mut report,
+                &mut unavailable_cpvs,
+            )?
+        } else {
+            let mut merge_index = 0;
+            for operation in &resolver_plan {
+                let cpv = match operation {
+                    ResolverPlanItem::Uninstall { cpv, .. } => {
+                        if !buildpkgonly {
+                            self.unmerge_resolver_package(
+                                cpv,
+                                &planned_uninstalls,
+                                spawner,
+                                command_runner,
+                            )?;
+                            report.unmerged.push(cpv.clone());
+                        }
+                        continue;
+                    }
+                    ResolverPlanItem::Merge(item) => &item.cpv,
+                };
+                let index = merge_index;
+                merge_index += 1;
+                if keep_going && self.cpv_depends_on_unavailable(cpv, &unavailable_cpvs, request) {
+                    report.remaining.push(cpv.clone());
+                    unavailable_cpvs.insert(cpv.clone());
+                    continue;
+                }
+                if !binary_images.contains_key(cpv) {
+                    let build_mergelist = vec![cpv.clone()];
+                    let schedule = {
+                        let mut scheduler = Scheduler::new(RunMode::BuildOnly, spawner);
+                        scheduler.run(&build_mergelist, &plan)
+                    };
+                    if !schedule.is_complete() {
+                        record_failed_merge(&mut report, &mut unavailable_cpvs, cpv);
+                        if keep_going {
+                            continue;
+                        }
+                        report.remaining = mergelist[index + 1..].to_vec();
+                        break;
+                    }
+                }
+                let ctx = crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
+                let image = binary_images
+                    .get(cpv)
+                    .cloned()
+                    .or_else(|| image_for(cpv))
+                    .unwrap_or_else(|| build_dirs(cpv).image_dir.clone());
+                if !self.complete_built_package(
+                    cpv,
+                    &ctx,
+                    &image,
+                    &requested_cps,
+                    buildpkg
+                        && !self
+                            .package_matches_option_atoms(cpv, &request.options.buildpkg_exclude),
+                    buildpkgonly,
+                    oneshot,
+                    request.options.noconfmem,
+                    request.options.pkg_format.as_deref(),
+                    spawner,
+                    command_runner,
+                    &mut report,
+                )? {
+                    record_failed_merge(&mut report, &mut unavailable_cpvs, cpv);
+                    if keep_going {
+                        continue;
+                    }
+                    report.remaining = mergelist[index + 1..].to_vec();
+                    break;
+                }
+            }
+            (None, None)
+        };
+        let resume_cpvs: Vec<String> = mergelist
+            .iter()
+            .filter(|cpv| unavailable_cpvs.contains(*cpv) || report.remaining.contains(*cpv))
+            .cloned()
+            .collect();
+        if self.fail_clean_enabled(&request.options) {
+            for cpv in &unavailable_cpvs {
+                let path = build_root.join(cpv);
+                if let Err(error) = std::fs::remove_dir_all(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(SessionError::Io(format!("{}: {error}", path.display())));
+                }
+            }
+        }
+        self.save_resume_state(
+            &resume_cpvs,
+            ResumeOptionState {
+                getbinpkg: resume_getbinpkg || request.options.getbinpkg.is_yes() || getbinpkgonly,
+                usepkgonly: effective_usepkgonly,
+                usepkg,
+                buildpkg,
+                buildpkgonly: effective_buildpkgonly,
+                keep_going,
+                onlydeps: request.options.onlydeps || resume_onlydeps,
+                oneshot,
+                ..ResumeOptionState::default()
+            },
+            &request.raw_args,
+        )?;
+        if let Some(error) = scheduler_error {
+            return Err(SessionError::Io(format!("jobserver: {error}")));
+        }
+        if let Some(crate::executor::CancellationReason::Signal(signal)) = scheduler_cancellation {
+            return Err(SessionError::Io(format!(
+                "merge cancelled by signal {signal}"
+            )));
+        }
+        self.persist_merged_security_advisories(request, &report.merged)?;
+        Ok(report)
+    }
+
+    fn fail_clean_enabled(&self, options: &EmergeOptions) -> bool {
+        match options.fail_clean {
+            crate::cli::YesNo::Yes => true,
+            crate::cli::YesNo::No => false,
+            crate::cli::YesNo::Unset => self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "fail-clean"),
+        }
+    }
+
+    fn tmpdir_gated_job_count(&self, options: &EmergeOptions, build_root: &Path) -> usize {
+        let jobs = requested_job_count(options);
+        let Some(required_gb) = options.jobs_tmpdir_require_free_gb else {
+            return jobs;
+        };
+        if jobs <= 1 || required_gb <= 0 {
+            return jobs;
+        }
+        let Some(available) = available_space_bytes(build_root) else {
+            return jobs;
+        };
+        let gib = 1024_u128 * 1024 * 1024;
+        let required = (required_gb as u128)
+            .saturating_mul(gib)
+            .saturating_add((jobs.saturating_sub(1) as u128).saturating_mul(gib));
+        if available < required { 1 } else { jobs }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_parallel_merge_loop(
+        &self,
+        request: &EmergeRequest,
+        mergelist: &[String],
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+        binary_images: &HashMap<String, PathBuf>,
+        build_root: &Path,
+        requested_cps: &HashSet<String>,
+        buildpkg: bool,
+        buildpkgonly: bool,
+        oneshot: bool,
+        keep_going: bool,
+        jobs: usize,
+        merge_spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+        spawner_factory: &mut dyn FnMut(
+            &str,
+            crate::executor::CancellationToken,
+        ) -> crate::executor::ScheduledTask,
+        scheduler_ready: &mut dyn FnMut(crate::executor::CancellationToken),
+        image_for: &impl Fn(&str) -> Option<PathBuf>,
+        report: &mut MergeReport,
+        unavailable_cpvs: &mut HashSet<String>,
+    ) -> Result<(Option<String>, Option<crate::executor::CancellationReason>), SessionError> {
+        use crate::executor::{RunMode, ScheduleStop, Scheduler};
+
+        let mut pending: HashSet<String> = mergelist.iter().cloned().collect();
+        let mut completed = HashSet::new();
+        let mut jobserver = inherited_jobserver();
+        let mut scheduler_error = None;
+        let mut scheduler_cancellation = None;
+        while !pending.is_empty() {
+            let blocked: Vec<String> = mergelist
+                .iter()
+                .filter(|cpv| pending.contains(*cpv))
+                .filter(|cpv| {
+                    plan.dependencies(cpv)
+                        .iter()
+                        .any(|dependency| unavailable_cpvs.contains(dependency))
+                })
+                .cloned()
+                .collect();
+            for cpv in blocked {
+                pending.remove(&cpv);
+                unavailable_cpvs.insert(cpv.clone());
+                report.remaining.push(cpv);
+            }
+            if pending.is_empty() {
                 break;
             }
-            let image =
-                image_for(&record.cpv).unwrap_or_else(|| build_dirs(&record.cpv).image_dir.clone());
-            if !image.is_dir() {
-                // Nothing was actually produced (no real build/image): record
-                // the build but skip the filesystem merge.
-                continue;
+
+            let mut ready: Vec<String> = mergelist
+                .iter()
+                .filter(|cpv| pending.contains(*cpv))
+                .filter(|cpv| {
+                    plan.dependencies(cpv)
+                        .iter()
+                        .all(|dependency| completed.contains(dependency))
+                })
+                .cloned()
+                .collect();
+            if ready.is_empty()
+                && let Some(cycle_breaker) = mergelist.iter().find(|cpv| pending.contains(*cpv))
+            {
+                ready.push(cycle_breaker.clone());
             }
-            self.install_image(&record.cpv, &image, oneshot)?;
-            report.merged.push(record.cpv.clone());
+
+            let source_ready: Vec<String> = ready
+                .iter()
+                .filter(|cpv| !binary_images.contains_key(*cpv))
+                .cloned()
+                .collect();
+            let mut build_results = HashMap::new();
+            let mut cancelled = false;
+            if !source_ready.is_empty() {
+                let schedule = {
+                    let mut scheduler =
+                        Scheduler::with_cancellable_jobs(RunMode::BuildOnly, jobs, spawner_factory)
+                            .with_keep_going(keep_going);
+                    let mut load_reader = system_load_average;
+                    if let Some(limit) = request.options.load_average_limit {
+                        scheduler = scheduler.with_load_average(limit, &mut load_reader);
+                    }
+                    if let Some(jobserver) = jobserver.as_mut() {
+                        scheduler = scheduler.with_jobserver(jobserver);
+                    }
+                    scheduler_ready(scheduler.cancellation_token());
+                    scheduler.run(&source_ready, plan)
+                };
+                for record in schedule.records {
+                    build_results.insert(record.cpv, record.success);
+                }
+                match schedule.stop_reason {
+                    Some(ScheduleStop::Cancelled(reason)) => {
+                        cancelled = true;
+                        scheduler_cancellation = Some(reason);
+                    }
+                    Some(ScheduleStop::Jobserver(error)) => scheduler_error = Some(error),
+                    None => {}
+                }
+            }
+            if cancelled || scheduler_error.is_some() {
+                report.remaining = mergelist
+                    .iter()
+                    .filter(|cpv| pending.contains(*cpv))
+                    .cloned()
+                    .collect();
+                break;
+            }
+
+            let mut stop = false;
+            for cpv in ready {
+                if !pending.contains(&cpv) {
+                    continue;
+                }
+                let build_succeeded = binary_images.contains_key(&cpv)
+                    || build_results.get(&cpv).copied().unwrap_or(false);
+                if !binary_images.contains_key(&cpv) && !build_results.contains_key(&cpv) {
+                    continue;
+                }
+                pending.remove(&cpv);
+                if !build_succeeded {
+                    record_failed_merge(report, unavailable_cpvs, &cpv);
+                    if !keep_going {
+                        stop = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                let context = plan.phase_context(&cpv);
+                let image = binary_images
+                    .get(&cpv)
+                    .cloned()
+                    .or_else(|| image_for(&cpv))
+                    .unwrap_or_else(|| {
+                        crate::executor::phase::BuildDirs::new(
+                            build_root.join(&cpv),
+                            build_root.join(&cpv),
+                        )
+                        .image_dir
+                    });
+                if self.complete_built_package(
+                    &cpv,
+                    &context,
+                    &image,
+                    requested_cps,
+                    buildpkg
+                        && !self
+                            .package_matches_option_atoms(&cpv, &request.options.buildpkg_exclude),
+                    buildpkgonly,
+                    oneshot,
+                    request.options.noconfmem,
+                    request.options.pkg_format.as_deref(),
+                    merge_spawner,
+                    command_runner,
+                    report,
+                )? {
+                    completed.insert(cpv);
+                } else {
+                    record_failed_merge(report, unavailable_cpvs, &cpv);
+                    if !keep_going {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            if stop {
+                report.remaining = mergelist
+                    .iter()
+                    .filter(|cpv| pending.contains(*cpv))
+                    .cloned()
+                    .collect();
+                break;
+            }
         }
-        Ok(report)
+        Ok((scheduler_error, scheduler_cancellation))
+    }
+
+    fn resume_fetch_action(&self, request: &EmergeRequest) -> Result<MergeReport, SessionError> {
+        let cpvs = self.resume_cpvs(request)?;
+        if cpvs.is_empty() {
+            return Ok(MergeReport::default());
+        }
+        let outcome = ResolveOutcome {
+            mergelist: cpvs,
+            error: None,
+            unstable_keywords: Vec::new(),
+        };
+        let resolve_params = self.resolve_params(request);
+        crate::session_fetch::fetch_only(self, &resolve_params, outcome)
+    }
+
+    fn resume_fetch_report(&self, request: &EmergeRequest) -> Option<String> {
+        match self.resume_fetchonly(request) {
+            Ok(true) => Some(render_merge(self.resume_fetch_action(request))),
+            Ok(false) => None,
+            Err(err) => Some(format!("!!! {err}\n")),
+        }
+    }
+
+    fn resume_pretend_action(&self, request: &EmergeRequest) -> String {
+        let cpvs = match self.resume_cpvs(request) {
+            Ok(cpvs) => cpvs,
+            Err(err) => return format!("!!! {err}\n"),
+        };
+        if cpvs.is_empty() {
+            return nothing_to_resume();
+        }
+        let outcome = ResolveOutcome {
+            mergelist: cpvs,
+            error: None,
+            unstable_keywords: Vec::new(),
+        };
+        render_plan(request, &outcome, self)
+    }
+
+    fn resume_cpvs(&self, request: &EmergeRequest) -> Result<Vec<String>, SessionError> {
+        let mut cpvs = self.load_resume_state()?;
+        if request.options.skipfirst && !cpvs.is_empty() {
+            cpvs.remove(0);
+        }
+        Ok(cpvs)
+    }
+
+    fn resume_usepkgonly(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.usepkgonly {
+            return Ok(false);
+        }
+        self.resume_option_enabled("usepkgonly")
+    }
+
+    fn resume_usepkg(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.usepkg {
+            return Ok(false);
+        }
+        self.resume_option_enabled("usepkg")
+    }
+
+    fn resume_getbinpkg(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.getbinpkg.is_yes() {
+            return Ok(false);
+        }
+        self.resume_option_enabled("getbinpkg")
+    }
+
+    fn resume_buildpkgonly(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.buildpkgonly {
+            return Ok(false);
+        }
+        self.resume_option_enabled("buildpkgonly")
+    }
+
+    fn resume_buildpkg(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.buildpkg {
+            return Ok(false);
+        }
+        self.resume_option_enabled("buildpkg")
+    }
+
+    fn resume_keep_going(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.keep_going {
+            return Ok(false);
+        }
+        self.resume_option_enabled("keep-going")
+    }
+
+    fn resume_onlydeps(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.onlydeps {
+            return Ok(false);
+        }
+        self.resume_option_enabled("onlydeps")
+    }
+
+    fn resume_oneshot(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) || request.options.oneshot {
+            return Ok(false);
+        }
+        self.resume_option_enabled("oneshot")
+    }
+
+    fn resume_fetchonly(&self, request: &EmergeRequest) -> Result<bool, SessionError> {
+        if !is_empty_resume_request(request) {
+            return Ok(false);
+        }
+        if request.options.fetchonly || request.options.fetch_all_uri {
+            return Ok(true);
+        }
+        self.resume_option_enabled("fetchonly")
+    }
+
+    fn resume_option_enabled(&self, option: &str) -> Result<bool, SessionError> {
+        use crate::executor::mtimedb::{MtimeDb, ResumeOptionValue};
+
+        let mut mtimedb =
+            MtimeDb::load(&self.eroot).map_err(|error| SessionError::Io(error.to_string()))?;
+        if mtimedb.resume().is_none() && mtimedb.promote_resume_backup() {
+            mtimedb
+                .commit()
+                .map_err(|error| SessionError::Io(error.to_string()))?;
+        }
+        if let Some(value) = mtimedb
+            .resume()
+            .and_then(|resume| resume.options().get(format!("--{option}").as_str()))
+        {
+            return Ok(match value {
+                ResumeOptionValue::Bool(value) => *value,
+                ResumeOptionValue::Integer(value) => *value != 0,
+                ResumeOptionValue::Float(value) => *value != 0.0,
+                ResumeOptionValue::String(value) => {
+                    !matches!(value.as_str(), "n" | "no" | "false" | "False")
+                }
+                ResumeOptionValue::StringList(value) => !value.is_empty(),
+            });
+        }
+        let path = self.resume_options_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(text.lines().any(|line| line.trim() == option)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(SessionError::Io(format!("{}: {err}", path.display()))),
+        }
+    }
+
+    fn saved_resume_is_empty(&self) -> bool {
+        self.load_resume_state()
+            .map_or(true, |cpvs| cpvs.is_empty())
+    }
+
+    fn load_resume_state(&self) -> Result<Vec<String>, SessionError> {
+        use crate::executor::mtimedb::{MtimeDb, ResumeOperation};
+
+        let mut mtimedb =
+            MtimeDb::load(&self.eroot).map_err(|error| SessionError::Io(error.to_string()))?;
+        if mtimedb.resume().is_none() && mtimedb.promote_resume_backup() {
+            mtimedb
+                .commit()
+                .map_err(|error| SessionError::Io(error.to_string()))?;
+        }
+        if let Some(resume) = mtimedb.resume() {
+            return Ok(resume
+                .mergelist()
+                .iter()
+                .filter(|task| matches!(task.operation(), ResumeOperation::Merge))
+                .map(|task| task.cpv().to_string())
+                .collect());
+        }
+        let path = self.resume_state_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(SessionError::Io(format!("{}: {err}", path.display()))),
+        }
+    }
+
+    fn save_resume_state(
+        &self,
+        remaining: &[String],
+        options: ResumeOptionState,
+        favorites: &[String],
+    ) -> Result<(), SessionError> {
+        use crate::executor::mtimedb::{
+            MtimeDb,
+            ResumeOperation,
+            ResumePackageKind,
+            ResumeState,
+            ResumeTask,
+        };
+
+        let mut mtimedb =
+            MtimeDb::load(&self.eroot).map_err(|error| SessionError::Io(error.to_string()))?;
+        if remaining.is_empty() {
+            mtimedb.clear_resume();
+            mtimedb.clear_resume_backup();
+        } else {
+            let favorites = if favorites.is_empty() {
+                mtimedb
+                    .resume()
+                    .map(|resume| resume.favorites().to_vec())
+                    .unwrap_or_default()
+            } else {
+                favorites.to_vec()
+            };
+            let package_kind = if options.usepkgonly {
+                ResumePackageKind::Binary
+            } else {
+                ResumePackageKind::Ebuild
+            };
+            let tasks = remaining
+                .iter()
+                .map(|cpv| {
+                    ResumeTask::new(
+                        package_kind.clone(),
+                        &self.eroot,
+                        cpv,
+                        ResumeOperation::Merge,
+                    )
+                })
+                .collect();
+            let state = ResumeState::new(favorites, tasks, mtimedb_resume_options(options)?);
+            if let Some(previous) = mtimedb.resume().cloned() {
+                mtimedb.set_resume_backup(previous);
+            }
+            mtimedb.set_resume(state);
+        }
+        mtimedb
+            .commit()
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+
+        let path = self.resume_state_path();
+        if remaining.is_empty() {
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(SessionError::Io(format!("{}: {err}", path.display())));
+            }
+            let options_path = self.resume_options_path();
+            if let Err(err) = std::fs::remove_file(&options_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(SessionError::Io(format!(
+                    "{}: {err}",
+                    options_path.display()
+                )));
+            }
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| SessionError::Io(format!("{}: {err}", parent.display())))?;
+        }
+        std::fs::write(&path, format!("{}\n", remaining.join("\n")))
+            .map_err(|err| SessionError::Io(format!("{}: {err}", path.display())))?;
+
+        let options_path = self.resume_options_path();
+        let mut text = String::new();
+        if options.fetchonly {
+            text.push_str("fetchonly\n");
+        }
+        if options.getbinpkg {
+            text.push_str("getbinpkg\n");
+        }
+        if options.usepkgonly {
+            text.push_str("usepkgonly\n");
+        } else if options.usepkg {
+            text.push_str("usepkg\n");
+        }
+        if options.buildpkg {
+            text.push_str("buildpkg\n");
+        }
+        if options.buildpkgonly {
+            text.push_str("buildpkgonly\n");
+        }
+        if options.keep_going {
+            text.push_str("keep-going\n");
+        }
+        if options.onlydeps {
+            text.push_str("onlydeps\n");
+        }
+        if options.oneshot {
+            text.push_str("oneshot\n");
+        }
+        if !text.is_empty() {
+            std::fs::write(&options_path, text)
+                .map_err(|err| SessionError::Io(format!("{}: {err}", options_path.display())))?;
+        } else if let Err(err) = std::fs::remove_file(&options_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(SessionError::Io(format!(
+                "{}: {err}",
+                options_path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn resume_state_path(&self) -> PathBuf {
+        self.eroot.join("var/cache/diverge/resume-list")
+    }
+
+    fn resume_options_path(&self) -> PathBuf {
+        self.eroot.join("var/cache/diverge/resume-options")
+    }
+
+    fn cpv_depends_on_unavailable(
+        &self,
+        cpv: &str,
+        unavailable_cpvs: &HashSet<String>,
+        request: &EmergeRequest,
+    ) -> bool {
+        if unavailable_cpvs.is_empty() {
+            return false;
+        }
+        let Some(metadata) = self.available.metadata(cpv) else {
+            return false;
+        };
+        let params = self.resolve_params(request);
+        let use_list: Vec<&str> = params.use_flags.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        for key in &params.dep_keys {
+            let Some(dep_str) = metadata.deps.get(key) else {
+                continue;
+            };
+            let Ok(reduced) = use_reduce(dep_str, &options) else {
+                continue;
+            };
+            if dependency_nodes_blocked(self, &reduced, unavailable_cpvs) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn planned_dependencies(
+        &self,
+        mergelist: &[String],
+        request: &EmergeRequest,
+    ) -> HashMap<String, Vec<String>> {
+        let planned: HashSet<String> = mergelist.iter().cloned().collect();
+        let positions: HashMap<&str, usize> = mergelist
+            .iter()
+            .enumerate()
+            .map(|(index, cpv)| (cpv.as_str(), index))
+            .collect();
+        let params = self.resolve_params(request);
+        let mut result = HashMap::new();
+        for cpv in mergelist {
+            let Some(metadata) = self.available.metadata(cpv) else {
+                continue;
+            };
+            let effective_use = params.effective_use_for(cpv, metadata);
+            let use_list: Vec<&str> = effective_use.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            let mut dependencies = HashSet::new();
+            for key in &params.dep_keys {
+                let Some(value) = metadata.deps.get(key) else {
+                    continue;
+                };
+                let Ok(nodes) = use_reduce(value, &options) else {
+                    continue;
+                };
+                collect_planned_dependencies(self, &nodes, &planned, &mut dependencies);
+            }
+            dependencies.remove(cpv);
+            let mut dependencies: Vec<String> = dependencies.into_iter().collect();
+            dependencies.sort_by_key(|dependency| {
+                positions
+                    .get(dependency.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+            result.insert(cpv.clone(), dependencies);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_built_package(
+        &self,
+        cpv: &str,
+        context: &crate::executor::PhaseContext,
+        image: &Path,
+        requested_cps: &HashSet<String>,
+        buildpkg: bool,
+        buildpkgonly: bool,
+        oneshot: bool,
+        noconfmem: bool,
+        pkg_format: Option<&str>,
+        spawner: &mut dyn crate::executor::PhaseSpawner,
+        command_runner: &mut dyn PostTransactionCommandRunner,
+        report: &mut MergeReport,
+    ) -> Result<bool, SessionError> {
+        if !image.is_dir() {
+            return Ok(false);
+        }
+        if buildpkg {
+            if let Some(format) = pkg_format {
+                crate::session_binpkg::write_binary_package_with_format(
+                    self,
+                    cpv,
+                    image,
+                    Some(format),
+                )?;
+            } else {
+                crate::session_binpkg::write_binary_package(self, cpv, image)?;
+            }
+            report.packaged.push(cpv.to_string());
+        }
+        if buildpkgonly {
+            return Ok(true);
+        }
+        let preinst = spawner.run_phase(
+            crate::executor::Phase::PkgPreinst,
+            &context.environment(crate::executor::Phase::PkgPreinst),
+        );
+        if !preinst.success {
+            return Ok(false);
+        }
+        let cp = crate::version::split_cpv(cpv).0;
+        let merged = self.install_image_with_options(
+            cpv,
+            image,
+            oneshot || !requested_cps.contains(&cp),
+            noconfmem,
+        )?;
+        report.merged.push(cpv.to_string());
+        let postinst = spawner.run_phase(
+            crate::executor::Phase::PkgPostinst,
+            &context.environment(crate::executor::Phase::PkgPostinst),
+        );
+        if !merged.contents.is_empty()
+            && let Err(error) = self.run_post_transaction_hooks(command_runner)
+        {
+            return Err(SessionError::Io(format!(
+                "{cpv} was merged into the filesystem and VDB; post-transaction hook failed: {error}"
+            )));
+        }
+        Ok(postinst.success)
+    }
+
+    fn ebuild_paths(&self, cpvs: &[String]) -> HashMap<String, PathBuf> {
+        cpvs.iter()
+            .filter_map(|cpv| self.ebuild_path(cpv).map(|path| (cpv.clone(), path)))
+            .collect()
+    }
+
+    fn ebuild_path(&self, cpv: &str) -> Option<PathBuf> {
+        let (cp, _) = crate::version::split_cpv(cpv);
+        let (category, package) = cp.split_once('/')?;
+        let pf = cpv.split_once('/').map(|(_, pf)| pf)?;
+        let repo_name = self.available.metadata(cpv).and_then(|m| m.repo.as_deref());
+
+        match repo_name {
+            Some(name) => {
+                for repo in &self.repos {
+                    if name != repo.name {
+                        continue;
+                    }
+                    let path = repo
+                        .location
+                        .join(category)
+                        .join(package)
+                        .join(format!("{pf}.ebuild"));
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+            None => {
+                for repo in &self.repos {
+                    let path = repo
+                        .location
+                        .join(category)
+                        .join(package)
+                        .join(format!("{pf}.ebuild"));
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Port of `emerge --config`: for each target atom, find the installed
@@ -767,18 +5677,10 @@ impl Session {
     /// Computes the depclean removal list from the world+system protected set
     /// and renders it (preview only — does not unmerge).
     pub fn depclean_report(&self, request: &EmergeRequest) -> String {
-        let mut protected: Vec<String> = self.world_atoms();
-        if let Some(profile) = &self.profile {
-            protected.extend(profile.system_set.clone());
-        }
-        for set in &request.sets {
-            if set == "world" || set == "selected" {
-                protected.extend(self.world_atoms());
-            }
-        }
-        let protected_refs: Vec<&str> = protected.iter().map(String::as_str).collect();
-        let resolver = Resolver::new(&self.available, &self.installed, ResolveParams::default());
-        let cleanlist = resolver.depclean(&protected_refs);
+        let cleanlist = match self.depclean_list(request) {
+            Ok(cleanlist) => cleanlist,
+            Err(error) => return format!("!!! {error}\n"),
+        };
 
         let mut out = String::from("\nThese are the packages that would be unmerged:\n\n");
         for cpv in &cleanlist {
@@ -786,6 +5688,355 @@ impl Session {
         }
         out.push_str(&format!("\nTotal: {} package(s)\n", cleanlist.len()));
         out
+    }
+
+    /// Reports unsatisfied dependency atoms recorded by installed packages.
+    pub fn broken_dependencies(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut broken = BTreeMap::new();
+        for (cpv, metadata) in self.installed.iter() {
+            let use_flags: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+            let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            let eapi = metadata
+                .eapi
+                .as_deref()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or_default();
+            let mut missing = BTreeSet::new();
+            for key in PACKAGE_DEPENDENCY_KEYS {
+                if *key == "IDEPEND" && eapi < 8 {
+                    continue;
+                }
+                let Some(value) = metadata.raw(key) else {
+                    continue;
+                };
+                let Ok(nodes) = use_reduce(value, &options) else {
+                    continue;
+                };
+                collect_unsatisfied_dependency_atoms(&nodes, &self.installed, &mut missing);
+            }
+            if !missing.is_empty() {
+                broken.insert(cpv.to_string(), missing);
+            }
+        }
+        broken
+    }
+
+    fn depclean_keep_set(
+        &self,
+        protected: &[String],
+        params: &ResolveParams,
+    ) -> Result<BTreeSet<String>, SessionError> {
+        let mut keep = BTreeSet::new();
+        let mut frontier = Vec::new();
+        for value in protected {
+            let atom = Atom::parse_with_options(value, SESSION_DEPENDENCY_ATOM_OPTIONS).map_err(
+                |error| SessionError::Config(format!("invalid protected atom {value:?}: {error}")),
+            )?;
+            if let Some(cpv) = self.best_retainable_installed(&atom)
+                && keep.insert(cpv.clone())
+            {
+                frontier.push(cpv);
+            }
+        }
+        while let Some(cpv) = frontier.pop() {
+            for (atom, _) in self.checked_installed_dependency_atoms(&cpv, params)? {
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                if let Some(dependency) = self.installed.match_atom(&atom).pop()
+                    && keep.insert(dependency.clone())
+                {
+                    frontier.push(dependency);
+                }
+            }
+        }
+        Ok(keep)
+    }
+
+    fn best_retainable_installed(&self, atom: &Atom) -> Option<String> {
+        let installed = self.installed.match_atom(atom);
+        installed
+            .iter()
+            .filter(|cpv| {
+                let cp = crate::version::split_cpv(cpv).0;
+                let slot = self
+                    .installed
+                    .metadata(cpv)
+                    .and_then(|metadata| metadata.slot.as_deref())
+                    .unwrap_or("0");
+                self.available.match_atom(atom).iter().any(|available| {
+                    crate::version::split_cpv(available).0 == cp
+                        && self
+                            .available
+                            .metadata(available)
+                            .and_then(|metadata| metadata.slot.as_deref())
+                            .unwrap_or("0")
+                            == slot
+                })
+            })
+            .max_by(|left, right| crate::version::cpv_cmp(left, right))
+            .cloned()
+            .or_else(|| {
+                installed
+                    .into_iter()
+                    .max_by(|a, b| crate::version::cpv_cmp(a, b))
+            })
+    }
+
+    fn installed_dependency_atoms(&self, cpv: &str, params: &ResolveParams) -> Vec<(Atom, bool)> {
+        self.checked_installed_dependency_atoms(cpv, params)
+            .unwrap_or_default()
+    }
+
+    fn checked_installed_dependency_atoms(
+        &self,
+        cpv: &str,
+        params: &ResolveParams,
+    ) -> Result<Vec<(Atom, bool)>, SessionError> {
+        let metadata = self.installed.metadata(cpv).ok_or_else(|| {
+            SessionError::Vardb(format!("missing metadata for installed package {cpv}"))
+        })?;
+        let enabled = params.effective_use_for(cpv, metadata);
+        let use_list: Vec<&str> = enabled.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        self.installed_dependency_atoms_with_options(cpv, params, &options)
+    }
+
+    fn installed_dependency_atoms_with_options(
+        &self,
+        cpv: &str,
+        params: &ResolveParams,
+        options: &UseReduceOptions<'_>,
+    ) -> Result<Vec<(Atom, bool)>, SessionError> {
+        let metadata = self.installed.metadata(cpv).ok_or_else(|| {
+            SessionError::Vardb(format!("missing metadata for installed package {cpv}"))
+        })?;
+        let eapi = metadata
+            .eapi
+            .as_deref()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_default();
+        let mut atoms = Vec::new();
+        for key in &params.dep_keys {
+            if key == "IDEPEND" && eapi < 8 {
+                continue;
+            }
+            let Some(value) = metadata.raw(key) else {
+                continue;
+            };
+            let nodes = use_reduce(value, options).map_err(|error| {
+                SessionError::Vardb(format!("invalid {key} metadata for {cpv}: {error}"))
+            })?;
+            let built_slot_operator = value
+                .split_whitespace()
+                .any(|token| token.contains(':') && token.trim_end_matches(')').ends_with('='));
+            let start = atoms.len();
+            collect_order_dependency_atoms(&nodes, &mut atoms).map_err(|(token, error)| {
+                SessionError::Vardb(format!(
+                    "invalid dependency atom {token:?} in {key} metadata for {cpv}: {error}"
+                ))
+            })?;
+            if built_slot_operator {
+                for (_, built) in &mut atoms[start..] {
+                    *built = true;
+                }
+            }
+        }
+        Ok(atoms)
+    }
+
+    fn validate_depclean_dependency_metadata(
+        &self,
+        params: &ResolveParams,
+    ) -> Result<(), SessionError> {
+        let options = UseReduceOptions {
+            matchall: true,
+            ..UseReduceOptions::default()
+        };
+        for cpv in self.installed.cpv_all() {
+            self.installed_dependency_atoms_with_options(&cpv, params, &options)?;
+        }
+        Ok(())
+    }
+
+    fn order_removals(&self, cpvs: Vec<String>, params: &ResolveParams) -> Vec<String> {
+        let selected: BTreeSet<String> = cpvs.iter().cloned().collect();
+        let rank: HashMap<&str, usize> = cpvs
+            .iter()
+            .enumerate()
+            .map(|(index, cpv)| (cpv.as_str(), index))
+            .collect();
+        let mut edges = BTreeMap::<String, Vec<(String, bool)>>::new();
+        for parent in &cpvs {
+            for (atom, built_slot_operator) in self.installed_dependency_atoms(parent, params) {
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                let mut matches = self.installed.match_atom(&atom);
+                if matches.is_empty() && built_slot_operator {
+                    let mut relaxed = atom.clone();
+                    if let Some(slot) = relaxed.slot.as_mut() {
+                        slot.sub_slot = None;
+                        slot.operator = None;
+                    }
+                    matches = self.installed.match_atom(&relaxed);
+                }
+                for child in matches {
+                    if child != *parent && selected.contains(&child) {
+                        edges
+                            .entry(parent.clone())
+                            .or_default()
+                            .push((child, built_slot_operator));
+                    }
+                }
+            }
+        }
+
+        let mut remaining = selected;
+        let mut ordered = Vec::with_capacity(cpvs.len());
+        while !remaining.is_empty() {
+            let mut indegree = remaining
+                .iter()
+                .map(|cpv| (cpv.clone(), 0usize))
+                .collect::<BTreeMap<_, _>>();
+            for (parent, children) in &edges {
+                if !remaining.contains(parent) {
+                    continue;
+                }
+                for (child, _) in children {
+                    if remaining.contains(child) {
+                        *indegree.get_mut(child).expect("remaining node is indexed") += 1;
+                    }
+                }
+            }
+            let mut roots = indegree
+                .iter()
+                .filter_map(|(cpv, degree)| (*degree == 0).then_some(cpv.clone()))
+                .collect::<Vec<_>>();
+            roots.sort_by_key(|cpv| rank.get(cpv.as_str()).copied().unwrap_or(usize::MAX));
+            let next = roots.into_iter().next().unwrap_or_else(|| {
+                remaining
+                    .iter()
+                    .max_by(|left, right| {
+                        let left_slot = edges.get(*left).is_some_and(|children| {
+                            children
+                                .iter()
+                                .any(|(child, built)| *built && remaining.contains(child))
+                        });
+                        let right_slot = edges.get(*right).is_some_and(|children| {
+                            children
+                                .iter()
+                                .any(|(child, built)| *built && remaining.contains(child))
+                        });
+                        left_slot
+                            .cmp(&right_slot)
+                            .then_with(|| crate::version::cpv_cmp(left, right))
+                    })
+                    .expect("remaining set is non-empty")
+                    .clone()
+            });
+            remaining.remove(&next);
+            ordered.push(next);
+        }
+        ordered
+    }
+
+    fn depclean_list(&self, request: &EmergeRequest) -> Result<Vec<String>, SessionError> {
+        let mut protected: Vec<String> = self.world_atoms();
+        if let Some(profile) = &self.profile {
+            protected.extend(profile.system_set.clone());
+            protected.extend(profile.profile_set.clone());
+        }
+        for set in &request.sets {
+            if set == "world" || set == "selected" {
+                protected.extend(self.world_atoms());
+            }
+        }
+        let mut params = self.resolve_params(request);
+        if request.options.with_bdeps == crate::cli::YesNo::No {
+            params
+                .dep_keys
+                .retain(|key| !matches!(key.as_str(), "BDEPEND" | "DEPEND"));
+        }
+        self.validate_depclean_dependency_metadata(&params)?;
+        let keep = self.depclean_keep_set(&protected, &params)?;
+        let mut cleanlist = self
+            .installed
+            .cpv_all()
+            .into_iter()
+            .filter(|cpv| !keep.contains(cpv))
+            .collect::<Vec<_>>();
+        if !request.targets.is_empty() {
+            let selected: HashSet<String> = request
+                .targets
+                .iter()
+                .flat_map(|atom| self.installed.match_atom(atom))
+                .collect();
+            cleanlist.retain(|cpv| selected.contains(cpv));
+        }
+        cleanlist.retain(|cpv| !self.package_matches_option_atoms(cpv, &request.options.exclude));
+        if request.options.depclean_lib_check != crate::cli::YesNo::No {
+            let providers = self.depclean_required_lib_providers(&cleanlist)?;
+            if !providers.is_empty() {
+                let atoms = providers
+                    .iter()
+                    .map(|cpv| format!("={cpv}"))
+                    .collect::<Vec<_>>();
+                let keep = self.depclean_keep_set(&atoms, &params)?;
+                cleanlist.retain(|cpv| !keep.contains(cpv));
+            }
+        }
+        Ok(self.order_removals(cleanlist, &params))
+    }
+
+    fn depclean_required_lib_providers(
+        &self,
+        cleanlist: &[String],
+    ) -> Result<BTreeSet<String>, SessionError> {
+        if cleanlist.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let preserve_libs = self.preserve_libs_enabled();
+        let removed: BTreeSet<String> = cleanlist.iter().cloned().collect();
+        let index = self.installed_dynlib_index(&self.installed, None, &[], &[])?;
+        let mut keep = BTreeSet::new();
+        for library in index.library_objects() {
+            let Some(owner) = index
+                .owner_of(library)
+                .map_err(|error| SessionError::Vardb(error.to_string()))?
+            else {
+                continue;
+            };
+            if !removed.contains(owner)
+                || (preserve_libs
+                    && !self
+                        .installed
+                        .metadata(owner)
+                        .and_then(|metadata| metadata.raw("RESTRICT"))
+                        .is_some_and(|restrict| {
+                            restrict
+                                .split_whitespace()
+                                .any(|token| token == "preserve-libs")
+                        }))
+            {
+                continue;
+            }
+            if !index
+                .consumers_requiring(library, &removed)
+                .map_err(|error| SessionError::Vardb(error.to_string()))?
+                .is_empty()
+            {
+                keep.insert(owner.to_string());
+            }
+        }
+        Ok(keep)
     }
 
     /// The atoms currently in the world file (`@selected`).
@@ -796,7 +6047,7 @@ impl Session {
 
     /// Port of `emerge --list-sets`: lists the known package set names.
     pub fn list_sets(&self) -> String {
-        let mut sets = vec!["selected", "system", "world"];
+        let mut sets = vec!["security", "selected", "system", "world"];
         sets.sort_unstable();
         let mut out = String::new();
         for s in sets {
@@ -814,6 +6065,21 @@ impl Session {
             self.accept_keywords().join(" ")
         ));
         out.push_str(&format!("USE={}\n", self.use_flags().join(" ")));
+        let libc = self
+            .installed_libc_providers(&self.installed)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|cpv| cpv.split_once('/').map(|(_, pf)| pf.to_string()))
+            .map(|pf| pf.strip_suffix("-r0").unwrap_or(&pf).to_string())
+            .collect::<Vec<_>>();
+        out.push_str(&format!(
+            "LIBC={}\n",
+            if libc.is_empty() {
+                "unavailable".to_string()
+            } else {
+                libc.join(",")
+            }
+        ));
         out.push_str(&format!(
             "CONFIG_ROOT={}\nROOT={}\n",
             self.config_root.display(),
@@ -828,8 +6094,642 @@ impl Session {
     }
 }
 
+fn merge_recording_failure(
+    error: SessionError,
+    config_memory_restore: Option<String>,
+    filesystem_rollback: Option<String>,
+) -> SessionError {
+    if config_memory_restore.is_none() && filesystem_rollback.is_none() {
+        return error;
+    }
+    let mut message = error.to_string();
+    if let Some(restore) = config_memory_restore {
+        message.push_str(&format!("; failed to restore config memory: {restore}"));
+    }
+    if let Some(rollback) = filesystem_rollback {
+        message.push_str(&format!("; failed to roll back merged files: {rollback}"));
+    }
+    SessionError::Vardb(message)
+}
+
+fn protected_original_path(entry: &crate::executor::ContentEntry) -> Option<String> {
+    let crate::executor::ContentEntry::File {
+        path,
+        protected: true,
+    } = entry
+    else {
+        return None;
+    };
+    let path = Path::new(path);
+    let name = path.file_name()?.to_str()?;
+    let suffix = name.strip_prefix("._cfg")?;
+    let (counter, original) = suffix.split_once('_')?;
+    if counter.len() != 4 || !counter.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(
+        path.parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(original)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[cfg(unix)]
+fn root_owner_ids(root: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata(root)
+        .map(|metadata| (metadata.uid(), metadata.gid()))
+        .unwrap_or((0, 0))
+}
+
+#[cfg(not(unix))]
+fn root_owner_ids(_root: &Path) -> (u32, u32) {
+    (0, 0)
+}
+
+#[cfg(unix)]
+fn ensure_build_dir_ownership(
+    dirs: &crate::executor::BuildDirs,
+    uid: u32,
+    gid: u32,
+) -> Result<(), SessionError> {
+    use std::os::unix::fs::MetadataExt;
+
+    for path in [&dirs.build_dir, &dirs.work_dir, &dirs.temp_dir] {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+        if metadata.uid() == uid && metadata.gid() == gid {
+            continue;
+        }
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))
+            .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_build_dir_ownership(
+    _dirs: &crate::executor::BuildDirs,
+    _uid: u32,
+    _gid: u32,
+) -> Result<(), SessionError> {
+    Ok(())
+}
+
+fn collect_installed_blockers(
+    nodes: &[Dep],
+    installed: &PackageDb,
+    blocked: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let Ok(mut atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                else {
+                    continue;
+                };
+                if atom.blocker.take().is_some() {
+                    blocked.extend(installed.match_atom(&atom));
+                }
+            }
+            Dep::Group(inner) => collect_installed_blockers(inner, installed, blocked),
+        }
+    }
+}
+
+fn realize_slot_operator_nodes(nodes: &mut [Dep], installed: &PackageDb) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let Ok(mut atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                else {
+                    continue;
+                };
+                if !atom.slot.as_ref().is_some_and(|slot| {
+                    slot.operator.as_deref() == Some("=") && slot.sub_slot.is_none()
+                }) {
+                    continue;
+                }
+                let Some(provider) = installed.match_atom(&atom).pop() else {
+                    continue;
+                };
+                let Some(provider_metadata) = installed.metadata(&provider) else {
+                    continue;
+                };
+                let provider_slot = provider_metadata.slot.as_deref().unwrap_or("0");
+                let slot = atom.slot.as_mut().expect("slot operator was checked");
+                slot.slot = Some(provider_slot.to_string());
+                slot.sub_slot = Some(
+                    provider_metadata
+                        .sub_slot
+                        .as_deref()
+                        .unwrap_or(provider_slot)
+                        .to_string(),
+                );
+                *token = atom.to_string();
+            }
+            Dep::Group(inner) => realize_slot_operator_nodes(inner, installed),
+        }
+    }
+}
+
+fn built_slot_operator_breaks_plan(
+    nodes: &[Dep],
+    mergelist: &[String],
+    available: &PackageDb,
+    installed: &PackageDb,
+) -> bool {
+    nodes.iter().any(|node| match node {
+        Dep::Group(inner) => {
+            built_slot_operator_breaks_plan(inner, mergelist, available, installed)
+        }
+        Dep::Token(token) => {
+            let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+                return false;
+            };
+            let Some(slot) = atom.slot.as_ref() else {
+                return false;
+            };
+            if slot.operator.as_deref() != Some("=")
+                || slot.sub_slot.is_none()
+                || installed.match_atom(&atom).is_empty()
+            {
+                return false;
+            }
+            let mut relaxed = atom.clone();
+            let relaxed_slot = relaxed.slot.as_mut().expect("slot was checked");
+            relaxed_slot.sub_slot = None;
+            relaxed_slot.operator = None;
+            mergelist.iter().any(|cpv| {
+                available.metadata(cpv).is_some_and(|metadata| {
+                    metadata.matches_atom(cpv, &relaxed) && !metadata.matches_atom(cpv, &atom)
+                })
+            })
+        }
+    })
+}
+
+fn collect_installed_provider_matches(
+    nodes: &[Dep],
+    installed: &PackageDb,
+    providers: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                else {
+                    continue;
+                };
+                if atom.blocker.is_none()
+                    && let Some(provider) = installed.match_atom(&atom).pop()
+                {
+                    providers.insert(provider);
+                }
+            }
+            Dep::Group(inner) => collect_installed_provider_matches(inner, installed, providers),
+        }
+    }
+}
+
+fn collect_unsatisfied_dependency_atoms(
+    nodes: &[Dep],
+    installed: &PackageDb,
+    missing: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                else {
+                    continue;
+                };
+                if atom.blocker.is_none() && installed.match_atom(&atom).is_empty() {
+                    missing.insert(token.clone());
+                }
+            }
+            Dep::Group(inner) => {
+                collect_unsatisfied_dependency_atoms(inner, installed, missing);
+            }
+        }
+    }
+}
+
+fn collect_dependency_atoms(nodes: &[Dep], atoms: &mut Vec<Atom>) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                if let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) {
+                    atoms.push(atom);
+                }
+            }
+            Dep::Group(inner) => collect_dependency_atoms(inner, atoms),
+        }
+    }
+}
+
+fn collect_order_dependency_atoms(
+    nodes: &[Dep],
+    atoms: &mut Vec<(Atom, bool)>,
+) -> Result<(), (String, String)> {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let atom = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    .map_err(|error| (token.clone(), error.to_string()))?;
+                let built_slot_operator = token
+                    .split('[')
+                    .next()
+                    .is_some_and(|value| value.contains(':') && value.ends_with('='));
+                atoms.push((atom, built_slot_operator));
+            }
+            Dep::Group(inner) => collect_order_dependency_atoms(inner, atoms)?,
+        }
+    }
+    Ok(())
+}
+
+fn dependency_expression_satisfied(value: &str, installed: &PackageDb) -> bool {
+    use_reduce(value, &UseReduceOptions::default())
+        .is_ok_and(|nodes| dependency_nodes_satisfied(&nodes, installed))
+}
+
+fn dependency_nodes_satisfied(nodes: &[Dep], installed: &PackageDb) -> bool {
+    let mut index = 0;
+    while index < nodes.len() {
+        match &nodes[index] {
+            Dep::Token(token) if token == "||" => {
+                let Some(Dep::Group(choices)) = nodes.get(index + 1) else {
+                    return false;
+                };
+                if !choices.iter().any(|choice| match choice {
+                    Dep::Token(token) => dependency_token_satisfied(token, installed),
+                    Dep::Group(inner) => dependency_nodes_satisfied(inner, installed),
+                }) {
+                    return false;
+                }
+                index += 2;
+            }
+            Dep::Token(token) => {
+                if !dependency_token_satisfied(token, installed) {
+                    return false;
+                }
+                index += 1;
+            }
+            Dep::Group(inner) => {
+                if !dependency_nodes_satisfied(inner, installed) {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+    }
+    true
+}
+
+fn dependency_token_satisfied(token: &str, installed: &PackageDb) -> bool {
+    Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+        .is_ok_and(|atom| atom.blocker.is_some() || !installed.match_atom(&atom).is_empty())
+}
+
+fn image_contains_elf(image: &Path) -> Result<bool, SessionError> {
+    use std::io::Read;
+
+    const MAX_IMAGE_ENTRIES: usize = 1_000_000;
+    let mut directories = vec![image.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(directory) = directories.pop() {
+        let entries = std::fs::read_dir(&directory)
+            .map_err(|error| SessionError::Io(format!("{}: {error}", directory.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|error| SessionError::Io(format!("{}: {error}", directory.display())))?;
+            visited += 1;
+            if visited > MAX_IMAGE_ENTRIES {
+                return Err(SessionError::Io(format!(
+                    "install image exceeds {MAX_IMAGE_ENTRIES} entries: {}",
+                    image.display()
+                )));
+            }
+            let file_type = entry.file_type().map_err(|error| {
+                SessionError::Io(format!("{}: {error}", entry.path().display()))
+            })?;
+            if file_type.is_dir() {
+                directories.push(entry.path());
+            } else if file_type.is_file() {
+                let mut magic = [0u8; 4];
+                let mut file = std::fs::File::open(entry.path()).map_err(|error| {
+                    SessionError::Io(format!("{}: {error}", entry.path().display()))
+                })?;
+                if file.read(&mut magic).map_err(|error| {
+                    SessionError::Io(format!("{}: {error}", entry.path().display()))
+                })? == magic.len()
+                    && magic == *b"\x7fELF"
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn preserved_libs_error(error: crate::preserved_libs::PreservedLibsError) -> SessionError {
+    SessionError::Vardb(format!("preserved-libs: {error}"))
+}
+
+fn next_install_counter(installed: &PackageDb) -> Result<u64, SessionError> {
+    let mut maximum = 0u64;
+    for (cpv, metadata) in installed.iter() {
+        let Some(counter) = metadata.raw("COUNTER") else {
+            continue;
+        };
+        let counter = counter.parse::<u64>().map_err(|_| {
+            SessionError::Vardb(format!("invalid COUNTER for installed package {cpv}"))
+        })?;
+        maximum = maximum.max(counter);
+    }
+    maximum
+        .checked_add(1)
+        .ok_or_else(|| SessionError::Vardb("VDB counter overflow".to_string()))
+}
+
+fn preserved_owner(
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+) -> Result<crate::preserved_libs::PreservedLibOwner, SessionError> {
+    crate::preserved_libs::PreservedLibOwner::new(
+        cpv,
+        metadata.slot.as_deref().unwrap_or("0"),
+        metadata.raw("COUNTER").unwrap_or("0"),
+    )
+    .map_err(preserved_libs_error)
+}
+
+fn needed_metadata_entries(
+    metadata: &crate::dbapi::PackageMetadata,
+) -> Result<Vec<(String, crate::dynlibs::NeededElfEntry)>, SessionError> {
+    metadata
+        .raw("NEEDED.ELF.2")
+        .into_iter()
+        .flat_map(str::lines)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            crate::dynlibs::NeededElfEntry::parse(line)
+                .map(|entry| (line.to_string(), entry))
+                .map_err(|error| SessionError::Vardb(error.to_string()))
+        })
+        .collect()
+}
+
+fn add_needed_metadata(
+    index: &mut crate::dynlibs::InstalledDynlibIndex,
+    owner: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+) -> Result<(), SessionError> {
+    for (_, entry) in needed_metadata_entries(metadata)? {
+        index
+            .add(Some(owner), entry)
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn transfer_preserved_contents(
+    contents: &mut Vec<crate::executor::ContentEntry>,
+    replaced: &[(
+        String,
+        crate::dbapi::PackageMetadata,
+        Vec<crate::executor::ContentEntry>,
+    )],
+    retained: &BTreeSet<crate::preserved_libs::PreservedLibPath>,
+) -> Result<(), SessionError> {
+    let old: BTreeMap<&str, &crate::executor::ContentEntry> = replaced
+        .iter()
+        .flat_map(|(_, _, entries)| entries.iter())
+        .map(|entry| (entry.path(), entry))
+        .collect();
+    let mut recorded: BTreeSet<String> = contents
+        .iter()
+        .map(|entry| entry.path().to_string())
+        .collect();
+    for path in retained {
+        let relative = path.as_str().trim_start_matches('/');
+        let Some(entry) = old.get(relative) else {
+            return Err(SessionError::Vardb(format!(
+                "preserved path is missing from outgoing CONTENTS: {path}"
+            )));
+        };
+        if recorded.insert(relative.to_string()) {
+            contents.push((*entry).clone());
+        }
+        let mut parent = Path::new(relative).parent();
+        while let Some(path) = parent.filter(|path| !path.as_os_str().is_empty()) {
+            let Some(path) = path.to_str() else {
+                return Err(SessionError::Vardb(format!(
+                    "preserved path is not UTF-8: {relative}"
+                )));
+            };
+            if recorded.insert(path.to_string()) {
+                contents.push(crate::executor::ContentEntry::Dir {
+                    path: path.to_string(),
+                });
+            }
+            parent = Path::new(path).parent();
+        }
+    }
+    Ok(())
+}
+
+fn retain_needed_metadata(
+    metadata: &mut crate::dbapi::PackageMetadata,
+    replaced: &[(
+        String,
+        crate::dbapi::PackageMetadata,
+        Vec<crate::executor::ContentEntry>,
+    )],
+    retained: &BTreeSet<crate::preserved_libs::PreservedLibPath>,
+) -> Result<(), SessionError> {
+    let retained: BTreeSet<String> = retained
+        .iter()
+        .map(|path| path.as_str().to_string())
+        .collect();
+    let mut lines: Vec<String> = metadata
+        .raw("NEEDED.ELF.2")
+        .into_iter()
+        .flat_map(str::lines)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut seen: BTreeSet<String> = lines.iter().cloned().collect();
+    for (_, old_metadata, _) in replaced {
+        for (line, entry) in needed_metadata_entries(old_metadata)? {
+            if retained.contains(&crate::util::normalize_path(&entry.filename))
+                && seen.insert(line.clone())
+            {
+                lines.push(line);
+            }
+        }
+    }
+    if lines.is_empty() {
+        metadata.deps.remove("NEEDED.ELF.2");
+    } else {
+        let value = lines.join("\n");
+        if value.len() > 16 * 1024 * 1024 {
+            return Err(SessionError::Vardb(
+                "retained NEEDED.ELF.2 metadata exceeds 16 MiB".to_string(),
+            ));
+        }
+        metadata.deps.insert("NEEDED.ELF.2".to_string(), value);
+    }
+    Ok(())
+}
+
+fn retained_needed_entries(
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+    retained: &BTreeSet<crate::preserved_libs::PreservedLibPath>,
+) -> Result<Vec<(String, crate::dynlibs::NeededElfEntry)>, SessionError> {
+    let retained: BTreeSet<String> = retained
+        .iter()
+        .map(|path| path.as_str().to_string())
+        .collect();
+    Ok(needed_metadata_entries(metadata)?
+        .into_iter()
+        .filter_map(|(_, entry)| {
+            retained
+                .contains(&crate::util::normalize_path(&entry.filename))
+                .then(|| (cpv.to_string(), entry))
+        })
+        .collect())
+}
+
 /// Renders a removal-action result (unmerge/clean/prune) as an emerge-style
 /// report, listing each removed cpv and the count, or surfacing the error.
+fn read_bounded_build_info(path: &Path) -> Result<Option<String>, SessionError> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
+        Ok(_) => {
+            return Err(SessionError::Io(format!(
+                "build-info path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(SessionError::Io(format!("{}: {error}", path.display()))),
+    };
+    if metadata.len() > MAX_BYTES {
+        return Err(SessionError::Io(format!(
+            "{} exceeds {MAX_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(SessionError::Io(format!(
+            "{} exceeds {MAX_BYTES} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))
+}
+
+fn phase_failure_message(outcome: &crate::executor::PhaseOutcome) -> &str {
+    outcome
+        .message
+        .as_deref()
+        .unwrap_or("phase returned failure")
+}
+
+fn safe_path_component(value: &str) -> bool {
+    !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\0'])
+}
+
+fn create_lifecycle_staging_dir(build_dir: &Path) -> Result<PathBuf, SessionError> {
+    std::fs::create_dir_all(build_dir)
+        .map_err(|error| SessionError::Io(format!("{}: {error}", build_dir.display())))?;
+    for attempt in 0..128 {
+        let staging = build_dir.join(format!(
+            ".diverge-installed-lifecycle-{}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(SessionError::Io(format!("{}: {error}", staging.display())));
+            }
+        }
+    }
+    Err(SessionError::Io(format!(
+        "unable to create installed lifecycle directory under {}",
+        build_dir.display()
+    )))
+}
+
+fn validated_root_scoped_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut result = root.to_path_buf();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(component) => result.push(component),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(result)
+}
+
+fn is_info_index_file(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "dir"
+                | "dir.gz"
+                | "dir.bz2"
+                | "dir.xz"
+                | "dir.lz"
+                | "dir.lz4"
+                | "dir.zst"
+                | "dir.lzma"
+                | "dir.old"
+                | "dir.gz.old"
+                | "dir.bz2.old"
+                | "dir.xz.old"
+                | "dir.lz.old"
+                | "dir.lz4.old"
+                | "dir.zst.old"
+                | "dir.lzma.old"
+        )
+    )
+}
+
+fn write_selected_file(path: &Path, content: &str) -> Result<(), SessionError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| SessionError::Io(format!("{}: {error}", parent.display())))?;
+    }
+    std::fs::write(path, content)
+        .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))
+}
+
+fn root_scoped_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() && root != Path::new("/") {
+        root.join(path.strip_prefix("/").unwrap_or(path))
+    } else if path.is_relative() {
+        root.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn render_removal(result: Result<Vec<String>, SessionError>, verb: &str) -> String {
     match result {
         Ok(removed) if removed.is_empty() => {
@@ -845,6 +6745,596 @@ fn render_removal(result: Result<Vec<String>, SessionError>, verb: &str) -> Stri
         }
         Err(err) => format!("!!! {err}\n"),
     }
+}
+
+fn render_removal_preview(cpvs: &[String]) -> String {
+    let mut out = String::from("\nThese are the packages that would be unmerged:\n\n");
+    for cpv in cpvs {
+        out.push_str(&format!(" {cpv}\n"));
+    }
+    out.push_str(&format!("\nTotal: {} package(s)\n", cpvs.len()));
+    out
+}
+
+fn render_merge(result: Result<MergeReport, SessionError>) -> String {
+    match result {
+        Ok(report) => {
+            let mut out = String::new();
+            for cpv in &report.fetched {
+                out.push_str(&format!(">>> Fetched {cpv}.\n"));
+            }
+            for cpv in &report.packaged {
+                out.push_str(&format!(">>> Built binary package {cpv}.\n"));
+            }
+            for cpv in &report.unmerged {
+                out.push_str(&format!(">>> Unmerged {cpv}.\n"));
+            }
+            for cpv in &report.merged {
+                out.push_str(&format!(">>> Merged {cpv}.\n"));
+            }
+            if let Some(failed) = &report.failed {
+                out.push_str(&format!("!!! Failed to merge {failed}.\n"));
+                if !report.remaining.is_empty() {
+                    out.push_str("Remaining packages for resume:\n");
+                    for cpv in &report.remaining {
+                        out.push_str(&format!("  {cpv}\n"));
+                    }
+                }
+            } else {
+                if report.merged.is_empty() && !report.packaged.is_empty() {
+                    out.push_str(&format!(
+                        "\n>>> {} package(s) built as binary package(s).\n",
+                        report.packaged.len()
+                    ));
+                } else if report.merged.is_empty() && !report.fetched.is_empty() {
+                    out.push_str(&format!(
+                        "\n>>> {} package(s) fetched.\n",
+                        report.fetched.len()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "\n>>> {} package(s) merged.\n",
+                        report.merged.len()
+                    ));
+                }
+            }
+            out
+        }
+        Err(err) => format!("!!! {err}\n"),
+    }
+}
+
+fn is_empty_resume_request(request: &EmergeRequest) -> bool {
+    (request.options.resume || request.options.skipfirst)
+        && request.raw_targets.is_empty()
+        && request.sets.is_empty()
+}
+
+fn is_resume_pretend_request(request: &EmergeRequest) -> bool {
+    is_empty_resume_request(request) && request.options.pretend
+}
+
+fn is_resume_local_binary_request(request: &EmergeRequest) -> bool {
+    is_empty_resume_request(request) && request.options.usepkgonly
+}
+
+fn is_resume_with_arguments(request: &EmergeRequest) -> bool {
+    request.options.resume && (!request.raw_targets.is_empty() || !request.sets.is_empty())
+}
+
+fn resume_unexpected_arguments(request: &EmergeRequest) -> String {
+    let args = request.raw_args.join(" ");
+    format!("emerge: unexpected argument(s) for --resume: {args}\n")
+}
+
+fn nothing_to_resume() -> String {
+    "emerge: It seems we have nothing to resume...\n".to_string()
+}
+
+fn ask_requires_terminal() -> String {
+    "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string()
+}
+
+fn record_failed_merge(report: &mut MergeReport, failed_cpvs: &mut HashSet<String>, cpv: &str) {
+    if report.failed.is_none() {
+        report.failed = Some(cpv.to_string());
+    }
+    failed_cpvs.insert(cpv.to_string());
+}
+
+fn dependency_nodes_blocked(
+    session: &Session,
+    nodes: &[Dep],
+    unavailable_cpvs: &HashSet<String>,
+) -> bool {
+    let mut iter = nodes.iter().peekable();
+    while let Some(node) = iter.next() {
+        match node {
+            Dep::Token(token) if token == "||" => {
+                if let Some(Dep::Group(choices)) = iter.next()
+                    && choices
+                        .iter()
+                        .all(|choice| dependency_choice_blocked(session, choice, unavailable_cpvs))
+                {
+                    return true;
+                }
+            }
+            Dep::Token(token) => {
+                if dependency_token_blocked(session, token, unavailable_cpvs) {
+                    return true;
+                }
+            }
+            Dep::Group(inner) => {
+                if dependency_nodes_blocked(session, inner, unavailable_cpvs) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_planned_dependencies(
+    session: &Session,
+    nodes: &[Dep],
+    planned: &HashSet<String>,
+    dependencies: &mut HashSet<String>,
+) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                else {
+                    continue;
+                };
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                if let Some(selected) = session
+                    .available
+                    .match_atom(&atom)
+                    .into_iter()
+                    .rev()
+                    .find(|candidate| planned.contains(candidate))
+                {
+                    dependencies.insert(selected);
+                }
+            }
+            Dep::Group(inner) => {
+                collect_planned_dependencies(session, inner, planned, dependencies);
+            }
+        }
+    }
+}
+
+fn dependency_choice_blocked(
+    session: &Session,
+    choice: &Dep,
+    unavailable_cpvs: &HashSet<String>,
+) -> bool {
+    match choice {
+        Dep::Token(token) => dependency_token_blocked(session, token, unavailable_cpvs),
+        Dep::Group(inner) => dependency_nodes_blocked(session, inner, unavailable_cpvs),
+    }
+}
+
+fn dependency_token_blocked(
+    session: &Session,
+    token: &str,
+    unavailable_cpvs: &HashSet<String>,
+) -> bool {
+    let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+        return false;
+    };
+    if atom.blocker.is_some() {
+        return false;
+    }
+    let matches = session.available.match_atom(&atom);
+    !matches.is_empty()
+        && matches
+            .iter()
+            .all(|candidate| unavailable_cpvs.contains(candidate))
+}
+
+fn option_atom_for_cpv(value: &str, cpv: &str) -> Option<Atom> {
+    let cp = crate::version::split_cpv(cpv).0;
+    let category = cp.split_once('/')?.0;
+    let before_slot = value.split(':').next().unwrap_or(value);
+    let qualified = if before_slot.contains('/') {
+        value.to_string()
+    } else {
+        let package_start = value
+            .char_indices()
+            .find(|(_, ch)| *ch == '*' || ch.is_ascii_alphanumeric() || *ch == '_')?
+            .0;
+        format!(
+            "{}{category}/{}",
+            &value[..package_start],
+            &value[package_start..]
+        )
+    };
+    Atom::parse_with_options(
+        &qualified,
+        AtomParseOptions {
+            allow_wildcard: true,
+            allow_repo: true,
+        },
+    )
+    .ok()
+}
+
+fn installed_build_depends_on(
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+    dependency: &str,
+    available: &PackageDb,
+    params: &ResolveParams,
+) -> bool {
+    let effective_use = params.effective_use_for(cpv, metadata);
+    let use_list: Vec<&str> = effective_use.iter().map(String::as_str).collect();
+    let options = UseReduceOptions {
+        uselist: &use_list,
+        ..UseReduceOptions::default()
+    };
+    ["BDEPEND", "DEPEND"].iter().any(|key| {
+        metadata
+            .deps
+            .get(*key)
+            .and_then(|value| use_reduce(value, &options).ok())
+            .is_some_and(|nodes| dependency_nodes_match(&nodes, dependency, available))
+    })
+}
+
+fn dependency_nodes_match(nodes: &[Dep], cpv: &str, available: &PackageDb) -> bool {
+    nodes.iter().any(|node| match node {
+        Dep::Token(token) => {
+            let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
+                return false;
+            };
+            atom.blocker.is_none()
+                && available
+                    .metadata(cpv)
+                    .is_some_and(|metadata| metadata.matches_atom(cpv, &atom))
+        }
+        Dep::Group(inner) => dependency_nodes_match(inner, cpv, available),
+    })
+}
+
+fn version_without_revision(cpv: &str) -> String {
+    let version = crate::version::split_cpv(cpv).1.unwrap_or_default();
+    version.rsplit_once("-r").map_or_else(
+        || version.clone(),
+        |(base, revision)| {
+            if !revision.is_empty() && revision.chars().all(|ch| ch.is_ascii_digit()) {
+                base.to_string()
+            } else {
+                version.clone()
+            }
+        },
+    )
+}
+
+fn autounmask_enabled(options: &EmergeOptions) -> bool {
+    options.autounmask.is_yes()
+        || (options.autounmask != crate::cli::YesNo::No
+            && (options.autounmask_continue.is_yes()
+                || options.autounmask_only.is_yes()
+                || options.autounmask_write.is_yes()))
+}
+
+fn unsupported_real_merge_options(
+    options: &EmergeOptions,
+    _installed_db_is_empty: bool,
+) -> Vec<&'static str> {
+    let mut unsupported = Vec::new();
+    if options.resume {
+        unsupported.push("--resume");
+    }
+    if options.skipfirst {
+        unsupported.push("--skipfirst");
+    }
+    if options.ask.is_yes() {
+        unsupported.push("--ask");
+    }
+    unsupported.extend(session_option_unwired(options));
+    unsupported
+}
+
+fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
+    let mut unsupported = Vec::new();
+    for (name, specified) in [
+        (
+            "--ignore-world",
+            options.ignore_world != crate::cli::YesNo::Unset,
+        ),
+        (
+            "--implicit-system-deps",
+            options.implicit_system_deps != crate::cli::YesNo::Unset,
+        ),
+        (
+            "--with-bdeps-auto",
+            options.with_bdeps_auto != crate::cli::YesNo::Unset,
+        ),
+        ("--sysroot", options.sysroot.is_some()),
+    ] {
+        if specified {
+            unsupported.push(name);
+        }
+    }
+    for (name, enabled) in [
+        (
+            "--autounmask-backtrack",
+            options.autounmask_backtrack.is_yes(),
+        ),
+        ("--autounmask-license", options.autounmask_license.is_yes()),
+        (
+            "--autounmask-unrestricted-atoms",
+            options.autounmask_unrestricted_atoms.is_yes(),
+        ),
+        ("--autounmask-use", options.autounmask_use.is_yes()),
+        (
+            "--autounmask-keep-keywords",
+            options.autounmask_keep_keywords.is_yes(),
+        ),
+        (
+            "--autounmask-keep-masks",
+            options.autounmask_keep_masks.is_yes(),
+        ),
+    ] {
+        if enabled {
+            unsupported.push(name);
+        }
+    }
+    unsupported
+}
+
+fn requested_job_count(options: &EmergeOptions) -> usize {
+    if let Some(jobs) = options.jobs {
+        return usize::try_from(jobs).unwrap_or(usize::MAX).max(1);
+    }
+    if options.jobs_auto.is_yes() {
+        return std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+    }
+    1
+}
+
+struct ConfiguredSyncJob {
+    index: usize,
+    name: String,
+    masters: Vec<String>,
+    config: crate::sync::SyncConfig,
+    options: crate::sync::SyncOptions,
+}
+
+fn run_configured_sync_jobs(
+    jobs: Vec<ConfiguredSyncJob>,
+    max_jobs: usize,
+) -> Vec<(usize, Result<crate::sync::SyncOutcome, String>)> {
+    use crate::sync::SyncBackend;
+
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let metadata = jobs
+        .iter()
+        .map(|job| (job.name.clone(), job.masters.clone()))
+        .collect::<Vec<_>>();
+    let selected = metadata
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>();
+    let mut slots = jobs.into_iter().map(Some).collect::<Vec<_>>();
+    let mut pending = (0..slots.len()).collect::<BTreeSet<_>>();
+    let mut completed = BTreeSet::new();
+    let mut results = Vec::with_capacity(slots.len());
+    let limit = max_jobs.max(1).min(slots.len());
+
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut running = 0usize;
+        while !pending.is_empty() || running > 0 {
+            while running < limit && !pending.is_empty() {
+                let ready = pending.iter().copied().find(|index| {
+                    metadata[*index]
+                        .1
+                        .iter()
+                        .all(|master| !selected.contains(master) || completed.contains(master))
+                });
+                let Some(index) =
+                    ready.or_else(|| (running == 0).then(|| *pending.first().unwrap()))
+                else {
+                    break;
+                };
+                pending.remove(&index);
+                let job = slots[index].take().expect("pending sync job exists");
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    let name = job.name.clone();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut backend = crate::sync::SyncDispatcher::configured(job.options);
+                        backend.sync(&job.config).map_err(|error| error.to_string())
+                    }))
+                    .unwrap_or_else(|_| Err("sync worker panicked".to_string()));
+                    let _ = sender.send((job.index, name, result));
+                });
+                running += 1;
+            }
+
+            if running > 0 {
+                let (index, name, result) = receiver
+                    .recv()
+                    .expect("running sync worker reports completion");
+                completed.insert(name);
+                results.push((index, result));
+                running -= 1;
+            }
+        }
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results
+}
+
+fn available_space_bytes(path: &Path) -> Option<u128> {
+    let mut existing = path;
+    while !existing.exists() {
+        existing = existing.parent()?;
+    }
+    let output = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(existing)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .split_whitespace()
+        .nth(3)?
+        .parse::<u128>()
+        .ok()
+        .and_then(|blocks| blocks.checked_mul(1024))
+}
+
+fn inherited_jobserver() -> Option<crate::executor::Jobserver> {
+    std::env::var("MAKEFLAGS")
+        .ok()
+        .and_then(|makeflags| crate::executor::Jobserver::from_makeflags(&makeflags).ok())
+        .flatten()
+}
+
+fn mtimedb_resume_options(
+    state: ResumeOptionState,
+) -> Result<crate::executor::mtimedb::ResumeOptions, SessionError> {
+    use crate::executor::mtimedb::{ResumeOptionName, ResumeOptionValue};
+
+    let mut options = crate::executor::mtimedb::ResumeOptions::new();
+    for (name, enabled) in [
+        ("--fetchonly", state.fetchonly),
+        ("--getbinpkg", state.getbinpkg),
+        ("--usepkg", state.usepkg),
+        ("--usepkgonly", state.usepkgonly),
+        ("--buildpkg", state.buildpkg),
+        ("--buildpkgonly", state.buildpkgonly),
+        ("--keep-going", state.keep_going),
+        ("--onlydeps", state.onlydeps),
+        ("--oneshot", state.oneshot),
+    ] {
+        if enabled {
+            let name = ResumeOptionName::new(name)
+                .map_err(|error| SessionError::Config(error.to_string()))?;
+            options.insert(name, ResumeOptionValue::Bool(true));
+        }
+    }
+    Ok(options)
+}
+
+fn system_load_average() -> f64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+fn unsupported_resume_merge_options(
+    options: &EmergeOptions,
+    installed_db_is_empty: bool,
+) -> Vec<&'static str> {
+    unsupported_real_merge_options(options, installed_db_is_empty)
+        .into_iter()
+        .filter(|option| !matches!(*option, "--resume" | "--skipfirst"))
+        .collect()
+}
+
+fn ask_user_to_continue(request: &EmergeRequest) -> Result<bool, SessionError> {
+    let prompt = if request.options.fetchonly || request.options.fetch_all_uri {
+        "Would you like to fetch the source files for these packages?"
+    } else if request.action == EmergeAction::Deselect {
+        "Would you like to remove these packages from your world favorites?"
+    } else if matches!(
+        request.action,
+        EmergeAction::Depclean
+            | EmergeAction::Unmerge
+            | EmergeAction::Prune
+            | EmergeAction::Clean
+            | EmergeAction::RageClean
+    ) {
+        "Would you like to unmerge these packages?"
+    } else {
+        "Would you like to merge these packages?"
+    };
+    loop {
+        print!("{prompt} [Yes/No] ");
+        std::io::stdout()
+            .flush()
+            .map_err(|err| SessionError::Io(format!("stdout: {err}")))?;
+
+        let mut answer = String::new();
+        let bytes = std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|err| SessionError::Io(format!("stdin: {err}")))?;
+        if bytes == 0 {
+            println!("Interrupted.");
+            return Ok(false);
+        }
+        let answer = answer.trim();
+        if !answer.is_empty() || !request.options.ask_enter_invalid {
+            if "yes".starts_with(&answer.to_ascii_lowercase()) {
+                return Ok(true);
+            }
+            if "no".starts_with(&answer.to_ascii_lowercase()) {
+                return Ok(false);
+            }
+        }
+        print!("Sorry, response '{answer}' not understood. ");
+    }
+}
+
+fn reinstall_changed_use(options: &EmergeOptions) -> bool {
+    matches!(options.reinstall.as_deref(), Some("changed-use"))
+}
+
+fn without_built_slot_operators(expression: &str) -> String {
+    expression
+        .split_whitespace()
+        .map(|token| {
+            let leading = token.len() - token.trim_start_matches('(').len();
+            let trailing = token.len() - token.trim_end_matches(')').len();
+            let end = token.len().saturating_sub(trailing);
+            if leading >= end {
+                return token.to_string();
+            }
+            let core = &token[leading..end];
+            let Ok(mut atom) = Atom::parse_with_options(core, SESSION_DEPENDENCY_ATOM_OPTIONS)
+            else {
+                return token.to_string();
+            };
+            let Some(slot) = atom.slot.as_mut() else {
+                return token.to_string();
+            };
+            if slot.operator.as_deref() != Some("=") {
+                return token.to_string();
+            }
+            slot.sub_slot = None;
+            slot.operator = None;
+            format!("{}{}{}", "(".repeat(leading), atom, ")".repeat(trailing))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn quickpkg_option_enabled(options: &[String], name: &str) -> bool {
+    options.iter().enumerate().any(|(index, option)| {
+        option == &format!("{name}=y")
+            || (option == name && options.get(index + 1).is_some_and(|value| value == "y"))
+    })
 }
 
 /// The `emerge --version` banner.
@@ -868,193 +7358,397 @@ const MOO: &str = concat!(
     "...\"Have you mooed today?\"...\n"
 );
 
-/// Loads make.globals + make.conf with profile-aware variable expansion.
-fn load_config_variables(config_root: &Path) -> Result<HashMap<String, String>, SessionError> {
-    let mut vars: HashMap<String, String> = HashMap::new();
-
-    // make.globals (defaults) then make.conf (user overrides). Each is parsed
-    // with the accumulated map so later files can reference earlier vars.
-    for rel in [
-        "usr/share/portage/config/make.globals",
-        "etc/portage/make.conf",
-    ] {
-        let path = config_root.join(rel);
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let parsed = getconfig(&content, true, &vars)
-            .map_err(|e| SessionError::Config(format!("{}: {e}", path.display())))?;
-        for (k, v) in parsed {
-            let expanded = varexpand(&v, &vars);
-            vars.insert(k, expanded);
-        }
-    }
-
-    // make.conf may also be a directory of fragments (etc/portage/make.conf/*).
-    let conf_dir = config_root.join("etc/portage/make.conf");
-    if conf_dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&conf_dir)
-    {
-        let mut files: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-        files.sort();
-        for path in files {
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if let Ok(parsed) = getconfig(&content, true, &vars) {
-                for (k, v) in parsed {
-                    vars.insert(k, v);
-                }
-            }
-        }
-    }
-
-    Ok(vars)
-}
-
 /// Loads every configured repository into one combined [`PackageDb`]. A
 /// malformed/foreign tree is skipped rather than aborting the run.
-fn load_repositories(repos: &[RepoConfig]) -> Result<PackageDb, SessionError> {
+fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<PackageDb, SessionError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    if repos.is_empty() {
+        return Ok(PackageDb::new());
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(repos.len());
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = mpsc::channel();
+    let mut loaded = (0..repos.len()).map(|_| None).collect::<Vec<_>>();
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(repo) = repos.get(index) else {
+                        break;
+                    };
+                    let database = repo.location.is_dir().then(|| {
+                        Repository::load_best_effort(
+                            &repo.location,
+                            root_role,
+                            i32::try_from(index).unwrap_or(i32::MAX),
+                        )
+                        .ok()
+                        .map(|repository| repository.db)
+                    });
+                    if sender.send((index, database.flatten())).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        for (index, database) in receiver {
+            loaded[index] = database;
+        }
+    });
+
     let mut combined = PackageDb::new();
-    for repo in repos {
-        if !repo.location.is_dir() {
-            continue;
-        }
-        if let Ok(loaded) = Repository::load(&repo.location) {
-            combined.merge_from(&loaded.db);
-        }
+    for database in loaded.into_iter().flatten() {
+        combined.merge_from(&database);
     }
     Ok(combined)
 }
 
-/// Parses `repos.conf` (file or `.d` directory) into per-repo configs, honoring
-/// the INI `[section]` form: each `[name]` block carries `location`,
-/// `sync-type`, and `sync-uri`. Falls back to `PORTDIR`/conventional tree roots
-/// (as an unnamed `gentoo` repo) when no `repos.conf` is present.
-fn load_repo_configs(config_root: &Path, variables: &HashMap<String, String>) -> Vec<RepoConfig> {
-    let base = config_root.join("etc/portage/repos.conf");
-    let mut files: Vec<PathBuf> = Vec::new();
-    if base.is_file() {
-        files.push(base.clone());
-    } else if base.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&base)
-    {
-        files.extend(entries.filter_map(Result::ok).map(|e| e.path()));
-        files.sort();
-    }
+fn target_root_paths_differ(config_root: &Path, eroot: &Path) -> bool {
+    config_root != eroot
+}
 
-    let mut repos: Vec<RepoConfig> = Vec::new();
-    for file in files {
-        let Ok(content) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        parse_repos_conf(&content, &mut repos);
+fn package_db_for_root(db: &PackageDb, root: RootRole, source: crate::dbapi::DbKind) -> PackageDb {
+    let mut rooted = PackageDb::new();
+    for candidate in db.candidates() {
+        let mut candidate = candidate.clone();
+        candidate.identity.root = root;
+        candidate.identity.source = source;
+        rooted.insert_candidate(candidate);
     }
+    rooted
+}
 
+fn repo_configs_from_typed(config_root: &Path, config: &PortageConfig) -> Vec<RepoConfig> {
+    let mut repos = config
+        .repositories
+        .iter()
+        .map(|repository| RepoConfig {
+            name: repository.name.clone(),
+            aliases: repository.aliases.clone(),
+            masters: repository.masters.clone(),
+            location: repository.location.clone(),
+            sync_type: repository.sync.sync_type.clone(),
+            sync_uri: repository
+                .sync
+                .sync_uri
+                .as_deref()
+                .and_then(|value| value.split_whitespace().next())
+                .map(str::to_string),
+            auto_sync: repository.sync.auto_sync,
+            sync_openpgp_key_path: repository
+                .options
+                .get("sync-openpgp-key-path")
+                .map(PathBuf::from),
+            sync_hooks_only_on_change: repository
+                .options
+                .get("sync-hooks-only-on-change")
+                .is_some_and(|value| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "y" | "1"
+                    )
+                }),
+        })
+        .collect::<Vec<_>>();
     if repos.is_empty() {
-        // Fallback: PORTDIR or the conventional tree roots, as a `gentoo` repo.
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(portdir) = variables.get("PORTDIR") {
+        let mut candidates = Vec::new();
+        if let Some(portdir) = config.variables.get("PORTDIR") {
             candidates.push(PathBuf::from(portdir));
         }
-        for rel in ["var/db/repos/gentoo", "usr/portage"] {
-            candidates.push(config_root.join(rel));
-        }
-        for location in candidates {
-            if location.is_dir() {
-                repos.push(RepoConfig {
-                    name: "gentoo".to_string(),
-                    location,
-                    sync_type: None,
-                    sync_uri: None,
-                });
-            }
+        candidates.extend(
+            ["var/db/repos/gentoo", "usr/portage"]
+                .into_iter()
+                .map(|path| config_root.join(path)),
+        );
+        if let Some(location) = candidates.into_iter().find(|path| path.is_dir()) {
+            repos.push(RepoConfig {
+                name: "gentoo".to_string(),
+                aliases: Vec::new(),
+                masters: Vec::new(),
+                location,
+                sync_type: None,
+                sync_uri: None,
+                auto_sync: true,
+                sync_openpgp_key_path: None,
+                sync_hooks_only_on_change: false,
+            });
         }
     }
     repos
 }
 
-/// Parses INI-style `repos.conf` content, appending each `[name]` section's
-/// config to `repos`. Keys before any section header are ignored.
-fn parse_repos_conf(content: &str, repos: &mut Vec<RepoConfig>) {
-    let mut current: Option<RepoConfig> = None;
-    let push = |cur: &mut Option<RepoConfig>, repos: &mut Vec<RepoConfig>| {
-        if let Some(repo) = cur.take()
-            && !repo.location.as_os_str().is_empty()
-        {
-            repos.push(repo);
-        }
-    };
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            push(&mut current, repos);
-            current = Some(RepoConfig {
-                name: name.trim().to_string(),
-                location: PathBuf::new(),
-                sync_type: None,
-                sync_uri: None,
-            });
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
+fn load_repo_option_maps(config_root: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+    let base = config_root.join("etc/portage/repos.conf");
+    let mut files = Vec::new();
+    if base.is_file() {
+        files.push(base);
+    } else if base.is_dir()
+        && let Ok(entries) = std::fs::read_dir(base)
+    {
+        files.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
+        files.sort();
+    }
+    let mut sections = BTreeMap::<String, BTreeMap<String, String>>::new();
+    for file in files {
+        let Ok(content) = std::fs::read_to_string(file) else {
             continue;
         };
-        let (key, value) = (key.trim(), value.trim().to_string());
-        if let Some(repo) = current.as_mut() {
-            match key {
-                "location" => repo.location = PathBuf::from(value),
-                "sync-type" => repo.sync_type = Some(value),
-                "sync-uri" => repo.sync_uri = Some(value),
-                _ => {}
+        let mut section = None::<String>;
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
             }
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                section = Some(name.trim().to_string());
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Some(section) = section.as_ref() else {
+                continue;
+            };
+            sections.entry(section.clone()).or_default().insert(
+                key.trim().to_string(),
+                value.trim().trim_matches(['\'', '"']).to_string(),
+            );
         }
     }
-    push(&mut current, repos);
+    sections
+}
+
+fn repo_option<'a>(
+    sections: &'a BTreeMap<String, BTreeMap<String, String>>,
+    repository: &str,
+    key: &str,
+) -> Option<&'a str> {
+    sections
+        .get(repository)
+        .and_then(|values| values.get(key))
+        .or_else(|| sections.get("DEFAULT").and_then(|values| values.get(key)))
+        .map(String::as_str)
+}
+
+fn parse_sync_umask(value: &str) -> Result<u32, SessionError> {
+    let value = value.trim().trim_start_matches("0o");
+    u32::from_str_radix(value, 8)
+        .ok()
+        .filter(|mask| *mask <= 0o777)
+        .ok_or_else(|| SessionError::Config(format!("invalid sync-umask '{value}'")))
+}
+
+fn parse_sync_number(value: &str, name: &str) -> Result<u32, SessionError> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| SessionError::Config(format!("invalid {name} '{value}'")))
+}
+
+fn parse_sync_duration(value: &str, name: &str) -> Result<std::time::Duration, SessionError> {
+    value
+        .trim()
+        .parse::<u64>()
+        .map(std::time::Duration::from_secs)
+        .map_err(|_| SessionError::Config(format!("invalid {name} '{value}'")))
+}
+
+fn root_scoped_setting_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() && root != Path::new("/") {
+        root.join(path.strip_prefix("/").unwrap_or(path))
+    } else if path.is_relative() {
+        root.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn parse_sync_bool(value: Option<&str>, name: &str) -> Result<bool, SessionError> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "y" | "1" => Ok(true),
+        "false" | "no" | "n" | "0" => Ok(false),
+        _ => Err(SessionError::Config(format!(
+            "invalid {name} value '{value}'"
+        ))),
+    }
+}
+
+fn rsync_timeout_option(options: &str) -> Option<String> {
+    let tokens = shell_words::split(options).ok()?;
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(timeout) = token.strip_prefix("--timeout=") {
+            return Some(timeout.to_string());
+        }
+        if token == "--timeout" {
+            return tokens.get(index + 1).cloned();
+        }
+    }
+    None
 }
 
 /// Loads the active profile from the `etc/portage/make.profile` symlink chain.
-fn load_profile(config_root: &Path) -> Result<Option<StackedProfile>, SessionError> {
+fn load_profile(
+    config_root: &Path,
+) -> Result<(Option<StackedProfile>, Vec<PathBuf>), SessionError> {
+    let mut profiles = profile_paths(config_root)?;
+    if profiles.is_empty() {
+        return Ok((None, profiles));
+    }
+    let custom_profile = config_root.join("etc/portage/profile");
+    if custom_profile.is_dir() {
+        profiles.push(custom_profile);
+    }
+    let profile = StackedProfile::load(&ProfileStack {
+        profiles: profiles.clone(),
+    })
+    .and_then(|profile| profile.with_user_config(config_root.join("etc/portage")))
+    .map_err(|e| SessionError::Config(format!("profile: {e}")))?;
+    Ok((Some(profile), profiles))
+}
+
+fn profile_paths(config_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
     for rel in ["etc/portage/make.profile", "etc/make.profile"] {
         let link = config_root.join(rel);
         if link.exists() {
-            return StackedProfile::from_dir(&link)
-                .map(Some)
-                .map_err(|e| SessionError::Config(format!("profile: {e}")));
+            return ProfileStack::resolve(&link)
+                .map(|stack| stack.profiles)
+                .map_err(|error| SessionError::Config(format!("profile: {error}")));
         }
     }
-    Ok(None)
+    Ok(Vec::new())
+}
+
+fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
+    ["etc/portage/make.profile", "etc/make.profile"]
+        .into_iter()
+        .map(|path| config_root.join(path))
+        .find(|path| path.exists())
+}
+
+fn resolver_plan_merges(plan: &[ResolverPlanItem]) -> Vec<String> {
+    plan.iter()
+        .filter_map(|item| match item {
+            ResolverPlanItem::Merge(item) => Some(item.cpv.clone()),
+            ResolverPlanItem::Uninstall { .. } => None,
+        })
+        .collect()
+}
+
+fn resolver_plan_legacy_mergelist(plan: &[ResolverPlanItem]) -> Vec<String> {
+    let mut mergelist = Vec::new();
+    for item in plan {
+        match item {
+            ResolverPlanItem::Merge(item) => mergelist.push(item.cpv.clone()),
+            ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
+                mergelist.push(format!("[uninstall]{cpv}"));
+                mergelist.push(blocker.clone());
+            }
+        }
+    }
+    mergelist
+}
+
+fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String]) {
+    if !plan
+        .iter()
+        .any(|item| matches!(item, ResolverPlanItem::Uninstall { .. }))
+    {
+        *plan = mergelist
+            .iter()
+            .map(|cpv| {
+                ResolverPlanItem::Merge(crate::depgraph::MergeItem {
+                    cpv: cpv.clone(),
+                    already_installed: false,
+                })
+            })
+            .collect();
+        return;
+    }
+
+    let retained: HashSet<&str> = mergelist.iter().map(String::as_str).collect();
+    plan.retain(|item| match item {
+        ResolverPlanItem::Merge(item) => retained.contains(item.cpv.as_str()),
+        ResolverPlanItem::Uninstall { replacement, .. } => retained.contains(replacement.as_str()),
+    });
+    let mut present: HashSet<String> = resolver_plan_merges(plan).into_iter().collect();
+    for cpv in mergelist {
+        if present.insert(cpv.clone()) {
+            plan.push(ResolverPlanItem::Merge(crate::depgraph::MergeItem {
+                cpv: cpv.clone(),
+                already_installed: false,
+            }));
+        }
+    }
 }
 
 /// Renders the resolution outcome as an emerge-style plan report.
-fn render_plan(_request: &EmergeRequest, outcome: &ResolveOutcome, session: &Session) -> String {
+fn render_plan(request: &EmergeRequest, outcome: &ResolveOutcome, session: &Session) -> String {
+    render_plan_with_missing_targets(request, outcome, session, &[], None)
+}
+
+fn render_plan_with_missing_targets(
+    request: &EmergeRequest,
+    outcome: &ResolveOutcome,
+    session: &Session,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
+    plan: Option<&[ResolverPlanItem]>,
+) -> String {
     let mut out = String::new();
 
     // A hard failure (not an autounmask suggestion) aborts the plan render.
     if let Some(err) = &outcome.error
         && !outcome.needs_autounmask()
     {
-        out.push_str(&format!("!!! Dependency resolution failed: {err}\n"));
+        match err {
+            ResolveFailure::Unsatisfied(target) => {
+                render_unsatisfied_target(&mut out, request, session, target);
+            }
+            _ => out.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
+        }
+        render_missing_set_targets(&mut out, request, missing_targets);
         return out;
     }
 
     out.push_str("\nThese are the packages that would be merged, in order:\n\n");
-    for cpv in &outcome.mergelist {
-        let installed = !session
-            .installed
-            .match_str(&format!("={cpv}"))
-            .unwrap_or_default()
-            .is_empty();
-        let tag = if installed { "R" } else { "N" };
-        out.push_str(&format!("[ebuild  {tag}     ] {cpv}\n"));
-    }
-    out.push_str(&format!(
-        "\nTotal: {} package(s)\n",
+    let verbose_params = request
+        .options
+        .verbose
+        .then(|| session.resolve_params(request));
+    let total = if let Some(plan) = plan {
+        for item in plan {
+            match item {
+                ResolverPlanItem::Merge(item) => {
+                    render_merge_plan_line(&mut out, &item.cpv, session, verbose_params.as_ref());
+                }
+                ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
+                    out.push_str(&format!("[uninstall     ] {cpv}\n"));
+                    let tag = if blocker.starts_with("!!") { "B" } else { "b" };
+                    out.push_str(&format!("[blocks {tag}       ] {blocker}\n"));
+                }
+            }
+        }
+        plan.len()
+    } else {
+        for cpv in &outcome.mergelist {
+            render_merge_plan_line(&mut out, cpv, session, verbose_params.as_ref());
+        }
         outcome.mergelist.len()
-    ));
+    };
+    out.push_str(&format!("\nTotal: {} package(s)\n", total));
 
     if outcome.needs_autounmask() {
         out.push_str("\nThe following keyword changes are necessary to proceed:\n");
@@ -1062,5 +7756,152 @@ fn render_plan(_request: &EmergeRequest, outcome: &ResolveOutcome, session: &Ses
             out.push_str(&format!("  ={cpv} ~{}\n", session.arch()));
         }
     }
+    render_missing_set_targets(&mut out, request, missing_targets);
     out
+}
+
+fn render_merge_plan_line(
+    out: &mut String,
+    cpv: &str,
+    session: &Session,
+    verbose_params: Option<&ResolveParams>,
+) {
+    let exact_installed = !session
+        .installed
+        .match_str(&format!("={cpv}"))
+        .unwrap_or_default()
+        .is_empty();
+    let cp = crate::version::split_cpv(cpv).0;
+    let installed = !session
+        .installed
+        .match_str(&cp)
+        .unwrap_or_default()
+        .is_empty();
+    let tag = if exact_installed {
+        "R"
+    } else if installed {
+        "U"
+    } else {
+        "N"
+    };
+    out.push_str(&format!("[ebuild  {tag}     ] {cpv}"));
+    if let (Some(params), Some(metadata)) = (verbose_params, session.available.metadata(cpv)) {
+        if let Some(repo) = metadata.repo.as_deref() {
+            out.push_str(&format!("::{repo}"));
+        }
+        let use_flags = params
+            .effective_use_for(cpv, metadata)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!(" USE=\"{use_flags}\""));
+    }
+    out.push('\n');
+}
+
+fn render_missing_set_targets(
+    out: &mut String,
+    request: &EmergeRequest,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
+) {
+    if missing_targets.is_empty()
+        || request.options.verbose_missing_ebuilds == crate::cli::YesNo::No
+    {
+        return;
+    }
+    if missing_targets
+        .iter()
+        .any(|missing| missing.world_file_entry)
+    {
+        out.push_str("\n!!! Problems have been detected with your world file\n");
+        out.push_str("!!! Please run emaint --check world\n\n");
+    }
+    out.push_str("\n!!! Ebuilds for the following packages are either all\n");
+    out.push_str("!!! masked or don't exist:\n");
+    out.push_str(
+        &missing_targets
+            .iter()
+            .map(|missing| missing.atom.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    out.push('\n');
+}
+
+fn render_unsatisfied_target(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    target: &str,
+) {
+    out.push_str(&format!(
+        "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
+    ));
+
+    if request
+        .raw_targets
+        .iter()
+        .any(|raw| raw == target && is_unqualified_package_target(raw))
+    {
+        out.push_str("\nemerge: searching for similar names...");
+        let matches = session.similar_package_names(target);
+        match matches.as_slice() {
+            [] => out.push_str(" nothing similar found.\n"),
+            [single] => out.push_str(&format!("\nemerge: Maybe you meant {single}?\n")),
+            _ => out.push_str(&format!(
+                "\nemerge: Maybe you meant any of these: {}?\n",
+                matches.join(", ")
+            )),
+        }
+    }
+}
+
+fn is_unqualified_package_target(target: &str) -> bool {
+    !target.contains('/')
+        && !matches!(
+            target.as_bytes().first(),
+            Some(b'<' | b'>' | b'=' | b'~' | b'!')
+        )
+        && !target.contains('[')
+        && !target.contains(':')
+}
+
+impl Session {
+    fn similar_package_names(&self, target: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut scored = Vec::new();
+        for cpv in self.available.cpv_all() {
+            let (cp, _) = crate::version::split_cpv(&cpv);
+            if !seen.insert(cp.clone()) {
+                continue;
+            }
+            let package = cp.rsplit('/').next().unwrap_or(&cp);
+            let distance = edit_distance(target, package);
+            let threshold = target.len().max(package.len()) / 3 + 1;
+            if distance <= threshold || package.contains(target) || target.contains(package) {
+                scored.push((distance, cp));
+            }
+        }
+        scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        scored.into_iter().take(3).map(|(_, cp)| cp).collect()
+    }
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right_chars: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right_chars.len()).collect();
+    let mut current = vec![0; right_chars.len() + 1];
+
+    for (left_index, left_char) in left.chars().enumerate() {
+        current[0] = left_index + 1;
+        for (right_index, right_char) in right_chars.iter().enumerate() {
+            let substitution = usize::from(left_char != *right_char);
+            current[right_index + 1] = (previous[right_index + 1] + 1)
+                .min(current[right_index] + 1)
+                .min(previous[right_index] + substitution);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+
+    previous[right_chars.len()]
 }

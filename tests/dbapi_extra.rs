@@ -72,6 +72,26 @@ fn match_with_subslot_dependency() {
 }
 
 #[test]
+fn plain_slot_defaults_its_subslot_to_the_slot_value() {
+    let mut db = PackageDb::new();
+    db.insert(
+        "dev-libs/elfutils-0.195",
+        meta("0", None, "gentoo", &["abi_x86_64"], &["abi_x86_64"]),
+    );
+
+    assert_eq!(
+        db.match_str(">=dev-libs/elfutils-0.155-r1:0/0[abi_x86_64(-)]")
+            .unwrap(),
+        ["dev-libs/elfutils-0.195"]
+    );
+    assert!(
+        db.match_str("dev-libs/elfutils:0/1[abi_x86_64]")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn match_with_multiple_use_flags() {
     // Test matching with multiple USE flags in different combinations
     let mut db = PackageDb::new();

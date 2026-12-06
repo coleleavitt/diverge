@@ -54,6 +54,20 @@ impl PackagePlan for FixturePlan {
     }
 }
 
+struct DependencyPlan {
+    dependencies: BTreeMap<String, Vec<String>>,
+}
+
+impl PackagePlan for DependencyPlan {
+    fn phase_context(&self, cpv: &str) -> PhaseContext {
+        FixturePlan.phase_context(cpv)
+    }
+
+    fn dependencies(&self, cpv: &str) -> &[String] {
+        self.dependencies.get(cpv).map_or(&[], Vec::as_slice)
+    }
+}
+
 fn mergelist(cpvs: &[&str]) -> Vec<String> {
     cpvs.iter().map(|s| s.to_string()).collect()
 }
@@ -99,6 +113,56 @@ fn stops_on_first_failure_and_records_remaining() {
     assert_eq!(result.remaining, vec!["dev-libs/C-1"]);
     // C never ran.
     assert!(!spawner.ran.iter().any(|(pf, _)| pf == "C-1"));
+}
+
+#[test]
+fn keep_going_records_failure_and_continues() {
+    let mut spawner = FakeSpawner {
+        fail: vec![("B-1".to_string(), Phase::SrcCompile)],
+        ran: Vec::new(),
+    };
+    let mut scheduler = Scheduler::new(RunMode::BuildAndMerge, &mut spawner).with_keep_going(true);
+    let plan = FixturePlan;
+    let list = mergelist(&["dev-libs/A-1", "dev-libs/B-1", "dev-libs/C-1"]);
+    let result = scheduler.run(&list, &plan);
+
+    assert!(!result.is_complete());
+    assert_eq!(result.first_failure(), Some("dev-libs/B-1"));
+    assert_eq!(result.records.len(), 3);
+    assert!(result.records[0].success);
+    assert!(!result.records[1].success);
+    assert!(result.records[2].success);
+    assert!(result.remaining.is_empty());
+    assert!(spawner.ran.iter().any(|(pf, _)| pf == "C-1"));
+}
+
+#[test]
+fn keep_going_leaves_failed_dependents_for_resume() {
+    let mut spawner = FakeSpawner {
+        fail: vec![("B-1".to_string(), Phase::SrcCompile)],
+        ran: Vec::new(),
+    };
+    let mut scheduler = Scheduler::new(RunMode::BuildOnly, &mut spawner).with_keep_going(true);
+    let plan = DependencyPlan {
+        dependencies: BTreeMap::from([(
+            "dev-libs/C-1".to_string(),
+            vec!["dev-libs/B-1".to_string()],
+        )]),
+    };
+    let result = scheduler.run(
+        &mergelist(&["dev-libs/B-1", "dev-libs/C-1", "dev-libs/D-1"]),
+        &plan,
+    );
+
+    let attempted: Vec<&str> = result
+        .records
+        .iter()
+        .map(|record| record.cpv.as_str())
+        .collect();
+    assert_eq!(attempted, ["dev-libs/B-1", "dev-libs/D-1"]);
+    assert_eq!(result.remaining, ["dev-libs/C-1"]);
+    assert!(!spawner.ran.iter().any(|(pf, _)| pf == "C-1"));
+    assert!(spawner.ran.iter().any(|(pf, _)| pf == "D-1"));
 }
 
 #[test]

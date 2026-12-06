@@ -8,6 +8,10 @@
 //! - `research/portage/lib/portage/tests/resolver/test_or_choices.py`
 //! - `research/portage/lib/portage/tests/resolver/test_blocker.py`
 //! - `research/portage/lib/portage/tests/resolver/test_merge_order.py`
+//! - `research/portage/lib/portage/tests/resolver/test_circular_dependencies.py`
+//! - `research/portage/lib/portage/tests/resolver/test_keywords.py`
+//! - `research/portage/lib/portage/tests/resolver/test_required_use.py`
+//! - `research/portage/lib/portage/tests/resolver/test_with_test_deps.py`
 
 use diverge::dbapi::PackageDb;
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
@@ -255,4 +259,38 @@ fn package_mask_makes_version_unselectable() {
         outcome.error,
         Some(ResolveFailure::Unsatisfied(_))
     ));
+}
+
+#[test]
+fn with_test_deps_adds_only_the_argument_packages_test_dependencies() {
+    let mut target = pkg(&[("DEPEND", "app-misc/runtime test? ( app-misc/direct-test )")]);
+    target.iuse = vec!["test".to_string()];
+    let mut runtime = pkg(&[("DEPEND", "test? ( app-misc/transitive-test )")]);
+    runtime.iuse = vec!["test".to_string()];
+    let available = db(&[
+        ("app-misc/target-1", target),
+        ("app-misc/runtime-1", runtime),
+        ("app-misc/direct-test-1", pkg(&[])),
+        ("app-misc/transitive-test-1", pkg(&[])),
+    ]);
+    let installed = PackageDb::new();
+    let resolver = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_test_deps(true),
+    );
+
+    let outcome = resolver.resolve(&["app-misc/target"]);
+
+    assert!(outcome.is_success(), "{:?}", outcome.error);
+    assert!(
+        outcome
+            .mergelist
+            .contains(&"app-misc/direct-test-1".to_string())
+    );
+    assert!(
+        !outcome
+            .mergelist
+            .contains(&"app-misc/transitive-test-1".to_string())
+    );
 }

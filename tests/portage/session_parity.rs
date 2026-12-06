@@ -7,6 +7,7 @@
 //! Reference:
 //! - `research/portage/lib/_emerge/main.py`
 //! - `research/portage/lib/portage/tests/emerge/test_baseline.py`
+//! - `research/portage/lib/portage/tests/resolver/test_bdeps.py`
 
 use diverge::cli::EmergeRequest;
 use diverge::session::Session;
@@ -45,6 +46,10 @@ fn fixture_root() -> tempfile::TempDir {
     );
     write(
         &repo.join("app-misc/hello/hello-1.ebuild"),
+        &ebuild(&[("EAPI", "7"), ("SLOT", "0"), ("KEYWORDS", "amd64")]),
+    );
+    write(
+        &repo.join("net-proxy/caido-desktop/caido-desktop-0.57.0.ebuild"),
         &ebuild(&[("EAPI", "7"), ("SLOT", "0"), ("KEYWORDS", "amd64")]),
     );
 
@@ -128,6 +133,69 @@ fn session_resolves_against_real_config() {
         !outcome
             .mergelist
             .contains(&"sys-libs/ncurses-6.4".to_string())
+    );
+}
+
+#[test]
+fn explicit_with_bdeps_includes_source_build_dependencies() {
+    let dir = fixture_root();
+    let repo = dir.path().join("var/db/repos/gentoo");
+    write(
+        &repo.join("app-misc/target/target-1.ebuild"),
+        &ebuild(&[
+            ("EAPI", "7"),
+            ("SLOT", "0"),
+            ("KEYWORDS", "amd64"),
+            ("BDEPEND", "app-misc/build-tool"),
+        ]),
+    );
+    write(
+        &repo.join("app-misc/build-tool/build-tool-1.ebuild"),
+        &ebuild(&[("EAPI", "7"), ("SLOT", "0"), ("KEYWORDS", "amd64")]),
+    );
+    let session = Session::load(dir.path(), dir.path()).expect("load session");
+    let request = EmergeRequest::parse(["--with-bdeps=y", "app-misc/target"]).unwrap();
+
+    let outcome = session.resolve(&request);
+
+    assert!(outcome.is_success(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.mergelist,
+        ["app-misc/build-tool-1", "app-misc/target-1"]
+    );
+}
+
+#[test]
+fn session_resolves_unqualified_package_name() {
+    let dir = fixture_root();
+    let session = Session::load(dir.path(), dir.path()).expect("load session");
+    let request = EmergeRequest::parse(["caido-desktop"]).unwrap();
+
+    let outcome = session.resolve(&request);
+
+    assert!(outcome.is_success(), "resolve failed: {:?}", outcome.error);
+    assert_eq!(outcome.mergelist, vec!["net-proxy/caido-desktop-0.57.0"]);
+}
+
+#[test]
+fn session_suggests_similar_package_for_unqualified_typo() {
+    let dir = fixture_root();
+    let session = Session::load(dir.path(), dir.path()).expect("load session");
+    let request = EmergeRequest::parse(["caido-desltop"]).unwrap();
+
+    let report = session.pretend(&request);
+
+    assert!(
+        report.contains("emerge: there are no ebuilds to satisfy \"caido-desltop\""),
+        "report: {report}"
+    );
+    assert!(
+        report.contains("emerge: searching for similar names"),
+        "report: {report}"
+    );
+    assert!(
+        report.contains("net-proxy/caido-desktop"),
+        "report: {report}"
     );
 }
 
@@ -328,8 +396,8 @@ fn regen_action_writes_md5_cache() {
     assert!(body.contains("EAPI=7"), "{body}");
     assert!(body.contains("KEYWORDS=amd64 ~x86"), "{body}");
     assert!(body.contains("DEPEND=dev-libs/b"), "{body}");
-    // IUSE default markers are stripped by the loader.
-    assert!(body.contains("IUSE=foo bar"), "{body}");
+    // md5-cache preserves IUSE default markers for resolver metadata.
+    assert!(body.contains("IUSE=+foo bar"), "{body}");
 }
 
 #[test]
@@ -390,9 +458,12 @@ fn merge_action_builds_merges_and_records() {
     use diverge::executor::phase::{Phase, PhaseOutcome, PhaseSpawner};
 
     // A spawner that succeeds every build phase.
-    struct Ok;
-    impl PhaseSpawner for Ok {
+    struct Recorder {
+        phases: Vec<Phase>,
+    }
+    impl PhaseSpawner for Recorder {
         fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
+            self.phases.push(phase);
             PhaseOutcome {
                 phase,
                 success: true,
@@ -423,7 +494,7 @@ fn merge_action_builds_merges_and_records() {
 
     let session = Session::load(root, root).expect("session");
     let request = EmergeRequest::parse(["app-misc/hello"]).unwrap();
-    let mut spawner = Ok;
+    let mut spawner = Recorder { phases: Vec::new() };
     let report = session
         .merge_action(&request, &mut spawner, |cpv| {
             (cpv == "app-misc/hello-1").then(|| image.clone())
@@ -432,6 +503,8 @@ fn merge_action_builds_merges_and_records() {
 
     assert_eq!(report.merged, vec!["app-misc/hello-1"]);
     assert!(report.failed.is_none());
+    assert!(spawner.phases.contains(&Phase::PkgPreinst));
+    assert!(spawner.phases.contains(&Phase::PkgPostinst));
     // File landed in the root, VDB recorded, world updated.
     assert!(root.join("usr/bin/hello").exists());
     assert!(root.join("var/db/pkg/app-misc/hello-1/CONTENTS").exists());
@@ -450,6 +523,52 @@ fn merge_action_builds_merges_and_records() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn merge_action_fails_when_build_produces_no_image() {
+    use std::collections::BTreeMap;
+
+    use diverge::executor::phase::{Phase, PhaseOutcome, PhaseSpawner};
+
+    struct Ok;
+    impl PhaseSpawner for Ok {
+        fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
+            PhaseOutcome {
+                phase,
+                success: true,
+                message: None,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    write(
+        &repo.join("app-misc/hello/hello-1.ebuild"),
+        &ebuild(&[("EAPI", "7"), ("SLOT", "0"), ("KEYWORDS", "amd64")]),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+
+    let session = Session::load(root, root).expect("session");
+    let request = EmergeRequest::parse(["app-misc/hello"]).unwrap();
+    let mut spawner = Ok;
+    let report = session
+        .merge_action(&request, &mut spawner, |_| None)
+        .expect("merge report");
+
+    assert!(report.merged.is_empty());
+    assert_eq!(report.failed.as_deref(), Some("app-misc/hello-1"));
+    assert!(!root.join("var/db/pkg/app-misc/hello-1/CONTENTS").exists());
 }
 
 #[test]
@@ -673,6 +792,10 @@ fn merge_action_builds_real_image_from_ebuild_sh() {
     use std::os::unix::fs::PermissionsExt;
 
     use diverge::executor::CommandSpawner;
+
+    unsafe {
+        std::env::set_var("DIVERGE_ALLOW_UNSANDBOXED_EBUILD", "1");
+    }
 
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();

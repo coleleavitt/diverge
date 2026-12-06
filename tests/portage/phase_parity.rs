@@ -82,6 +82,39 @@ fn merge_phases_are_preinst_then_postinst() {
 }
 
 #[test]
+fn standalone_phase_names_cover_ebuild_and_internal_commands() {
+    let context = ctx("8");
+    for (phase, function, name) in [
+        (Phase::PkgPretend, "pkg_pretend", "pretend"),
+        (Phase::PkgNofetch, "pkg_nofetch", "nofetch"),
+        (Phase::Depend, "depend", "depend"),
+        (Phase::Fetch, "fetch", "fetch"),
+        (Phase::Clean, "clean", "clean"),
+        (Phase::InstPrep, "instprep", "instprep"),
+        (Phase::Package, "package", "package"),
+    ] {
+        assert_eq!(phase.func_name(), function);
+        let environment = context.environment(phase);
+        assert_eq!(environment["EBUILD_PHASE_FUNC"], function);
+        assert_eq!(environment["EBUILD_PHASE"], name);
+    }
+}
+
+#[test]
+fn removal_phase_names_and_environment_are_explicit() {
+    let context = ctx("8");
+    for (phase, function, name) in [
+        (Phase::PkgPrerm, "pkg_prerm", "prerm"),
+        (Phase::PkgPostrm, "pkg_postrm", "postrm"),
+    ] {
+        assert_eq!(phase.func_name(), function);
+        let environment = context.environment(phase);
+        assert_eq!(environment["EBUILD_PHASE_FUNC"], function);
+        assert_eq!(environment["EBUILD_PHASE"], name);
+    }
+}
+
+#[test]
 fn environment_sets_required_phase_variables() {
     let context = ctx("7");
     let env = context.environment(Phase::SrcCompile);
@@ -94,6 +127,7 @@ fn environment_sets_required_phase_variables() {
     assert_eq!(env.get("PF").map(String::as_str), Some("A-1"));
     assert_eq!(env.get("EAPI").map(String::as_str), Some("7"));
     assert_eq!(env.get("USE").map(String::as_str), Some("foo bar"));
+    assert_eq!(env.get("ESYSROOT").map(String::as_str), Some(""));
     assert!(env.get("WORKDIR").unwrap().ends_with("/work"));
     assert!(env.get("D").unwrap().ends_with("/image"));
     assert!(env.get("T").unwrap().ends_with("/temp"));

@@ -1,3 +1,5 @@
+//! Reference: `research/portage/lib/portage/tests/versions/test_vercmp.py`.
+
 use std::cmp::Ordering;
 
 use diverge::version::vercmp;

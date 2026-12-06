@@ -1,47 +1,902 @@
-//! A bundled, faithful subset of Portage's `ebuild.sh` install-helper contract,
-//! plus an [`EbuildSpawner`] that runs a *real* ebuild's phase function against
-//! its build environment.
+//! A bundled subset of Portage's `ebuild.sh` runtime plus an [`EbuildSpawner`]
+//! that runs a *real* ebuild phase against its build environment.
 //!
 //! This is the "real ebuild build" path: instead of requiring a pre-built image
 //! (the `image_for` override) or the host's full Portage install, it ships the
-//! install-phase helper functions (`into`/`insinto`/`exeinto`, `dodir`,
+//! phase defaults, archive/patch/configure helpers, QA logging, eclass support,
+//! and install functions (`into`/`insinto`/`exeinto`, `dodir`,
 //! `dobin`/`dosbin`, `doexe`, `doins`, `dolib*`, `dosym`, `dodoc`, `doman`,
 //! `keepdir`, `newbin`/`newins`, `fperms`/`fowners`) as a shell library, sources
 //! it together with the ebuild, and invokes the requested phase function with
 //! the explicit phase environment. A real `src_install` then populates `$D`,
 //! which the merge installs into `ROOT`.
 //!
-//! Safety: the ebuild is untrusted, so the spawn uses a structured argv (never
-//! string-concatenated commands), a cleared+explicit environment, and runs
-//! entirely inside the caller-provided build dir / `D` (tests use a tempdir).
-//! Only `bash` and coreutils are required — no compiler, no host Portage.
+//! Safety: ebuilds are untrusted shell code. Requested isolation is enforced by
+//! Bubblewrap; execution without isolation still requires
+//! `DIVERGE_ALLOW_UNSANDBOXED_EBUILD=1`. Spawns use structured argv and a
+//! cleared explicit environment.
 //!
 //! Reference: `research/portage/bin/phase-helpers.sh`, `bin/ebuild.sh`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::process::Command;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
-use super::phase::{Phase, PhaseOutcome, PhaseSpawner};
+use super::phase::{Phase, PhaseOutcome, PhaseSpawner, eapi_number};
+use super::spawn::{ProcessGroupControl, SpawnCommand, SpawnError, StderrMode};
+use crate::socks5::Socks5ProxyManager;
 
-/// The bundled install-helper shell library, sourced before each ebuild phase.
-/// It implements the install helpers in terms of `install`/`ln`/`mkdir`, honors
-/// `into`/`insinto`/`exeinto` dest-tree state, and writes everything under `$D`.
+const MAX_SAVED_ENVIRONMENT_BYTES: u64 = 64 * 1024 * 1024;
+const FAKEROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const LOG_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_BASH_SYNTAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
+const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
+    "BASH.*",
+    "COMP_.*",
+    "DIVERGE_.*",
+    "DISTCC_SOCKS_PROXY",
+    "HIST.*",
+    "LC_.*",
+    "LD_.*",
+    "PORTAGE_.*",
+    "SANDBOX_.*",
+    "___.*",
+    "CDPATH",
+    "CHILD_MAX",
+    "COLUMNS",
+    "COPROC",
+    "ENV",
+    "EXECIGNORE",
+    "FCEDIT",
+    "FIGNORE",
+    "FUNCNAME",
+    "FUNCNEST",
+    "GLOBIGNORE",
+    "GLOBSORT",
+    "GROUPS",
+    "HOME",
+    "HOSTFILE",
+    "HOSTNAME",
+    "HOSTTYPE",
+    "IFS",
+    "IGNOREEOF",
+    "INPUTRC",
+    "INSIDE_EMACS",
+    "LANG",
+    "LINENO",
+    "LINES",
+    "MACHTYPE",
+    "MAIL",
+    "MAILCHECK",
+    "MAILPATH",
+    "MAPFILE",
+    "OLDPWD",
+    "OPTARG",
+    "OPTIND",
+    "OSTYPE",
+    "PATH",
+    "PIPESTATUS",
+    "POSIXLY_CORRECT",
+    "PPID",
+    "PROMPT_COMMAND",
+    "PROMPT_DIRTRIM",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PWD",
+    "RANDOM",
+    "READLINE_ARGUMENT",
+    "READLINE_LINE",
+    "READLINE_MARK",
+    "READLINE_POINT",
+    "REPLY",
+    "SECONDS",
+    "SHELL",
+    "SHELLOPTS",
+    "SHLVL",
+    "TIMEFORMAT",
+    "TMPDIR",
+    "TMOUT",
+    "UID",
+    "_",
+    "auto_resume",
+    "histchars",
+];
+
+/// Failure from a bounded `bash -n` source validation.
+#[derive(Debug)]
+pub enum BashSyntaxError {
+    InvalidTimeout,
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    InvalidPath {
+        path: PathBuf,
+        reason: &'static str,
+    },
+    SourceTooLarge {
+        path: PathBuf,
+        size: u64,
+        maximum: u64,
+    },
+    TimedOut {
+        path: PathBuf,
+        timeout: Duration,
+    },
+    Process {
+        path: PathBuf,
+        source: SpawnError,
+    },
+    InvalidSyntax {
+        path: PathBuf,
+        status: Option<i32>,
+        diagnostics: String,
+    },
+}
+
+impl fmt::Display for BashSyntaxError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTimeout => formatter.write_str("bash syntax timeout must be non-zero"),
+            Self::Io { path, source } => {
+                write!(formatter, "could not inspect {}: {source}", path.display())
+            }
+            Self::InvalidPath { path, reason } => {
+                write!(
+                    formatter,
+                    "invalid bash source {}: {reason}",
+                    path.display()
+                )
+            }
+            Self::SourceTooLarge {
+                path,
+                size,
+                maximum,
+            } => write!(
+                formatter,
+                "bash source {} is {size} bytes; maximum is {maximum}",
+                path.display()
+            ),
+            Self::TimedOut { path, timeout } => write!(
+                formatter,
+                "bash syntax validation for {} exceeded {timeout:?}",
+                path.display()
+            ),
+            Self::Process { path, source } => write!(
+                formatter,
+                "could not validate bash syntax for {}: {source}",
+                path.display()
+            ),
+            Self::InvalidSyntax {
+                path,
+                status,
+                diagnostics,
+            } => {
+                write!(
+                    formatter,
+                    "invalid bash syntax in {} (status {}): {}",
+                    path.display(),
+                    status.map_or_else(|| "unknown".to_string(), |status| status.to_string()),
+                    diagnostics
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BashSyntaxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Process { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Validates one root-contained regular source with the fixed argv
+/// `bash --noprofile --norc -n -- <path>`.
+pub fn validate_bash_syntax(
+    bash: impl AsRef<OsStr>,
+    root: impl AsRef<Path>,
+    source: impl AsRef<Path>,
+    timeout: Duration,
+) -> Result<(), BashSyntaxError> {
+    if timeout.is_zero() {
+        return Err(BashSyntaxError::InvalidTimeout);
+    }
+
+    let supplied_root = root.as_ref();
+    let root = std::fs::canonicalize(supplied_root).map_err(|source| BashSyntaxError::Io {
+        path: supplied_root.to_path_buf(),
+        source,
+    })?;
+    if !root.is_dir() {
+        return Err(BashSyntaxError::InvalidPath {
+            path: root,
+            reason: "validation root is not a directory",
+        });
+    }
+
+    let supplied_source = source.as_ref();
+    let candidate = if supplied_source.is_absolute() {
+        supplied_source.to_path_buf()
+    } else {
+        root.join(supplied_source)
+    };
+    let metadata = std::fs::symlink_metadata(&candidate).map_err(|source| BashSyntaxError::Io {
+        path: candidate.clone(),
+        source,
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(BashSyntaxError::InvalidPath {
+            path: candidate,
+            reason: "source is not a regular file",
+        });
+    }
+    let source = std::fs::canonicalize(&candidate).map_err(|error| BashSyntaxError::Io {
+        path: candidate,
+        source: error,
+    })?;
+    if !source.starts_with(&root) {
+        return Err(BashSyntaxError::InvalidPath {
+            path: source,
+            reason: "source escapes the validation root",
+        });
+    }
+    if metadata.len() > MAX_BASH_SYNTAX_SOURCE_BYTES {
+        return Err(BashSyntaxError::SourceTooLarge {
+            path: source,
+            size: metadata.len(),
+            maximum: MAX_BASH_SYNTAX_SOURCE_BYTES,
+        });
+    }
+
+    let output = SpawnCommand::new(bash)
+        .args(["--noprofile", "--norc", "-n", "--"])
+        .arg(&source)
+        .env_clear()
+        .communicate(&[], StderrMode::Merged, timeout)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                BashSyntaxError::TimedOut {
+                    path: source.clone(),
+                    timeout,
+                }
+            } else {
+                BashSyntaxError::Process {
+                    path: source.clone(),
+                    source: error,
+                }
+            }
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    Err(BashSyntaxError::InvalidSyntax {
+        path: source,
+        status: output.status.return_code(),
+        diagnostics: bounded_bash_diagnostics(&output.stdout),
+    })
+}
+
+fn bounded_bash_diagnostics(output: &[u8]) -> String {
+    let truncated = output.len() > MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES;
+    let mut diagnostics =
+        String::from_utf8_lossy(&output[..output.len().min(MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES)])
+            .trim_end()
+            .to_string();
+    if diagnostics.is_empty() {
+        diagnostics.push_str("bash exited without diagnostics");
+    }
+    if truncated {
+        diagnostics.push_str("\n[diagnostics truncated at 65536 bytes]");
+    }
+    diagnostics
+}
+
+/// Filters serialized `declare -p` output without sourcing it.
+///
+/// Portage's internal filter patterns are exact variable names or anchored
+/// expressions containing `.*`. Other regular-expression syntax is rejected
+/// so an unsupported pattern cannot silently leave a protected variable in
+/// the environment.
+pub fn filter_bash_environment<R, W, P>(patterns: &[P], input: R, mut output: W) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write,
+    P: AsRef<str>,
+{
+    for pattern in patterns {
+        validate_filter_pattern(pattern.as_ref())?;
+    }
+
+    let mut input = input.take(MAX_SAVED_ENVIRONMENT_BYTES + 1);
+    let mut line = Vec::new();
+    let mut total = 0_u64;
+    let mut multiline_quote: Option<(u8, bool)> = None;
+    let mut heredoc_delimiter: Option<Vec<u8>> = None;
+    let mut in_function = false;
+
+    loop {
+        line.clear();
+        let read = input.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > MAX_SAVED_ENVIRONMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved bash environment exceeds 64 MiB",
+            ));
+        }
+        let body = line_body(&line);
+
+        if let Some((quote, filtered)) = multiline_quote {
+            if !filtered {
+                write_without_control_a(&mut output, &line)?;
+            }
+            if has_end_quote(quote, body) {
+                multiline_quote = None;
+            }
+            continue;
+        }
+
+        if heredoc_delimiter.is_none() && !in_function {
+            if let Some((name, quote, quoted_value)) = assignment(&line) {
+                let filtered = should_filter(name, patterns);
+                if let Some(quote) = quote
+                    && !has_end_quote(quote, quoted_value)
+                {
+                    multiline_quote = Some((quote, filtered));
+                }
+                if !filtered {
+                    let declaration = without_readonly(&line);
+                    write_without_control_a(&mut output, declaration.as_ref())?;
+                }
+                continue;
+            }
+            if let Some(name) = declaration(&line) {
+                if !should_filter(name, patterns) {
+                    output.write_all(without_readonly(&line).as_ref())?;
+                }
+                continue;
+            }
+        }
+
+        if let Some(delimiter) = heredoc_delimiter.as_deref() {
+            if body == delimiter {
+                heredoc_delimiter = None;
+            }
+            output.write_all(&line)?;
+            continue;
+        }
+        if let Some(delimiter) = heredoc_start(body) {
+            heredoc_delimiter = Some(delimiter.to_vec());
+            output.write_all(&line)?;
+            continue;
+        }
+        if in_function {
+            if body == b"}" {
+                in_function = false;
+            }
+            output.write_all(&line)?;
+            continue;
+        }
+        if function_start(body) {
+            in_function = true;
+        }
+        output.write_all(&line)?;
+    }
+
+    Ok(())
+}
+
+fn validate_filter_pattern(pattern: &str) -> io::Result<()> {
+    let bytes = pattern.as_bytes();
+    let mut index = 0;
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty bash environment filter pattern",
+        ));
+    }
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+            index += 1;
+        } else if bytes[index..].starts_with(b".*") {
+            index += 2;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported bash environment filter pattern: {pattern}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn should_filter<P: AsRef<str>>(name: &[u8], patterns: &[P]) -> bool {
+    !valid_variable_name(name)
+        || patterns
+            .iter()
+            .any(|pattern| matches_filter_pattern(name, pattern.as_ref().as_bytes()))
+}
+
+fn valid_variable_name(name: &[u8]) -> bool {
+    name.first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn matches_filter_pattern(name: &[u8], pattern: &[u8]) -> bool {
+    let parts: Vec<&[u8]> = pattern.split(|byte| *byte == b'*').collect();
+    if parts.len() == 1 {
+        return name == pattern;
+    }
+
+    // Validation guarantees every `*` is the second byte of `.*`. Split on
+    // the complete token so the literal dots do not become part of a chunk.
+    let chunks: Vec<&[u8]> = pattern
+        .split(|byte| *byte == b'*' || *byte == b'.')
+        .collect();
+    let leading_wildcard = pattern.starts_with(b".*");
+    let trailing_wildcard = pattern.ends_with(b".*");
+    let chunks: Vec<&[u8]> = chunks
+        .into_iter()
+        .filter(|chunk| !chunk.is_empty())
+        .collect();
+    let mut offset = 0;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index == 0 && !leading_wildcard {
+            if !name.starts_with(chunk) {
+                return false;
+            }
+            offset = chunk.len();
+            continue;
+        }
+        let Some(found) = find_bytes(&name[offset..], chunk) else {
+            return false;
+        };
+        offset += found + chunk.len();
+    }
+
+    trailing_wildcard || chunks.last().is_none_or(|chunk| name.ends_with(chunk))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn line_body(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n")
+        .and_then(|line| line.strip_suffix(b"\r").or(Some(line)))
+        .unwrap_or(line)
+}
+
+fn skip_whitespace(line: &[u8], mut index: usize) -> usize {
+    while line.get(index).is_some_and(u8::is_ascii_whitespace) {
+        index += 1;
+    }
+    index
+}
+
+fn declaration_name_start(line: &[u8]) -> Option<usize> {
+    let body = line_body(line);
+    let mut index = b"declare".len();
+    if !body.starts_with(b"declare") || !body.get(index).is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    index = skip_whitespace(body, index);
+    if body.get(index) == Some(&b'-') {
+        index += 1;
+        while body
+            .get(index)
+            .is_some_and(|byte| !byte.is_ascii_whitespace())
+        {
+            index += 1;
+        }
+        if !body.get(index).is_some_and(u8::is_ascii_whitespace) {
+            return None;
+        }
+        index = skip_whitespace(body, index);
+    }
+    Some(index)
+}
+
+fn assignment(line: &[u8]) -> Option<(&[u8], Option<u8>, &[u8])> {
+    let body = line_body(line);
+    let start = if body.starts_with(b"declare") {
+        declaration_name_start(line)?
+    } else if body.starts_with(b"export")
+        && body
+            .get(b"export".len())
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        skip_whitespace(body, b"export".len())
+    } else {
+        0
+    };
+    let equals = body[start..]
+        .iter()
+        .position(|byte| *byte == b'=' || byte.is_ascii_whitespace())?
+        + start;
+    if body[equals] != b'=' || equals == start {
+        return None;
+    }
+    let quote = body
+        .get(equals + 1)
+        .copied()
+        .filter(|byte| matches!(byte, b'\'' | b'"'));
+    let quoted_value = if quote.is_some() {
+        &body[(equals + 2).min(body.len())..]
+    } else {
+        &body[(equals + 1).min(body.len())..]
+    };
+    Some((&body[start..equals], quote, quoted_value))
+}
+
+fn declaration(line: &[u8]) -> Option<&[u8]> {
+    let body = line_body(line);
+    let start = declaration_name_start(line)?;
+    let end = body[..]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())?
+        + 1;
+    if start >= end || body[start..end].iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    Some(&body[start..end])
+}
+
+fn has_end_quote(quote: u8, line: &[u8]) -> bool {
+    let Some(index) = line.iter().rposition(|byte| !byte.is_ascii_whitespace()) else {
+        return false;
+    };
+    line[index] == quote && !(quote == b'"' && index > 0 && line[index - 1] == b'\\')
+}
+
+fn without_readonly(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let body = line_body(line);
+    let mut index = b"declare".len();
+    if !body.starts_with(b"declare") || !body.get(index).is_some_and(u8::is_ascii_whitespace) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    index = skip_whitespace(body, index);
+    if body.get(index) != Some(&b'-') {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let option_start = index + 1;
+    let mut option_end = option_start;
+    while body
+        .get(option_end)
+        .is_some_and(|byte| !byte.is_ascii_whitespace())
+    {
+        option_end += 1;
+    }
+    if !body[option_start..option_end].contains(&b'r') {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let rest = skip_whitespace(body, option_end);
+    let options: Vec<u8> = body[option_start..option_end]
+        .iter()
+        .copied()
+        .filter(|byte| *byte != b'r')
+        .collect();
+    let mut filtered = b"declare".to_vec();
+    if !options.is_empty() {
+        filtered.extend_from_slice(b" -");
+        filtered.extend_from_slice(&options);
+    }
+    filtered.push(b' ');
+    filtered.extend_from_slice(&body[rest..]);
+    if line.ends_with(b"\n") {
+        filtered.push(b'\n');
+    }
+    std::borrow::Cow::Owned(filtered)
+}
+
+fn heredoc_start(line: &[u8]) -> Option<&[u8]> {
+    let marker = line
+        .windows(2)
+        .enumerate()
+        .rfind(|(index, window)| {
+            *window == b"<<" && *index > 0 && line[*index - 1].is_ascii_whitespace()
+        })?
+        .0;
+    let mut delimiter = &line[marker + 2..];
+    if let Some(stripped) = delimiter.strip_prefix(b"-") {
+        delimiter = stripped;
+    }
+    (!delimiter.is_empty()
+        && delimiter
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'))
+    .then_some(delimiter)
+}
+
+fn function_start(line: &[u8]) -> bool {
+    let mut index = 0;
+    while line
+        .get(index)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        index += 1;
+    }
+    index > 0
+        && {
+            index = skip_whitespace(line, index);
+            line.get(index..index + 2) == Some(b"()")
+        }
+        && line[index + 2..].iter().all(u8::is_ascii_whitespace)
+}
+
+fn write_without_control_a(output: &mut impl Write, line: &[u8]) -> io::Result<()> {
+    for part in line.split(|byte| *byte == 1) {
+        output.write_all(part)?;
+    }
+    Ok(())
+}
+
+/// The bundled shell runtime sourced before each ebuild phase.
 pub const EBUILD_HELPERS: &str = r#"# diverge bundled ebuild install helpers (subset of Portage phase-helpers.sh)
 __E_DESTTREE="/usr"
 __E_INSDESTTREE=""
 __E_EXEDESTTREE=""
+__E_DOCDESTTREE=""
 : "${INSOPTIONS:=-m0644}"
 : "${EXEOPTIONS:=-m0755}"
 : "${LIBOPTIONS:=-m0644}"
 : "${DIROPTIONS:=}"
 : "${PORTAGE_BIN_GROUP:=0}"
+export PORTAGE_DOCOMPRESS_SIZE_LIMIT="${PORTAGE_DOCOMPRESS_SIZE_LIMIT:-128}"
+declare -a PORTAGE_DOCOMPRESS=( /usr/share/doc /usr/share/info /usr/share/man )
+declare -a PORTAGE_DOCOMPRESS_SKIP=( "/usr/share/doc/${PF}/html" )
+declare -a PORTAGE_DOSTRIP=( / )
+declare -a PORTAGE_DOSTRIP_SKIP=()
 
-die() { echo "die: $*" >&2; exit 1; }
+__diverge_env_has_word() {
+	local needle=$1 value=${2:-} word
+	local -a words=()
+	read -r -a words <<< "${value}"
+	for word in "${words[@]}"; do [[ ${word} == "${needle}" ]] && return 0; done
+	return 1
+}
+__diverge_record_exit() {
+	[[ -z ${PORTAGE_EBUILD_EXIT_FILE:-} ]] || : > "${PORTAGE_EBUILD_EXIT_FILE}"
+}
+__diverge_death_hooks() {
+	local hook marker=${DIVERGE_DEATH_HOOK_FILE:-${PORTAGE_BUILDDIR}/.die_hooks}
+	local -a hooks=()
+	[[ -f ${marker} && ! -L ${marker} && -s ${marker} ]] || return 0
+	: > "${marker}" || return 0
+	read -r -a hooks <<< "${EBUILD_DEATH_HOOKS:-}"
+	for hook in "${hooks[@]}"; do
+		declare -F "${hook}" >/dev/null && "${hook}" >&2
+	done
+	return 0
+}
+die() {
+	local retval=$?
+	if (( ${EAPI:-0} >= 6 )) && [[ ${1:-} == -n ]]; then
+		shift
+		if [[ ${PORTAGE_NONFATAL:-0} == 1 ]]; then
+			(( $# == 0 )) || printf '%s\n' "$*" >&2
+			return "$(( retval ? retval : 1 ))"
+		fi
+	fi
+	set +e
+	if declare -F eerror >/dev/null; then
+		eerror "ERROR: ${CATEGORY:-unknown}/${PF:-unknown} failed (${EBUILD_PHASE:-unknown} phase):"
+		eerror "  ${*:-(no error message)}"
+		[[ -z ${PORTAGE_LOG_FILE:-} ]] || \
+			eerror "The complete build log is located at '${PORTAGE_LOG_FILE}'."
+	else
+		printf 'die: %s\n' "${*:-(no error message)}" >&2
+	fi
+	__diverge_death_hooks
+	__diverge_record_exit
+	if [[ -n ${EBUILD_MASTER_PID:-} && ${BASHPID} != "${EBUILD_MASTER_PID}" ]]; then
+		kill -s SIGTERM "${EBUILD_MASTER_PID}" 2>/dev/null
+	fi
+	exit "$(( retval ? retval : 1 ))"
+}
+nonfatal() {
+	(( ${EAPI:-0} >= 4 )) || die "nonfatal() not supported in EAPI ${EAPI:-0}"
+	(( $# > 0 )) || die "nonfatal(): missing argument"
+	PORTAGE_NONFATAL=1 "$@"
+}
+
+if (( ${EAPI:-0} >= 7 )); then
+	__ver_parse_range() {
+		local range=${1} max=${2}
+		[[ ${range} == [0-9]* ]] || die "${FUNCNAME}: range must start with a number"
+		start=${range%-*}
+		[[ ${range} == *-* ]] && end=${range#*-} || end=${start}
+		if [[ ${end} ]]; then
+			[[ ${start} -le ${end} ]] || die "${FUNCNAME}: end of range must be >= start"
+			[[ ${end} -le ${max} ]] || end=${max}
+		else
+			end=${max}
+		fi
+	}
+
+	__ver_split() {
+		local v=${1} s c LC_ALL=C
+		comp=()
+		while [[ ${v} ]]; do
+			s=${v%%[a-zA-Z0-9]*}
+			v=${v:${#s}}
+			[[ ${v} == [0-9]* ]] && c=${v%%[^0-9]*} || c=${v%%[^a-zA-Z]*}
+			v=${v:${#c}}
+			comp+=( "${s}" "${c}" )
+		done
+	}
+
+	ver_cut() {
+		local range=${1} v=${2:-${PV}} start end
+		local -a comp
+		__ver_split "${v}"
+		local max=$((${#comp[@]}/2))
+		__ver_parse_range "${range}" "${max}"
+		local IFS=
+		if [[ ${start} -gt 0 ]]; then start=$(( start*2 - 1 )); fi
+		echo "${comp[*]:start:end*2-start}"
+	}
+
+	ver_rs() {
+		local v start end i
+		(( ${#} & 1 )) && v=${@: -1} || v=${PV}
+		local -a comp
+		__ver_split "${v}"
+		local max=$((${#comp[@]}/2 - 1))
+		while [[ ${#} -ge 2 ]]; do
+			__ver_parse_range "${1}" "${max}"
+			for (( i = start*2; i <= end*2; i+=2 )); do
+				[[ ${i} -eq 0 && -z ${comp[i]} ]] && continue
+				comp[i]=${2}
+			done
+			shift 2
+		done
+		local IFS=
+		echo "${comp[*]}"
+	}
+
+	__ver_compare_int() {
+		local a=$1 b=$2 d=$(( ${#1}-${#2} ))
+		if [[ ${d} -gt 0 ]]; then
+			printf -v b "%0${d}d%s" 0 "${b}"
+		elif [[ ${d} -lt 0 ]]; then
+			printf -v a "%0$(( -d ))d%s" 0 "${a}"
+		fi
+		[[ ${a} > ${b} ]] && return 3
+		[[ ${a} == "${b}" ]]
+	}
+
+	__ver_compare() {
+		local va=${1} vb=${2} a an al as ar b bn bl bs br re LC_ALL=C
+		re="^([0-9]+(\.[0-9]+)*)([a-z]?)((_(alpha|beta|pre|rc|p)[0-9]*)*)(-r[0-9]+)?$"
+		[[ ${va} =~ ${re} ]] || die "${FUNCNAME}: invalid version: ${va}"
+		an=${BASH_REMATCH[1]}; al=${BASH_REMATCH[3]}; as=${BASH_REMATCH[4]}; ar=${BASH_REMATCH[7]}
+		[[ ${vb} =~ ${re} ]] || die "${FUNCNAME}: invalid version: ${vb}"
+		bn=${BASH_REMATCH[1]}; bl=${BASH_REMATCH[3]}; bs=${BASH_REMATCH[4]}; br=${BASH_REMATCH[7]}
+
+		__ver_compare_int "${an%%.*}" "${bn%%.*}" || return
+		while [[ ${an} == *.* && ${bn} == *.* ]]; do
+			an=${an#*.}; bn=${bn#*.}; a=${an%%.*}; b=${bn%%.*}
+			if [[ ${a} == 0* || ${b} == 0* ]]; then
+				[[ ${a} =~ 0+$ ]] && a=${a%"${BASH_REMATCH[0]}"}
+				[[ ${b} =~ 0+$ ]] && b=${b%"${BASH_REMATCH[0]}"}
+				[[ ${a} > ${b} ]] && return 3
+				[[ ${a} < ${b} ]] && return 1
+			else
+				__ver_compare_int "${a}" "${b}" || return
+			fi
+		done
+		[[ ${an} == *.* ]] && return 3
+		[[ ${bn} == *.* ]] && return 1
+
+		[[ ${al} > ${bl} ]] && return 3
+		[[ ${al} < ${bl} ]] && return 1
+
+		as=${as#_}${as:+_}; bs=${bs#_}${bs:+_}
+		while [[ -n ${as} && -n ${bs} ]]; do
+			a=${as%%_*}; b=${bs%%_*}
+			if [[ ${a%%[0-9]*} == "${b%%[0-9]*}" ]]; then
+				__ver_compare_int "${a##*[a-z]}" "${b##*[a-z]}" || return
+			else
+				[[ ${a%%[0-9]*} == p ]] && return 3
+				[[ ${b%%[0-9]*} == p ]] && return 1
+				[[ ${a} > ${b} ]] && return 3 || return 1
+			fi
+			as=${as#*_}; bs=${bs#*_}
+		done
+		if [[ -n ${as} ]]; then
+			[[ ${as} == p[_0-9]* ]] && return 3 || return 1
+		elif [[ -n ${bs} ]]; then
+			[[ ${bs} == p[_0-9]* ]] && return 1 || return 3
+		fi
+
+		__ver_compare_int "${ar#-r}" "${br#-r}" || return
+		return 2
+	}
+
+	ver_test() {
+		local va op vb
+		if [[ $# -eq 3 ]]; then va=${1}; shift; else va=${PVR}; fi
+		[[ $# -eq 2 ]] || die "${FUNCNAME}: bad number of arguments"
+		op=${1}; vb=${2}
+		case ${op} in -eq|-ne|-lt|-le|-gt|-ge) ;; *) die "${FUNCNAME}: invalid operator: ${op}" ;; esac
+		__ver_compare "${va}" "${vb}"
+		test $? "${op}" 2
+	}
+fi
+
+declare -i ECLASS_DEPTH=0
+EXPORT_FUNCTIONS() {
+	[[ -n ${ECLASS:-} ]] || die "EXPORT_FUNCTIONS without a defined ECLASS"
+	__DIVERGE_EXPORTS+=" $*"
+}
+inherit() {
+	local -x ECLASS
+	local eclass location repo function
+	local __DIVERGE_EXPORTS=
+	ECLASS_DEPTH=$((ECLASS_DEPTH + 1))
+	while (( $# )); do
+		eclass="$1"
+		[[ ${eclass} =~ ^[A-Za-z0-9+_.-]+$ ]] || die "invalid eclass name: ${eclass}"
+		ECLASS="${eclass}"
+		location=
+		for repo in "${PORTAGE_ECLASS_LOCATIONS[@]}"; do
+			if [[ -f ${repo}/eclass/${eclass}.eclass ]]; then
+				location="${repo}/eclass/${eclass}.eclass"
+				break
+			fi
+		done
+		[[ -n ${location} ]] || die "${eclass}.eclass could not be found by inherit()"
+		__DIVERGE_EXPORTS=
+		__qa_source "${location}" || die "died sourcing ${location} in inherit()"
+		for function in ${__DIVERGE_EXPORTS}; do
+			declare -F "${ECLASS}_${function}" >/dev/null || \
+				die "EXPORT_FUNCTIONS: ${ECLASS}_${function} is not defined"
+			eval "${function}() { ${ECLASS}_${function} \"\$@\"; }"
+		done
+		if [[ " ${INHERITED:-} " != *" ${eclass} "* ]]; then
+			INHERITED="${INHERITED:+${INHERITED} }${eclass}"
+		fi
+		shift
+	done
+	ECLASS_DEPTH=$((ECLASS_DEPTH - 1))
+}
 
 into() { if [ "$1" = "/" ]; then __E_DESTTREE=""; else __E_DESTTREE="$1"; fi; }
 insinto() { if [ "$1" = "/" ]; then __E_INSDESTTREE=""; else __E_INSDESTTREE="$1"; fi; }
 exeinto() { if [ "$1" = "/" ]; then __E_EXEDESTTREE=""; else __E_EXEDESTTREE="$1"; fi; }
+docinto() { if [ "$1" = "/" ]; then __E_DOCDESTTREE=""; else __E_DOCDESTTREE="/${1#/}"; fi; }
 
 dodir() { mkdir -p $DIROPTIONS "${D%/}/${1#/}" || die "dodir $1"; while [ $# -gt 1 ]; do shift; mkdir -p $DIROPTIONS "${D%/}/${1#/}" || die "dodir $1"; done; }
 keepdir() { for d in "$@"; do dodir "$d"; : > "${D%/}/${d#/}/.keep" || die "keepdir $d"; done; }
@@ -65,49 +920,2317 @@ dolib() { dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f
 dolib_so() { dolib "$@"; }
 dolib_a() { dolib "$@"; }
 dosym() { local tgt="$1" lnk="$2"; dodir "$(dirname "${lnk}")"; ln -snf "$tgt" "${D%/}/${lnk#/}" || die "dosym $tgt $lnk"; }
-dodoc() { dodir "/usr/share/doc/${PF:-pkg}"; for f in "$@"; do install -m0644 "$f" "${D%/}/usr/share/doc/${PF:-pkg}/" || die "dodoc $f"; done; }
+dodoc() {
+	local recursive= file destination=${D%/}/usr/share/doc/${PF:-pkg}${__E_DOCDESTTREE}
+	[[ ${1:-} != -r ]] || { recursive=1; shift; }
+	mkdir -p "${destination}" || die "dodoc: could not create destination"
+	for file in "$@"; do
+		if [[ -d ${file} && -n ${recursive} ]]; then
+			cp -R -- "${file}" "${destination}/" || die "dodoc -r ${file}"
+		elif [[ -f ${file} ]]; then
+			install -m0644 -- "${file}" "${destination}/" || die "dodoc ${file}"
+		else
+			die "dodoc: ${file} does not exist or requires -r"
+		fi
+	done
+}
 doman() { dodir "/usr/share/man/man1"; for f in "$@"; do install -m0644 "$f" "${D%/}/usr/share/man/man1/" || die "doman $f"; done; }
 newbin() { local s="$1" n="$2"; dodir "${__E_DESTTREE}/bin"; install -m0755 "$s" "${D%/}/${__E_DESTTREE#/}/bin/${n}" || die "newbin"; }
 newins() { local s="$1" n="$2"; dodir "${__E_INSDESTTREE}"; install $INSOPTIONS "$s" "${D%/}/${__E_INSDESTTREE#/}/${n}" || die "newins"; }
 fperms() { local mode="$1"; shift; for f in "$@"; do chmod "$mode" "${D%/}/${f#/}" || die "fperms $f"; done; }
-fowners() { return 0; }
-# No-op phase helpers commonly called but irrelevant to a hermetic install.
-elog() { echo "* $*"; }
-einfo() { echo " * $*"; }
-ewarn() { echo " * $*" >&2; }
-eerror() { echo " * $*" >&2; }
-ebegin() { echo " * $*"; }
-eend() { return 0; }
-use() { return 1; }
+fowners() {
+	local owner=$1 file
+	shift
+	for file in "$@"; do chown "${owner}" "${D%/}/${file#/}" || return; done
+}
+einstalldocs() (
+	(( ${EAPI:-0} >= 6 )) || die "einstalldocs() not supported in EAPI ${EAPI:-0}"
+	local file
+	if ! declare -p DOCS &>/dev/null; then
+		for file in README* ChangeLog AUTHORS NEWS TODO CHANGES THANKS BUGS FAQ CREDITS CHANGELOG; do
+			[[ -f ${file} && -s ${file} ]] && { docinto /; dodoc "${file}"; }
+		done
+	elif [[ ${DOCS@a} == *a* ]]; then
+		(( ${#DOCS[@]} == 0 )) || { docinto /; dodoc -r "${DOCS[@]}"; }
+	elif [[ -n ${DOCS:-} ]]; then
+		docinto /; dodoc -r ${DOCS}
+	fi
+	if [[ ${HTML_DOCS@a} == *a* ]]; then
+		(( ${#HTML_DOCS[@]} == 0 )) || { docinto html; dodoc -r "${HTML_DOCS[@]}"; }
+	elif [[ -n ${HTML_DOCS:-} ]]; then
+		docinto html; dodoc -r ${HTML_DOCS}
+	fi
+)
+docompress() {
+	(( ${EAPI:-0} >= 4 )) || die "docompress() not supported in EAPI ${EAPI:-0}"
+	local path target=PORTAGE_DOCOMPRESS
+	[[ ${1:-} != -x ]] || { target=PORTAGE_DOCOMPRESS_SKIP; shift; }
+	for path in "$@"; do
+		path=/${path#/}; path=${path%/}
+		if [[ ${target} == PORTAGE_DOCOMPRESS ]]; then
+			PORTAGE_DOCOMPRESS+=( "${path}" )
+		else
+			PORTAGE_DOCOMPRESS_SKIP+=( "${path}" )
+		fi
+	done
+}
+dostrip() {
+	(( ${EAPI:-0} >= 7 )) || die "dostrip() not supported in EAPI ${EAPI:-0}"
+	local path target=PORTAGE_DOSTRIP
+	[[ ${1:-} != -x ]] || { target=PORTAGE_DOSTRIP_SKIP; shift; }
+	for path in "$@"; do
+		path=/${path#/}; path=${path%/}
+		if [[ ${target} == PORTAGE_DOSTRIP ]]; then
+			PORTAGE_DOSTRIP+=( "${path}" )
+		else
+			PORTAGE_DOSTRIP_SKIP+=( "${path}" )
+		fi
+	done
+}
+__diverge_unprivileged_owner() {
+	local command_name=$1 output status
+	shift
+	output=$(command "${command_name}" "$@" 2>&1)
+	status=$?
+	if (( status != 0 )); then
+		output=${output//${D:-__unset__}/'${D}'}
+		ewarn "${command_name} failure ignored with unprivileged user:\n    ${command_name} $*\n    ${output}"
+	fi
+	return 0
+}
+__diverge_enable_unprivileged_ownership() {
+	if (( EUID != 0 )) && __diverge_env_has_word unprivileged "${FEATURES:-}" \
+		&& ! __diverge_env_has_word fakeroot "${FEATURES:-}"; then
+		chown() { __diverge_unprivileged_owner chown "$@"; }
+		chgrp() { __diverge_unprivileged_owner chgrp "$@"; }
+	fi
+}
+__elog_base() {
+	local kind=$1 line log
+	shift
+	[[ -n ${T:-} && -n ${EBUILD_PHASE:-} ]] || return 0
+	[[ ! -L ${T}/logging ]] || die "ebuild message log directory is a symlink"
+	mkdir -p "${T}/logging" || die "could not create ebuild message log"
+	log=${T}/logging/${EBUILD_PHASE}
+	[[ ! -L ${log} && ! -d ${log} ]] || die "unsafe ebuild message log path"
+	while IFS= read -r line; do
+		printf '%s %s\n' "${kind}" "${line}" >> "${log}" || \
+			die "could not write ebuild message log"
+	done <<< "$*"
+}
+elog() { __elog_base LOG "$*"; printf ' * %s\n' "$*" >&2; }
+einfo() { __elog_base INFO "$*"; printf ' * %s\n' "$*" >&2; }
+ewarn() { __elog_base WARN "$*"; printf ' * %s\n' "$*" >&2; }
+eerror() { __elog_base ERROR "$*"; printf ' * %s\n' "$*" >&2; }
+eqawarn() { __elog_base QA "$*"; printf ' * %s\n' "$*" >&2; }
+declare -i __EBEGIN_EEND_COUNT=0
+ebegin() {
+	__EBEGIN_EEND_COUNT=$((__EBEGIN_EEND_COUNT + 1))
+	einfo "$* ..."
+}
+eend() {
+	(( $# > 0 )) || die "eend: missing status"
+	local status=$1
+	shift
+	__EBEGIN_EEND_COUNT=$((__EBEGIN_EEND_COUNT - 1))
+	if (( __EBEGIN_EEND_COUNT < 0 )); then
+		__EBEGIN_EEND_COUNT=0
+		eqawarn "QA Notice: eend called without preceding ebegin in ${FUNCNAME[1]}"
+	fi
+	(( status == 0 )) || eerror "${*:-command failed}"
+	return "${status}"
+}
+__qa_source() {
+	local old_bashopts=${BASHOPTS} old_ifs=${IFS} status had_errexit=
+	[[ $- != *e* ]] || had_errexit=1
+	set +e
+	source "$@"
+	status=$?
+	if [[ -n ${had_errexit} ]]; then set -e; else set +e; fi
+	[[ ${BASHOPTS} == "${old_bashopts}" ]] || \
+		eqawarn "QA Notice: Global shell options changed and were not restored while sourcing '$*'"
+	[[ ${IFS} == "${old_ifs}" ]] || \
+		eqawarn "QA Notice: Global IFS changed and was not restored while sourcing '$*'"
+	return "${status}"
+}
+__qa_call() {
+	local old_bashopts=${BASHOPTS} old_ifs=${IFS} status had_errexit=
+	[[ $- != *e* ]] || had_errexit=1
+	set +e
+	"$@"
+	status=$?
+	if [[ -n ${had_errexit} ]]; then set -e; else set +e; fi
+	[[ ${BASHOPTS} == "${old_bashopts}" ]] || \
+		eqawarn "QA Notice: Global shell options changed and were not restored while calling '$*'"
+	[[ ${IFS} == "${old_ifs}" ]] || \
+		eqawarn "QA Notice: Global IFS changed and was not restored while calling $*"
+	return "${status}"
+}
+__diverge_phase_call() {
+	local phase=$1
+	declare -F "${phase}" >/dev/null || return 0
+	__qa_call "${phase}"
+	local status=$?
+	if (( __EBEGIN_EEND_COUNT > 0 )); then
+		eqawarn "QA Notice: ebegin called without eend in ${phase}"
+		__EBEGIN_EEND_COUNT=0
+	fi
+	return "${status}"
+}
+__diverge_phase_with_hooks() {
+	local phase=$1 hook
+	for hook in "pre_${phase}" "${phase}" "post_${phase}"; do
+		__diverge_phase_call "${hook}" || return $?
+	done
+}
+__diverge_install_qa_hooks() {
+	local repo directory hook name existing duplicate index minimum
+	local LC_ALL=C
+	local -a names=() paths=()
+	for repo in "${PORTAGE_ECLASS_LOCATIONS[@]}"; do
+		directory=${repo%/}/metadata/install-qa-check.d
+		[[ -d ${directory} ]] || continue
+		for hook in "${directory}"/*; do
+			[[ -f ${hook} ]] || continue
+			name=${hook##*/}
+			duplicate=
+			for existing in "${names[@]}"; do
+				[[ ${existing} != "${name}" ]] || { duplicate=1; break; }
+			done
+			[[ -n ${duplicate} ]] || { names+=( "${name}" ); paths+=( "${hook}" ); }
+		done
+	done
+	while (( ${#names[@]} )); do
+		minimum=0
+		for index in "${!names[@]}"; do
+			[[ ${names[index]} > "${names[minimum]}" ]] || minimum=${index}
+		done
+		name=${names[minimum]}
+		hook=${paths[minimum]}
+		(
+			_IN_INSTALL_QA_CHECK=1
+			__qa_source "${hook}"
+		) || die "Post-install QA check ${name} failed to run"
+		unset 'names[minimum]' 'paths[minimum]'
+		names=( "${names[@]}" ); paths=( "${paths[@]}" )
+	done
+}
+__diverge_builtin_install_qa() {
+	local directory file
+	if [[ -d ${D%/}${D} ]]; then
+		eqawarn "QA Notice: files installed in \${D}/\${D}"
+		die "Aborting due to QA concerns: files installed in \${D}/\${D}"
+	fi
+	for directory in etc/app-defaults usr/man usr/info usr/X11R6 usr/doc usr/locale; do
+		[[ ! -d ${D%/}/${directory} ]] || \
+			eqawarn "QA Notice: deprecated directories: /${directory}"
+	done
+	for directory in var/cache var/lock var/run var/tmp run; do
+		[[ -d ${D%/}/${directory} && ! -L ${D%/}/${directory} ]] || continue
+		if [[ -n $(find "${D%/}/${directory}" -mindepth 1 -print -quit) ]]; then
+			eqawarn "QA Notice: /${directory} contains paths that should be created at runtime"
+		fi
+	done
+	while IFS= read -r -d '' file; do
+		eqawarn "QA Notice: world writable file: /${file#"${D%/}/"}"
+	done < <(find "${D%/}" -type f -perm -0002 -print0)
+	while IFS= read -r -d '' file; do
+		eqawarn "QA Notice: setid and world writable file: /${file#"${D%/}/"}"
+		die "Unsafe setid and world writable file found in \${D}"
+	done < <(find "${D%/}" -type f \( -perm -2002 -o -perm -4002 \) -print0)
+	if (( ${EAPI:-0} >= 8 )) || __diverge_env_has_word strict-keepdir "${FEATURES:-}"; then
+		find "${D%/}" -depth -mindepth 1 -type d -empty -delete || \
+			die "failed to remove empty install directories"
+	else
+		while IFS= read -r -d '' directory; do
+			eqawarn "QA Notice: empty directory installed to /var: /${directory#"${D%/}/"}"
+		done < <(find "${D%/}/var" -depth -mindepth 1 -type d -empty -print0 2>/dev/null)
+	fi
+}
+__diverge_path_selected() {
+	local path=$1 selected
+	shift
+	for selected in "$@"; do
+		selected=/${selected#/}; selected=${selected%/}
+		[[ ${path} == "${selected}" || ${path} == "${selected}"/* ]] && return 0
+	done
+	return 1
+}
+__diverge_fix_compressed_symlinks() {
+	local suffix=$1 iteration=0 changed link target compressed
+	while (( iteration++ < 100 )); do
+		changed=
+		while IFS= read -r -d '' link; do
+			[[ ${link} != *"${suffix}" ]] || continue
+			target=$(readlink -- "${link}") || die "could not read symlink ${link}"
+			if [[ ${target} == /* ]]; then
+				compressed=${D%/}${target}${suffix}
+			else
+				compressed=${link%/*}/${target}${suffix}
+			fi
+			[[ -f ${compressed} ]] || continue
+			rm -f -- "${link}" && ln -snf -- "${target}${suffix}" "${link}${suffix}" || \
+				die "could not repair compressed symlink ${link}"
+			changed=1
+		done < <(find "${D%/}" -type l -print0)
+		[[ -n ${changed} ]] || return 0
+	done
+	die "too many levels of compressed symlink indirection"
+}
+__diverge_compress_image() {
+	[[ -n ${PORTAGE_COMPRESS:-} ]] || return 0
+	local file relative size compressor_name suffix info_suffix compressed
+	local -a compressor=()
+	read -r -a compressor <<< "${PORTAGE_COMPRESS}"
+	(( ${#compressor[@]} > 0 )) || return 0
+	compressor_name=${compressor[0]##*/}
+	command -v -- "${compressor[0]}" >/dev/null || \
+		die "PORTAGE_COMPRESS command is unavailable: ${compressor[0]}"
+	case ${compressor_name} in
+		gzip) suffix=.gz ;;
+		bzip2) suffix=.bz2 ;;
+		xz) suffix=.xz ;;
+		zstd) suffix=.zst ;;
+		*) die "unsupported PORTAGE_COMPRESS command: ${compressor_name}" ;;
+	esac
+	for info_suffix in '' .info; do
+		for compressed in '' .Z .gz .bz2 .lzma .lz .xz .zst; do
+			rm -f -- "${D%/}/usr/share/info/dir${info_suffix}${compressed}" || \
+				die "could not remove generated info index"
+		done
+	done
+	while IFS= read -r -d '' file; do
+		relative=/${file#"${D%/}/"}
+		__diverge_path_selected "${relative}" "${PORTAGE_DOCOMPRESS[@]}" || continue
+		! __diverge_path_selected "${relative}" "${PORTAGE_DOCOMPRESS_SKIP[@]}" || continue
+		case ${file} in *.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.zip) continue ;; esac
+		size=$(stat -c %s -- "${file}") || die "could not stat ${relative} for compression"
+		(( size > PORTAGE_DOCOMPRESS_SIZE_LIMIT )) || continue
+		case ${compressor_name} in
+			gzip) "${compressor[@]}" -n -f -- "${file}" ;;
+			bzip2|xz) "${compressor[@]}" -f -- "${file}" ;;
+			zstd) "${compressor[@]}" -q -f --rm -- "${file}" ;;
+			*) return 1 ;;
+		esac || die "failed to compress ${relative}"
+	done < <(find "${D%/}" -type f -print0)
+	__diverge_fix_compressed_symlinks "${suffix}"
+}
+__diverge_strip_image() {
+	if __diverge_env_has_word nostrip "${FEATURES:-}" \
+		|| __diverge_env_has_word strip "${PORTAGE_RESTRICT:-}"; then
+		mkdir -p "${PORTAGE_BUILDDIR}/build-info" || die "could not create build-info"
+		: > "${PORTAGE_BUILDDIR}/build-info/DEBUGBUILD" || die "could not record DEBUGBUILD"
+		return 0
+	fi
+	local file relative magic debug split=
+	local -a strip_command=() objcopy_command=()
+	read -r -a strip_command <<< "${STRIP:-strip}"
+	command -v -- "${strip_command[0]}" >/dev/null || die "strip command is unavailable"
+	if __diverge_env_has_word splitdebug "${FEATURES:-}" \
+		&& ! __diverge_env_has_word splitdebug "${PORTAGE_RESTRICT:-}"; then
+		split=1
+		read -r -a objcopy_command <<< "${OBJCOPY:-objcopy}"
+		command -v -- "${objcopy_command[0]}" >/dev/null || die "objcopy command is unavailable"
+	fi
+	while IFS= read -r -d '' file; do
+		relative=/${file#"${D%/}/"}
+		case ${relative} in /usr/lib/debug/*|/usr/src/debug/*) continue ;; esac
+		__diverge_path_selected "${relative}" "${PORTAGE_DOSTRIP[@]}" || continue
+		! __diverge_path_selected "${relative}" "${PORTAGE_DOSTRIP_SKIP[@]}" || continue
+		magic=
+		IFS= read -r -n 4 magic < "${file}" || :
+		[[ ${magic} == $'\177ELF' ]] || continue
+		if [[ -n ${split} ]]; then
+			debug=${D%/}/usr/lib/debug${relative}.debug
+			mkdir -p "${debug%/*}" || die "could not create splitdebug directory"
+			local -a keep_debug=( --only-keep-debug )
+			__diverge_env_has_word compressdebug "${FEATURES:-}" && \
+				keep_debug+=( --compress-debug-sections )
+			"${objcopy_command[@]}" "${keep_debug[@]}" -- "${file}" "${debug}" || \
+				die "failed to save debug information for ${relative}"
+		fi
+		"${strip_command[@]}" --strip-unneeded -- "${file}" || die "failed to strip ${relative}"
+		if [[ -n ${split} ]]; then
+			"${objcopy_command[@]}" --add-gnu-debuglink="${debug}" -- "${file}" || \
+				die "failed to add debug link for ${relative}"
+		fi
+	done < <(find "${D%/}" -type f -print0)
+}
+__diverge_install_postprocess() {
+	if [[ -e ${PORTAGE_BUILDDIR}/.instprepped ]]; then
+		einfo "${PF} is already instprepped; skipping"
+		return 0
+	fi
+	__diverge_builtin_install_qa
+	__diverge_install_qa_hooks
+	__diverge_env_has_word binpkg-docompress "${FEATURES:-}" && __diverge_compress_image
+	__diverge_env_has_word binpkg-dostrip "${FEATURES:-}" && __diverge_strip_image
+	__diverge_env_has_word binpkg-docompress "${FEATURES:-}" || __diverge_compress_image
+	__diverge_env_has_word binpkg-dostrip "${FEATURES:-}" || __diverge_strip_image
+	: > "${PORTAGE_BUILDDIR}/.instprepped" || die "could not record instprep completion"
+}
+__diverge_depend() {
+	local key
+	mkdir -p "${PORTAGE_BUILDDIR}/build-info" || die "could not create build-info"
+	for key in BDEPEND DEPEND IDEPEND RDEPEND PDEPEND SLOT SRC_URI LICENSE KEYWORDS IUSE \
+		RESTRICT PROPERTIES REQUIRED_USE INHERITED; do
+		printf '%s\n' "${!key-}" > "${PORTAGE_BUILDDIR}/build-info/${key}" || \
+			die "could not write dependency metadata ${key}"
+	done
+}
+__diverge_fetch() {
+	local file missing=
+	for file in ${A:-}; do
+		[[ ${file} != */* && ${file} != . && ${file} != .. ]] || \
+			die "invalid distfile name in A: ${file}"
+		[[ -f ${DISTDIR%/}/${file} ]] || { missing=1; break; }
+	done
+	if [[ -n ${missing} ]]; then
+		__diverge_phase_call pkg_nofetch
+		return 1
+	fi
+}
+__diverge_package() {
+	[[ -d ${D%/} ]] || die "install image is unavailable for package phase"
+	__diverge_install_postprocess
+	: > "${PORTAGE_BUILDDIR}/.packaged" || die "could not record package completion"
+}
+__diverge_should_run_test() {
+	if __diverge_env_has_word test "${PORTAGE_RESTRICT:-}" \
+		&& ! __diverge_env_has_word all "${ALLOW_TEST:-}" \
+		&& ! { __diverge_env_has_word test_network "${PORTAGE_PROPERTIES:-}" \
+			&& __diverge_env_has_word network "${ALLOW_TEST:-}"; } \
+		&& ! { __diverge_env_has_word test_privileged "${PORTAGE_PROPERTIES:-}" \
+			&& __diverge_env_has_word privileged "${ALLOW_TEST:-}"; }; then
+		einfo "Skipping test phase due to RESTRICT=test."
+		return 1
+	fi
+	if [[ ${EBUILD_FORCE_TEST:-0} != 1 ]] \
+		&& ! __diverge_env_has_word test "${FEATURES:-}"; then
+		einfo "Skipping test phase because FEATURES=test is disabled."
+		return 1
+	fi
+	return 0
+}
 has() { local n="$1"; shift; for x in "$@"; do [ "$x" = "$n" ] && return 0; done; return 1; }
-default() { return 0; }
+use() {
+	local invert=0 flag="$1" enabled=1 x
+	if [[ ${flag} == !* ]]; then flag=${flag:1}; invert=1; fi
+	for x in ${USE}; do
+		if [[ ${x} == "${flag}" ]]; then enabled=0; break; fi
+	done
+	(( enabled == invert ))
+}
+usev() {
+	local nargs=1
+	(( EAPI >= 8 )) && nargs=2
+	(( $# > nargs )) && die "usev takes at most ${nargs} arguments"
+	if use "$1"; then
+		echo "${2:-${1#!}}"
+		return 0
+	fi
+	return 1
+}
+if (( EAPI >= 5 )); then
+	usex() {
+		if use "$1"; then echo "${2-yes}$4"; else echo "${3-no}$5"; fi
+		return 0
+	}
+fi
+emake() { "${MAKE:-make}" ${MAKEOPTS} "$@"; }
+unpack() {
+	(( $# > 0 )) || die "unpack: too few arguments"
+	[[ ${PWD} == "${WORKDIR}" || ${PWD} == "${WORKDIR}"/* ]] || \
+		die "unpack: destination is outside WORKDIR"
+	command -v tar >/dev/null 2>&1 || die "unpack: tar is unavailable"
+	local f archive suffix entries verbose entry component prefix
+	local -a components=()
+	for f in "$@"; do
+		case ${f} in
+			./*) archive=${f} ;;
+			*/*)
+				if (( EAPI >= 6 )); then
+					archive=${f}
+					[[ -z ${DISTDIR:-} || ${f} != "${DISTDIR%/}"/* ]] || \
+						eqawarn "QA Notice: unpack called with redundant DISTDIR in path"
+				elif [[ -n ${DISTDIR:-} && ${f} == "${DISTDIR%/}"/* ]]; then
+					die "unpack: paths cannot begin with DISTDIR in EAPI ${EAPI}"
+				elif [[ ${f} == /* ]]; then
+					die "unpack: absolute paths are unavailable in EAPI ${EAPI}"
+				else
+					die "unpack: relative paths must begin with ./ in EAPI ${EAPI}"
+				fi
+				;;
+			*) [[ -n ${DISTDIR:-} ]] || die "unpack: DISTDIR is unset"
+				archive=${DISTDIR%/}/${f} ;;
+		esac
+		[[ -f ${archive} && -s ${archive} ]] || \
+			die "unpack: ${f} does not exist or is not a non-empty regular file"
+		suffix=${f}
+		(( EAPI < 6 )) || suffix=${suffix,,}
+		case ${suffix} in
+			*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2) ;;
+			*.tar.xz|*.txz) (( EAPI >= 6 )) || continue ;;
+			*) continue ;;
+		esac
+		entries=$(LC_ALL=C tar --list --file "${archive}") || die "unpack: invalid archive ${f}"
+		while IFS= read -r entry; do
+			[[ -n ${entry} ]] || continue
+			entry=${entry#./}
+			case /${entry}/ in
+				/*/../*|/*/..//*|//*) die "unpack: unsafe archive path ${entry}" ;;
+			esac
+			[[ ${entry} != /* && ${entry} != .. && ${entry} != ../* && ${entry} != */.. ]] || \
+				die "unpack: unsafe archive path ${entry}"
+			IFS=/ read -r -a components <<< "${entry}"
+			prefix=
+			for component in "${components[@]}"; do
+				[[ -n ${component} && ${component} != . ]] || continue
+				prefix=${prefix:+${prefix}/}${component}
+				[[ ! -L ${prefix} ]] || die "unpack: archive path traverses symlink ${prefix}"
+			done
+		done <<< "${entries}"
+		verbose=$(LC_ALL=C tar --list --verbose --file "${archive}") || die "unpack: invalid archive ${f}"
+		while IFS= read -r entry; do
+			case ${entry:0:1} in
+				l|h) die "unpack: archive links are not supported safely" ;;
+			esac
+		done <<< "${verbose}"
+		tar --extract --file "${archive}" --no-same-owner --no-same-permissions || \
+			die "unpack: failure unpacking ${f}"
+	done
+}
+__eapply_patch() {
+	local patch_file=$1 output
+	shift
+	[[ -f ${patch_file} && -s ${patch_file} ]] || die "eapply: invalid patch ${patch_file}"
+	command -v patch >/dev/null 2>&1 || die "eapply: patch is unavailable"
+	if ! output=$(LC_ALL=C patch -p1 -f -g0 --no-backup-if-mismatch "$@" < "${patch_file}" 2>&1); then
+		printf '%s\n' "${output}" >&2
+		die "eapply: patch failed: ${patch_file}"
+	fi
+}
+eapply() {
+	(( EAPI >= 6 )) || die "eapply is unavailable in EAPI ${EAPI}"
+	local LC_COLLATE=C arg path f count
+	local -a options=() operands=()
+	while (( $# )); do
+		arg=$1
+		shift
+		if [[ ${arg} == -- ]]; then
+			operands+=( "$@" )
+			break
+		elif [[ ${arg} == -* ]]; then
+			(( ${#operands[@]} == 0 )) || die "eapply: options must precede operands"
+			options+=( "${arg}" )
+		else
+			operands+=( "${arg}" )
+		fi
+	done
+	(( ${#operands[@]} > 0 )) || die "eapply: no operands were specified"
+	for path in "${operands[@]}"; do
+		if [[ -d ${path} ]]; then
+			count=0
+			for f in "${path}"/*; do
+				[[ -e ${f} ]] || continue
+				case ${f} in
+					*.diff|*.patch) __eapply_patch "${f}" "${options[@]}"; count=$((count + 1)) ;;
+				esac
+			done
+			(( count > 0 )) || die "eapply: no patch files in ${path}"
+		else
+			__eapply_patch "${path}" "${options[@]}"
+		fi
+	done
+}
+eapply_user() {
+	(( EAPI >= 6 )) || die "eapply_user is unavailable in EAPI ${EAPI}"
+	[[ ${EBUILD_PHASE:-} == prepare ]] || die "eapply_user called outside src_prepare"
+	local tag=${T}/.portage_user_patches_applied
+	[[ ! -L ${tag} && ! -d ${tag} ]] || die "eapply_user: unsafe applied marker"
+	[[ ! -f ${tag} ]] || return 0
+	: >> "${tag}" || die "eapply_user: cannot create applied marker"
+	local configroot=${PORTAGE_CONFIGROOT:-${PORTAGE_BUILDDIR}/configroot}
+	local basedir=${configroot%/}/etc/portage/patches
+	local slot=${SLOT%%/*} d f name
+	[[ -n ${slot} ]] || slot=0
+	local -a dirs=(
+		"${basedir}/${CATEGORY}/${PN}" "${basedir}/${CATEGORY}/${PN}:${slot}"
+		"${basedir}/${CATEGORY}/${P}" "${basedir}/${CATEGORY}/${P}:${slot}"
+		"${basedir}/${CATEGORY}/${P}-${PR}" "${basedir}/${CATEGORY}/${P}-${PR}:${slot}"
+	)
+	local -A patch_by=()
+	for d in "${dirs[@]}"; do
+		[[ ! -e ${d} && ! -L ${d} ]] && continue
+		[[ -d ${d} && -r ${d} && -x ${d} ]] || die "eapply_user: unreadable patch directory ${d}"
+		for f in "${d}"/*; do
+			[[ -e ${f} || -L ${f} ]] || continue
+			case ${f} in
+				*.diff|*.patch)
+					name=${f##*/}
+					if [[ -f ${f} && -s ${f} ]]; then patch_by[${name}]=${f}; else unset 'patch_by['"${name}"']'; fi
+					;;
+			esac
+		done
+	done
+	local -a names=()
+	if (( ${#patch_by[@]} )); then
+		mapfile -t names < <(printf '%s\n' "${!patch_by[@]}" | LC_ALL=C sort)
+		for name in "${names[@]}"; do eapply -- "${patch_by[${name}]}"; done
+	fi
+}
+econf() {
+	local source=${ECONF_SOURCE:-.} prefix=${EPREFIX:-} conf_help arg
+	[[ -e ${source}/configure ]] || die "econf: no configure script found"
+	[[ -f ${source}/configure && -x ${source}/configure ]] || \
+		die "econf: configure is not an executable regular file"
+	conf_help=$("${source}/configure" --help 2>/dev/null || true)
+	local -a args=( "--prefix=${prefix}/usr" ) optional=() extra=()
+	[[ -z ${CBUILD:-} ]] || args+=( "--build=${CBUILD}" )
+	args+=( "--host=${CHOST:-}" )
+	[[ -z ${CTARGET:-} ]] || args+=( "--target=${CTARGET}" )
+	args+=(
+		"--mandir=${prefix}/usr/share/man"
+		"--infodir=${prefix}/usr/share/info"
+		"--datadir=${prefix}/usr/share"
+		"--sysconfdir=${prefix}/etc"
+		"--localstatedir=${prefix}/var/lib"
+	)
+	if (( EAPI >= 8 )) && [[ ${conf_help} == *--datarootdir* ]]; then
+		optional+=( "--datarootdir=${prefix}/usr/share" )
+	fi
+	if (( EAPI >= 4 )) && [[ ${conf_help} == *--disable-dependency-tracking* ]]; then
+		optional+=( --disable-dependency-tracking )
+	fi
+	if (( EAPI >= 5 )) && [[ ${conf_help} == *--disable-silent-rules* ]]; then
+		optional+=( --disable-silent-rules )
+	fi
+	if (( EAPI >= 8 )) && [[ ${conf_help} == *--enable-shared* && ${conf_help} == *--enable-static* ]]; then
+		optional+=( --disable-static )
+	fi
+	if (( EAPI >= 6 )); then
+		[[ ${conf_help} != *--docdir* ]] || optional+=( "--docdir=${prefix}/usr/share/doc/${PF}" )
+		[[ ${conf_help} != *--htmldir* ]] || optional+=( "--htmldir=${prefix}/usr/share/doc/${PF}/html" )
+	fi
+	if (( EAPI >= 7 )) && [[ ${conf_help} == *--with-sysroot* ]]; then
+		optional+=( "--with-sysroot=${ESYSROOT:-/}" )
+	fi
+	local libdir= libdir_var= supplied_libdir= conf_prefix=${prefix}/usr
+	if [[ -n ${ABI:-} && ${ABI} =~ ^[A-Za-z0-9_]+$ ]]; then
+		libdir_var=LIBDIR_${ABI}
+		libdir=${!libdir_var:-}
+	fi
+	for arg in "$@"; do
+		case ${arg} in
+			--libdir=*) supplied_libdir=1 ;;
+			--exec-prefix=*|--prefix=*) conf_prefix=${arg#*=} ;;
+		esac
+	done
+	if [[ -n ${libdir} && -z ${supplied_libdir} ]]; then
+		conf_prefix=/${conf_prefix#/}
+		libdir=/${libdir#/}
+		optional+=( "--libdir=${conf_prefix%/}${libdir}" )
+	fi
+	if declare -p EXTRA_ECONF >/dev/null 2>&1; then
+		if [[ ${EXTRA_ECONF@a} == *a* ]]; then
+			extra+=( "${EXTRA_ECONF[@]}" )
+		elif [[ -n ${EXTRA_ECONF} ]]; then
+			read -r -a extra <<< "${EXTRA_ECONF}"
+		fi
+	fi
+	args+=( "${optional[@]}" "$@" "${extra[@]}" )
+	"${source}/configure" "${args[@]}" || die "econf failed"
+}
+__eapi0_src_unpack() {
+	[[ -z ${A:-} ]] || unpack ${A}
+}
+__eapi0_pkg_nofetch() {
+	[[ -z ${A:-} ]] && return 0
+	elog "The following files cannot be fetched for ${PN}:"
+	local file
+	for file in ${A}; do elog "   ${file}"; done
+}
+__eapi2_src_configure() {
+	[[ ! -x ${ECONF_SOURCE:-.}/configure ]] || econf
+}
+__eapi2_src_compile() {
+	if [[ -f Makefile || -f GNUmakefile || -f makefile ]]; then
+		emake || die "emake failed"
+	fi
+}
+__eapi0_src_compile() {
+	[[ ! -x ./configure ]] || econf
+	__eapi2_src_compile
+}
+__eapi1_src_compile() {
+	__eapi2_src_configure
+	__eapi2_src_compile
+}
+__eapi0_src_test() {
+	if emake check -n &>/dev/null; then
+		emake check || die "make check failed"
+	elif emake test -n &>/dev/null; then
+		emake test || die "make test failed"
+	fi
+}
+__eapi2_src_prepare() { :; }
+__eapi6_src_prepare() {
+	if [[ ${PATCHES@a} == *a* ]]; then
+		(( ${#PATCHES[@]} == 0 )) || eapply "${PATCHES[@]}"
+	elif [[ -n ${PATCHES:-} ]]; then
+		eapply ${PATCHES}
+	fi
+	eapply_user
+}
+__eapi8_src_prepare() {
+	if [[ ${PATCHES@a} == *a* ]]; then
+		(( ${#PATCHES[@]} == 0 )) || eapply -- "${PATCHES[@]}"
+	elif [[ -n ${PATCHES:-} ]]; then
+		eapply -- ${PATCHES}
+	fi
+	eapply_user
+}
+__diverge_install_docs() {
+	if ! declare -p DOCS &>/dev/null; then
+		local doc
+		for doc in README* ChangeLog AUTHORS NEWS TODO CHANGES THANKS BUGS FAQ CREDITS CHANGELOG; do
+			[[ -s ${doc} ]] && dodoc "${doc}"
+		done
+	elif [[ ${DOCS@a} == *a* ]]; then
+		(( ${#DOCS[@]} == 0 )) || dodoc "${DOCS[@]}"
+	elif [[ -n ${DOCS} ]]; then
+		dodoc ${DOCS}
+	fi
+	return 0
+}
+__eapi4_src_install() {
+	if [[ -f Makefile || -f GNUmakefile || -f makefile ]]; then
+		emake DESTDIR="${D}" install || die "emake install failed"
+	fi
+	__diverge_install_docs
+}
+__eapi6_src_install() {
+	if [[ -f Makefile || -f GNUmakefile || -f makefile ]]; then
+		emake DESTDIR="${D}" install || die "emake install failed"
+	fi
+	einstalldocs
+}
+__diverge_phase_funcs() {
+	local eapi="$1" phase
+	__DIVERGE_PHASE_FUNC="$2"
+	for phase in pkg_pretend pkg_setup pkg_nofetch src_unpack src_prepare src_configure src_compile src_test \
+		src_install pkg_preinst pkg_postinst pkg_prerm pkg_postrm pkg_config pkg_info; do
+		eval "default_${phase}() { die \"default_${phase}() is not supported in EAPI ${eapi} in phase ${__DIVERGE_PHASE_FUNC}\"; }"
+	done
+	default() { "default_${__DIVERGE_PHASE_FUNC}" "$@"; }
+	case "${__DIVERGE_PHASE_FUNC}" in
+		pkg_nofetch)
+			if (( eapi <= 1 )); then
+				pkg_nofetch() { __eapi0_pkg_nofetch; }
+			else
+				default_pkg_nofetch() { __eapi0_pkg_nofetch; }
+				pkg_nofetch() { default; }
+			fi
+			;;
+		src_unpack)
+			if (( eapi <= 1 )); then
+				src_unpack() { __eapi0_src_unpack; }
+			else
+				default_src_unpack() { __eapi0_src_unpack; }
+				src_unpack() { default; }
+			fi
+			;;
+		src_prepare) if (( eapi >= 2 )); then
+			if (( eapi >= 8 )); then
+				default_src_prepare() { __eapi8_src_prepare; }
+			elif (( eapi >= 6 )); then
+				default_src_prepare() { __eapi6_src_prepare; }
+			else
+				default_src_prepare() { __eapi2_src_prepare; }
+			fi
+			src_prepare() { default; }
+		fi ;;
+		src_configure) if (( eapi >= 2 )); then
+			default_src_configure() { __eapi2_src_configure; }
+			src_configure() { default; }
+		fi ;;
+		src_compile)
+			if (( eapi == 0 )); then
+				src_compile() { __eapi0_src_compile; }
+			elif (( eapi == 1 )); then
+				src_compile() { __eapi1_src_compile; }
+			else
+				default_src_compile() { __eapi2_src_compile; }
+				src_compile() { default; }
+			fi
+			;;
+		src_test)
+			if (( eapi <= 1 )); then
+				src_test() { __eapi0_src_test; }
+			else
+				default_src_test() { __eapi0_src_test; }
+				src_test() { default; }
+			fi
+			;;
+		src_install) if (( eapi >= 4 )); then
+			if (( eapi >= 6 )); then
+				default_src_install() { __eapi6_src_install; }
+			else
+				default_src_install() { __eapi4_src_install; }
+			fi
+			src_install() { default; }
+		fi ;;
+	esac
+}
 "#;
 
 /// A [`PhaseSpawner`] that runs a real ebuild's phase function with the bundled
 /// install helpers sourced. The ebuild path comes from the phase environment's
 /// `EBUILD` variable.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EbuildSpawner {
     /// Extra base environment variables (e.g. `PATH`).
     base_env: BTreeMap<String, String>,
+    eclass_locations: Vec<PathBuf>,
+    process_control: Option<ProcessGroupControl>,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct FdPipe {
+    child_fd: RawFd,
+    source: OwnedFd,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct FdPipe;
+
+#[derive(Debug, Clone, Copy)]
+struct IsolationRequest {
+    network: bool,
+    network_proxy: bool,
+    pid: bool,
+    ipc: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrivilegeDrop {
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExecutionRequest {
+    isolation: Option<IsolationRequest>,
+    privilege: Option<PrivilegeDrop>,
+    fakeroot: bool,
+}
+
+#[derive(Debug)]
+struct FakerootWrapper {
+    executable: PathBuf,
+    state_file: Option<PathBuf>,
+}
+
+impl ExecutionRequest {
+    fn from_env(phase: Phase, env: &BTreeMap<String, String>) -> Result<Self, String> {
+        let mut requested = false;
+        let mut network = false;
+        let mut network_proxy = false;
+        let mut pid = false;
+        let mut ipc = false;
+        let mut userpriv = false;
+        let mut fakeroot = false;
+        for feature in env
+            .get("FEATURES")
+            .into_iter()
+            .flat_map(|features| features.split_whitespace())
+        {
+            match feature {
+                "sandbox" | "mount-sandbox" | "usersandbox" => requested = true,
+                "network-sandbox" => {
+                    requested = true;
+                    network = true;
+                }
+                "network-sandbox-proxy" => network_proxy = true,
+                "pid-sandbox" => {
+                    requested = true;
+                    pid = true;
+                }
+                "ipc-sandbox" => {
+                    requested = true;
+                    ipc = true;
+                }
+                "userpriv" => userpriv = true,
+                "unprivileged" => {}
+                "fakeroot" => fakeroot = true,
+                "sesandbox" => {
+                    return Err(format!(
+                        "requested ebuild isolation capability '{feature}' is unavailable: no safe runcon policy is configured"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let privilege = if userpriv
+            && phase_uses_userpriv(phase)
+            && !env_has_token(env, "PORTAGE_RESTRICT", "userpriv")
+        {
+            PrivilegeDrop::from_env(env)?
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let fakeroot = fakeroot
+            && matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package)
+            && effective_ids().0 != 0;
+        #[cfg(not(unix))]
+        let fakeroot =
+            if fakeroot && matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package) {
+                return Err("FEATURES=fakeroot requires Unix process support".to_string());
+            } else {
+                false
+            };
+
+        Ok(Self {
+            isolation: requested.then_some(IsolationRequest {
+                network: network && !phase_has_unrestricted_network(phase, env),
+                network_proxy,
+                pid,
+                ipc,
+            }),
+            privilege,
+            fakeroot,
+        })
+    }
+}
+
+impl PrivilegeDrop {
+    fn from_env(env: &BTreeMap<String, String>) -> Result<Option<Self>, String> {
+        let uid = parse_numeric_id(env, "PORTAGE_BUILD_UID")?;
+        let gid = parse_numeric_id(env, "PORTAGE_BUILD_GID")?;
+        #[cfg(not(unix))]
+        return Err(format!(
+            "FEATURES=userpriv cannot switch to uid {uid} gid {gid} on this platform"
+        ));
+        #[cfg(unix)]
+        {
+            let (current_uid, current_gid) = effective_ids();
+            if uid == current_uid && gid == current_gid && current_uid != 0 {
+                return Ok(None);
+            }
+            if current_uid != 0 {
+                return Err(format!(
+                    "FEATURES=userpriv cannot change uid {current_uid} gid {current_gid} to uid {uid} gid {gid} without root privileges"
+                ));
+            }
+            Ok(Some(Self { uid, gid }))
+        }
+    }
+}
+
+fn parse_numeric_id(env: &BTreeMap<String, String>, key: &str) -> Result<u32, String> {
+    let value = env
+        .get(key)
+        .ok_or_else(|| format!("FEATURES=userpriv requires numeric {key}"))?;
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "FEATURES=userpriv requires numeric {key}, got {value:?}"
+        ));
+    }
+    value
+        .parse()
+        .map_err(|_| format!("FEATURES=userpriv {key} is outside the supported uid/gid range"))
+}
+
+#[cfg(unix)]
+fn effective_ids() -> (u32, u32) {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn getegid() -> u32;
+    }
+
+    // SAFETY: geteuid/getegid have no arguments and no failure mode.
+    unsafe { (geteuid(), getegid()) }
+}
+
+#[cfg(unix)]
+fn configure_privilege_drop(command: &mut Command, privilege: Option<PrivilegeDrop>) {
+    if let Some(privilege) = privilege {
+        // CommandExt clears supplementary groups before applying gid and uid.
+        command.gid(privilege.gid).uid(privilege.uid);
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_privilege_drop(_command: &mut Command, _privilege: Option<PrivilegeDrop>) {}
+
+#[cfg(unix)]
+fn grant_proxy_access(
+    proxy: &Socks5ProxyManager,
+    privilege: Option<PrivilegeDrop>,
+) -> io::Result<()> {
+    let Some(privilege) = privilege else {
+        return Ok(());
+    };
+    let socket_dir = proxy
+        .socket_path()
+        .parent()
+        .ok_or_else(|| io::Error::other("SOCKS5 proxy socket has no parent"))?;
+    std::os::unix::fs::chown(socket_dir, Some(privilege.uid), Some(privilege.gid))?;
+    std::os::unix::fs::chown(
+        proxy.socket_path(),
+        Some(privilege.uid),
+        Some(privilege.gid),
+    )
+}
+
+#[cfg(not(unix))]
+fn grant_proxy_access(
+    _proxy: &Socks5ProxyManager,
+    privilege: Option<PrivilegeDrop>,
+) -> io::Result<()> {
+    if privilege.is_some() {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SOCKS5 proxy privilege transfer requires Unix",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn phase_uses_userpriv(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Depend
+            | Phase::SrcUnpack
+            | Phase::SrcPrepare
+            | Phase::SrcConfigure
+            | Phase::SrcCompile
+            | Phase::SrcTest
+    )
+}
+
+fn env_has_token(env: &BTreeMap<String, String>, key: &str, expected: &str) -> bool {
+    env.get(key)
+        .is_some_and(|value| value.split_whitespace().any(|token| token == expected))
+}
+
+fn phase_has_unrestricted_network(phase: Phase, env: &BTreeMap<String, String>) -> bool {
+    matches!(
+        phase,
+        Phase::Fetch
+            | Phase::PkgPretend
+            | Phase::PkgSetup
+            | Phase::PkgNofetch
+            | Phase::PkgPreinst
+            | Phase::PkgPostinst
+            | Phase::PkgPrerm
+            | Phase::PkgPostrm
+            | Phase::PkgConfig
+            | Phase::PkgInfo
+    ) || (phase == Phase::SrcUnpack && env_has_token(env, "PORTAGE_PROPERTIES", "live"))
+        || (phase == Phase::SrcTest && env_has_token(env, "PORTAGE_PROPERTIES", "test_network"))
+        || env_has_token(env, "PORTAGE_RESTRICT", "network-sandbox")
+}
+
+#[cfg(unix)]
+fn prepare_fd_pipes<'fd>(
+    fd_pipes: impl IntoIterator<Item = (RawFd, BorrowedFd<'fd>)>,
+) -> Result<Vec<FdPipe>, String> {
+    let mut mappings = BTreeMap::new();
+    for (child_fd, source) in fd_pipes {
+        if child_fd < 0 {
+            return Err(format!("invalid child file descriptor {child_fd}"));
+        }
+        if mappings.insert(child_fd, source.as_raw_fd()).is_some() {
+            return Err(format!("duplicate child file descriptor {child_fd}"));
+        }
+    }
+    let minimum = mappings
+        .last_key_value()
+        .map_or(3, |(&child_fd, _)| child_fd.saturating_add(1).max(3));
+
+    mappings
+        .into_iter()
+        .map(|(child_fd, source)| {
+            duplicate_fd(source, minimum).map(|source| FdPipe { child_fd, source })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn duplicate_fd(source: RawFd, minimum: RawFd) -> Result<OwnedFd, String> {
+    const F_DUPFD: i32 = 0;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+
+    unsafe extern "C" {
+        #[link_name = "fcntl"]
+        fn libc_fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+
+    // SAFETY: `source` comes from BorrowedFd, and F_DUPFD returns a new owned fd.
+    let duplicated = unsafe { libc_fcntl(source, F_DUPFD, minimum) };
+    if duplicated < 0 {
+        return Err(format!(
+            "could not duplicate fd {source}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: ownership of the successful F_DUPFD result transfers here.
+    let owned = unsafe { OwnedFd::from_raw_fd(duplicated) };
+    // SAFETY: the owned descriptor is valid; CLOEXEC closes only this temporary
+    // copy after pre_exec has duplicated it to the requested child descriptor.
+    if unsafe { libc_fcntl(owned.as_raw_fd(), F_SETFD, FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "could not mark duplicated fd close-on-exec: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(owned)
+}
+
+#[cfg(unix)]
+fn configure_fd_pipes(command: &mut Command, fd_pipes: Vec<FdPipe>) {
+    unsafe extern "C" {
+        #[link_name = "dup2"]
+        fn libc_dup2(source: i32, destination: i32) -> i32;
+    }
+
+    // SAFETY: the closure calls only dup2 and constructs an io::Error from
+    // errno. Sources are owned by the closure and destinations were validated.
+    unsafe {
+        command.pre_exec(move || {
+            for pipe in &fd_pipes {
+                if libc_dup2(pipe.source.as_raw_fd(), pipe.child_fd) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+impl Default for EbuildSpawner {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EbuildSpawner {
     pub fn new() -> Self {
         Self {
             base_env: super::phase::minimal_base_env(),
+            eclass_locations: Vec::new(),
+            process_control: None,
+        }
+    }
+
+    /// Adds repository roots searched by `inherit` in the supplied order.
+    pub fn with_eclass_locations<I, P>(mut self, locations: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.eclass_locations = locations.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Adds or overrides one trusted base environment variable.
+    pub fn with_base_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.base_env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Uses the scheduler-owned process-group slot for phase commands.
+    pub fn with_process_control(mut self, control: ProcessGroupControl) -> Self {
+        self.process_control = Some(control);
+        self
+    }
+
+    /// Runs one phase with explicit parent-to-child file descriptor mappings.
+    /// Each tuple is `(child_fd, parent_fd)`; values are duplicated directly in
+    /// the child before exec and are never interpolated into shell source.
+    #[cfg(unix)]
+    pub fn run_phase_with_fd_pipes<'fd>(
+        &mut self,
+        phase: Phase,
+        env: &BTreeMap<String, String>,
+        fd_pipes: impl IntoIterator<Item = (RawFd, BorrowedFd<'fd>)>,
+    ) -> PhaseOutcome {
+        match prepare_fd_pipes(fd_pipes) {
+            Ok(fd_pipes) => self.run_phase_inner(phase, env, fd_pipes),
+            Err(error) => PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(error),
+            },
         }
     }
 
     /// The ebuild file path for a phase environment (`EBUILD`).
     fn ebuild_path(env: &BTreeMap<String, String>) -> Option<PathBuf> {
-        env.get("EBUILD").map(PathBuf::from)
+        let path = env.get("EBUILD").map(PathBuf::from)?;
+        if path.is_dir() {
+            return env.get("PF").map(|pf| path.join(format!("{pf}.ebuild")));
+        }
+        Some(path)
+    }
+
+    fn create_phase_dirs(phase: Phase, env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+        let create_image = (phase == Phase::SrcInstall).then_some("D");
+        for key in ["PORTAGE_BUILDDIR", "WORKDIR", "T"]
+            .into_iter()
+            .chain(create_image)
+        {
+            let path = env
+                .get(key)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("no {key} in phase environment"))?;
+            std::fs::create_dir_all(&path)
+                .map_err(|error| format!("could not create {key}={}: {error}", path.display()))?;
+        }
+        let build_dir = std::fs::canonicalize(
+            env.get("PORTAGE_BUILDDIR")
+                .ok_or_else(|| "no PORTAGE_BUILDDIR in phase environment".to_string())?,
+        )
+        .map_err(|error| format!("could not resolve PORTAGE_BUILDDIR: {error}"))?;
+        if build_dir == Path::new("/") {
+            return Err("refusing to use / as PORTAGE_BUILDDIR".to_string());
+        }
+        let validate_image =
+            matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package).then_some("D");
+        for key in ["WORKDIR", "T"].into_iter().chain(validate_image) {
+            let path = std::fs::canonicalize(
+                env.get(key)
+                    .ok_or_else(|| format!("no {key} in phase environment"))?,
+            )
+            .map_err(|error| format!("could not resolve {key}: {error}"))?;
+            if !path.starts_with(&build_dir) {
+                return Err(format!(
+                    "{key}={} escapes PORTAGE_BUILDDIR={}",
+                    path.display(),
+                    build_dir.display()
+                ));
+            }
+        }
+        Ok(build_dir)
+    }
+
+    fn prepare_exit_file(
+        env: &BTreeMap<String, String>,
+        build_dir: &Path,
+        privilege: Option<PrivilegeDrop>,
+    ) -> Result<PathBuf, String> {
+        let path = env
+            .get("PORTAGE_EBUILD_EXIT_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| build_dir.join(".exit_status"));
+        let path = if path.is_absolute() {
+            path
+        } else {
+            build_dir.join(path)
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| "PORTAGE_EBUILD_EXIT_FILE has no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "could not create ebuild exit-status directory {}: {error}",
+                parent.display()
+            )
+        })?;
+        let parent = std::fs::canonicalize(parent)
+            .map_err(|error| format!("could not resolve ebuild exit-status directory: {error}"))?;
+        if !parent.starts_with(build_dir) {
+            return Err(format!(
+                "PORTAGE_EBUILD_EXIT_FILE={} escapes PORTAGE_BUILDDIR={}",
+                path.display(),
+                build_dir.display()
+            ));
+        }
+        Self::initialize_control_file(&path, privilege, "ebuild exit-status")?;
+        Ok(path)
+    }
+
+    fn prepare_death_hook_file(
+        build_dir: &Path,
+        privilege: Option<PrivilegeDrop>,
+    ) -> Result<PathBuf, String> {
+        let path = build_dir.join(".die_hooks");
+        Self::initialize_control_file(&path, privilege, "ebuild death-hook")?;
+        Ok(path)
+    }
+
+    fn initialize_control_file(
+        path: &Path,
+        privilege: Option<PrivilegeDrop>,
+        label: &str,
+    ) -> Result<(), String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!("{label} path is a directory: {}", path.display()));
+            }
+            Ok(_) => std::fs::remove_file(path).map_err(|error| {
+                format!("could not reset {label} file {}: {error}", path.display())
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect {label} file {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| {
+                format!("could not create {label} file {}: {error}", path.display())
+            })?;
+        file.write_all(b"pending").map_err(|error| {
+            format!(
+                "could not initialize {label} file {}: {error}",
+                path.display()
+            )
+        })?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(privilege) = privilege {
+            std::os::unix::fs::chown(path, Some(privilege.uid), Some(privilege.gid)).map_err(
+                |error| {
+                    format!(
+                        "could not grant userpriv access to {label} file {}: {error}",
+                        path.display()
+                    )
+                },
+            )?;
+        }
+        #[cfg(not(unix))]
+        let _ = privilege;
+        Ok(())
+    }
+
+    fn remove_control_file(path: &Path, label: &str) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "could not remove {label} {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    fn effective_path<'a>(&'a self, env: &'a BTreeMap<String, String>) -> &'a str {
+        env.get("PATH")
+            .or_else(|| self.base_env.get("PATH"))
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    fn phase_working_dir(phase: Phase, env: &BTreeMap<String, String>) -> PathBuf {
+        if phase == Phase::SrcUnpack {
+            return env.get("WORKDIR").map_or_else(PathBuf::new, PathBuf::from);
+        }
+        if matches!(
+            phase,
+            Phase::SrcPrepare
+                | Phase::SrcConfigure
+                | Phase::SrcCompile
+                | Phase::SrcTest
+                | Phase::SrcInstall
+        ) && env
+            .get("S")
+            .is_some_and(|source| Path::new(source).is_dir())
+        {
+            return PathBuf::from(&env["S"]);
+        }
+        env.get("WORKDIR").map_or_else(PathBuf::new, PathBuf::from)
+    }
+
+    fn find_executable(command: &str, path: &str, cwd: &Path) -> Option<PathBuf> {
+        let is_executable = |candidate: &Path| {
+            let Ok(metadata) = std::fs::metadata(candidate) else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                metadata.is_file()
+            }
+        };
+        if command.contains('/') {
+            let candidate = PathBuf::from(command);
+            let candidate = if candidate.is_absolute() {
+                candidate
+            } else {
+                cwd.join(candidate)
+            };
+            return is_executable(&candidate).then_some(candidate);
+        }
+        std::env::split_paths(path).find_map(|directory| {
+            let candidate = if directory.is_absolute() {
+                directory.join(command)
+            } else {
+                cwd.join(directory).join(command)
+            };
+            is_executable(&candidate).then_some(candidate)
+        })
+    }
+
+    fn require_tool(
+        label: &str,
+        value: &str,
+        path: &str,
+        cwd: &Path,
+        phase: Phase,
+    ) -> Result<PathBuf, String> {
+        let argv = shell_words::split(value)
+            .map_err(|error| format!("invalid {label} command {value:?}: {error}"))?;
+        let command = argv
+            .first()
+            .ok_or_else(|| format!("empty {label} command for {}", phase.func_name()))?;
+        Self::find_executable(command, path, cwd).ok_or_else(|| {
+            format!(
+                "required tool {label}={value:?} for {} is unavailable",
+                phase.func_name()
+            )
+        })
+    }
+
+    fn configure_tool(
+        env: &mut BTreeMap<String, String>,
+        key: &str,
+        chost_name: Option<&str>,
+        fallback: &str,
+        path: &str,
+        cwd: &Path,
+        phase: Phase,
+    ) -> Result<(), String> {
+        if let Some(value) = env.get(key).filter(|value| !value.is_empty()).cloned() {
+            Self::require_tool(key, &value, path, cwd, phase)?;
+            return Ok(());
+        }
+        let prefixed = env
+            .get("CHOST")
+            .filter(|chost| !chost.is_empty())
+            .zip(chost_name)
+            .map(|(chost, tool)| format!("{chost}-{tool}"));
+        if let Some(command) = prefixed.as_deref()
+            && let Some(executable) = Self::find_executable(command, path, cwd)
+        {
+            env.insert(key.to_string(), executable.to_string_lossy().into_owned());
+            return Ok(());
+        }
+        if let Some(executable) = Self::find_executable(fallback, path, cwd) {
+            env.insert(key.to_string(), executable.to_string_lossy().into_owned());
+            return Ok(());
+        }
+        Err(match prefixed {
+            Some(prefixed) => format!(
+                "required tool {key} for {} is unavailable (tried {prefixed:?}, then fallback {fallback:?})",
+                phase.func_name()
+            ),
+            None => format!(
+                "required tool {key}={fallback:?} for {} is unavailable",
+                phase.func_name()
+            ),
+        })
+    }
+
+    fn validate_toolchain(
+        &self,
+        phase: Phase,
+        env: &mut BTreeMap<String, String>,
+    ) -> Result<PathBuf, String> {
+        let path = self.effective_path(env).to_string();
+        let cwd = Self::phase_working_dir(phase, env);
+        let bash = Self::require_tool("bash", "bash", &path, &cwd, phase)?;
+        match phase {
+            Phase::SrcCompile => {
+                for (key, chost_name, fallback) in [
+                    ("MAKE", None, "make"),
+                    ("CC", Some("gcc"), "cc"),
+                    ("CXX", Some("g++"), "c++"),
+                    ("AR", Some("ar"), "ar"),
+                    ("LD", Some("ld"), "ld"),
+                ] {
+                    Self::configure_tool(env, key, chost_name, fallback, &path, &cwd, phase)?;
+                }
+            }
+            Phase::SrcTest => {
+                Self::configure_tool(env, "MAKE", None, "make", &path, &cwd, phase)?;
+            }
+            Phase::SrcInstall => {
+                Self::configure_tool(env, "MAKE", None, "make", &path, &cwd, phase)?;
+                for tool in [
+                    "install", "mkdir", "cp", "ln", "rm", "chmod", "find", "stat", "readlink",
+                ] {
+                    Self::require_tool(tool, tool, &path, &cwd, phase)?;
+                }
+            }
+            Phase::Depend => {
+                Self::require_tool("mkdir", "mkdir", &path, &cwd, phase)?;
+            }
+            Phase::InstPrep | Phase::Package => {
+                for tool in ["mkdir", "ln", "rm", "find", "stat", "readlink"] {
+                    Self::require_tool(tool, tool, &path, &cwd, phase)?;
+                }
+            }
+            _ => {}
+        }
+        if matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package) {
+            if env
+                .get("PORTAGE_COMPRESS")
+                .is_some_and(|value| !value.is_empty())
+            {
+                Self::require_tool(
+                    "PORTAGE_COMPRESS",
+                    &env["PORTAGE_COMPRESS"],
+                    &path,
+                    &cwd,
+                    phase,
+                )?;
+            }
+            if !env_has_token(env, "FEATURES", "nostrip")
+                && !env_has_token(env, "PORTAGE_RESTRICT", "strip")
+            {
+                Self::configure_tool(env, "STRIP", Some("strip"), "strip", &path, &cwd, phase)?;
+                if env_has_token(env, "FEATURES", "splitdebug")
+                    && !env_has_token(env, "PORTAGE_RESTRICT", "splitdebug")
+                {
+                    Self::configure_tool(
+                        env,
+                        "OBJCOPY",
+                        Some("objcopy"),
+                        "objcopy",
+                        &path,
+                        &cwd,
+                        phase,
+                    )?;
+                }
+            }
+        }
+        if env_has_token(env, "FEATURES", "compress-build-logs")
+            || env
+                .get("PORTAGE_LOG_FILE")
+                .is_some_and(|log| Path::new(log).extension() == Some(OsStr::new("gz")))
+        {
+            Self::require_tool("gzip", "gzip", &path, &cwd, phase)?;
+        }
+        Ok(bash)
+    }
+
+    #[cfg(unix)]
+    fn prepare_fakeroot(
+        &self,
+        phase: Phase,
+        env: &BTreeMap<String, String>,
+    ) -> Result<FakerootWrapper, String> {
+        let path = self.effective_path(env);
+        let cwd = Self::phase_working_dir(phase, env);
+        let executable = Self::require_tool("fakeroot", "fakeroot", path, &cwd, phase)?;
+        let mut probe_env = self.base_env.clone();
+        probe_env.extend(env.clone());
+        let probe = SpawnCommand::new(&executable)
+            .arg("--help")
+            .env_clear()
+            .envs(&probe_env)
+            .env("LC_ALL", "C")
+            .communicate(&[], StderrMode::Merged, FAKEROOT_PROBE_TIMEOUT)
+            .map_err(|error| format!("could not validate fakeroot: {error}"))?;
+        if !probe.status.success() {
+            let detail = String::from_utf8_lossy(
+                &probe.stdout[..probe.stdout.len().min(MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES)],
+            );
+            return Err(format!(
+                "fakeroot --help failed with status {}: {}",
+                probe
+                    .status
+                    .return_code()
+                    .map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+                detail.trim()
+            ));
+        }
+        let help = String::from_utf8_lossy(&probe.stdout);
+        let state_file = (help.contains("-i file") && help.contains("-s file"))
+            .then(|| Self::prepare_fakeroot_state(env))
+            .transpose()?;
+        Ok(FakerootWrapper {
+            executable,
+            state_file,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn prepare_fakeroot(
+        &self,
+        _phase: Phase,
+        _env: &BTreeMap<String, String>,
+    ) -> Result<FakerootWrapper, String> {
+        Err("FEATURES=fakeroot requires Unix process support".to_string())
+    }
+
+    #[cfg(unix)]
+    fn prepare_fakeroot_state(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+        let supplied_temp = env
+            .get("T")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no T in phase environment".to_string())?;
+        let temp_dir = std::fs::canonicalize(&supplied_temp)
+            .map_err(|error| format!("could not resolve T for fakeroot state: {error}"))?;
+        let state_file = temp_dir.join("fakeroot.state");
+        match std::fs::symlink_metadata(&state_file) {
+            Ok(metadata)
+                if metadata.file_type().is_file()
+                    && metadata.nlink() == 1
+                    && metadata.uid() == effective_ids().0
+                    && metadata.mode() & 0o077 == 0 => {}
+            Ok(_) => {
+                return Err(format!(
+                    "fakeroot state is not a private regular file: {}",
+                    state_file.display()
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&state_file)
+                    .map_err(|error| {
+                        format!(
+                            "could not create fakeroot state {}: {error}",
+                            state_file.display()
+                        )
+                    })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect fakeroot state {}: {error}",
+                    state_file.display()
+                ));
+            }
+        }
+        let state_file = std::fs::canonicalize(&state_file)
+            .map_err(|error| format!("could not resolve fakeroot state: {error}"))?;
+        if state_file.parent() != Some(temp_dir.as_path()) {
+            return Err("fakeroot state escapes T".to_string());
+        }
+        Ok(state_file)
+    }
+
+    fn phase_program(bash: &Path, fakeroot: Option<&FakerootWrapper>) -> (PathBuf, Vec<OsString>) {
+        let Some(fakeroot) = fakeroot else {
+            return (bash.to_path_buf(), Vec::new());
+        };
+        let mut args = Vec::new();
+        if let Some(state_file) = &fakeroot.state_file {
+            args.push(OsString::from("-s"));
+            args.push(state_file.as_os_str().to_owned());
+            args.push(OsString::from("-i"));
+            args.push(state_file.as_os_str().to_owned());
+        }
+        args.push(OsString::from("--"));
+        args.push(bash.as_os_str().to_owned());
+        (fakeroot.executable.clone(), args)
+    }
+
+    fn prepare_saved_environment(
+        &self,
+        phase: Phase,
+        env: &BTreeMap<String, String>,
+        ebuild: &Path,
+    ) -> Result<(), String> {
+        if !matches!(phase, Phase::PkgConfig | Phase::PkgPrerm | Phase::PkgPostrm) {
+            return Ok(());
+        }
+        let temp_dir = env
+            .get("T")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no T in phase environment".to_string())?;
+        let environment = temp_dir.join("environment");
+        match std::fs::symlink_metadata(&environment) {
+            Ok(metadata) if metadata.file_type().is_file() => return Ok(()),
+            Ok(_) => {
+                return Err(format!(
+                    "installed environment is not a regular file: {}",
+                    environment.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect installed environment {}: {error}",
+                    environment.display()
+                ));
+            }
+        }
+
+        let saved = ebuild
+            .parent()
+            .ok_or_else(|| format!("EBUILD has no parent: {}", ebuild.display()))?
+            .join("environment.bz2");
+        match std::fs::symlink_metadata(&saved) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "saved installed environment is not a regular file: {}",
+                    saved.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect saved installed environment {}: {error}",
+                    saved.display()
+                ));
+            }
+        }
+
+        let path = self.effective_path(env);
+        let cwd = Self::phase_working_dir(phase, env);
+        let bzip2 = Self::require_tool("bzip2", "bzip2", path, &cwd, phase)?;
+        let raw_environment = temp_dir.join("environment.raw");
+        let output_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&raw_environment)
+            .map_err(|error| {
+                format!(
+                    "could not create raw installed environment {}: {error}",
+                    raw_environment.display()
+                )
+            })?;
+        let output = Command::new(bzip2)
+            .args(["-dc", "--"])
+            .arg(&saved)
+            .env_clear()
+            .envs(&self.base_env)
+            .stdout(Stdio::from(output_file))
+            .stderr(Stdio::piped())
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let _ = std::fs::remove_file(&raw_environment);
+                return Err(format!(
+                    "could not extract {}: {}",
+                    saved.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&raw_environment);
+                return Err(format!(
+                    "could not run bzip2 for {}: {error}",
+                    saved.display()
+                ));
+            }
+        }
+
+        let mut filters: Vec<String> = env.keys().chain(self.base_env.keys()).cloned().collect();
+        filters.extend(
+            SAVED_ENVIRONMENT_FILTERS
+                .iter()
+                .map(|value| value.to_string()),
+        );
+        filters.sort_unstable();
+        filters.dedup();
+        let filtered = (|| -> io::Result<()> {
+            let input = BufReader::new(File::open(&raw_environment)?);
+            let output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&environment)?;
+            filter_bash_environment(&filters, input, output)
+        })();
+        let _ = std::fs::remove_file(&raw_environment);
+        if let Err(error) = filtered {
+            let _ = std::fs::remove_file(&environment);
+            return Err(format!(
+                "could not filter installed environment {}: {error}",
+                saved.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn isolated_command(
+        &self,
+        isolation: IsolationRequest,
+        env: &BTreeMap<String, String>,
+        build_dir: &Path,
+        program: &Path,
+        program_args: &[OsString],
+    ) -> Result<Command, String> {
+        let path = self.base_env.get("PATH").map_or("", String::as_str);
+        let bwrap = Self::find_executable("bwrap", path, Path::new("/")).ok_or_else(|| {
+            "requested ebuild isolation backend 'bwrap' is unavailable".to_string()
+        })?;
+        let mut command = Command::new(bwrap);
+        command.args([
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-user",
+            "--disable-userns",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+        ]);
+        command.arg("--bind").arg(build_dir).arg(build_dir);
+        if let Some(root) = env.get("ROOT")
+            && let Ok(root) = std::fs::canonicalize(root)
+            && root != Path::new("/")
+        {
+            command.arg("--ro-bind").arg(&root).arg(&root);
+        }
+        command.args(["--dev", "/dev", "--proc", "/proc"]);
+        if isolation.network {
+            command.arg("--unshare-net").arg("--unshare-uts");
+        }
+        if isolation.pid {
+            command.arg("--unshare-pid");
+        }
+        if isolation.ipc {
+            command.arg("--unshare-ipc");
+        }
+        command.arg("--").arg(program).args(program_args);
+        Ok(command)
+    }
+
+    fn configure_build_log_path(env: &mut BTreeMap<String, String>) {
+        if !env_has_token(env, "FEATURES", "compress-build-logs") {
+            return;
+        }
+        let mut path = env
+            .get("PORTAGE_LOG_FILE")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env.get("T").map(|temp| Path::new(temp).join("build.log")));
+        if let Some(path) = path.as_mut()
+            && path.extension() != Some(OsStr::new("gz"))
+        {
+            path.as_mut_os_string().push(".gz");
+        }
+        if let Some(path) = path {
+            env.insert(
+                "PORTAGE_LOG_FILE".to_string(),
+                path.to_string_lossy().into_owned(),
+            );
+        }
+    }
+
+    fn filter_log(&self, env: &BTreeMap<String, String>, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(filter) = env
+            .get("PORTAGE_LOG_FILTER_FILE_CMD")
+            .filter(|filter| !filter.is_empty())
+        else {
+            return Ok(bytes.to_vec());
+        };
+        let argv = shell_words::split(filter)
+            .map_err(|error| format!("invalid PORTAGE_LOG_FILTER_FILE_CMD {filter:?}: {error}"))?;
+        let Some(command) = argv.first() else {
+            return Ok(bytes.to_vec());
+        };
+        let path = self.effective_path(env);
+        let cwd = env.get("T").map_or_else(PathBuf::new, PathBuf::from);
+        let Some(executable) = Self::find_executable(command, path, &cwd) else {
+            return Ok(bytes.to_vec());
+        };
+        let mut child_env = self.base_env.clone();
+        child_env.extend(env.clone());
+        match SpawnCommand::new(executable)
+            .args(&argv[1..])
+            .env_clear()
+            .envs(&child_env)
+            .communicate(bytes, StderrMode::Merged, LOG_HELPER_TIMEOUT)
+        {
+            Ok(output) => Ok(output.stdout),
+            Err(_) => Ok(bytes.to_vec()),
+        }
+    }
+
+    fn gzip_log(&self, env: &BTreeMap<String, String>, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let path = self.effective_path(env);
+        let cwd = env.get("T").map_or_else(PathBuf::new, PathBuf::from);
+        let gzip = Self::find_executable("gzip", path, &cwd)
+            .ok_or_else(|| "compress-build-logs requires gzip".to_string())?;
+        let mut child_env = self.base_env.clone();
+        child_env.extend(env.clone());
+        let output = SpawnCommand::new(gzip)
+            .args(["-n", "-c"])
+            .env_clear()
+            .envs(&child_env)
+            .communicate(bytes, StderrMode::Merged, LOG_HELPER_TIMEOUT)
+            .map_err(|error| format!("could not compress build log: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "gzip failed while compressing build log with status {:?}",
+                output.status.return_code()
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    fn log_bytes(
+        &self,
+        env: &BTreeMap<String, String>,
+        path: &Path,
+        bytes: &[u8],
+        append: bool,
+    ) -> Result<(), String> {
+        let bytes = if path.extension() == Some(OsStr::new("gz")) {
+            self.gzip_log(env, bytes)?
+        } else {
+            bytes.to_vec()
+        };
+        let mut options = OpenOptions::new();
+        options.write(true).create(true);
+        if append {
+            options.append(true);
+        } else {
+            options.truncate(true);
+        }
+        let mut file = options
+            .open(path)
+            .map_err(|error| format!("could not open build log {}: {error}", path.display()))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("could not write build log {}: {error}", path.display()))
+    }
+
+    fn write_phase_logs(
+        &self,
+        env: &BTreeMap<String, String>,
+        func: &str,
+        output: &Output,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let temp_dir = env
+            .get("T")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no T in phase environment".to_string())?;
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|error| format!("could not create phase log directory: {error}"))?;
+        let log = temp_dir.join(format!("{func}.log"));
+        match std::fs::symlink_metadata(&log) {
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!("phase log path is a directory: {}", log.display()));
+            }
+            Ok(_) => std::fs::remove_file(&log)
+                .map_err(|error| format!("could not replace phase log: {error}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not inspect phase log: {error}")),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log)
+            .map_err(|error| format!("could not create phase log: {error}"))?;
+        file.write_all(&output.stdout)
+            .and_then(|()| file.write_all(&output.stderr))
+            .map_err(|error| format!("could not write phase log: {error}"))?;
+
+        let build_log = env
+            .get("PORTAGE_LOG_FILE")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| log.clone(), PathBuf::from);
+        let mut raw = output.stdout.clone();
+        raw.extend_from_slice(&output.stderr);
+        let filtered = self.filter_log(env, &raw)?;
+        if build_log == log {
+            if filtered != raw {
+                self.log_bytes(env, &build_log, &filtered, false)?;
+            }
+        } else {
+            let parent = build_log
+                .parent()
+                .ok_or_else(|| "PORTAGE_LOG_FILE has no parent".to_string())?;
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "could not create build log directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+            match std::fs::metadata(&build_log) {
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(format!(
+                        "build log is not a regular file: {}",
+                        build_log.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "could not inspect build log {}: {error}",
+                        build_log.display()
+                    ));
+                }
+            }
+            self.log_bytes(env, &build_log, &filtered, true)?;
+        }
+        Ok((log, build_log))
+    }
+
+    fn append_build_log(
+        &self,
+        env: &BTreeMap<String, String>,
+        log: &Path,
+        message: &str,
+    ) -> Result<(), String> {
+        let message = format!("{message}\n");
+        let message = self.filter_log(env, message.as_bytes())?;
+        self.log_bytes(env, log, &message, true)
+    }
+
+    fn preserve_fail_clean_log(
+        env: &BTreeMap<String, String>,
+        log: &Path,
+    ) -> Result<PathBuf, String> {
+        let temp_dir = env
+            .get("T")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no T in phase environment".to_string())?;
+        if !log.starts_with(&temp_dir) {
+            return Ok(log.to_path_buf());
+        }
+        let target = env
+            .get("PORTAGE_BUILDDIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no PORTAGE_BUILDDIR in phase environment".to_string())?
+            .join(if log.extension() == Some(OsStr::new("gz")) {
+                "build.log.gz"
+            } else {
+                "build.log"
+            });
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(format!(
+                    "fail-clean build log is not a regular file: {}",
+                    target.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect fail-clean build log {}: {error}",
+                    target.display()
+                ));
+            }
+        }
+        let mut source = File::open(log)
+            .map_err(|error| format!("could not read build log {}: {error}", log.display()))?;
+        let mut destination = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&target)
+            .map_err(|error| {
+                format!(
+                    "could not preserve fail-clean build log {}: {error}",
+                    target.display()
+                )
+            })?;
+        io::copy(&mut source, &mut destination).map_err(|error| {
+            format!(
+                "could not copy fail-clean build log to {}: {error}",
+                target.display()
+            )
+        })?;
+        Ok(target)
+    }
+
+    fn write_build_marker(env: &BTreeMap<String, String>, marker: &str) -> Result<(), String> {
+        let build_dir = env
+            .get("PORTAGE_BUILDDIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no PORTAGE_BUILDDIR in phase environment".to_string())?;
+        let path = build_dir.join(marker);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(format!(
+                    "phase marker is not a regular file: {}",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect phase marker {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map(|_| ())
+            .map_err(|error| format!("could not write phase marker {}: {error}", path.display()))
+    }
+
+    fn test_runs(env: &BTreeMap<String, String>) -> bool {
+        if env_has_token(env, "PORTAGE_RESTRICT", "test")
+            && !env_has_token(env, "ALLOW_TEST", "all")
+            && !(env_has_token(env, "PORTAGE_PROPERTIES", "test_network")
+                && env_has_token(env, "ALLOW_TEST", "network"))
+            && !(env_has_token(env, "PORTAGE_PROPERTIES", "test_privileged")
+                && env_has_token(env, "ALLOW_TEST", "privileged"))
+        {
+            return false;
+        }
+        env.get("EBUILD_FORCE_TEST")
+            .is_some_and(|value| value == "1")
+            || env_has_token(env, "FEATURES", "test")
+    }
+
+    fn mark_phase_complete(phase: Phase, env: &BTreeMap<String, String>) -> Result<(), String> {
+        let marker = match phase {
+            Phase::PkgPretend => Some(".pretended"),
+            Phase::PkgSetup => Some(".setuped"),
+            Phase::SrcUnpack => Some(".unpacked"),
+            Phase::SrcPrepare => Some(".prepared"),
+            Phase::SrcConfigure => Some(".configured"),
+            Phase::SrcCompile => Some(".compiled"),
+            Phase::SrcTest if Self::test_runs(env) => Some(".tested"),
+            Phase::SrcInstall => Some(".installed"),
+            Phase::InstPrep => Some(".instprepped"),
+            Phase::Package => Some(".packaged"),
+            _ => None,
+        };
+        marker.map_or(Ok(()), |marker| Self::write_build_marker(env, marker))
+    }
+
+    fn mark_tested(env: &BTreeMap<String, String>) -> Result<(), String> {
+        Self::write_build_marker(env, ".tested")
+    }
+
+    fn fail_clean(env: &BTreeMap<String, String>) -> Result<(), String> {
+        let features = env.get("FEATURES").map_or("", String::as_str);
+        let has = |feature: &str| features.split_whitespace().any(|item| item == feature);
+        let remove_dir = |key: &str| -> Result<(), String> {
+            let Some(path) = env.get(key).map(PathBuf::from) else {
+                return Ok(());
+            };
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!(
+                    "fail-clean could not remove {key}={}: {error}",
+                    path.display()
+                )),
+            }
+        };
+
+        remove_dir("D")?;
+        if !has("keepwork") {
+            remove_dir("WORKDIR")?;
+        }
+        if !has("keeptemp") && !has("keepwork") {
+            remove_dir("T")?;
+        }
+        if let Some(build_dir) = env.get("PORTAGE_BUILDDIR").map(PathBuf::from) {
+            for marker in [
+                ".pretended",
+                ".setuped",
+                ".unpacked",
+                ".prepared",
+                ".configured",
+                ".compiled",
+                ".tested",
+                ".installed",
+                ".instprepped",
+                ".packaged",
+                ".die_hooks",
+            ] {
+                match std::fs::remove_file(build_dir.join(marker)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("fail-clean could not remove {marker}: {error}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clean_phase(env: &BTreeMap<String, String>) -> Result<(), String> {
+        let build_dir = env
+            .get("PORTAGE_BUILDDIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| "no PORTAGE_BUILDDIR in phase environment".to_string())?;
+        let build_dir = match std::fs::canonicalize(&build_dir) {
+            Ok(path) if path != Path::new("/") => path,
+            Ok(_) => return Err("refusing to clean PORTAGE_BUILDDIR=/".to_string()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("could not resolve PORTAGE_BUILDDIR: {error}")),
+        };
+        for key in ["WORKDIR", "T", "D"] {
+            let Some(path) = env.get(key).map(PathBuf::from) else {
+                continue;
+            };
+            match std::fs::canonicalize(&path) {
+                Ok(path) if path.starts_with(&build_dir) => {}
+                Ok(path) => {
+                    return Err(format!(
+                        "refusing to clean {key}={} outside PORTAGE_BUILDDIR={}",
+                        path.display(),
+                        build_dir.display()
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("could not resolve {key}: {error}")),
+            }
+        }
+
+        let features = env.get("FEATURES").map_or("", String::as_str);
+        let keepwork = features.split_whitespace().any(|item| item == "keepwork");
+        let keeptemp = features.split_whitespace().any(|item| item == "keeptemp");
+        let remove_dir = |path: &Path| -> Result<(), String> {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("could not clean {}: {error}", path.display())),
+            }
+        };
+        if let Some(image) = env.get("D").map(PathBuf::from) {
+            remove_dir(&image)?;
+        }
+        for name in ["homedir", "empty"] {
+            remove_dir(&build_dir.join(name))?;
+        }
+        match std::fs::remove_file(build_dir.join(".installed")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not clean .installed: {error}")),
+        }
+        if !keeptemp
+            && !keepwork
+            && let Some(temp) = env.get("T").map(PathBuf::from)
+        {
+            remove_dir(&temp)?;
+        }
+        if !keepwork {
+            if let Some(work) = env.get("WORKDIR").map(PathBuf::from) {
+                remove_dir(&work)?;
+            }
+            remove_dir(&build_dir.join("build-info"))?;
+            remove_dir(&build_dir.join(".ipc"))?;
+            match std::fs::remove_file(build_dir.join("files")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("could not clean files: {error}")),
+            }
+            for marker in [
+                ".ebuild_changed",
+                ".logid",
+                ".pretended",
+                ".setuped",
+                ".unpacked",
+                ".prepared",
+                ".configured",
+                ".compiled",
+                ".tested",
+                ".packaged",
+                ".instprepped",
+                ".die_hooks",
+                ".exit_status",
+            ] {
+                match std::fs::remove_file(build_dir.join(marker)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(format!("could not clean {marker}: {error}")),
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl PhaseSpawner for EbuildSpawner {
     fn run_phase(&mut self, phase: Phase, env: &BTreeMap<String, String>) -> PhaseOutcome {
+        self.run_phase_inner(phase, env, Vec::new())
+    }
+}
+
+impl EbuildSpawner {
+    fn run_phase_inner(
+        &mut self,
+        phase: Phase,
+        env: &BTreeMap<String, String>,
+        fd_pipes: Vec<FdPipe>,
+    ) -> PhaseOutcome {
         let func = phase.func_name();
+        let eapi = env.get("EAPI").map(String::as_str).unwrap_or("0");
+        if eapi_number(eapi).is_none() {
+            return PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(format!("unsupported EAPI {eapi}")),
+            };
+        }
+        if !phase.available_in(eapi) {
+            return PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(format!("phase {func} is not available in EAPI {eapi}")),
+            };
+        }
+        if phase == Phase::Clean {
+            return match Self::clean_phase(env) {
+                Ok(()) => PhaseOutcome {
+                    phase,
+                    success: true,
+                    message: None,
+                },
+                Err(error) => PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                },
+            };
+        }
+        let execution = match ExecutionRequest::from_env(phase, env) {
+            Ok(execution) => execution,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
+        let isolation = execution.isolation;
+        if isolation.is_none()
+            && std::env::var_os("DIVERGE_ALLOW_UNSANDBOXED_EBUILD").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            return PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(
+                    "refusing to run unsandboxed ebuild phase (set DIVERGE_ALLOW_UNSANDBOXED_EBUILD=1 to override)"
+                        .to_string(),
+                ),
+            };
+        }
         let Some(ebuild) = Self::ebuild_path(env) else {
             return PhaseOutcome {
                 phase,
@@ -116,66 +3239,443 @@ impl PhaseSpawner for EbuildSpawner {
             };
         };
         if !ebuild.is_file() {
-            // Nothing to source for this phase (e.g. a generated/installed pkg);
-            // treat as a no-op success so the scheduler can proceed.
-            return PhaseOutcome {
-                phase,
-                success: true,
-                message: None,
-            };
-        }
-
-        // Materialize the bundled helper library next to the build's temp dir
-        // (T) so bash can `source` it by path; fall back to the system temp dir.
-        let helpers_dir = env
-            .get("T")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let helpers_path = helpers_dir.join(".diverge-helpers.sh");
-        if let Some(parent) = helpers_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(err) = std::fs::write(&helpers_path, EBUILD_HELPERS) {
             return PhaseOutcome {
                 phase,
                 success: false,
-                message: Some(format!("could not write ebuild helpers: {err}")),
+                message: Some(format!(
+                    "EBUILD is not a readable file: {}",
+                    ebuild.display()
+                )),
             };
         }
+        let mut phase_env = env.clone();
+        phase_env.insert("EBUILD".to_string(), ebuild.to_string_lossy().into_owned());
+        let build_dir = match Self::create_phase_dirs(phase, &phase_env) {
+            Ok(build_dir) => build_dir,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
+        Self::configure_build_log_path(&mut phase_env);
+        let exit_file = match Self::prepare_exit_file(&phase_env, &build_dir, execution.privilege) {
+            Ok(path) => path,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
+        phase_env.insert(
+            "PORTAGE_EBUILD_EXIT_FILE".to_string(),
+            exit_file.to_string_lossy().into_owned(),
+        );
+        let death_hook_file = match Self::prepare_death_hook_file(&build_dir, execution.privilege) {
+            Ok(path) => path,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
+        phase_env.insert(
+            "DIVERGE_DEATH_HOOK_FILE".to_string(),
+            death_hook_file.to_string_lossy().into_owned(),
+        );
+        let fakeroot = if execution.fakeroot {
+            match self.prepare_fakeroot(phase, &phase_env) {
+                Ok(fakeroot) => Some(fakeroot),
+                Err(error) => {
+                    return PhaseOutcome {
+                        phase,
+                        success: false,
+                        message: Some(error),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        let bash = match self.validate_toolchain(phase, &mut phase_env) {
+            Ok(bash) => bash,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
+        if let Err(error) = self.prepare_saved_environment(phase, &phase_env, &ebuild) {
+            return PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(error),
+            };
+        }
+        phase_env.remove("PORTAGE_SOCKS5_PROXY");
+        phase_env.remove("DISTCC_SOCKS_PROXY");
+        let network_proxy = if isolation
+            .is_some_and(|isolation| isolation.network && isolation.network_proxy)
+        {
+            let temp_dir = PathBuf::from(&phase_env["T"]);
+            match Socks5ProxyManager::start(&temp_dir) {
+                Ok(proxy) => {
+                    if let Err(error) = grant_proxy_access(&proxy, execution.privilege) {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(format!(
+                                "could not grant userpriv access to network-sandbox SOCKS5 proxy: {error}"
+                            )),
+                        };
+                    }
+                    let Some(socket_path) = proxy.socket_path().to_str() else {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(format!(
+                                "network-sandbox SOCKS5 proxy path is not valid UTF-8: {}",
+                                proxy.socket_path().display()
+                            )),
+                        };
+                    };
+                    phase_env.insert("PORTAGE_SOCKS5_PROXY".to_string(), socket_path.to_string());
+                    phase_env.insert("DISTCC_SOCKS_PROXY".to_string(), socket_path.to_string());
+                    Some(proxy)
+                }
+                Err(error) => {
+                    return PhaseOutcome {
+                        phase,
+                        success: false,
+                        message: Some(format!(
+                            "could not start network-sandbox SOCKS5 proxy under T={}: {error}",
+                            temp_dir.display()
+                        )),
+                    };
+                }
+            }
+        } else {
+            None
+        };
 
-        // Structured, fixed-argv invocation: bash sources the bundled helpers
-        // (path in $1) and the ebuild (from $EBUILD), then runs the phase
-        // function if the ebuild defines it. `set -e` aborts on the first error.
-        let script = "set -e\n\
-             source \"$1\"\n\
-             source \"$EBUILD\"\n\
-             if declare -F \"$2\" >/dev/null 2>&1; then \"$2\"; fi\n";
-        let output = Command::new("bash")
+        // The helper source and driver are trusted constants. Ebuild and eclass
+        // paths remain separate argv/environment values.
+        let script = [
+            "set -e\n",
+            EBUILD_HELPERS,
+            r#"
+PORTAGE_ECLASS_LOCATIONS=("${@:2}")
+__DIVERGE_RUNNING_PHASE=$1
+__diverge_phase_funcs "$EAPI" "$1"
+export EBUILD_MASTER_PID=${BASHPID}
+trap 'exit 1' SIGTERM
+__diverge_on_exit() {
+	local status=$?
+	trap - EXIT
+	set +e
+	if (( status != 0 )) && ! { [[ ${__DIVERGE_RUNNING_PHASE} == src_test ]] \
+		&& __diverge_env_has_word test-fail-continue "${FEATURES:-}"; }; then
+		__diverge_death_hooks
+	fi
+	exit "${status}"
+}
+trap __diverge_on_exit EXIT
+__diverge_enable_unprivileged_ownership
+if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
+	&& [[ -f ${T}/environment ]]; then
+	___diverge_saved_bashopts=${BASHOPTS}
+	___diverge_saved_ifs=${IFS}
+	builtin source "${T}/environment" || die "could not source saved environment"
+	[[ ${BASHOPTS} == "${___diverge_saved_bashopts}" ]] || \
+		eqawarn "QA Notice: saved environment changed global shell options"
+	[[ ${IFS} == "${___diverge_saved_ifs}" ]] || \
+		eqawarn "QA Notice: saved environment changed global IFS"
+	unset ___diverge_saved_bashopts ___diverge_saved_ifs
+else
+	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
+fi
+case "$1" in
+	src_unpack) cd "$WORKDIR" || die "could not enter WORKDIR" ;;
+	src_*) if [[ -d $S ]]; then cd "$S"; else cd "$WORKDIR"; fi \
+		|| die "could not enter source directory" ;;
+esac
+if [[ $1 == src_test ]] && ! __diverge_should_run_test; then
+	__diverge_record_exit
+	exit 0
+fi
+set +e
+case "$1" in
+	depend) __diverge_depend ;;
+	fetch) __diverge_fetch ;;
+	instprep) __diverge_install_postprocess ;;
+	package) __diverge_package ;;
+	*) __diverge_phase_with_hooks "$1" ;;
+esac
+___diverge_phase_status=$?
+set -e
+if (( ___diverge_phase_status != 0 )); then
+	__diverge_record_exit
+	exit "${___diverge_phase_status}"
+fi
+if [[ $1 == src_prepare ]] && (( EAPI >= 6 )) \
+	&& [[ ! -f ${T}/.portage_user_patches_applied ]]; then
+	die "eapply_user (or default) must be called in src_prepare"
+fi
+if [[ $1 == src_install ]]; then
+	__diverge_install_postprocess
+fi
+__diverge_record_exit
+"#,
+        ]
+        .concat();
+        let (program, program_args) = Self::phase_program(&bash, fakeroot.as_ref());
+        let mut command = match isolation {
+            Some(isolation) => {
+                match self.isolated_command(
+                    isolation,
+                    &phase_env,
+                    &build_dir,
+                    &program,
+                    &program_args,
+                ) {
+                    Ok(command) => command,
+                    Err(error) => {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(error),
+                        };
+                    }
+                }
+            }
+            None => {
+                let mut command = Command::new(&program);
+                command.args(&program_args);
+                command
+            }
+        };
+        command
             .arg("--norc")
             .arg("-c")
             .arg(script)
             .arg("diverge-ebuild") // $0
-            .arg(&helpers_path) // $1 = helper library path
-            .arg(func) // $2 = phase function name
+            .arg(func) // $1 = phase function name
+            .args(&self.eclass_locations)
             .env_clear()
             .envs(&self.base_env)
-            .envs(env)
-            .output();
+            .envs(&phase_env);
+        configure_privilege_drop(&mut command, execution.privilege);
+        #[cfg(unix)]
+        configure_fd_pipes(&mut command, fd_pipes);
+        #[cfg(not(unix))]
+        let _ = fd_pipes;
+        let capture_path = PathBuf::from(&phase_env["T"]).join(format!(".{func}.output"));
+        match std::fs::symlink_metadata(&capture_path) {
+            Ok(metadata) if metadata.is_dir() => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(format!(
+                        "phase output path is a directory: {}",
+                        capture_path.display()
+                    )),
+                };
+            }
+            Ok(_) => {
+                if let Err(error) = std::fs::remove_file(&capture_path) {
+                    return PhaseOutcome {
+                        phase,
+                        success: false,
+                        message: Some(format!("could not reset phase output: {error}")),
+                    };
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(format!("could not inspect phase output: {error}")),
+                };
+            }
+        }
+        let mut capture = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&capture_path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(format!("could not create phase output: {error}")),
+                };
+            }
+        };
+        let stdout = match capture.try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(format!("could not duplicate phase output: {error}")),
+                };
+            }
+        };
+        let stderr = match capture.try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(format!("could not duplicate phase output: {error}")),
+                };
+            }
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        let local_process_control = ProcessGroupControl::default();
+        let process_control = self
+            .process_control
+            .as_ref()
+            .unwrap_or(&local_process_control);
+        let waited = process_control
+            .spawn_command(&mut command)
+            .and_then(|process| process.wait_with_output());
+        drop(network_proxy);
+        let output = waited.and_then(|output| {
+            capture.rewind()?;
+            let mut combined = Vec::new();
+            capture.read_to_end(&mut combined)?;
+            Ok(Output {
+                status: output.status,
+                stdout: combined,
+                stderr: Vec::new(),
+            })
+        });
+        drop(capture);
+        let _ = std::fs::remove_file(&capture_path);
 
         match output {
-            Ok(out) if out.status.success() => PhaseOutcome {
-                phase,
-                success: true,
-                message: None,
-            },
-            Ok(out) => PhaseOutcome {
-                phase,
-                success: false,
-                message: Some(format!(
-                    "phase {func} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )),
-            },
+            Ok(out) => {
+                let (_phase_log, mut build_log) =
+                    match self.write_phase_logs(&phase_env, func, &out) {
+                        Ok(logs) => logs,
+                        Err(error) => {
+                            return PhaseOutcome {
+                                phase,
+                                success: false,
+                                message: Some(format!("phase {func} log error: {error}")),
+                            };
+                        }
+                    };
+                let completed = std::fs::metadata(&exit_file)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0);
+                if out.status.success() && completed {
+                    if let Err(error) = Self::mark_phase_complete(phase, &phase_env) {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(error),
+                        };
+                    }
+                    if let Err(error) =
+                        Self::remove_control_file(&death_hook_file, "ebuild death-hook file")
+                    {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(error),
+                        };
+                    }
+                    return PhaseOutcome {
+                        phase,
+                        success: true,
+                        message: None,
+                    };
+                }
+                if phase == Phase::SrcTest
+                    && completed
+                    && env_has_token(&phase_env, "FEATURES", "test-fail-continue")
+                {
+                    if let Err(error) = Self::mark_tested(&phase_env) {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(error),
+                        };
+                    }
+                    let message = format!(
+                        "test phase failed but FEATURES=test-fail-continue is enabled (log: {})",
+                        build_log.display()
+                    );
+                    let _ = self.append_build_log(&phase_env, &build_log, &message);
+                    let _ = Self::remove_control_file(&death_hook_file, "ebuild death-hook file");
+                    return PhaseOutcome {
+                        phase,
+                        success: true,
+                        message: Some(message),
+                    };
+                }
+                let fail_clean = env_has_token(&phase_env, "FEATURES", "fail-clean")
+                    && !env_has_token(&phase_env, "FEATURES", "noclean");
+                let mut fail_clean_log_error = None;
+                if fail_clean {
+                    match Self::preserve_fail_clean_log(&phase_env, &build_log) {
+                        Ok(path) => build_log = path,
+                        Err(error) => fail_clean_log_error = Some(error),
+                    }
+                }
+                let status = out.status.code().map_or_else(
+                    || "terminated by signal".to_string(),
+                    |code| format!("status {code}"),
+                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                };
+                let package = format!(
+                    "{}/{}",
+                    phase_env.get("CATEGORY").map_or("unknown", String::as_str),
+                    phase_env.get("PF").map_or("unknown", String::as_str)
+                );
+                let phase_name = phase_env.get("EBUILD_PHASE").map_or(func, String::as_str);
+                let reason = if completed {
+                    format!("phase {func} failed with {status}: {detail}")
+                } else {
+                    format!("phase {func} exited unexpectedly with {status}: {detail}")
+                };
+                let mut summary = format!(
+                    "ERROR: {package} failed ({phase_name} phase): {reason}. The complete build log is located at '{}'.",
+                    build_log.display()
+                );
+                let _ = self.append_build_log(&phase_env, &build_log, &summary);
+                if let Some(error) = fail_clean_log_error {
+                    summary.push_str(&format!(" fail-clean skipped: {error}"));
+                } else if fail_clean && let Err(error) = Self::fail_clean(&phase_env) {
+                    summary.push_str(&format!(" fail-clean error: {error}"));
+                }
+                PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(summary),
+                }
+            }
             Err(err) => PhaseOutcome {
                 phase,
                 success: false,

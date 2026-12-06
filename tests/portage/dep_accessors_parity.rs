@@ -1,6 +1,10 @@
-//! Ported from research/portage/lib/portage/tests/dep/test_dep_getcpv.py,
-//! test_dep_getslot.py, test_dep_getusedeps.py, test_dep_getrepo.py,
-//! test_get_operator.py, and test_isjustname.py.
+//! Reference:
+//! - `research/portage/lib/portage/tests/dep/test_dep_getcpv.py`
+//! - `research/portage/lib/portage/tests/dep/test_dep_getrepo.py`
+//! - `research/portage/lib/portage/tests/dep/test_dep_getslot.py`
+//! - `research/portage/lib/portage/tests/dep/test_dep_getusedeps.py`
+//! - `research/portage/lib/portage/tests/dep/test_get_operator.py`
+//! - `research/portage/lib/portage/tests/dep/test_isjustname.py`
 
 use diverge::dep::{
     dep_getcpv,

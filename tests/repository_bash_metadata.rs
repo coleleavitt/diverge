@@ -1,0 +1,308 @@
+//! Sandboxed real-Bash repository metadata evaluation.
+
+#![cfg(target_os = "linux")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use diverge::repository::{MetadataBackend, Repository, regen_md5_cache_with_backend};
+
+fn write(path: &Path, contents: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn repository(ebuild: &str, eclasses: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    write(&root.path().join("profiles/repo_name"), "sandbox-test\n");
+    write(&root.path().join("app-misc/demo/demo-1.ebuild"), ebuild);
+    for (name, source) in eclasses {
+        write(
+            &root.path().join("eclass").join(format!("{name}.eclass")),
+            source,
+        );
+    }
+    root
+}
+
+fn cache_fields(root: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(root.join("metadata/md5-cache/app-misc/demo-1"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (key, value) = line.split_once('=').unwrap();
+            (key.to_string(), value.to_string())
+        })
+        .collect()
+}
+
+fn sandbox_supported() -> bool {
+    let Some(bwrap) = ["/usr/bin/bwrap", "/bin/bwrap"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+    else {
+        return false;
+    };
+    Path::new("/usr/bin/bash").is_file()
+        && Command::new(bwrap)
+            .args([
+                "--unshare-user",
+                "--uid",
+                "65534",
+                "--gid",
+                "65534",
+                "--disable-userns",
+                "--assert-userns-disabled",
+                "--unshare-pid",
+                "--unshare-net",
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "/usr/bin/true",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn real_bash_handles_full_global_eclass_syntax() {
+    if !sandbox_supported() {
+        return;
+    }
+    let eclass = r#"
+inherit nested
+complex_src_prepare() { :; }
+EXPORT_FUNCTIONS src_prepare
+
+pipeline_value=$(printf '%s' pipeline | tr '[:lower:]' '[:upper:]')
+subshell_value=$( ( printf '%s' subshell ) )
+heredoc_value=$(cat <<'EOF'
+heredoc value
+EOF
+)
+DESCRIPTION="${pipeline_value} ${subshell_value} ${heredoc_value}"
+DEPEND=$(printf '%s\n' 'dev-libs/lib-one' | sed 's/lib-one/lib-two/')
+RDEPEND=${DEPEND}
+"#;
+    let nested = "IUSE='nested-feature'\n";
+    let root = repository(
+        r#"EAPI=8
+inherit complex
+printf 'global output is not protocol data\n'
+SLOT=2/3
+KEYWORDS="~amd64"
+RDEPEND="${DEPEND} app-misc/runtime"
+HOMEPAGE=$'https://one.invalid/\nhttps://two.invalid/?q=a=b'
+src_compile() { :; }
+"#,
+        &[("complex", eclass), ("nested", nested)],
+    );
+
+    assert!(
+        regen_md5_cache_with_backend(root.path(), MetadataBackend::Bounded).is_err(),
+        "the bounded evaluator must remain a distinct shell subset"
+    );
+    assert_eq!(
+        regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap(),
+        1
+    );
+
+    let fields = cache_fields(root.path());
+    assert_eq!(
+        fields.get("DESCRIPTION").map(String::as_str),
+        Some("PIPELINE subshell heredoc value")
+    );
+    assert_eq!(
+        fields.get("DEPEND").map(String::as_str),
+        Some("dev-libs/lib-two")
+    );
+    assert_eq!(
+        fields.get("RDEPEND").map(String::as_str),
+        Some("app-misc/runtime dev-libs/lib-two")
+    );
+    assert_eq!(
+        fields.get("HOMEPAGE").map(String::as_str),
+        Some("https://one.invalid/ https://two.invalid/?q=a=b")
+    );
+    assert_eq!(
+        fields.get("DEFINED_PHASES").map(String::as_str),
+        Some("compile prepare")
+    );
+    assert_eq!(fields.get("INHERIT").map(String::as_str), Some("complex"));
+    assert!(
+        fields
+            .get("_eclasses_")
+            .is_some_and(|value| { value.contains("complex\t") && value.contains("nested\t") })
+    );
+    assert_eq!(
+        fields.get("IUSE").map(String::as_str),
+        Some("nested-feature")
+    );
+
+    fs::remove_dir_all(root.path().join("metadata/md5-cache")).unwrap();
+    let loaded =
+        Repository::load_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    assert_eq!(
+        loaded
+            .db
+            .metadata("app-misc/demo-1")
+            .and_then(|metadata| metadata.raw("DEPEND")),
+        Some("dev-libs/lib-two")
+    );
+}
+
+#[test]
+fn real_bash_allows_ebuilds_to_override_s() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        r#"EAPI=8
+S="${WORKDIR}/custom-source"
+KEYWORDS="~amd64"
+SLOT=0
+"#,
+        &[],
+    );
+
+    let loaded =
+        Repository::load_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let metadata = loaded.db.metadata("app-misc/demo-1").unwrap();
+
+    assert_eq!(metadata.keywords, ["~amd64"]);
+}
+
+#[test]
+fn host_writes_and_loopback_network_are_contained() {
+    if !sandbox_supported() {
+        return;
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_marker = outside.path().join("host-marker");
+    let ebuild = format!(
+        r#"EAPI=8
+{{ printf escaped > /repos/0/repository-marker; }} 2>/dev/null || :
+{{ printf escaped > /root-marker; }} 2>/dev/null || :
+{{ printf escaped > '{}'; }} 2>/dev/null || :
+printf private > /tmp/private-marker
+if exec 9<>/dev/tcp/127.0.0.1/{port}; then
+    DESCRIPTION=connected
+else
+    DESCRIPTION=contained
+fi
+[[ -f /tmp/private-marker ]] || DESCRIPTION=missing-private-tmp
+"#,
+        outside_marker.display()
+    );
+    let root = repository(&ebuild, &[]);
+
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+
+    assert_eq!(
+        cache_fields(root.path())
+            .get("DESCRIPTION")
+            .map(String::as_str),
+        Some("contained")
+    );
+    assert!(!root.path().join("repository-marker").exists());
+    assert!(!outside_marker.exists());
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn fork_storm_is_killed_by_the_sandbox_deadline() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        r#"EAPI=8
+for ((i=0; i<128; i++)); do
+    ( while :; do :; done ) &
+done
+DESCRIPTION=unreachable
+"#,
+        &[],
+    );
+    let started = Instant::now();
+
+    let error = regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash)
+        .unwrap_err()
+        .to_string();
+
+    assert!(started.elapsed() < Duration::from_secs(12), "{error}");
+    assert!(
+        error.contains("exceeded")
+            || error.contains("failed")
+            || error.contains("Resource temporarily unavailable"),
+        "{error}"
+    );
+    assert!(
+        !root
+            .path()
+            .join("metadata/md5-cache/app-misc/demo-1")
+            .exists()
+    );
+}
+
+#[test]
+fn process_output_and_returned_values_are_bounded() {
+    if !sandbox_supported() {
+        return;
+    }
+    let noisy = repository(
+        "EAPI=8\nprintf '%17000000s' x\nDESCRIPTION=unreachable\n",
+        &[],
+    );
+    let error = regen_md5_cache_with_backend(noisy.path(), MetadataBackend::SandboxedBash)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("output exceeds") || error.contains("exceeded"),
+        "{error}"
+    );
+
+    let oversized = repository("EAPI=8\nprintf -v DESCRIPTION '%1100000s' x\n", &[]);
+    let error = regen_md5_cache_with_backend(oversized.path(), MetadataBackend::SandboxedBash)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("metadata value too large"), "{error}");
+}
+
+#[test]
+fn bash_failure_does_not_fall_back_to_the_bounded_evaluator() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        "EAPI=8\nDESCRIPTION='bounded can evaluate this'\nfalse\n",
+        &[],
+    );
+    assert_eq!(
+        regen_md5_cache_with_backend(root.path(), MetadataBackend::Bounded).unwrap(),
+        1
+    );
+    fs::remove_dir_all(root.path().join("metadata/md5-cache")).unwrap();
+
+    let error = regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash)
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("failed sourcing ebuild"), "{error}");
+    assert!(
+        !root
+            .path()
+            .join("metadata/md5-cache/app-misc/demo-1")
+            .exists()
+    );
+}

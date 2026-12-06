@@ -2,9 +2,7 @@
 //!
 //! Reference:
 //! - `research/portage/lib/portage/tests/xpak/test_decodeint.py`
-//! - `research/portage/lib/portage/tests/update/test_move_ent.py`,
-//!   `test_update_dbentry.py`
-//! - `research/portage/lib/portage/tests/sets/**`
+//! - `research/portage/lib/portage/tests/update/test_update_dbentry.py`
 
 use std::collections::BTreeMap;
 

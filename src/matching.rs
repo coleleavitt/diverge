@@ -235,64 +235,40 @@ fn ordering_keeps(op: Operator, result: Ordering) -> bool {
     }
 }
 
-/// Candidates matching an extended-syntax (wildcard `cp`) atom.
-fn match_extended<'a>(
-    atom: &Atom,
-    atom_cp: &str,
-    candidates: &'a [Candidate],
-) -> Vec<&'a Candidate> {
-    let mut matched: Vec<&Candidate> = candidates
-        .iter()
-        .filter(|candidate| {
-            let cp = candidate.cp();
-            cp == atom_cp || extended_cp_match(atom_cp.as_bytes(), cp.as_bytes())
-        })
-        .collect();
-
-    if matches!(atom.operator, Some(Operator::EqualGlob))
-        && let Some(version) = &atom.version
-    {
-        let needle = version.trim_end_matches('*').to_string();
-        matched.retain(|c| c.version().is_some_and(|v| v.contains(&needle)));
+fn extended_matches(atom: &Atom, atom_cp: &str, candidate: &Candidate) -> bool {
+    let cp = candidate.cp();
+    if cp != atom_cp && !extended_cp_match(atom_cp.as_bytes(), cp.as_bytes()) {
+        return false;
     }
-    matched
+    !matches!(atom.operator, Some(Operator::EqualGlob))
+        || atom.version.as_ref().is_some_and(|version| {
+            candidate
+                .version()
+                .is_some_and(|value| value.contains(version.trim_end_matches('*')))
+        })
 }
 
-/// Candidates matching a non-extended atom by its (possibly absent) operator.
-fn match_by_operator<'a>(
-    atom: &Atom,
-    atom_cp: &str,
-    candidates: &'a [Candidate],
-) -> Vec<&'a Candidate> {
-    let want = atom.version.clone().unwrap_or_default();
+fn operator_matches(atom: &Atom, atom_cp: &str, candidate: &Candidate) -> bool {
+    let want = atom.version.as_deref().unwrap_or_default();
     match atom.operator {
-        None => candidates.iter().filter(|c| c.cp() == atom_cp).collect(),
-        Some(Operator::Equal) => {
-            let target = atom.cpv();
-            candidates
-                .iter()
-                .filter(|c| cpv_equal(&c.cpv, &target))
-                .collect()
-        }
+        None => candidate.cp() == atom_cp,
+        Some(Operator::Equal) => cpv_equal(&candidate.cpv, &atom.cpv()),
         Some(Operator::EqualGlob) => {
             let version = want.trim_end_matches('*');
-            candidates
-                .iter()
-                .filter(|c| c.cp() == atom_cp && glob_matches(atom_cp, version, c))
-                .collect()
+            candidate.cp() == atom_cp && glob_matches(atom_cp, version, candidate)
         }
-        Some(Operator::Tilde) => candidates
-            .iter()
-            .filter(|c| c.cp() == atom_cp && c.version().is_some_and(|v| version_only(&v) == want))
-            .collect(),
-        Some(op) => candidates
-            .iter()
-            .filter(|c| {
-                c.cp() == atom_cp
-                    && c.version()
-                        .is_some_and(|v| ordering_keeps(op, vercmp(&v, &want)))
-            })
-            .collect(),
+        Some(Operator::Tilde) => {
+            candidate.cp() == atom_cp
+                && candidate
+                    .version()
+                    .is_some_and(|version| version_only(&version) == want)
+        }
+        Some(op) => {
+            candidate.cp() == atom_cp
+                && candidate
+                    .version()
+                    .is_some_and(|version| ordering_keeps(op, vercmp(&version, want)))
+        }
     }
 }
 
@@ -309,7 +285,7 @@ fn slot_matches(atom: &Atom, candidate: &Candidate) -> bool {
     }
     match (atom.sub_slot(), &candidate.sub_slot) {
         (Some(want_sub), Some(have_sub)) => want_sub == have_sub,
-        (Some(_), None) => false,
+        (Some(want_sub), None) => candidate.slot.as_deref() == Some(want_sub),
         _ => true,
     }
 }
@@ -407,20 +383,28 @@ fn repo_matches(atom: &Atom, candidate: &Candidate) -> bool {
 /// preserving input order. Blocker prefixes on the atom are ignored (upstream
 /// strips them before matching).
 pub fn match_from_list<'a>(atom: &Atom, candidates: &'a [Candidate]) -> Vec<&'a Candidate> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
     let atom_cp = atom.cp();
-    let mut matched = if atom_cp.contains('*') {
-        match_extended(atom, &atom_cp, candidates)
-    } else {
-        match_by_operator(atom, &atom_cp, candidates)
-    };
+    candidates
+        .iter()
+        .filter(|candidate| candidate_matches_with_cp(atom, &atom_cp, candidate))
+        .collect()
+}
 
-    matched.retain(|candidate| slot_matches(atom, candidate));
-    matched.retain(|candidate| use_matches(atom, candidate));
-    matched.retain(|candidate| repo_matches(atom, candidate));
-    matched
+/// Tests one candidate without allocating an intermediate candidate list.
+pub fn candidate_matches(atom: &Atom, candidate: &Candidate) -> bool {
+    candidate_matches_with_cp(atom, &atom.cp(), candidate)
+}
+
+fn candidate_matches_with_cp(atom: &Atom, atom_cp: &str, candidate: &Candidate) -> bool {
+    let package_matches = if atom_cp.contains('*') {
+        extended_matches(atom, atom_cp, candidate)
+    } else {
+        operator_matches(atom, atom_cp, candidate)
+    };
+    package_matches
+        && slot_matches(atom, candidate)
+        && use_matches(atom, candidate)
+        && repo_matches(atom, candidate)
 }
 
 /// Operator precedence used by [`best_match_to_list`], mirroring upstream's

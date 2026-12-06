@@ -74,16 +74,14 @@ fn short_action_flags_prune_clean_info() {
 /// Ported from test_actions.py option parsing patterns.
 #[test]
 fn equals_form_yes_no_options() {
-    // --ask=yes, --quiet=no
+    // Portage's optional choice family accepts exactly True/y/n.
     let request =
-        EmergeRequest::parse(["--ask=yes", "--quiet=no", "--autounmask=True", "dev-libs/A"])
-            .unwrap();
+        EmergeRequest::parse(["--ask=y", "--quiet=n", "--autounmask=True", "dev-libs/A"]).unwrap();
     assert_eq!(request.options.ask, YesNo::Yes);
     assert_eq!(request.options.quiet, YesNo::No);
     assert_eq!(request.options.autounmask, YesNo::Yes);
 
-    // --getbinpkg=false
-    let request = EmergeRequest::parse(["--getbinpkg=false", "dev-libs/A"]).unwrap();
+    let request = EmergeRequest::parse(["--getbinpkg=n", "dev-libs/A"]).unwrap();
     assert_eq!(request.options.getbinpkg, YesNo::No);
 }
 
@@ -115,9 +113,27 @@ fn invalid_integer_option_values() {
         }) if o == "--jobs" && v == "abc"
     ));
 
+    let empty = EmergeRequest::parse(["--load-average=", "dev-libs/A"]).unwrap();
+    assert!(empty.options.load_average_requested);
+    assert_eq!(empty.options.load_average_limit, None);
+
     assert!(matches!(
-        EmergeRequest::parse(["--load-average=", "dev-libs/A"]),
-        Err(CliError::InvalidOptionValue { .. })
+        EmergeRequest::parse(["--load-average=0", "dev-libs/A"]),
+        Err(CliError::InvalidOptionValue {
+            option: ref o,
+            value: ref v
+        }) if o == "--load-average" && v == "0"
+    ));
+}
+
+#[test]
+fn invalid_reinstall_option_value_is_rejected() {
+    assert!(matches!(
+        EmergeRequest::parse(["--reinstall=always", "dev-libs/A"]),
+        Err(CliError::InvalidOptionValue {
+            option: ref o,
+            value: ref v
+        }) if o == "--reinstall" && v == "always"
     ));
 }
 
@@ -130,9 +146,10 @@ fn columns_flag_variants() {
     let request = EmergeRequest::parse(["--cols", "dev-libs/A"]).unwrap();
     assert!(request.options.columns);
 
-    // Short form -w
+    // Upstream reserves -w for --select; --columns has no short form.
     let request = EmergeRequest::parse(["-w", "dev-libs/A"]).unwrap();
-    assert!(request.options.columns);
+    assert_eq!(request.options.select, YesNo::Yes);
+    assert!(!request.options.columns);
 }
 
 /// Tests --skipfirst flag (including --skip-first variant).
@@ -200,19 +217,20 @@ fn buildpkg_variants() {
     assert!(request.options.buildpkgonly);
 }
 
-/// Tests use/package short flags (-g, -k, -G, -K).
+/// Tests fetch/use binary package short flags (-g, -G, -k, -K).
 #[test]
 fn usepkg_short_flags() {
-    // -g and -k both => --usepkg
+    // -g/-G control remote binary fetching.
     let request = EmergeRequest::parse(["-g", "dev-libs/A"]).unwrap();
-    assert!(request.options.usepkg);
+    assert_eq!(request.options.getbinpkg, YesNo::Yes);
+    assert!(!request.options.usepkg);
 
-    let request = EmergeRequest::parse(["-k", "dev-libs/A"]).unwrap();
-    assert!(request.options.usepkg);
-
-    // -G and -K both => --usepkgonly (which implies --usepkg)
     let request = EmergeRequest::parse(["-G", "dev-libs/A"]).unwrap();
-    assert!(request.options.usepkgonly);
+    assert_eq!(request.options.getbinpkgonly, YesNo::Yes);
+    assert!(!request.options.usepkgonly);
+
+    // -k/-K control local binary package selection.
+    let request = EmergeRequest::parse(["-k", "dev-libs/A"]).unwrap();
     assert!(request.options.usepkg);
 
     let request = EmergeRequest::parse(["-K", "dev-libs/A"]).unwrap();

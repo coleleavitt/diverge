@@ -1,6 +1,7 @@
-//! Ported from research/portage/lib/portage/tests/dep/test_paren_reduce.py,
-//! test_use_reduce.py (representative subset), and
-//! test_check_required_use.py.
+//! Reference:
+//! - `research/portage/lib/portage/tests/dep/test_paren_reduce.py`
+//! - `research/portage/lib/portage/tests/dep/test_use_reduce.py`
+//! - `research/portage/lib/portage/tests/dep/test_check_required_use.py`
 
 use diverge::dep::{Dep, UseReduceOptions, check_required_use, paren_reduce, use_reduce};
 

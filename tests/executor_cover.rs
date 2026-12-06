@@ -33,6 +33,7 @@ fn merge_collision_on_symlink_is_detected() {
     let root = dir.path().join("root");
     write(&image.join("usr/lib/libfoo.so.1"), "lib\n");
     std::os::unix::fs::symlink("libfoo.so.1", image.join("usr/lib/libfoo.so")).unwrap();
+    write(&root.join("usr/lib/libfoo.so"), "owned\n");
     let protect = ConfigProtect::new(&["/etc"], &[]);
     let err = MergeTransaction::new(&image, &root, &protect)
         .with_existing_owner("other/pkg-1", &["usr/lib/libfoo.so"])

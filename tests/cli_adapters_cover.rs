@@ -68,8 +68,10 @@ fn cli_valued_options_and_errors() {
 
 #[test]
 fn cli_usepkgonly_implies_usepkg_and_sets() {
-    let req = EmergeRequest::parse(["-G", "d/A"]).unwrap();
+    let req = EmergeRequest::parse(["-K", "d/A"]).unwrap();
     assert!(req.options.usepkg && req.options.usepkgonly);
+    let req = EmergeRequest::parse(["-G", "d/A"]).unwrap();
+    assert_eq!(req.options.getbinpkgonly, YesNo::Yes);
     let req = EmergeRequest::parse(["-uD", "@world"]).unwrap();
     assert_eq!(req.sets, vec!["world".to_string()]);
     assert!(req.raw_targets.is_empty());

@@ -78,7 +78,7 @@ fn pretend_renders_resolution_failure() {
     let s = Session::load(dir.path(), dir.path()).unwrap();
     let report = s.pretend(&EmergeRequest::parse(["-p", "app-misc/needsdep"]).unwrap());
     assert!(
-        report.contains("Dependency resolution failed"),
+        report.contains("there are no ebuilds to satisfy \"app-misc/missing\""),
         "report: {report}"
     );
 }
@@ -122,4 +122,34 @@ fn pretend_marks_installed_as_reinstall() {
     let report = s.pretend(&EmergeRequest::parse(["-p", "app-misc/tool"]).unwrap());
     // tool is installed; whether merged or not, the render path is exercised.
     assert!(report.contains("packages that would be merged") || report.contains("Total: 0"));
+}
+
+#[test]
+fn verbose_pretend_renders_package_specific_use() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("etc/portage/make.profile/make.defaults"),
+        "ARCH=amd64\n",
+    );
+    write(
+        &dir.path().join("etc/portage/package.use"),
+        "app-misc/tool feature\n",
+    );
+    add_ebuild(
+        dir.path(),
+        "app-misc/tool-1",
+        &[
+            ("EAPI", "8"),
+            ("SLOT", "0"),
+            ("KEYWORDS", "amd64"),
+            ("IUSE", "feature"),
+        ],
+    );
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+
+    let report = session
+        .pretend(&EmergeRequest::parse(["--pretend", "--verbose", "app-misc/tool"]).unwrap());
+
+    assert!(report.contains("USE=\"feature\""), "report: {report}");
 }

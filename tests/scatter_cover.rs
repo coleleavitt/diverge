@@ -113,7 +113,7 @@ fn session_depclean_and_install_error() {
     );
     let s = Session::load(dir.path(), dir.path()).unwrap();
     // dispatch a depclean (line 271) with an empty system -> empty cleanlist.
-    let req = EmergeRequest::parse(["--depclean"]).unwrap();
+    let req = EmergeRequest::parse(["--depclean", "--pretend"]).unwrap();
     let report = s.dispatch(&req);
     assert!(report.contains("Total: 0 package"), "report: {report}");
     // install_image of a missing image -> error (session install error arm).

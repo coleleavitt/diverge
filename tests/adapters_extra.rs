@@ -487,7 +487,8 @@ fn gpkg_size_grows_with_metadata() {
     let size1 = pkg1.size();
 
     let mut meta2 = make_metadata();
-    meta2.insert("NEW_KEY".to_string(), b"value_value_value".to_vec());
+    // gpkg tar members are padded to 10 KiB records, so cross a record boundary.
+    meta2.insert("NEW_KEY".to_string(), vec![b'x'; 20 * 1024]);
     let pkg2 = Gpkg::new(meta2, b"image".to_vec());
     let size2 = pkg2.size();
 

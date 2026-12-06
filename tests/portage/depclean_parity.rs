@@ -2,8 +2,6 @@
 //!
 //! Reference:
 //! - `research/portage/lib/portage/tests/resolver/test_depclean.py`
-//! - `research/portage/lib/portage/tests/resolver/test_depclean_order.py`
-//! - `research/portage/lib/portage/tests/resolver/test_update.py`
 
 use diverge::dbapi::PackageDb;
 use diverge::depgraph::{ResolveParams, Resolver};

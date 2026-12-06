@@ -3,7 +3,6 @@
 //! Reference:
 //! - `research/portage/lib/portage/tests/resolver/test_virtual_minimize_children.py`
 //!   (bug 632026: minimize providers across overlapping any-of deps)
-//! - `research/portage/lib/portage/tests/resolver/test_virtual_slot.py`
 
 use diverge::dbapi::PackageDb;
 use diverge::depgraph::{ResolveParams, Resolver};

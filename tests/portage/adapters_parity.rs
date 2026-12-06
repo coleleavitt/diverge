@@ -4,12 +4,18 @@
 //! - `research/portage/lib/portage/tests/news/test_NewsItem.py`
 //! - `research/portage/lib/portage/tests/sync/test_sync_local.py`
 //! - `research/portage/lib/portage/tests/gpkg/test_gpkg_checksum.py`
+//! - `research/portage/lib/portage/tests/dbapi/test_bintree_build_id.py`
+//! - `research/portage/lib/portage/tests/emerge/test_binpkg_fetch.py`
+//! - `research/portage/lib/portage/tests/util/test_mtimedb.py`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::process::Command;
 
+use diverge::binrepo::{BinpkgEmitOptions, acquire_package, emit_gpkg, load_binrepos};
+use diverge::executor::{MtimeDb, MtimeDbLoadStatus, ResumeOptionValue};
 use diverge::gpkg::{Gpkg, GpkgError};
 use diverge::news::{NewsEnvironment, NewsItem, ReadTracker};
-use diverge::sync::{LocalSync, SyncBackend, SyncConfig, SyncType};
+use diverge::sync::{GitSync, LocalSync, SyncBackend, SyncConfig, SyncType};
 
 use crate::fs_fixture::write;
 
@@ -138,6 +144,61 @@ fn local_sync_missing_source_errors() {
     assert!(backend.sync(&config).is_err());
 }
 
+#[test]
+fn git_file_sync_clones_a_local_repository() {
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .current_dir(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for args in [
+        &["init", "--initial-branch=main"][..],
+        &["config", "user.name", "Diverge Test"][..],
+        &["config", "user.email", "diverge@example.invalid"][..],
+    ] {
+        git(args);
+    }
+    write(&source.join("profiles/repo_name"), "test_repo\n");
+    for args in [&["add", "."][..], &["commit", "-m", "initial"][..]] {
+        git(args);
+    }
+
+    let outcome = GitSync
+        .sync(&SyncConfig {
+            name: "test_repo".to_string(),
+            location: destination.clone(),
+            uri: format!("file://{}", source.display()),
+            sync_type: SyncType::Git,
+        })
+        .expect("git sync");
+
+    assert!(outcome.updated);
+    assert_eq!(
+        std::fs::read_to_string(destination.join("profiles/repo_name")).unwrap(),
+        "test_repo\n"
+    );
+}
+
 // ---------------------------------------------------------------- gpkg
 
 fn meta() -> BTreeMap<String, Vec<u8>> {
@@ -166,14 +227,14 @@ fn gpkg_round_trips_metadata_and_image() {
 fn gpkg_detects_corruption() {
     let pkg = Gpkg::new(meta(), b"payload".to_vec());
     let mut encoded = pkg.encode();
-    // Flip a byte in the image region (after the magic + meta length).
+    // Flip a byte in the outer tar payload.
     let idx = encoded.len() / 2;
     encoded[idx] ^= 0xff;
     let err = Gpkg::decode(&encoded).expect_err("corruption detected");
     assert!(
         matches!(
             err,
-            GpkgError::ChecksumMismatch(_) | GpkgError::Malformed(_) | GpkgError::Xpak(_)
+            GpkgError::ChecksumMismatch(_) | GpkgError::Malformed(_)
         ),
         "got {err}"
     );
@@ -192,4 +253,65 @@ fn gpkg_signature_slot_round_trips_and_verifies() {
     // An unsigned package never verifies as signed.
     let unsigned = Gpkg::new(meta(), b"payload".to_vec());
     assert!(!unsigned.verify_signature(|_, _| true));
+}
+
+#[test]
+fn file_binhost_preserves_multi_instance_build_id_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let binhost = dir.path().join("binhost");
+    let pkgdir = dir.path().join("pkgdir");
+    let mut metadata = meta();
+    metadata.insert("CPV".to_string(), b"dev-libs/A-1".to_vec());
+    let emitted = emit_gpkg(
+        &binhost,
+        Gpkg::new(metadata, b"image tar payload".to_vec()),
+        &BinpkgEmitOptions {
+            multi_instance: true,
+            ..BinpkgEmitOptions::default()
+        },
+    )
+    .expect("emit multi-instance package");
+
+    assert_eq!(emitted.build_id, Some(1));
+    assert_eq!(
+        emitted.path.strip_prefix(&binhost).unwrap(),
+        std::path::Path::new("dev-libs/A/A-1-1.gpkg.tar")
+    );
+
+    let variables = HashMap::from([(
+        "PORTAGE_BINHOST".to_string(),
+        format!("file://{}", binhost.display()),
+    )]);
+    let repos = load_binrepos(dir.path(), dir.path(), &variables).unwrap();
+    let acquired = acquire_package(&repos, "dev-libs/A-1", &pkgdir)
+        .unwrap()
+        .expect("indexed package");
+
+    assert_eq!(acquired, pkgdir.join("dev-libs/A/A-1-1.gpkg.tar"));
+}
+
+#[test]
+fn mtimedb_loads_typed_resume_state_from_portage_json() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join("var/cache/edb/mtimedb"),
+        r#"{
+            "resume": {
+                "favorites": ["@world"],
+                "mergelist": [["ebuild", "/", "app-misc/hello-1", "merge"]],
+                "myopts": {"--deep": true, "--jobs": 4}
+            }
+        }"#,
+    );
+
+    let db = MtimeDb::load(dir.path()).expect("load mtimedb");
+    let resume = db.resume().expect("resume state");
+
+    assert_eq!(db.load_status(), &MtimeDbLoadStatus::CurrentJson);
+    assert_eq!(resume.favorites(), &["@world"]);
+    assert_eq!(resume.mergelist()[0].cpv(), "app-misc/hello-1");
+    assert_eq!(
+        resume.options().get("--jobs"),
+        Some(&ResumeOptionValue::Integer(4))
+    );
 }

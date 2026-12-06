@@ -38,6 +38,14 @@ pub enum XpakError {
     BadMagic,
     /// The segment was truncated relative to its declared lengths.
     Truncated,
+    /// An index or data field exceeds XPAK's 32-bit limits.
+    TooLarge,
+    /// A metadata name is not valid UTF-8.
+    InvalidName,
+    /// More than one index entry used the same metadata name.
+    DuplicateName(String),
+    /// Index entries do not describe the data segment in order.
+    MalformedIndex,
 }
 
 impl std::fmt::Display for XpakError {
@@ -45,6 +53,10 @@ impl std::fmt::Display for XpakError {
         match self {
             Self::BadMagic => f.write_str("invalid XPAK magic"),
             Self::Truncated => f.write_str("truncated XPAK segment"),
+            Self::TooLarge => f.write_str("XPAK segment exceeds the format limit"),
+            Self::InvalidName => f.write_str("XPAK metadata name is not valid UTF-8"),
+            Self::DuplicateName(name) => write!(f, "duplicate XPAK metadata name '{name}'"),
+            Self::MalformedIndex => f.write_str("malformed XPAK index"),
         }
     }
 }
@@ -54,44 +66,63 @@ impl std::error::Error for XpakError {}
 /// Port of `xpak_mem`: builds an XPAK segment from a name -> bytes map. Entries
 /// are emitted in sorted key order for determinism.
 pub fn xpak_mem(data: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    xpak_mem_checked(data).expect("XPAK metadata exceeds the format limit")
+}
+
+pub fn xpak_mem_checked(data: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, XpakError> {
     let mut index = Vec::new();
     let mut blob = Vec::new();
     let mut data_pos: u32 = 0;
 
     for (name, value) in data {
         let name_bytes = name.as_bytes();
-        let size = value.len() as u32;
-        index.extend_from_slice(&encodeint(name_bytes.len() as u32));
+        let name_len = u32::try_from(name_bytes.len()).map_err(|_| XpakError::TooLarge)?;
+        let size = u32::try_from(value.len()).map_err(|_| XpakError::TooLarge)?;
+        let next_data_pos = data_pos.checked_add(size).ok_or(XpakError::TooLarge)?;
+        index.extend_from_slice(&encodeint(name_len));
         index.extend_from_slice(name_bytes);
         index.extend_from_slice(&encodeint(data_pos));
         index.extend_from_slice(&encodeint(size));
         blob.extend_from_slice(value);
-        data_pos += size;
+        data_pos = next_data_pos;
     }
+
+    let index_len = u32::try_from(index.len()).map_err(|_| XpakError::TooLarge)?;
+    let data_len = u32::try_from(blob.len()).map_err(|_| XpakError::TooLarge)?;
 
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC_START);
-    out.extend_from_slice(&encodeint(index.len() as u32));
-    out.extend_from_slice(&encodeint(blob.len() as u32));
+    out.extend_from_slice(&encodeint(index_len));
+    out.extend_from_slice(&encodeint(data_len));
     out.extend_from_slice(&index);
     out.extend_from_slice(&blob);
     out.extend_from_slice(MAGIC_STOP);
-    out
+    Ok(out)
 }
 
 /// Port of `xsplit_mem` + `getindex`: parses an XPAK segment into a name ->
 /// bytes map.
 pub fn xpak_parse(segment: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, XpakError> {
-    if segment.len() < 24 || !segment.starts_with(MAGIC_START) || !segment.ends_with(MAGIC_STOP) {
+    if !segment.starts_with(MAGIC_START) || !segment.ends_with(MAGIC_STOP) {
         return Err(XpakError::BadMagic);
+    }
+    if segment.len() < 24 {
+        return Err(XpakError::Truncated);
     }
     let index_len = decodeint(&segment[8..12]).ok_or(XpakError::Truncated)? as usize;
     let data_len = decodeint(&segment[12..16]).ok_or(XpakError::Truncated)? as usize;
 
-    let index_start = 16;
-    let data_start = index_start + index_len;
-    let data_end = data_start + data_len;
-    if data_end + MAGIC_STOP.len() > segment.len() {
+    let index_start = 16usize;
+    let data_start = index_start
+        .checked_add(index_len)
+        .ok_or(XpakError::Truncated)?;
+    let data_end = data_start
+        .checked_add(data_len)
+        .ok_or(XpakError::Truncated)?;
+    let segment_end = data_end
+        .checked_add(MAGIC_STOP.len())
+        .ok_or(XpakError::Truncated)?;
+    if segment_end != segment.len() {
         return Err(XpakError::Truncated);
     }
 
@@ -100,23 +131,38 @@ pub fn xpak_parse(segment: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, XpakError
 
     let mut result = BTreeMap::new();
     let mut pos = 0usize;
+    let mut expected_offset = 0usize;
     while pos < index.len() {
-        let name_len = decodeint(index.get(pos..pos + 4).ok_or(XpakError::Truncated)?)
+        let length_end = pos.checked_add(4).ok_or(XpakError::Truncated)?;
+        let name_len = decodeint(index.get(pos..length_end).ok_or(XpakError::Truncated)?)
             .ok_or(XpakError::Truncated)? as usize;
-        pos += 4;
-        let name_bytes = index.get(pos..pos + name_len).ok_or(XpakError::Truncated)?;
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
-        pos += name_len;
-        let offset = decodeint(index.get(pos..pos + 4).ok_or(XpakError::Truncated)?)
+        pos = length_end;
+        let name_end = pos.checked_add(name_len).ok_or(XpakError::Truncated)?;
+        let name_bytes = index.get(pos..name_end).ok_or(XpakError::Truncated)?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| XpakError::InvalidName)?
+            .to_string();
+        pos = name_end;
+        let offset_end = pos.checked_add(4).ok_or(XpakError::Truncated)?;
+        let offset = decodeint(index.get(pos..offset_end).ok_or(XpakError::Truncated)?)
             .ok_or(XpakError::Truncated)? as usize;
-        pos += 4;
-        let size = decodeint(index.get(pos..pos + 4).ok_or(XpakError::Truncated)?)
+        pos = offset_end;
+        let size_end = pos.checked_add(4).ok_or(XpakError::Truncated)?;
+        let size = decodeint(index.get(pos..size_end).ok_or(XpakError::Truncated)?)
             .ok_or(XpakError::Truncated)? as usize;
-        pos += 4;
-        let value = data
-            .get(offset..offset + size)
-            .ok_or(XpakError::Truncated)?;
-        result.insert(name, value.to_vec());
+        pos = size_end;
+        if offset != expected_offset {
+            return Err(XpakError::MalformedIndex);
+        }
+        let value_end = offset.checked_add(size).ok_or(XpakError::Truncated)?;
+        let value = data.get(offset..value_end).ok_or(XpakError::Truncated)?;
+        if result.insert(name.clone(), value.to_vec()).is_some() {
+            return Err(XpakError::DuplicateName(name));
+        }
+        expected_offset = value_end;
+    }
+    if expected_offset != data.len() {
+        return Err(XpakError::MalformedIndex);
     }
     Ok(result)
 }

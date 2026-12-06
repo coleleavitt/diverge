@@ -23,6 +23,15 @@ fn parses_merge_options_and_targets() {
 }
 
 #[test]
+fn merge_accepts_unqualified_package_targets() {
+    let request = EmergeRequest::parse(["caido-desktop"]).unwrap();
+
+    assert_eq!(request.action, EmergeAction::Merge);
+    assert_eq!(request.raw_targets, ["caido-desktop"]);
+    assert!(request.targets.is_empty());
+}
+
+#[test]
 fn usepkgonly_implies_usepkg_like_emerge_selection_flags() {
     let request = EmergeRequest::parse(["--usepkgonly", "dev-libs/B"]).unwrap();
     assert!(request.options.usepkgonly);
@@ -43,19 +52,17 @@ fn search_requires_a_search_term() {
 }
 
 #[test]
-fn non_merge_actions_reject_package_targets() {
-    assert!(matches!(
-        EmergeRequest::parse(["--sync", "dev-libs/A"]),
-        Err(CliError::UnexpectedTarget { .. }),
-    ));
+fn sync_accepts_repo_names_while_info_rejects_targets_and_depclean_accepts_atoms() {
+    let sync = EmergeRequest::parse(["--sync", "gentoo", "guru"]).unwrap();
+    assert_eq!(sync.raw_targets, ["gentoo", "guru"]);
+    assert!(sync.targets.is_empty());
     assert!(matches!(
         EmergeRequest::parse(["--info", "dev-libs/A"]),
         Err(CliError::UnexpectedTarget { .. }),
     ));
-    assert!(matches!(
-        EmergeRequest::parse(["--depclean", "dev-libs/A"]),
-        Err(CliError::UnexpectedTarget { .. }),
-    ));
+    let depclean = EmergeRequest::parse(["--depclean", "dev-libs/A"]).unwrap();
+    assert_eq!(depclean.action, EmergeAction::Depclean);
+    assert_eq!(depclean.raw_targets, ["dev-libs/A"]);
 }
 
 #[test]
@@ -121,6 +128,22 @@ fn integer_valued_options_parse() {
     assert!(matches!(
         EmergeRequest::parse(["--jobs=x", "dev-libs/A"]),
         Err(CliError::InvalidOptionValue { .. })
+    ));
+}
+
+#[test]
+fn reinstall_changed_use_is_the_only_valid_reinstall_value() {
+    let request = EmergeRequest::parse(["--reinstall", "changed-use", "dev-libs/A"]).unwrap();
+    assert_eq!(request.options.reinstall.as_deref(), Some("changed-use"));
+    assert_eq!(request.raw_targets, ["dev-libs/A"]);
+
+    let request = EmergeRequest::parse(["--reinstall=changed-use", "dev-libs/A"]).unwrap();
+    assert_eq!(request.options.reinstall.as_deref(), Some("changed-use"));
+
+    assert!(matches!(
+        EmergeRequest::parse(["--reinstall=always", "dev-libs/A"]),
+        Err(CliError::InvalidOptionValue { option, value })
+            if option == "--reinstall" && value == "always"
     ));
 }
 

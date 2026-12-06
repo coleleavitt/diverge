@@ -7,8 +7,10 @@
 //! keyword visibility, treats already-installed packages as satisfied, and
 //! emits a deterministic, dependency-ordered merge list.
 //!
-//! It is not yet full Portage parity (no backtracking across slot conflicts,
-//! no autounmask), but it is a coherent model the scheduler/executor build on.
+//! It keeps one typed graph for package atoms, built-package SONAME atoms,
+//! bounded backtracking across parent versions, OR branches, and slot conflicts,
+//! plus optional installed reverse-dependency validation. It is still
+//! intentionally smaller than Portage's global solver.
 //!
 //! Reference:
 //! - `research/portage/lib/_emerge/depgraph.py`
@@ -16,16 +18,247 @@
 //! - `research/portage/lib/portage/tests/resolver/test_simple.py`,
 //!   `test_or_choices.py`, `test_blocker.py`, `test_merge_order.py`
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::atom::{Atom, AtomParseOptions, Blocker};
-use crate::dbapi::PackageDb;
-use crate::dep::{Dep, UseReduceOptions, use_reduce};
+use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency};
+use crate::dbapi::{PackageDb, PackageMetadata};
+use crate::dep::{
+    Dep,
+    SonameAtom,
+    UseReduceOptions,
+    parse_soname_deps,
+    parse_soname_provided_entry,
+    use_reduce,
+};
+use crate::profile::{PackageRule, ProfilePolicy, RepositoryPolicySet, UsePolicyLayer};
 
 const DEPENDENCY_ATOM_OPTIONS: AtomParseOptions = AtomParseOptions {
     allow_wildcard: false,
     allow_repo: true,
 };
+const POLICY_ATOM_OPTIONS: AtomParseOptions = AtomParseOptions {
+    allow_wildcard: true,
+    allow_repo: true,
+};
+
+const SUPPORTED_EAPIS: &[&str] = &[
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9-pre1", "3_pre1", "3_pre2", "4_pre1",
+    "5_pre1", "5_pre2", "6_pre1", "7_pre1",
+];
+const DEPRECATED_EAPIS: &[&str] = &[
+    "3_pre1", "3_pre2", "4_pre1", "5_pre1", "5_pre2", "6_pre1", "7_pre1",
+];
+
+const BINARY_MARKER: &str = "__DIVERGE_BINARY";
+const BINARY_EBUILD_MARKER: &str = "__DIVERGE_BINARY_EBUILD";
+const BINARY_REMOTE_MARKER: &str = "__DIVERGE_BINARY_REMOTE";
+const MAX_AUTOUNMASK_USE_VARIABLES: usize = 12;
+
+/// Where package payload and built metadata come from for one resolver choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedPackageSource {
+    Source,
+    Binary {
+        build_id: Option<u64>,
+        build_time: Option<u64>,
+        remote: bool,
+    },
+}
+
+impl ResolvedPackageSource {
+    pub fn is_binary(&self) -> bool {
+        matches!(self, Self::Binary { .. })
+    }
+
+    pub fn build_id(&self) -> Option<u64> {
+        match self {
+            Self::Source => None,
+            Self::Binary { build_id, .. } => *build_id,
+        }
+    }
+}
+
+/// A selected package with its source/binary identity retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPackage {
+    pub cpv: String,
+    pub source: ResolvedPackageSource,
+}
+
+/// Binary package metadata supplied to the resolver without collapsing builds
+/// that share a CPV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryPackageCandidate {
+    pub cpv: String,
+    pub metadata: PackageMetadata,
+    pub remote: bool,
+}
+
+impl BinaryPackageCandidate {
+    pub fn new(cpv: impl Into<String>, metadata: PackageMetadata) -> Self {
+        Self {
+            cpv: cpv.into(),
+            metadata,
+            remote: false,
+        }
+    }
+
+    pub fn with_remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    fn build_id(&self) -> Option<u64> {
+        metadata_number(&self.metadata, "BUILD_ID")
+    }
+
+    fn build_time(&self) -> Option<u64> {
+        metadata_number(&self.metadata, "BUILD_TIME")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BinarySelectionMode {
+    #[default]
+    Disabled,
+    Prefer,
+    Only,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EbuildVisibility {
+    #[default]
+    Automatic,
+    Enforce,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BinaryChangedDeps {
+    #[default]
+    Automatic,
+    Enforce,
+    Ignore,
+}
+
+/// Binary selection controls kept together so Session can wire them without
+/// changing the resolver's package database abstraction.
+#[derive(Debug, Clone, Default)]
+pub struct BinarySelectionPolicy {
+    pub mode: BinarySelectionMode,
+    pub candidates: Vec<BinaryPackageCandidate>,
+    pub ebuild_visibility: EbuildVisibility,
+    pub changed_deps: BinaryChangedDeps,
+    pub respect_use: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub buildpkg_proactive: bool,
+}
+
+impl BinarySelectionPolicy {
+    pub fn new(mode: BinarySelectionMode, candidates: Vec<BinaryPackageCandidate>) -> Self {
+        Self {
+            mode,
+            candidates,
+            respect_use: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_ebuild_visibility(mut self, visibility: EbuildVisibility) -> Self {
+        self.ebuild_visibility = visibility;
+        self
+    }
+
+    pub fn with_changed_deps(mut self, changed_deps: BinaryChangedDeps) -> Self {
+        self.changed_deps = changed_deps;
+        self
+    }
+
+    pub fn with_respect_use(mut self, enabled: bool) -> Self {
+        self.respect_use = enabled;
+        self
+    }
+
+    pub fn with_include<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.include = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_exclude<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.exclude = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_buildpkg_proactive(mut self, enabled: bool) -> Self {
+        self.buildpkg_proactive = enabled;
+        self
+    }
+}
+
+/// Controls reverse rebuilds caused by selected build-time dependencies.
+#[derive(Debug, Clone, Default)]
+pub struct RebuildPolicy {
+    pub if_unbuilt: bool,
+    pub if_new_revision: bool,
+    pub if_new_version: bool,
+    pub if_new_slot: bool,
+    pub exclude: Vec<String>,
+    pub ignore: Vec<String>,
+}
+
+impl RebuildPolicy {
+    pub fn with_if_unbuilt(mut self, enabled: bool) -> Self {
+        self.if_unbuilt = enabled;
+        self
+    }
+
+    pub fn with_if_new_revision(mut self, enabled: bool) -> Self {
+        self.if_new_revision = enabled;
+        self
+    }
+
+    pub fn with_if_new_version(mut self, enabled: bool) -> Self {
+        self.if_new_version = enabled;
+        self
+    }
+
+    pub fn with_if_new_slot(mut self, enabled: bool) -> Self {
+        self.if_new_slot = enabled;
+        self
+    }
+
+    pub fn with_exclude<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.exclude = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_ignore<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ignore = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    fn enabled(&self) -> bool {
+        self.if_unbuilt || self.if_new_revision || self.if_new_version || self.if_new_slot
+    }
+}
 
 /// Parameters controlling a resolution, derived from CLI options.
 #[derive(Debug, Clone)]
@@ -36,26 +269,93 @@ pub struct ResolveParams {
     pub accept_keywords: Vec<String>,
     /// Enabled USE flags used to evaluate USE-conditional dependencies.
     pub use_flags: BTreeSet<String>,
+    /// Globally disabled USE flags, applied after IUSE defaults.
+    use_disabled: BTreeSet<String>,
+    /// Whether a `-*` operation clears all IUSE defaults.
+    use_defaults_cleared: bool,
+    /// USE flags generated from configured `USE_EXPAND` variables.
+    pub use_expand_flags: BTreeSet<String>,
+    /// Profile-forced USE flags.
+    pub use_force: BTreeSet<String>,
+    /// Profile-masked USE flags.
+    pub use_mask: BTreeSet<String>,
     /// When true, an already-installed package satisfying an atom is not
     /// reinstalled (mirrors emerge's default "don't reinstall" behavior).
     pub noreplace: bool,
+    /// `--selective`: only merge requested targets when another resolver
+    /// control, such as update or newuse, makes replacement necessary.
+    pub selective: bool,
     /// When true, propose keyword changes (accept `~arch`) for packages that
     /// are only available unstable, instead of failing (`--autounmask`).
     pub autounmask: bool,
     /// `--update`: reinstall an installed dependency when a higher visible
     /// version is available (otherwise installed deps are left as-is).
     pub update: bool,
+    /// `--update-if-installed`: apply update semantics only to requested
+    /// targets which already have an installed match.
+    pub update_if_installed: bool,
     /// `--deep`: recurse into already-satisfied installed dependencies to
     /// consider them for updates (otherwise recursion stops at installed deps).
     pub deep: bool,
+    /// Numeric `--deep=N` limit. Targets have depth zero; recursively traversed
+    /// virtuals and their providers share the same dependency depth.
+    pub depth: Option<usize>,
     /// `--newuse`: reinstall an installed package when its enabled USE flags
     /// differ from the configured USE set.
     pub newuse: bool,
+    /// Replace installed packages whose recorded dependency metadata differs
+    /// from the current source metadata.
+    pub changed_deps: bool,
+    /// Use current source dependency metadata while traversing installed nodes.
+    pub dynamic_deps: bool,
+    /// `--emptytree`: resolve as if no installed package satisfies dependencies.
+    pub emptytree: bool,
+    /// `--with-test-deps`: include `test?` dependencies for packages matched by
+    /// command-line arguments, without globally enabling the `test` USE flag.
+    pub with_test_deps: bool,
+    /// Resolve built-package `REQUIRES` metadata against package `PROVIDES`.
+    /// Portage exposes the inverse as `--ignore-soname-deps`.
+    pub soname_deps: bool,
+    /// SONAME capabilities supplied externally by the active profile.
+    pub soname_provided: BTreeSet<SonameAtom>,
+    /// Exact CPVs supplied externally by profile `package.provided` entries.
+    pub package_provided: BTreeSet<String>,
+    /// Validate retained installed packages against the final selected plan.
+    pub complete_graph: bool,
+    /// Maximum failed resolution passes that may be retried.
+    pub backtrack_limit: usize,
+    /// Resolver-local binary candidates and selection controls.
+    pub binary: BinarySelectionPolicy,
+    /// Replace installed packages with alternate binary builds.
+    pub rebuilt_binaries: bool,
+    /// Optional minimum BUILD_TIME for rebuilt-binary replacement.
+    pub rebuilt_binaries_timestamp: Option<u64>,
+    /// Reverse build-time dependency rebuild controls.
+    pub rebuild: RebuildPolicy,
+    /// Original source metadata retained while a prepared binary candidate
+    /// overlays the effective package database.
+    #[doc(hidden)]
+    pub candidate_sources: BTreeMap<String, PackageMetadata>,
     /// `package.mask` atoms (from the profile / user config). A package matching
     /// any mask atom is invisible to selection.
     pub masks: Vec<String>,
+    /// `package.unmask` atoms. Any match cancels a matching package mask.
+    pub unmasks: Vec<String>,
+    /// Build host accepted for package metadata that records `CHOST`.
+    pub chost: Option<String>,
+    /// Ordered `ACCEPT_LICENSE` tokens. `None` means policy is not configured.
+    pub accept_license: Option<Vec<String>>,
+    /// Ordered `ACCEPT_PROPERTIES` tokens. `None` means policy is not configured.
+    pub accept_properties: Option<Vec<String>>,
+    /// Ordered `ACCEPT_RESTRICT` tokens. `None` means policy is not configured.
+    pub accept_restrict: Option<Vec<String>>,
+    /// Parsed package-specific and profile-only policy.
+    pub profile_policy: ProfilePolicy,
+    /// Repository-scoped policy, already stacked through each master chain.
+    pub repository_policy: RepositoryPolicySet,
     /// Dependency variables to follow, in priority order.
     pub dep_keys: Vec<String>,
+    use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
 impl Default for ResolveParams {
@@ -64,18 +364,48 @@ impl Default for ResolveParams {
             arch: "x86".to_string(),
             accept_keywords: Vec::new(),
             use_flags: BTreeSet::new(),
+            use_disabled: BTreeSet::new(),
+            use_defaults_cleared: false,
+            use_expand_flags: BTreeSet::new(),
+            use_force: BTreeSet::new(),
+            use_mask: BTreeSet::new(),
             noreplace: false,
+            selective: false,
             autounmask: false,
             update: false,
+            update_if_installed: false,
             deep: false,
+            depth: None,
             newuse: false,
+            changed_deps: false,
+            dynamic_deps: false,
+            emptytree: false,
+            with_test_deps: false,
+            soname_deps: false,
+            soname_provided: BTreeSet::new(),
+            package_provided: BTreeSet::new(),
+            complete_graph: false,
+            backtrack_limit: MAX_BACKTRACK,
+            binary: BinarySelectionPolicy::default(),
+            rebuilt_binaries: false,
+            rebuilt_binaries_timestamp: None,
+            rebuild: RebuildPolicy::default(),
+            candidate_sources: BTreeMap::new(),
             masks: Vec::new(),
+            unmasks: Vec::new(),
+            chost: None,
+            accept_license: None,
+            accept_properties: None,
+            accept_restrict: None,
+            profile_policy: ProfilePolicy::default(),
+            repository_policy: RepositoryPolicySet::default(),
             dep_keys: vec![
                 "BDEPEND".to_string(),
                 "DEPEND".to_string(),
                 "RDEPEND".to_string(),
                 "PDEPEND".to_string(),
             ],
+            use_overrides: BTreeMap::new(),
         }
     }
 }
@@ -116,18 +446,183 @@ impl ResolveParams {
         self
     }
 
+    pub fn with_unmasks<I, S>(mut self, unmasks: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.unmasks = unmasks.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_chost(mut self, chost: impl Into<String>) -> Self {
+        self.chost = Some(chost.into());
+        self
+    }
+
+    pub fn with_accept_license<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.accept_license = Some(tokens.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_accept_properties<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.accept_properties = Some(tokens.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_accept_restrict<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.accept_restrict = Some(tokens.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Applies a typed profile policy snapshot without reparsing package files.
+    pub fn with_profile_policy(mut self, policy: ProfilePolicy) -> Self {
+        self.masks.clone_from(&policy.package_mask);
+        self.unmasks.clone_from(&policy.package_unmask);
+        if policy.use_policy.is_empty() {
+            self.use_force = policy.use_force.iter().cloned().collect();
+            self.use_mask = policy.use_mask.iter().cloned().collect();
+        } else {
+            self.use_force.clear();
+            self.use_mask.clear();
+        }
+        self.use_expand_flags
+            .extend(policy.use_expand.enabled.iter().cloned());
+        self.profile_policy = policy;
+        self
+    }
+
+    /// Applies repository policy loaded independently from Session.
+    pub fn with_repository_policy(mut self, policy: RepositoryPolicySet) -> Self {
+        self.repository_policy = policy;
+        self
+    }
+
     pub fn with_update(mut self, enabled: bool) -> Self {
         self.update = enabled;
+        if !enabled {
+            self.update_if_installed = false;
+        }
+        self
+    }
+
+    pub fn with_update_if_installed(mut self, enabled: bool) -> Self {
+        self.update_if_installed = enabled;
+        self.update |= enabled;
+        self
+    }
+
+    pub fn with_selective(mut self, enabled: bool) -> Self {
+        self.selective = enabled;
         self
     }
 
     pub fn with_deep(mut self, enabled: bool) -> Self {
         self.deep = enabled;
+        self.depth = None;
+        self
+    }
+
+    pub fn with_depth(mut self, depth: usize) -> Self {
+        self.depth = Some(depth);
+        self.deep = false;
         self
     }
 
     pub fn with_newuse(mut self, enabled: bool) -> Self {
         self.newuse = enabled;
+        self
+    }
+
+    pub fn with_changed_deps(mut self, enabled: bool) -> Self {
+        self.changed_deps = enabled;
+        self
+    }
+
+    pub fn with_dynamic_deps(mut self, enabled: bool) -> Self {
+        self.dynamic_deps = enabled;
+        self
+    }
+
+    pub fn with_emptytree(mut self, enabled: bool) -> Self {
+        self.emptytree = enabled;
+        self
+    }
+
+    pub fn with_test_deps(mut self, enabled: bool) -> Self {
+        self.with_test_deps = enabled;
+        self
+    }
+
+    /// Enables or disables `REQUIRES`/`PROVIDES` SONAME resolution.
+    pub fn with_soname_deps(mut self, enabled: bool) -> Self {
+        self.soname_deps = enabled;
+        self
+    }
+
+    /// Parses active `soname.provided` profile entries into typed capabilities.
+    pub fn with_soname_provided<I, S>(mut self, entries: I) -> Result<Self, crate::dep::DepError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for entry in entries {
+            self.soname_provided
+                .extend(parse_soname_provided_entry(entry.as_ref())?);
+        }
+        Ok(self)
+    }
+
+    /// Adds validated profile `package.provided` CPVs.
+    pub fn with_package_provided<I, S>(mut self, cpvs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.package_provided
+            .extend(cpvs.into_iter().map(|cpv| cpv.as_ref().to_string()));
+        self
+    }
+
+    /// Enables validation of installed reverse dependencies against the plan.
+    pub fn with_complete_graph(mut self, enabled: bool) -> Self {
+        self.complete_graph = enabled;
+        self
+    }
+
+    pub fn with_backtrack_limit(mut self, limit: usize) -> Self {
+        self.backtrack_limit = limit;
+        self
+    }
+
+    pub fn with_binary_policy(mut self, policy: BinarySelectionPolicy) -> Self {
+        self.binary = policy;
+        self
+    }
+
+    /// Enables rebuilt-binary replacement. `Some(timestamp)` only accepts a
+    /// binary newer than the installed build and at or above the given floor;
+    /// `None` mirrors Portage's any-different-BUILD_TIME behavior.
+    pub fn with_rebuilt_binaries(mut self, timestamp: Option<u64>) -> Self {
+        self.rebuilt_binaries = true;
+        self.rebuilt_binaries_timestamp = timestamp;
+        self
+    }
+
+    pub fn with_rebuild_policy(mut self, policy: RebuildPolicy) -> Self {
+        self.rebuild = policy;
         self
     }
 
@@ -142,28 +637,220 @@ impl ResolveParams {
         S: Into<String>,
     {
         self.use_flags = flags.into_iter().map(Into::into).collect();
+        self.use_disabled.clear();
+        self.use_defaults_cleared = false;
         self
     }
 
-    fn keyword_visible(&self, keywords: &[String]) -> bool {
-        if keywords.is_empty() {
-            return true;
+    /// Applies ordered global USE operations, retaining explicit disables so
+    /// they can override `IUSE=+flag` defaults for each package.
+    pub fn with_use_tokens<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.use_flags.clear();
+        self.use_disabled.clear();
+        self.use_defaults_cleared = false;
+        for token in tokens {
+            let token = token.as_ref();
+            if token == "-*" {
+                self.use_flags.clear();
+                self.use_disabled.clear();
+                self.use_defaults_cleared = true;
+            } else if let Some(flag) = token.strip_prefix('-') {
+                self.use_flags.remove(flag);
+                self.use_disabled.insert(flag.to_string());
+            } else if !token.is_empty() {
+                self.use_disabled.remove(token);
+                self.use_flags.insert(token.to_string());
+            }
         }
-        keywords.iter().any(|kw| {
-            kw == &self.arch
-                || self.accept_keywords.iter().any(|accept| accept == kw)
-                || (kw == "**")
-        })
+        self
+    }
+
+    pub fn with_use_expand<I, S>(mut self, name: &str, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let prefix = format!("{}_", name.to_ascii_lowercase());
+        for value in values.into_iter().map(Into::into) {
+            if value == "-*" {
+                self.use_expand_flags
+                    .retain(|flag| !flag.starts_with(&prefix));
+            } else if let Some(value) = value.strip_prefix('-') {
+                self.use_expand_flags.remove(&format!("{prefix}{value}"));
+            } else {
+                self.use_expand_flags.insert(format!("{prefix}{value}"));
+            }
+        }
+        self
+    }
+
+    pub fn with_use_force<I, S>(mut self, flags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.use_force = flags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_use_mask<I, S>(mut self, flags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.use_mask = flags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Returns effective USE when only metadata is available. Package-specific
+    /// stable force/mask rules require [`Self::effective_use_for`].
+    pub fn effective_use(&self, metadata: &crate::dbapi::PackageMetadata) -> BTreeSet<String> {
+        self.effective_use_for("", metadata)
+    }
+
+    pub(crate) fn effective_use_for(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> BTreeSet<String> {
+        let mut flags: BTreeSet<String> = if self.use_defaults_cleared {
+            BTreeSet::new()
+        } else {
+            metadata.use_enabled.iter().cloned().collect()
+        };
+        flags.retain(|flag| !self.use_disabled.contains(flag));
+        let mut declared: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
+        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+            declared.extend(self.profile_policy.use_expand.implicit.iter().cloned());
+        } else {
+            declared.extend(self.profile_policy.use_expand.hidden.iter().cloned());
+        }
+        flags.extend(
+            self.use_flags
+                .iter()
+                .chain(&self.use_expand_flags)
+                .filter(|flag| declared.is_empty() || declared.contains(flag.as_str()))
+                .cloned(),
+        );
+        if let Some(changes) = self.use_overrides.get(cpv) {
+            for (flag, enabled) in changes {
+                if *enabled {
+                    flags.insert(flag.clone());
+                } else {
+                    flags.remove(flag);
+                }
+            }
+        }
+        let mut force = self.use_force.clone();
+        let mut masked = self.use_mask.clone();
+        let stable = self.stable_for(metadata);
+        if let Some(repository) = metadata.repo.as_deref()
+            && let Some(policy) = self.repository_policy.get(repository)
+        {
+            for layer in &policy.use_policy {
+                apply_use_policy_layer(
+                    &mut flags,
+                    &mut force,
+                    &mut masked,
+                    layer,
+                    cpv,
+                    metadata,
+                    stable,
+                );
+            }
+        }
+        for layer in &self.profile_policy.use_policy {
+            apply_use_policy_layer(
+                &mut flags,
+                &mut force,
+                &mut masked,
+                layer,
+                cpv,
+                metadata,
+                stable,
+            );
+        }
+        if self.profile_policy.use_policy.is_empty() && stable {
+            apply_incremental_tokens(
+                &mut force,
+                self.profile_policy
+                    .use_stable_force
+                    .iter()
+                    .map(String::as_str),
+            );
+            if !cpv.is_empty() {
+                apply_matching_rules(
+                    &mut force,
+                    &self.profile_policy.package_use_stable_force,
+                    cpv,
+                    metadata,
+                );
+            }
+            apply_incremental_tokens(
+                &mut masked,
+                self.profile_policy
+                    .use_stable_mask
+                    .iter()
+                    .map(String::as_str),
+            );
+            if !cpv.is_empty() {
+                apply_matching_rules(
+                    &mut masked,
+                    &self.profile_policy.package_use_stable_mask,
+                    cpv,
+                    metadata,
+                );
+            }
+        }
+        flags.extend(force);
+        flags.retain(|flag| !masked.contains(flag));
+        if !declared.is_empty() {
+            flags.retain(|flag| declared.contains(flag));
+        }
+        flags
+    }
+
+    fn stable_for(&self, metadata: &crate::dbapi::PackageMetadata) -> bool {
+        metadata
+            .keywords
+            .iter()
+            .any(|keyword| keyword == &self.arch || keyword == "*")
+    }
+
+    fn keyword_visible(&self, cpv: &str, metadata: &crate::dbapi::PackageMetadata) -> bool {
+        let keywords = &metadata.keywords;
+        let mut accepted = BTreeSet::from([self.arch.clone()]);
+        apply_incremental_tokens(
+            &mut accepted,
+            self.accept_keywords.iter().map(String::as_str),
+        );
+        let rules = matching_rules(&self.profile_policy.package_accept_keywords, cpv, metadata);
+        for rule in rules {
+            if rule.values.is_empty() {
+                accepted.insert(self.unstable_arch());
+            } else {
+                apply_incremental_tokens(&mut accepted, rule.values.iter().map(String::as_str));
+            }
+        }
+        keyword_tokens_visible(keywords, &accepted)
     }
 
     /// True when `keywords` are visible if we also accept the unstable arch
     /// (used by autounmask to find packages reachable via a keyword change).
-    fn keyword_visible_with_unstable(&self, keywords: &[String]) -> bool {
-        if self.keyword_visible(keywords) {
+    fn keyword_visible_with_unstable(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> bool {
+        if self.keyword_visible(cpv, metadata) {
             return true;
         }
         let unstable = self.unstable_arch();
-        keywords.contains(&unstable)
+        metadata.keywords.contains(&unstable)
     }
 }
 
@@ -176,6 +863,18 @@ pub struct MergeItem {
     pub already_installed: bool,
 }
 
+/// One typed resolver operation. String mergelists are retained as a
+/// compatibility projection of this plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolverPlanItem {
+    Merge(MergeItem),
+    Uninstall {
+        cpv: String,
+        blocker: String,
+        replacement: String,
+    },
+}
+
 /// The outcome of a resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveOutcome {
@@ -185,6 +884,117 @@ pub struct ResolveOutcome {
     /// merge list to be installable (mirrors emerge's `unstable_keywords`).
     /// Non-empty only when autounmask is enabled and keyword changes are needed.
     pub unstable_keywords: Vec<String>,
+}
+
+/// A typed resolver plan plus its legacy [`ResolveOutcome`] projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvePlanOutcome {
+    pub outcome: ResolveOutcome,
+    pub plan: Vec<ResolverPlanItem>,
+}
+
+impl std::ops::Deref for ResolvePlanOutcome {
+    type Target = ResolveOutcome;
+
+    fn deref(&self) -> &Self::Target {
+        &self.outcome
+    }
+}
+
+impl ResolvePlanOutcome {
+    fn success(plan: Vec<ResolverPlanItem>) -> Self {
+        let mut mergelist = Vec::new();
+        for item in &plan {
+            match item {
+                ResolverPlanItem::Merge(item) => mergelist.push(item.cpv.clone()),
+                ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
+                    mergelist.push(format!("[uninstall]{cpv}"));
+                    mergelist.push(blocker.clone());
+                }
+            }
+        }
+        Self {
+            outcome: ResolveOutcome {
+                mergelist,
+                error: None,
+                unstable_keywords: Vec::new(),
+            },
+            plan,
+        }
+    }
+
+    fn failure(failure: ResolveFailure) -> Self {
+        Self {
+            outcome: ResolveOutcome {
+                mergelist: Vec::new(),
+                error: Some(failure),
+                unstable_keywords: Vec::new(),
+            },
+            plan: Vec::new(),
+        }
+    }
+
+    fn from_outcome(outcome: ResolveOutcome) -> Self {
+        let plan = outcome
+            .mergelist
+            .iter()
+            .filter(|item| !item.starts_with('!') && !item.starts_with("[uninstall]"))
+            .map(|cpv| {
+                ResolverPlanItem::Merge(MergeItem {
+                    cpv: cpv.clone(),
+                    already_installed: false,
+                })
+            })
+            .collect();
+        Self { outcome, plan }
+    }
+}
+
+pub type UseChanges = BTreeMap<String, BTreeMap<String, bool>>;
+
+/// A resolver result plus configuration changes discovered by autounmask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutounmaskResolveOutcome {
+    pub outcome: ResolveOutcome,
+    pub resolved_packages: Vec<ResolvedPackage>,
+    pub use_changes: UseChanges,
+    pub slot_collision_solutions: Vec<UseChanges>,
+}
+
+impl AutounmaskResolveOutcome {
+    pub fn is_success(&self) -> bool {
+        self.outcome.is_success()
+    }
+}
+
+impl std::ops::Deref for AutounmaskResolveOutcome {
+    type Target = ResolveOutcome;
+
+    fn deref(&self) -> &Self::Target {
+        &self.outcome
+    }
+}
+
+/// Resolver result that retains source/binary identity and build metadata while
+/// preserving the legacy outcome for callers that only need CPVs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateResolveOutcome {
+    pub outcome: ResolveOutcome,
+    pub mergelist: Vec<ResolvedPackage>,
+}
+
+impl CandidateResolveOutcome {
+    pub fn is_success(&self) -> bool {
+        self.outcome.is_success()
+    }
+}
+
+impl std::ops::Deref for CandidateResolveOutcome {
+    type Target = ResolveOutcome;
+
+    fn deref(&self) -> &Self::Target {
+        &self.outcome
+    }
 }
 
 impl ResolveOutcome {
@@ -207,14 +1017,41 @@ pub enum ResolveFailure {
     Blocked { blocker: String, blocked: String },
     /// A circular dependency was detected among build-time deps.
     CircularDependency(Vec<String>),
+    /// Multiple interacting conflicts prevented a single useful solution.
+    Unsolved { conflicts: Vec<ConflictDiagnostic> },
     /// A dependency string failed to parse.
     InvalidDependency(String),
     /// The request is only resolvable with autounmask keyword changes (see the
     /// outcome's `unstable_keywords`); the user must approve them.
     AutounmaskRequired,
+    /// The request is solvable after the reported per-package USE changes.
+    AutounmaskUseRequired,
     /// A selected package's `REQUIRED_USE` constraint is not satisfied by the
     /// active USE flags.
     RequiredUseUnsatisfied { cpv: String, required_use: String },
+    /// A matching package was rejected by a configured visibility policy.
+    PolicyRejected { cpv: String, reason: String },
+    /// Resolver policy configuration uses syntax this slice cannot evaluate.
+    InvalidPolicy(String),
+    /// The selected plan would break a retained installed package.
+    CompleteGraphBreakage {
+        dependent: String,
+        dependency: String,
+    },
+}
+
+/// Structured context retained when independent resolver conflicts interact.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConflictDiagnostic {
+    CircularDependency {
+        cycle: Vec<String>,
+    },
+    SlotOperatorRebuild {
+        dependent: String,
+        dependency: String,
+        installed_binding: String,
+        selected_binding: String,
+    },
 }
 
 impl std::fmt::Display for ResolveFailure {
@@ -227,6 +1064,9 @@ impl std::fmt::Display for ResolveFailure {
             Self::CircularDependency(cycle) => {
                 write!(f, "circular dependency: {}", cycle.join(" -> "))
             }
+            Self::Unsolved { conflicts } => {
+                write!(f, "unsolved dependency conflicts: {conflicts:?}")
+            }
             Self::InvalidDependency(msg) => write!(f, "invalid dependency: {msg}"),
             Self::AutounmaskRequired => {
                 write!(
@@ -234,9 +1074,21 @@ impl std::fmt::Display for ResolveFailure {
                     "autounmask keyword changes required (see unstable_keywords)"
                 )
             }
+            Self::AutounmaskUseRequired => {
+                write!(f, "autounmask USE changes required")
+            }
             Self::RequiredUseUnsatisfied { cpv, required_use } => {
                 write!(f, "{cpv}: REQUIRED_USE not satisfied: {required_use}")
             }
+            Self::PolicyRejected { cpv, reason } => write!(f, "{cpv}: {reason}"),
+            Self::InvalidPolicy(reason) => write!(f, "invalid resolver policy: {reason}"),
+            Self::CompleteGraphBreakage {
+                dependent,
+                dependency,
+            } => write!(
+                f,
+                "complete graph: {dependent} has unsatisfied dependency {dependency}"
+            ),
         }
     }
 }
@@ -246,36 +1098,167 @@ pub struct Resolver<'a> {
     available: &'a PackageDb,
     installed: &'a PackageDb,
     params: ResolveParams,
+    policy_rejections: RefCell<BTreeMap<String, Option<String>>>,
 }
 
-/// Upper bound on backtracking iterations (constraint-propagation passes).
+struct PreparedCandidateResolution {
+    available: PackageDb,
+    params: ResolveParams,
+    targets: Vec<String>,
+}
+
+/// Default upper bound on backtracking retries.
 const MAX_BACKTRACK: usize = 16;
+
+type SlotKey = (String, String);
+type ChoiceKey = (String, usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DependencyKind {
+    Bdepend,
+    Depend,
+    Rdepend,
+    Pdepend,
+}
+
+impl DependencyKind {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "BDEPEND" => Some(Self::Bdepend),
+            "DEPEND" => Some(Self::Depend),
+            "RDEPEND" => Some(Self::Rdepend),
+            "PDEPEND" => Some(Self::Pdepend),
+            _ => None,
+        }
+    }
+
+    fn is_build(self) -> bool {
+        matches!(self, Self::Bdepend | Self::Depend)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DependencyAtom {
+    atom: Atom,
+    blocker: Option<bool>,
+    kind: DependencyKind,
+    required_iuse: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DependencyPriority {
+    kind: DependencyKind,
+    satisfied: bool,
+    slot_operator: bool,
+}
+
+impl DependencyPriority {
+    fn hard_build(self) -> bool {
+        self.kind.is_build() && !self.satisfied
+    }
+
+    fn break_rank(self) -> u8 {
+        match (self.kind, self.slot_operator) {
+            (DependencyKind::Pdepend, _) => 0,
+            (DependencyKind::Rdepend, false) => 1,
+            (DependencyKind::Rdepend, true) => 2,
+            (DependencyKind::Bdepend | DependencyKind::Depend, false) => 3,
+            (DependencyKind::Bdepend | DependencyKind::Depend, true) => 4,
+        }
+    }
+}
+
+type DependencyEdges = BTreeMap<String, BTreeMap<String, BTreeSet<DependencyPriority>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderConstraint {
+    Package {
+        atom: Atom,
+        required_iuse: BTreeSet<String>,
+    },
+    Soname(SonameAtom),
+}
+
+#[derive(Debug, Clone)]
+struct ChoicePoint {
+    key: ChoiceKey,
+    selected: usize,
+    viable: BTreeSet<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct VersionChoice {
+    atom: Atom,
+    required_iuse: BTreeSet<String>,
+    slot_key: SlotKey,
+    selected: String,
+    is_target: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SearchTrace {
+    choices: Vec<ChoicePoint>,
+    versions: Vec<VersionChoice>,
+    forced_rebuild_missing: bool,
+    forced_soname_rebuild_missing: bool,
+    forced_rebuild_required_use: bool,
+}
+
+struct InstalledConstraint {
+    atom: Atom,
+    stale_owner: Option<String>,
+}
 
 /// Internal node state during graph construction.
 struct GraphBuilder<'a> {
     resolver: &'a Resolver<'a>,
-    /// cpv -> set of dependency cpvs that must merge before it.
-    edges: BTreeMap<String, BTreeSet<String>>,
+    /// cpv -> dependency cpv -> every relationship between the pair.
+    edges: DependencyEdges,
     /// cpvs selected for merge (available packages chosen).
     selected: BTreeSet<String>,
-    /// Blockers collected as (blocker_atom_string, is_strong, owning_cpv).
+    /// Shallowest depth at which each selected package's deps were expanded.
+    expanded_selected: BTreeMap<String, usize>,
+    /// Blockers collected as (blocker atom, owning cpv).
     blockers: Vec<(Atom, String)>,
-    /// Atoms currently being expanded, to detect cycles.
-    in_progress: Vec<String>,
-    /// Backtracking pins: cp -> the single cpv that may satisfy that cp.
-    pins: BTreeMap<String, String>,
-    /// Every non-blocker dependency/target atom encountered, by cp, used to
-    /// detect slot conflicts and compute a shared version when backtracking.
-    atoms_by_cp: BTreeMap<String, Vec<Atom>>,
+    /// Backtracking pins: cp+slot -> the single cpv allowed in that slot.
+    pins: BTreeMap<SlotKey, String>,
+    /// OR branches and package versions already rejected by earlier passes.
+    rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    rejected_versions: BTreeMap<SlotKey, BTreeSet<String>>,
+    /// Package and SONAME constraints grouped by the selected provider slot.
+    constraints_by_slot: BTreeMap<SlotKey, Vec<ProviderConstraint>>,
+    /// Deferred SONAME requirements, resolved after package atoms so provider
+    /// checks see the whole selected package plan.
+    soname_requirements: Vec<(String, SonameAtom)>,
+    /// Installed-satisfied atoms that must remain true after selected packages
+    /// replace their installed cp+slot.
+    installed_constraints: Vec<InstalledConstraint>,
+    /// Shallowest depth at which each installed package has been traversed.
+    expanded_installed: BTreeMap<String, usize>,
+    /// Initial selected packages that can invalidate installed build-time
+    /// consumers. Rebuilds added by this pass do not recursively become roots.
+    rebuild_triggers: Option<BTreeSet<String>>,
+    /// Installed slots intentionally replaced by a selected package in a
+    /// different slot (for example llvm:0 -> llvm:4).
+    slot_replacements: BTreeSet<SlotKey>,
+    slot_operator_conflicts: BTreeSet<ConflictDiagnostic>,
+    trace: SearchTrace,
 }
 
 /// The result of one resolution pass: either a finished merge list or a slot
 /// conflict that backtracking may be able to resolve by pinning a version.
 enum PassResult {
-    Resolved(Vec<String>),
-    /// A cp had conflicting selections; the value is the cp to re-pin.
-    Conflict(String),
-    Failed(ResolveFailure),
+    Resolved(Vec<ResolverPlanItem>),
+    /// A cp+slot had conflicting selections and needs a narrower pin.
+    Conflict {
+        slot_key: SlotKey,
+        constraints: Vec<ProviderConstraint>,
+        trace: SearchTrace,
+    },
+    Failed {
+        failure: ResolveFailure,
+        trace: SearchTrace,
+    },
 }
 
 impl<'a> Resolver<'a> {
@@ -284,56 +1267,655 @@ impl<'a> Resolver<'a> {
             available,
             installed,
             params,
+            policy_rejections: RefCell::new(BTreeMap::new()),
         }
     }
 
-    /// Selects the best visible available cpv matching `atom`: highest version
-    /// among keyword-visible matches.
-    fn select_available(&self, atom: &Atom) -> Option<String> {
-        self.select_available_pinned(atom, &BTreeMap::new())
+    /// Resolves while retaining source/binary identity and BUILD_ID metadata.
+    /// The ordinary [`Self::resolve`] method projects this result back to CPVs.
+    pub fn resolve_candidates(&self, targets: &[&str]) -> CandidateResolveOutcome {
+        let prepared = self.prepare_candidate_resolution(targets);
+        let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
+        let resolver = Resolver::new(&prepared.available, self.installed, prepared.params);
+        let resolved = resolver.resolve_core(&target_refs);
+        let mergelist = resolved
+            .plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::Merge(item) => Some(ResolvedPackage {
+                    cpv: item.cpv.clone(),
+                    source: resolved_package_source(&prepared.available, &item.cpv),
+                }),
+                ResolverPlanItem::Uninstall { .. } => None,
+            })
+            .collect();
+        CandidateResolveOutcome {
+            outcome: resolved.outcome,
+            mergelist,
+        }
     }
 
-    /// Like [`Self::select_available`], but honors backtracking `pins`: if the
-    /// atom's cp is pinned to a specific cpv, only that cpv may be selected
-    /// (and only when it also matches the atom). This lets the backtracker
-    /// force one shared version across conflicting constraints.
-    fn select_available_pinned(
-        &self,
-        atom: &Atom,
-        pins: &BTreeMap<String, String>,
-    ) -> Option<String> {
-        let mut matches = self.available.match_atom(atom);
+    fn needs_candidate_preparation(&self) -> bool {
+        self.params.binary.mode != BinarySelectionMode::Disabled
+            || self.params.binary.buildpkg_proactive
+            || !self.params.binary.candidates.is_empty()
+    }
+
+    fn prepare_candidate_resolution(&self, targets: &[&str]) -> PreparedCandidateResolution {
+        let mut params = self.params.clone();
+        params.candidate_sources = self
+            .available
+            .iter()
+            .map(|(cpv, metadata)| (cpv.to_string(), metadata.clone()))
+            .collect();
+
+        let profile_pins = binary_profile_pins(targets, &params.binary.candidates);
+        let targets = targets
+            .iter()
+            .map(|target| {
+                profile_pins
+                    .iter()
+                    .find_map(|(rendered, (cpv, _))| {
+                        (*target == rendered).then(|| format!("={cpv}"))
+                    })
+                    .unwrap_or_else(|| (*target).to_string())
+            })
+            .collect();
+
+        let mut available = if params.binary.mode == BinarySelectionMode::Only {
+            PackageDb::new()
+        } else {
+            self.available.clone()
+        };
+        if params.binary.mode != BinarySelectionMode::Disabled {
+            let mut by_cpv: BTreeMap<String, Vec<&BinaryPackageCandidate>> = BTreeMap::new();
+            for candidate in &params.binary.candidates {
+                by_cpv
+                    .entry(candidate.cpv.clone())
+                    .or_default()
+                    .push(candidate);
+            }
+
+            for (cpv, mut candidates) in by_cpv {
+                if !binary_filter_allows(&params.binary, &cpv, &candidates[0].metadata) {
+                    continue;
+                }
+                candidates.sort_by_key(|candidate| {
+                    (
+                        candidate.build_id().unwrap_or_default(),
+                        candidate.build_time().unwrap_or_default(),
+                        candidate.remote,
+                    )
+                });
+                let pinned_build = profile_pins
+                    .values()
+                    .find_map(|(pinned_cpv, build_id)| (pinned_cpv == &cpv).then_some(*build_id));
+                let source = params.candidate_sources.get(&cpv);
+                let selected = candidates.into_iter().rev().find(|candidate| {
+                    pinned_build.is_none_or(|build_id| candidate.build_id() == Some(build_id))
+                        && self.params.keyword_visible(&cpv, &candidate.metadata)
+                        && self
+                            .binary_metadata_policy_rejection(&cpv, &candidate.metadata)
+                            .is_none()
+                        && !self.metadata_is_masked(&cpv, &candidate.metadata)
+                        && (!params.binary.respect_use
+                            || source.is_none_or(|source| {
+                                binary_use_compatible(&params, &cpv, source, &candidate.metadata)
+                            }))
+                        && !binary_changed_deps_rejected(&params, source, &candidate.metadata)
+                        && !binary_forces_installed_downgrade(
+                            &candidate.metadata,
+                            self.available,
+                            self.installed,
+                            &params.dep_keys,
+                        )
+                });
+                let Some(selected) = selected else {
+                    continue;
+                };
+                let mut metadata = selected.metadata.clone();
+                metadata
+                    .deps
+                    .insert(BINARY_MARKER.to_string(), "1".to_string());
+                if source.is_some() {
+                    metadata
+                        .deps
+                        .insert(BINARY_EBUILD_MARKER.to_string(), "1".to_string());
+                }
+                if selected.remote {
+                    metadata
+                        .deps
+                        .insert(BINARY_REMOTE_MARKER.to_string(), "1".to_string());
+                }
+                available.insert(cpv, metadata);
+            }
+        }
+
+        PreparedCandidateResolution {
+            available,
+            params,
+            targets,
+        }
+    }
+
+    /// Returns the effective USE set for one available package.
+    pub fn selected_use(&self, cpv: &str) -> Option<BTreeSet<String>> {
+        self.available.metadata(cpv).map(|metadata| {
+            if is_binary_metadata(metadata) {
+                metadata.use_enabled.iter().cloned().collect()
+            } else {
+                self.params.effective_use_for(cpv, metadata)
+            }
+        })
+    }
+
+    fn matching_available(&self, atom: &Atom) -> Vec<String> {
+        self.matching_available_for(atom, &BTreeSet::new())
+    }
+
+    fn matching_available_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let mut matches = self.available.match_atom(&structural);
+        if !required_iuse.is_empty() {
+            matches.retain(|cpv| {
+                self.available.metadata(cpv).is_some_and(|metadata| {
+                    required_iuse
+                        .iter()
+                        .all(|flag| metadata.iuse.contains(flag))
+                })
+            });
+        }
+        if atom.use_deps.is_some() {
+            matches.retain(|cpv| {
+                self.selected_use(cpv).is_some_and(|use_enabled| {
+                    self.available
+                        .matches_atom_with_use(cpv, atom, &use_enabled)
+                })
+            });
+        }
+        matches
+    }
+
+    fn matching_visible(&self, atom: &Atom) -> Vec<String> {
+        self.matching_visible_for(atom, &BTreeSet::new())
+    }
+
+    fn matching_visible_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
+        let mut matches = self.matching_available_for(atom, required_iuse);
         matches.retain(|cpv| {
             self.available
                 .metadata(cpv)
-                .map(|m| self.params.keyword_visible(&m.keywords))
-                .unwrap_or(false)
+                .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
+                && self.policy_rejection(cpv).is_none()
+                && !self.is_masked(cpv)
         });
-        // package.mask: a cpv matching any mask atom is invisible.
-        matches.retain(|cpv| !self.is_masked(cpv));
-        if let Some(pinned) = pins.get(&atom.cp()) {
-            matches.retain(|cpv| cpv == pinned);
+        match self.params.binary.ebuild_visibility {
+            EbuildVisibility::Ignore => {}
+            EbuildVisibility::Enforce => matches.retain(|cpv| {
+                self.available.metadata(cpv).is_none_or(|metadata| {
+                    !is_binary_metadata(metadata) || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
+                })
+            }),
+            EbuildVisibility::Automatic
+                if self.params.binary.mode == BinarySelectionMode::Prefer =>
+            {
+                let has_ebuild_match = matches.iter().any(|cpv| {
+                    self.available.metadata(cpv).is_some_and(|metadata| {
+                        !is_binary_metadata(metadata)
+                            || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
+                    })
+                });
+                if has_ebuild_match {
+                    matches.retain(|cpv| {
+                        self.available.metadata(cpv).is_none_or(|metadata| {
+                            !is_binary_metadata(metadata)
+                                || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
+                        })
+                    });
+                }
+            }
+            EbuildVisibility::Automatic => {}
         }
+        matches
+    }
+
+    fn select_available_search(
+        &self,
+        atom: &Atom,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> Option<String> {
+        self.select_available_search_for(atom, &BTreeSet::new(), pins, rejected)
+    }
+
+    fn select_available_search_for(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> Option<String> {
+        let mut matches = self.matching_visible_for(atom, required_iuse);
+        matches.retain(|cpv| {
+            let key = package_slot_key(self.available, cpv);
+            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+                && rejected
+                    .get(&key)
+                    .is_none_or(|versions| !versions.contains(cpv))
+        });
         // match_atom already returns cpvs sorted ascending, so the best
         // (highest version) visible candidate is the last one.
         matches.pop()
     }
 
-    /// True when an installed package already satisfies `atom`.
-    fn installed_satisfies(&self, atom: &Atom) -> bool {
-        !self.installed.match_atom(atom).is_empty()
+    /// Selects the best visible built package that provides a SONAME.
+    fn select_soname_provider_pinned(
+        &self,
+        atom: &SonameAtom,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> Result<Option<String>, ResolveFailure> {
+        let mut matches = self
+            .available
+            .match_soname(atom)
+            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+        matches.retain(|cpv| {
+            self.available
+                .metadata(cpv)
+                .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
+                && self.policy_rejection(cpv).is_none()
+                && !self.is_masked(cpv)
+        });
+        matches.retain(|cpv| {
+            let key = package_slot_key(self.available, cpv);
+            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+                && rejected
+                    .get(&key)
+                    .is_none_or(|versions| !versions.contains(cpv))
+        });
+        Ok(matches.pop())
+    }
+
+    fn installed_satisfies_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
+        self.package_provided_satisfies(atom)
+            || (!self.params.emptytree
+                && self.installed.match_atom(atom).into_iter().any(|cpv| {
+                    self.installed.metadata(&cpv).is_some_and(|metadata| {
+                        required_iuse
+                            .iter()
+                            .all(|flag| metadata.iuse.contains(flag))
+                    })
+                }))
+    }
+
+    fn package_provided_satisfies(&self, atom: &Atom) -> bool {
+        if atom.blocker.is_some() {
+            return false;
+        }
+        let mut atom = atom.clone();
+        atom.slot = None;
+        atom.use_deps = None;
+        atom.repo = None;
+        self.params
+            .package_provided
+            .iter()
+            .any(|cpv| PackageMetadata::default().matches_atom(cpv, &atom))
     }
 
     /// True when `cpv` matches any configured `package.mask` atom.
     fn is_masked(&self, cpv: &str) -> bool {
+        self.available
+            .metadata(cpv)
+            .is_some_and(|metadata| self.metadata_is_masked(cpv, metadata))
+    }
+
+    fn metadata_is_masked(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        if let Some(repository) = metadata.repo.as_deref()
+            && self.params.repository_policy.get(repository).is_some()
+            && let Ok(policy) = self
+                .params
+                .repository_policy
+                .effective_masks(repository, &self.params.profile_policy)
+        {
+            return self.mask_matches(cpv, metadata, &policy.package_mask, &policy.package_unmask);
+        }
         if self.params.masks.is_empty() {
             return false;
         }
-        self.params.masks.iter().any(|mask| {
-            Atom::parse_with_options(mask, DEPENDENCY_ATOM_OPTIONS)
-                .ok()
-                .is_some_and(|atom| package_matches_atom(self.available, cpv, &atom))
+        self.mask_matches(cpv, metadata, &self.params.masks, &self.params.unmasks)
+    }
+
+    fn mask_matches(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        masks: &[String],
+        unmasks: &[String],
+    ) -> bool {
+        let cp = crate::version::split_cpv(cpv).0;
+        masks
+            .iter()
+            .filter(|mask| policy_text_may_match_cp(mask, &cp))
+            .any(|mask| self.policy_atom_matches(mask, cpv, metadata))
+            && !unmasks
+                .iter()
+                .filter(|unmask| policy_text_may_match_cp(unmask, &cp))
+                .any(|unmask| self.policy_atom_matches(unmask, cpv, metadata))
+    }
+
+    fn policy_atom_matches(&self, atom: &str, cpv: &str, metadata: &PackageMetadata) -> bool {
+        Atom::parse_with_options(atom, POLICY_ATOM_OPTIONS)
+            .ok()
+            .is_some_and(|atom| metadata.matches_atom(cpv, &atom))
+    }
+
+    fn policy_rejection(&self, cpv: &str) -> Option<String> {
+        if let Some(cached) = self.policy_rejections.borrow().get(cpv).cloned() {
+            return cached;
+        }
+        let metadata = self.available.metadata(cpv)?;
+        let rejection = self.metadata_policy_rejection(cpv, metadata);
+        self.policy_rejections
+            .borrow_mut()
+            .insert(cpv.to_string(), rejection.clone());
+        rejection
+    }
+
+    fn metadata_policy_rejection(&self, cpv: &str, metadata: &PackageMetadata) -> Option<String> {
+        let use_flags = if is_binary_metadata(metadata) {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            self.params.effective_use_for(cpv, metadata)
+        };
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags)
+    }
+
+    fn binary_metadata_policy_rejection(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+    ) -> Option<String> {
+        let use_flags = metadata.use_enabled.iter().cloned().collect();
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags)
+    }
+
+    fn metadata_policy_rejection_with_use(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        use_flags: &BTreeSet<String>,
+    ) -> Option<String> {
+        let accept_properties = package_acceptance(
+            self.params.accept_properties.as_deref(),
+            &self.params.profile_policy.package_properties,
+            cpv,
+            metadata,
+        );
+        let accept_restrict = package_acceptance(
+            self.params.accept_restrict.as_deref(),
+            &self.params.profile_policy.package_accept_restrict,
+            cpv,
+            metadata,
+        );
+        let accept_license = package_acceptance(
+            self.params.accept_license.as_deref(),
+            &self.params.profile_policy.package_license,
+            cpv,
+            metadata,
+        )
+        .map(|tokens| {
+            self.params
+                .profile_policy
+                .expand_license_tokens(tokens.iter())
+                .unwrap_or(tokens)
+        });
+        let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
+        if !SUPPORTED_EAPIS.contains(&eapi) {
+            Some(format!("unsupported EAPI {eapi}"))
+        } else if DEPRECATED_EAPIS.contains(&eapi) {
+            Some(format!("deprecated EAPI {eapi}"))
+        } else if let (Some(expected), Some(actual)) =
+            (self.params.chost.as_deref(), metadata.raw("CHOST"))
+            && !actual.is_empty()
+            && actual != expected
+        {
+            Some(format!("CHOST {actual} is incompatible with {expected}"))
+        } else if let Some(reason) = token_policy_rejection(
+            metadata,
+            "PROPERTIES",
+            accept_properties.as_deref(),
+            use_flags,
+        ) {
+            Some(reason)
+        } else if let Some(reason) =
+            token_policy_rejection(metadata, "RESTRICT", accept_restrict.as_deref(), use_flags)
+        {
+            Some(reason)
+        } else {
+            license_policy_rejection(metadata, accept_license.as_deref(), use_flags)
+        }
+    }
+
+    fn rejected_candidate(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+    ) -> Option<(String, String)> {
+        let mut matches = self.matching_available_for(atom, required_iuse);
+        matches.retain(|cpv| {
+            self.available
+                .metadata(cpv)
+                .map(|metadata| self.params.keyword_visible(cpv, metadata))
+                .unwrap_or(false)
+                && !self.is_masked(cpv)
+        });
+        matches.retain(|cpv| {
+            let key = package_slot_key(self.available, cpv);
+            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+        });
+        matches
+            .into_iter()
+            .rev()
+            .find_map(|cpv| self.policy_rejection(&cpv).map(|reason| (cpv, reason)))
+    }
+
+    fn validate_policy(&self) -> Result<(), String> {
+        for (kind, atoms) in [
+            ("package.mask", &self.params.masks),
+            ("package.unmask", &self.params.unmasks),
+        ] {
+            for atom in atoms {
+                Atom::parse_with_options(atom, POLICY_ATOM_OPTIONS)
+                    .map_err(|error| format!("invalid {kind} atom {atom:?}: {error}"))?;
+            }
+        }
+        for name in self.params.profile_policy.license_groups.keys() {
+            self.params
+                .profile_policy
+                .expand_license_tokens([format!("@{name}")])
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(tokens) = self.params.accept_license.as_deref() {
+            self.params
+                .profile_policy
+                .expand_license_tokens(tokens.iter())
+                .map_err(|error| error.to_string())?;
+        }
+        for rule in &self.params.profile_policy.package_license {
+            self.params
+                .profile_policy
+                .expand_license_tokens(rule.values.iter())
+                .map_err(|error| error.to_string())?;
+        }
+        for (kind, tokens, rules) in [
+            (
+                "ACCEPT_PROPERTIES",
+                self.params.accept_properties.as_deref(),
+                self.params.profile_policy.package_properties.as_slice(),
+            ),
+            (
+                "ACCEPT_RESTRICT",
+                self.params.accept_restrict.as_deref(),
+                self.params
+                    .profile_policy
+                    .package_accept_restrict
+                    .as_slice(),
+            ),
+        ] {
+            if let Some(token) = tokens
+                .unwrap_or_default()
+                .iter()
+                .chain(rules.iter().flat_map(|rule| &rule.values))
+                .find(|token| token.starts_with('@') || token.starts_with("-@"))
+            {
+                return Err(format!("unsupported {kind} group {token}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn source_metadata(&self, cpv: &str) -> Option<&PackageMetadata> {
+        self.params
+            .candidate_sources
+            .get(cpv)
+            .or_else(|| self.available.metadata(cpv))
+    }
+
+    fn selective_target(&self) -> bool {
+        self.params.update
+            || self.params.selective
+            || self.params.noreplace
+            || self.params.newuse
+            || self.params.changed_deps
+            || self.params.dynamic_deps
+            || self.params.rebuilt_binaries
+            || self.params.binary.buildpkg_proactive
+    }
+
+    fn within_depth(&self, depth: usize) -> bool {
+        self.params.deep || self.params.depth.is_some_and(|limit| depth <= limit)
+    }
+
+    fn reconsider_at_depth(&self, atom: &Atom, is_target: bool, depth: usize) -> bool {
+        is_target
+            || self.within_depth(depth)
+            || self.params.changed_deps
+            || self.params.rebuilt_binaries
+            || self.params.binary.buildpkg_proactive
+            || atom.slot_operator() == Some("=")
+    }
+
+    fn installed_deps_changed(&self, atom: &Atom) -> bool {
+        self.installed.match_atom(atom).into_iter().any(|cpv| {
+            let Some(installed) = self.installed.metadata(&cpv) else {
+                return false;
+            };
+            let Some(source) = self.source_metadata(&cpv) else {
+                return false;
+            };
+            dependency_metadata_changed(installed, source, &self.params.dep_keys)
         })
+    }
+
+    fn rebuilt_binary_wanted(&self, available_cpv: &str, atom: &Atom) -> bool {
+        if !self.params.rebuilt_binaries {
+            return false;
+        }
+        let Some(binary) = self.available.metadata(available_cpv) else {
+            return false;
+        };
+        if !is_binary_metadata(binary) {
+            return false;
+        }
+        let Some(binary_time) = metadata_number(binary, "BUILD_TIME") else {
+            return false;
+        };
+        self.installed
+            .match_atom(atom)
+            .into_iter()
+            .any(|installed_cpv| {
+                let installed_time = self
+                    .installed
+                    .metadata(&installed_cpv)
+                    .and_then(|metadata| metadata_number(metadata, "BUILD_TIME"))
+                    .unwrap_or_default();
+                match self.params.rebuilt_binaries_timestamp {
+                    Some(floor) => binary_time > installed_time && binary_time >= floor,
+                    None => binary_time != installed_time,
+                }
+            })
+    }
+
+    fn compatible_cached_binary_exists(&self, cpv: &str) -> bool {
+        let Some(source) = self.source_metadata(cpv) else {
+            return false;
+        };
+        self.params
+            .binary
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.cpv == cpv)
+            .any(|candidate| {
+                binary_filter_allows(&self.params.binary, cpv, &candidate.metadata)
+                    && self.params.keyword_visible(cpv, &candidate.metadata)
+                    && self
+                        .binary_metadata_policy_rejection(cpv, &candidate.metadata)
+                        .is_none()
+                    && !self.metadata_is_masked(cpv, &candidate.metadata)
+                    && (!self.params.binary.respect_use
+                        || binary_use_compatible(&self.params, cpv, source, &candidate.metadata))
+                    && !binary_changed_deps_rejected(
+                        &self.params,
+                        Some(source),
+                        &candidate.metadata,
+                    )
+            })
+    }
+
+    fn selected_triggers_rebuild(&self, cpv: &str) -> bool {
+        let policy = &self.params.rebuild;
+        let Some(metadata) = self.available.metadata(cpv) else {
+            return false;
+        };
+        if filter_list_matches(&policy.ignore, cpv, metadata) {
+            return false;
+        }
+        let selected_slot = package_slot_key(self.available, cpv);
+        let installed_in_slot: Vec<String> = self
+            .installed
+            .cpv_all()
+            .into_iter()
+            .filter(|installed| package_slot_key(self.installed, installed) == selected_slot)
+            .collect();
+        if policy.if_unbuilt && !is_binary_metadata(metadata) {
+            return true;
+        }
+        if policy.if_new_revision && !installed_in_slot.iter().any(|installed| installed == cpv) {
+            return true;
+        }
+        if policy.if_new_version {
+            let (_, selected_version) = crate::version::split_cpv(cpv);
+            if selected_version.is_some_and(|selected| {
+                let selected = version_without_revision(&selected);
+                !installed_in_slot.iter().any(|installed| {
+                    crate::version::split_cpv(installed)
+                        .1
+                        .is_some_and(|version| version_without_revision(&version) == selected)
+                })
+            }) {
+                return true;
+            }
+        }
+        if policy.if_new_slot {
+            let (cp, _) = crate::version::split_cpv(cpv);
+            return self.installed.cpv_all().into_iter().any(|installed| {
+                crate::version::split_cpv(&installed).0 == cp
+                    && package_slot_key(self.installed, &installed) != selected_slot
+            });
+        }
+        false
     }
 
     /// Decides whether an installed-satisfied dependency should be reconsidered
@@ -341,14 +1923,72 @@ impl<'a> Resolver<'a> {
     /// - `--update`: a higher visible available version exists.
     /// - `--newuse`: the available version's USE differs from the installed one.
     /// - `--deep`: always recurse (to evaluate the above transitively).
-    fn wants_reinstall(&self, atom: &Atom, pins: &BTreeMap<String, String>) -> bool {
+    fn wants_reinstall(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> bool {
+        let follows_slot = atom.slot_operator() == Some("=");
+        if !(self.params.update
+            || self.params.newuse
+            || self.params.deep
+            || self.params.changed_deps
+            || self.params.rebuilt_binaries
+            || self.params.binary.buildpkg_proactive
+            || follows_slot)
+        {
+            return false;
+        }
+        let Some(available_cpv) =
+            self.select_available_search_for(atom, required_iuse, pins, rejected_versions)
+        else {
+            return false;
+        };
+        let installed: Vec<String> = self
+            .installed
+            .match_atom(atom)
+            .into_iter()
+            .filter(|cpv| {
+                self.installed.metadata(cpv).is_some_and(|metadata| {
+                    required_iuse
+                        .iter()
+                        .all(|flag| metadata.iuse.contains(flag))
+                })
+            })
+            .collect();
+
+        if self.params.changed_deps && self.installed_deps_changed(atom) {
+            return true;
+        }
+
+        if self.rebuilt_binary_wanted(&available_cpv, atom) {
+            return true;
+        }
+
+        if self.params.binary.buildpkg_proactive
+            && installed.iter().any(|cpv| cpv == &available_cpv)
+            && !self.compatible_cached_binary_exists(&available_cpv)
+        {
+            return true;
+        }
+
+        // Portage replaces an installed package when the repository changes
+        // SLOT/sub-slot metadata for the same CPV without a revision bump.
+        if follows_slot
+            && installed.iter().any(|installed_cpv| {
+                installed_cpv == &available_cpv
+                    && package_slot_identity(self.installed, installed_cpv)
+                        != package_slot_identity(self.available, &available_cpv)
+            })
+        {
+            return true;
+        }
+
         if !(self.params.update || self.params.newuse || self.params.deep) {
             return false;
         }
-        let Some(available_cpv) = self.select_available_pinned(atom, pins) else {
-            return false;
-        };
-        let installed = self.installed.match_atom(atom);
 
         if self.params.update {
             let (_, avail_ver) = crate::version::split_cpv(&available_cpv);
@@ -367,11 +2007,7 @@ impl<'a> Resolver<'a> {
         }
 
         if self.params.newuse {
-            let avail_use = self
-                .available
-                .metadata(&available_cpv)
-                .map(|m| m.use_enabled.iter().cloned().collect::<BTreeSet<_>>())
-                .unwrap_or_default();
+            let avail_use = self.selected_use(&available_cpv).unwrap_or_default();
             let use_changed = installed.iter().any(|inst| {
                 let inst_use = self
                     .installed
@@ -389,27 +2025,46 @@ impl<'a> Resolver<'a> {
         false
     }
 
-    /// The sub-slot of an available cpv, if it declares one.
+    /// The effective sub-slot of an available cpv (defaults to its SLOT).
     fn available_sub_slot(&self, cpv: &str) -> Option<String> {
         self.available
             .metadata(cpv)
-            .and_then(|m| m.sub_slot.clone())
+            .and_then(|metadata| metadata.sub_slot.clone().or_else(|| metadata.slot.clone()))
     }
 
-    /// Selects the best visible available cpv for a bare `category/package`.
-    fn select_available_cp(&self, cp: &str) -> Option<String> {
-        Atom::parse_with_options(cp, DEPENDENCY_ATOM_OPTIONS)
-            .ok()
-            .and_then(|atom| self.select_available(&atom))
+    fn required_use_failure(&self, cpv: &str) -> Option<ResolveFailure> {
+        let metadata = self.available.metadata(cpv)?;
+        let required_use = metadata.deps.get("REQUIRED_USE")?;
+        if required_use.trim().is_empty() {
+            return None;
+        }
+        let iuse: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
+        let selected_use = self.params.effective_use_for(cpv, metadata);
+        let enabled: Vec<&str> = selected_use
+            .iter()
+            .map(String::as_str)
+            .filter(|flag| iuse.contains(flag))
+            .collect();
+        let satisfied = crate::dep::check_required_use(
+            required_use,
+            &enabled,
+            |flag| iuse.contains(flag),
+            metadata.eapi.as_deref(),
+        )
+        .unwrap_or(true);
+        (!satisfied).then(|| ResolveFailure::RequiredUseUnsatisfied {
+            cpv: cpv.to_string(),
+            required_use: required_use.clone(),
+        })
     }
 
     /// Finds installed packages with a slot-operator (`:slot/sub=`) dependency
-    /// on `dep_cp`, returning each `(installed_cpv, bound_sub_slot)`.
+    /// on `dep_cp`, returning `(installed_cpv, bound_slot, bound_sub_slot)`.
     ///
     /// Installed deps record the bound sub-slot literally, e.g.
     /// `app-misc/A:0/1=`. This scans the installed packages' dependency strings
     /// for such tokens.
-    fn installed_slot_op_bindings(&self, dep_cp: &str) -> Vec<(String, String)> {
+    fn installed_slot_op_bindings(&self, dep_cp: &str) -> Vec<(String, String, String)> {
         let mut bindings = Vec::new();
         for inst_cpv in self.installed.cpv_all() {
             let Some(meta) = self.installed.metadata(&inst_cpv) else {
@@ -417,8 +2072,8 @@ impl<'a> Resolver<'a> {
             };
             for dep_str in meta.deps.values() {
                 for token in dep_str.split_whitespace() {
-                    if let Some(sub) = slot_op_binding(token, dep_cp) {
-                        bindings.push((inst_cpv.clone(), sub));
+                    if let Some((slot, sub_slot)) = slot_op_binding(token, dep_cp) {
+                        bindings.push((inst_cpv.clone(), slot, sub_slot));
                     }
                 }
             }
@@ -426,9 +2081,199 @@ impl<'a> Resolver<'a> {
         bindings
     }
 
-    /// Resolves a set of target atoms into a merge plan, backtracking over slot
-    /// conflicts by pinning a cp to a version satisfying all its constraints.
+    /// Resolves target atoms into a merge plan with bounded OR-branch and
+    /// parent-version retries plus cp+slot conflict pins.
     pub fn resolve(&self, targets: &[&str]) -> ResolveOutcome {
+        self.resolve_plan(targets).outcome
+    }
+
+    /// Resolves target atoms while retaining typed uninstall and merge items.
+    pub fn resolve_plan(&self, targets: &[&str]) -> ResolvePlanOutcome {
+        if self.needs_candidate_preparation() {
+            let prepared = self.prepare_candidate_resolution(targets);
+            let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
+            return Resolver::new(&prepared.available, self.installed, prepared.params)
+                .resolve_core(&target_refs);
+        }
+        self.resolve_core(targets)
+    }
+
+    /// Resolves once normally, then searches the target-reachable USE domain
+    /// for the smallest set of package-local changes that makes it resolvable.
+    pub fn resolve_with_autounmask(&self, targets: &[&str]) -> AutounmaskResolveOutcome {
+        let initial = self.resolve_candidates(targets);
+        let outcome = initial.outcome;
+        let resolved_packages = initial.mergelist;
+        let unchanged = || AutounmaskResolveOutcome {
+            outcome: outcome.clone(),
+            resolved_packages: resolved_packages.clone(),
+            use_changes: BTreeMap::new(),
+            slot_collision_solutions: Vec::new(),
+        };
+        if outcome.is_success() || outcome.needs_autounmask() || !self.params.autounmask {
+            return unchanged();
+        }
+
+        let Ok(variables) = self.autounmask_use_variables(targets) else {
+            return unchanged();
+        };
+        // ponytail: exact subset search is capped; replace with propagated USE
+        // constraints if real target graphs exceed this relevant-flag ceiling.
+        if variables.len() > MAX_AUTOUNMASK_USE_VARIABLES {
+            return unchanged();
+        }
+
+        for change_count in 1..=variables.len() {
+            for mask in 1_u64..(1_u64 << variables.len()) {
+                if mask.count_ones() as usize != change_count {
+                    continue;
+                }
+                let mut params = self.params.clone();
+                params.autounmask = false;
+                let mut changes = UseChanges::new();
+                for (index, (cpv, flag, enabled)) in variables.iter().enumerate() {
+                    if mask & (1 << index) == 0 {
+                        continue;
+                    }
+                    let enabled = !enabled;
+                    params
+                        .use_overrides
+                        .entry(cpv.clone())
+                        .or_default()
+                        .insert(flag.clone(), enabled);
+                    changes
+                        .entry(cpv.clone())
+                        .or_default()
+                        .insert(flag.clone(), enabled);
+                }
+
+                let trial = Resolver::new(self.available, self.installed, params);
+                let mut resolved = trial.resolve_candidates(targets);
+                if !resolved.is_success() {
+                    continue;
+                }
+
+                let changed_packages_are_binary = changes.keys().all(|cpv| {
+                    resolved
+                        .mergelist
+                        .iter()
+                        .any(|package| package.cpv == *cpv && package.source.is_binary())
+                });
+                if !changed_packages_are_binary {
+                    resolved.outcome.error = Some(ResolveFailure::AutounmaskUseRequired);
+                }
+
+                let slot_collision = match outcome.error.as_ref() {
+                    Some(ResolveFailure::Unsatisfied(slot)) => self
+                        .available
+                        .cpv_all()
+                        .into_iter()
+                        .map(|cpv| package_slot_key(self.available, &cpv))
+                        .any(|(cp, package_slot)| slot == &format!("{cp}:{package_slot}")),
+                    _ => false,
+                } || {
+                    let mut packages_per_flag = BTreeMap::<&str, usize>::new();
+                    for package_changes in changes.values() {
+                        for flag in package_changes.keys() {
+                            *packages_per_flag.entry(flag).or_default() += 1;
+                        }
+                    }
+                    packages_per_flag.values().any(|packages| *packages > 1)
+                };
+                return if slot_collision {
+                    AutounmaskResolveOutcome {
+                        outcome: resolved.outcome,
+                        resolved_packages: resolved.mergelist,
+                        use_changes: BTreeMap::new(),
+                        slot_collision_solutions: vec![changes],
+                    }
+                } else {
+                    AutounmaskResolveOutcome {
+                        outcome: resolved.outcome,
+                        resolved_packages: resolved.mergelist,
+                        use_changes: changes,
+                        slot_collision_solutions: Vec::new(),
+                    }
+                };
+            }
+        }
+        unchanged()
+    }
+
+    fn autounmask_use_variables(
+        &self,
+        targets: &[&str],
+    ) -> Result<Vec<(String, String, bool)>, ResolveFailure> {
+        let mut queue = Vec::new();
+        for target in targets {
+            let mut atom = Atom::parse_with_options(target, DEPENDENCY_ATOM_OPTIONS)
+                .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+            atom.use_deps = None;
+            queue.extend(self.matching_visible(&atom));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut variables = BTreeSet::new();
+        while let Some(cpv) = queue.pop() {
+            if !seen.insert(cpv.clone()) {
+                continue;
+            }
+            let Some(metadata) = self.available.metadata(&cpv) else {
+                continue;
+            };
+            for key in &self.params.dep_keys {
+                let Some(expression) = metadata.raw(key) else {
+                    continue;
+                };
+                for raw in expression.split_whitespace() {
+                    let token = raw.trim_matches(['(', ')']);
+                    if !token.contains('/') {
+                        continue;
+                    }
+                    let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).map_err(
+                        |error| ResolveFailure::InvalidDependency(format!("{token}: {error}")),
+                    )?;
+                    let flags: Vec<String> = atom
+                        .parsed_use_deps()
+                        .into_iter()
+                        .flat_map(|deps| deps.tokens)
+                        .map(|token| token.name)
+                        .collect();
+                    for flag in &flags {
+                        if metadata.iuse.contains(flag) {
+                            variables.insert((cpv.clone(), flag.clone()));
+                        }
+                    }
+
+                    let mut structural = atom;
+                    structural.use_deps = None;
+                    for child in self.matching_visible(&structural) {
+                        if let Some(child_metadata) = self.available.metadata(&child) {
+                            for flag in &flags {
+                                if child_metadata.iuse.contains(flag) {
+                                    variables.insert((child.clone(), flag.clone()));
+                                }
+                            }
+                        }
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+
+        Ok(variables
+            .into_iter()
+            .filter_map(|(cpv, flag)| {
+                self.selected_use(&cpv)
+                    .map(|use_flags| (cpv, flag.clone(), use_flags.contains(&flag)))
+            })
+            .collect())
+    }
+
+    fn resolve_core(&self, targets: &[&str]) -> ResolvePlanOutcome {
+        if let Err(reason) = self.validate_policy() {
+            return ResolvePlanOutcome::failure(ResolveFailure::InvalidPolicy(reason));
+        }
         // Parse targets once; an invalid target fails immediately.
         let parsed: Vec<Atom> = match targets
             .iter()
@@ -437,78 +2282,127 @@ impl<'a> Resolver<'a> {
         {
             Ok(atoms) => atoms,
             Err(err) => {
-                return ResolveOutcome {
-                    mergelist: Vec::new(),
-                    error: Some(ResolveFailure::InvalidDependency(err.to_string())),
-                    unstable_keywords: Vec::new(),
-                };
+                return ResolvePlanOutcome::failure(ResolveFailure::InvalidDependency(
+                    err.to_string(),
+                ));
             }
         };
 
-        let mut pins: BTreeMap<String, String> = BTreeMap::new();
-        for _ in 0..MAX_BACKTRACK {
-            match self.resolve_pass(&parsed, &pins) {
-                PassResult::Resolved(mergelist) => {
-                    return ResolveOutcome {
-                        mergelist,
-                        error: None,
-                        unstable_keywords: Vec::new(),
-                    };
-                }
-                PassResult::Failed(failure) => {
-                    // Before failing, try autounmask: if accepting the unstable
-                    // arch makes the request resolvable, surface that instead.
-                    if self.params.autounmask
-                        && let Some(outcome) = self.try_autounmask(&parsed, &pins)
+        let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
+        let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
+        let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
+        for attempt in 0..=self.params.backtrack_limit {
+            match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
+                PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
+                PassResult::Failed { failure, trace } => {
+                    if trace.forced_soname_rebuild_missing {
+                        if attempt < self.params.backtrack_limit
+                            && self.retry_parent_version(
+                                &trace,
+                                &mut pins,
+                                &mut rejected_versions,
+                                &mut rejected_choices,
+                                false,
+                            )
+                        {
+                            continue;
+                        }
+                        if self.params.autounmask
+                            && let Some(outcome) = self.try_autounmask(&parsed)
+                        {
+                            return ResolvePlanOutcome::from_outcome(outcome);
+                        }
+                    } else if trace.forced_rebuild_missing
+                        && self.params.autounmask
+                        && let Some(outcome) = self.try_autounmask(&parsed)
                     {
-                        return outcome;
+                        return ResolvePlanOutcome::from_outcome(outcome);
                     }
-                    return ResolveOutcome {
-                        mergelist: Vec::new(),
-                        error: Some(failure),
-                        unstable_keywords: Vec::new(),
-                    };
+                    if trace.forced_rebuild_required_use
+                        && matches!(&failure, ResolveFailure::RequiredUseUnsatisfied { .. })
+                    {
+                        return ResolvePlanOutcome::failure(failure);
+                    }
+                    if attempt < self.params.backtrack_limit
+                        && retry_or_choice(&trace, &mut rejected_choices)
+                    {
+                        pins.clear();
+                        continue;
+                    }
+                    if attempt < self.params.backtrack_limit
+                        && self.retry_parent_version(
+                            &trace,
+                            &mut pins,
+                            &mut rejected_versions,
+                            &mut rejected_choices,
+                            true,
+                        )
+                    {
+                        continue;
+                    }
+                    // Try keyword changes only after ordinary branch/version
+                    // alternatives have been exhausted.
+                    if self.params.autounmask
+                        && let Some(outcome) = self.try_autounmask(&parsed)
+                    {
+                        return ResolvePlanOutcome::from_outcome(outcome);
+                    }
+                    return ResolvePlanOutcome::failure(failure);
                 }
-                PassResult::Conflict(cp) => {
-                    // Compute a version of `cp` satisfying every constraint and
-                    // pin it, then re-resolve. If we can't, the conflict stands.
-                    match self.shared_version(&cp, &parsed) {
-                        Some(cpv) if pins.get(&cp) != Some(&cpv) => {
-                            pins.insert(cp, cpv);
+                PassResult::Conflict {
+                    slot_key,
+                    constraints,
+                    trace,
+                } => {
+                    // Compute one version in this slot satisfying every package
+                    // and SONAME constraint, then re-resolve with that pin.
+                    match self.shared_version(&slot_key, &constraints, &rejected_versions) {
+                        Some(cpv)
+                            if attempt < self.params.backtrack_limit
+                                && pins.get(&slot_key) != Some(&cpv) =>
+                        {
+                            pins.insert(slot_key, cpv);
                         }
                         _ => {
-                            return ResolveOutcome {
-                                mergelist: Vec::new(),
-                                error: Some(ResolveFailure::Unsatisfied(cp)),
-                                unstable_keywords: Vec::new(),
-                            };
+                            if attempt < self.params.backtrack_limit
+                                && retry_or_choice(&trace, &mut rejected_choices)
+                            {
+                                pins.clear();
+                                continue;
+                            }
+                            if attempt < self.params.backtrack_limit
+                                && self.retry_parent_version(
+                                    &trace,
+                                    &mut pins,
+                                    &mut rejected_versions,
+                                    &mut rejected_choices,
+                                    true,
+                                )
+                            {
+                                continue;
+                            }
+                            return ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
+                                format!("{}:{}", slot_key.0, slot_key.1),
+                            ));
                         }
                     }
                 }
             }
         }
-        ResolveOutcome {
-            mergelist: Vec::new(),
-            error: Some(ResolveFailure::Unsatisfied(
-                "backtrack limit exceeded".to_string(),
-            )),
-            unstable_keywords: Vec::new(),
-        }
+        ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
+            "backtrack limit exceeded".to_string(),
+        ))
     }
 
     /// Attempts to resolve `targets` by also accepting the unstable arch. On
     /// success, returns an outcome whose `unstable_keywords` lists the cpvs that
     /// require a keyword change, with `error` still set (the caller must approve
     /// the change), mirroring emerge's `--autounmask` reporting.
-    fn try_autounmask(
-        &self,
-        targets: &[Atom],
-        pins: &BTreeMap<String, String>,
-    ) -> Option<ResolveOutcome> {
-        let relaxed = Resolver {
-            available: self.available,
-            installed: self.installed,
-            params: ResolveParams {
+    fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolveOutcome> {
+        let relaxed = Resolver::new(
+            self.available,
+            self.installed,
+            ResolveParams {
                 accept_keywords: {
                     let mut kw = self.params.accept_keywords.clone();
                     kw.push(self.params.unstable_arch());
@@ -517,10 +2411,16 @@ impl<'a> Resolver<'a> {
                 autounmask: false,
                 ..self.params.clone()
             },
-        };
+        );
 
-        match relaxed.resolve_pass(targets, pins) {
-            PassResult::Resolved(mergelist) => {
+        let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();
+        let target_refs: Vec<&str> = target_strings.iter().map(String::as_str).collect();
+        match relaxed.resolve_core(&target_refs).outcome {
+            ResolveOutcome {
+                mergelist,
+                error: None,
+                ..
+            } => {
                 // Flag the cpvs that are only visible because of the unstable arch.
                 let unstable_keywords: Vec<String> = mergelist
                     .iter()
@@ -528,8 +2428,8 @@ impl<'a> Resolver<'a> {
                         self.available
                             .metadata(cpv)
                             .map(|m| {
-                                !self.params.keyword_visible(&m.keywords)
-                                    && self.params.keyword_visible_with_unstable(&m.keywords)
+                                !self.params.keyword_visible(cpv, m)
+                                    && self.params.keyword_visible_with_unstable(cpv, m)
                             })
                             .unwrap_or(false)
                     })
@@ -549,32 +2449,151 @@ impl<'a> Resolver<'a> {
     }
 
     /// Runs a single resolution pass with the given pins.
-    fn resolve_pass(&self, targets: &[Atom], pins: &BTreeMap<String, String>) -> PassResult {
+    fn resolve_pass(
+        &self,
+        targets: &[Atom],
+        pins: &BTreeMap<SlotKey, String>,
+        rejected_choices: &BTreeMap<ChoiceKey, BTreeSet<usize>>,
+        rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> PassResult {
         let mut builder = GraphBuilder {
             resolver: self,
             edges: BTreeMap::new(),
             selected: BTreeSet::new(),
+            expanded_selected: BTreeMap::new(),
             blockers: Vec::new(),
-            in_progress: Vec::new(),
             pins: pins.clone(),
-            atoms_by_cp: BTreeMap::new(),
+            rejected_choices: rejected_choices.clone(),
+            rejected_versions: rejected_versions.clone(),
+            constraints_by_slot: BTreeMap::new(),
+            soname_requirements: Vec::new(),
+            installed_constraints: Vec::new(),
+            expanded_installed: BTreeMap::new(),
+            rebuild_triggers: None,
+            slot_replacements: BTreeSet::new(),
+            slot_operator_conflicts: BTreeSet::new(),
+            trace: SearchTrace::default(),
         };
 
         for atom in targets {
-            if let Err(failure) = builder.expand_atom(atom, true) {
-                return PassResult::Failed(failure);
+            if self.params.update_if_installed && self.installed.match_atom(atom).is_empty() {
+                continue;
             }
+            if let Err(failure) = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0) {
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
+            }
+            if self.params.update
+                && atom.operator.is_none()
+                && atom.version.is_none()
+                && atom.slot.is_none()
+            {
+                let slots: BTreeSet<String> = self
+                    .installed
+                    .match_atom(atom)
+                    .into_iter()
+                    .map(|cpv| package_slot_key(self.installed, &cpv).1)
+                    .collect();
+                for slot in slots {
+                    let mut slot_atom = atom.clone();
+                    slot_atom.slot = Some(SlotDependency {
+                        slot: Some(slot),
+                        sub_slot: None,
+                        operator: None,
+                    });
+                    if let Err(failure) =
+                        builder.expand_atom(&slot_atom, &BTreeSet::new(), true, None, 0)
+                    {
+                        return PassResult::Failed {
+                            failure,
+                            trace: builder.trace,
+                        };
+                    }
+                }
+            }
+        }
+
+        // SONAME providers and slot-operator rebuilds can pull in each other.
+        // Close both queues together within the resolver's backtrack bound so
+        // failures retain the same trace as ordinary dependency expansion.
+        let mut closure_complete = false;
+        for _ in 0..MAX_BACKTRACK {
+            let selected_before = builder.selected.len();
+            if let Err(failure) = builder.apply_slot_operator_update_probes() {
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
+            }
+            if let Err(failure) = builder.resolve_soname_requirements() {
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
+            }
+            if let Err(failure) = builder.apply_slot_operator_rebuilds() {
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
+            }
+            if let Err(failure) = builder.apply_soname_reverse_rebuilds() {
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
+            }
+            if let Err(failure) = builder.apply_build_dependency_rebuilds() {
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
+            }
+            if builder.selected.len() == selected_before {
+                closure_complete = true;
+                break;
+            }
+        }
+        if !closure_complete {
+            return PassResult::Failed {
+                failure: ResolveFailure::Unsatisfied(
+                    "dependency closure limit exceeded".to_string(),
+                ),
+                trace: builder.trace,
+            };
+        }
+
+        if self.params.soname_deps
+            && let Some((slot_key, constraint)) = builder.first_broken_installed_constraint()
+        {
+            return PassResult::Conflict {
+                slot_key,
+                constraints: vec![constraint],
+                trace: builder.trace,
+            };
         }
 
         // Detect a slot conflict: a cp whose constraints cannot all be met by
         // the single version currently selected.
-        if let Some(cp) = builder.first_conflicting_cp() {
-            return PassResult::Conflict(cp);
+        if let Some(slot_key) = builder.first_conflicting_slot() {
+            let constraints = builder
+                .constraints_by_slot
+                .get(&slot_key)
+                .cloned()
+                .unwrap_or_default();
+            return PassResult::Conflict {
+                slot_key,
+                constraints,
+                trace: builder.trace,
+            };
         }
 
+        let trace = builder.trace.clone();
         match builder.finish() {
             Ok(mergelist) => PassResult::Resolved(mergelist),
-            Err(failure) => PassResult::Failed(failure),
+            Err(failure) => PassResult::Failed { failure, trace },
         }
     }
 
@@ -605,9 +2624,35 @@ impl<'a> Resolver<'a> {
         // Transitively keep everything reachable via dependency edges.
         while let Some(cpv) = frontier.pop() {
             for dep_atom in self.installed_runtime_deps(&cpv) {
-                for dep_cpv in self.installed.match_atom(&dep_atom) {
+                let mut matches = self.installed.match_atom(&dep_atom);
+                if matches.is_empty() {
+                    matches.extend(self.installed.cpv_all().into_iter().filter(|candidate| {
+                        crate::version::split_cpv(candidate).0 == dep_atom.cp()
+                    }));
+                }
+                for dep_cpv in matches {
                     if keep.insert(dep_cpv.clone()) {
                         frontier.push(dep_cpv);
+                    }
+                }
+            }
+            if self.params.soname_deps
+                && let Some(requires) = self
+                    .installed
+                    .metadata(&cpv)
+                    .and_then(|metadata| metadata.raw("REQUIRES"))
+                && let Ok(requirements) = parse_soname_deps(requires)
+            {
+                for requirement in requirements {
+                    if self.params.soname_provided.contains(&requirement) {
+                        continue;
+                    }
+                    if let Ok(providers) = self.installed.match_soname(&requirement) {
+                        for provider in providers {
+                            if keep.insert(provider.clone()) {
+                                frontier.push(provider);
+                            }
+                        }
                     }
                 }
             }
@@ -651,142 +2696,1234 @@ impl<'a> Resolver<'a> {
         atoms
     }
 
-    /// Computes the highest visible version of `cp` that satisfies every
-    /// recorded constraint atom for that cp (from a probe pass), if any.
-    fn shared_version(&self, cp: &str, targets: &[Atom]) -> Option<String> {
-        // Re-run a probe pass to gather all atoms that constrain `cp`.
-        let mut probe = GraphBuilder {
-            resolver: self,
-            edges: BTreeMap::new(),
-            selected: BTreeSet::new(),
-            blockers: Vec::new(),
-            in_progress: Vec::new(),
-            pins: BTreeMap::new(),
-            atoms_by_cp: BTreeMap::new(),
-        };
-        for atom in targets {
-            let _ = probe.expand_atom(atom, true);
+    fn retry_parent_version(
+        &self,
+        trace: &SearchTrace,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+        include_targets: bool,
+    ) -> bool {
+        for choice in trace.versions.iter().rev() {
+            if !include_targets && choice.is_target {
+                continue;
+            }
+            let rejected = rejected_versions
+                .get(&choice.slot_key)
+                .cloned()
+                .unwrap_or_default();
+            let has_alternative = self
+                .matching_visible_for(&choice.atom, &choice.required_iuse)
+                .into_iter()
+                .any(|cpv| {
+                    package_slot_key(self.available, &cpv) == choice.slot_key
+                        && cpv != choice.selected
+                        && !rejected.contains(&cpv)
+                });
+            if !has_alternative {
+                continue;
+            }
+            rejected_versions
+                .entry(choice.slot_key.clone())
+                .or_default()
+                .insert(choice.selected.clone());
+            pins.remove(&choice.slot_key);
+            rejected_choices.clear();
+            return true;
         }
-        let constraints = probe.atoms_by_cp.get(cp)?;
+        false
+    }
 
+    /// Computes the highest visible version in `slot_key` that satisfies every
+    /// typed package and SONAME constraint gathered by the failed pass.
+    fn shared_version(
+        &self,
+        slot_key: &SlotKey,
+        constraints: &[ProviderConstraint],
+        rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> Option<String> {
         let mut candidates = self.available.cpv_all();
-        candidates.retain(|cpv| crate::version::split_cpv(cpv).0 == cp);
+        candidates.retain(|cpv| package_slot_key(self.available, cpv) == *slot_key);
         candidates.retain(|cpv| {
             self.available
                 .metadata(cpv)
-                .map(|m| self.params.keyword_visible(&m.keywords))
+                .map(|metadata| self.params.keyword_visible(cpv, metadata))
                 .unwrap_or(false)
+                && self.policy_rejection(cpv).is_none()
+                && !self.is_masked(cpv)
+                && rejected_versions
+                    .get(slot_key)
+                    .is_none_or(|versions| !versions.contains(cpv))
         });
-        // Keep only versions satisfying every constraint atom.
+        // Keep only versions satisfying every package and SONAME constraint.
         candidates.retain(|cpv| {
-            constraints
-                .iter()
-                .all(|atom| package_matches_atom(self.available, cpv, atom))
+            constraints.iter().all(|constraint| match constraint {
+                ProviderConstraint::Package {
+                    atom,
+                    required_iuse,
+                } => self
+                    .matching_available_for(atom, required_iuse)
+                    .iter()
+                    .any(|item| item == cpv),
+                ProviderConstraint::Soname(atom) => self
+                    .available
+                    .metadata(cpv)
+                    .is_some_and(|metadata| metadata.provides_soname(atom).unwrap_or(false)),
+            })
         });
         // cpv_all is sorted ascending; the best shared version is the highest.
         candidates.pop()
     }
 }
 
+fn retry_or_choice(
+    trace: &SearchTrace,
+    rejected: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+) -> bool {
+    for (index, choice) in trace.choices.iter().enumerate().rev() {
+        let has_alternative = {
+            let tried = rejected.entry(choice.key.clone()).or_default();
+            tried.insert(choice.selected);
+            choice.viable.iter().any(|branch| !tried.contains(branch))
+        };
+        if has_alternative {
+            for later in trace.choices.iter().skip(index + 1) {
+                rejected.remove(&later.key);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn eapi_supports_iuse_effective(eapi: &str) -> bool {
+    matches!(
+        eapi,
+        "5" | "6" | "7" | "8" | "9" | "9-pre1" | "5_pre1" | "5_pre2" | "6_pre1" | "7_pre1"
+    )
+}
+
+fn matching_rules<'a>(
+    rules: &'a [PackageRule],
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+) -> Vec<&'a PackageRule> {
+    let cp = crate::version::split_cpv(cpv).0;
+    let (category, package) = cp
+        .split_once('/')
+        .expect("validated CPVs contain a category separator");
+    let mut matches: Vec<(usize, &PackageRule)> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| {
+            policy_atom_may_match_cp(&rule.atom, category, package)
+                && metadata.matches_atom(cpv, &rule.atom)
+        })
+        .collect();
+    matches.sort_by(|(left_index, left), (right_index, right)| {
+        left.specificity()
+            .cmp(&right.specificity())
+            .then_with(|| range_specificity(&left.atom, &right.atom))
+            .then_with(|| left_index.cmp(right_index))
+    });
+    matches.into_iter().map(|(_, rule)| rule).collect()
+}
+
+fn policy_text_may_match_cp(value: &str, cp: &str) -> bool {
+    value.contains(cp) || value.contains('*')
+}
+
+fn policy_atom_may_match_cp(atom: &Atom, category: &str, package: &str) -> bool {
+    (atom.category.contains('*') || atom.category == category)
+        && (atom.package.contains('*') || atom.package == package)
+}
+
+fn range_specificity(left: &Atom, right: &Atom) -> std::cmp::Ordering {
+    use crate::atom::Operator::{Greater, GreaterEqual, Less, LessEqual};
+
+    let left_direction = match left.operator {
+        Some(Greater | GreaterEqual) => 1,
+        Some(Less | LessEqual) => -1,
+        _ => return std::cmp::Ordering::Equal,
+    };
+    let right_direction = match right.operator {
+        Some(Greater | GreaterEqual) => 1,
+        Some(Less | LessEqual) => -1,
+        _ => return std::cmp::Ordering::Equal,
+    };
+    if left_direction != right_direction {
+        return std::cmp::Ordering::Equal;
+    }
+    let (Some(left), Some(right)) = (left.version.as_deref(), right.version.as_deref()) else {
+        return std::cmp::Ordering::Equal;
+    };
+    let ordering = crate::version::vercmp(left, right);
+    if left_direction > 0 {
+        ordering
+    } else {
+        ordering.reverse()
+    }
+}
+
+fn apply_incremental_tokens<'a>(
+    values: &mut BTreeSet<String>,
+    tokens: impl IntoIterator<Item = &'a str>,
+) {
+    for token in tokens {
+        if token == "-*" {
+            values.clear();
+        } else if let Some(removed) = token.strip_prefix('-') {
+            values.remove(removed);
+        } else {
+            values.insert(token.to_string());
+        }
+    }
+}
+
+fn apply_matching_rules(
+    values: &mut BTreeSet<String>,
+    rules: &[PackageRule],
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+) {
+    for rule in matching_rules(rules, cpv, metadata) {
+        apply_incremental_tokens(values, rule.values.iter().map(String::as_str));
+    }
+}
+
+fn apply_use_policy_layer(
+    flags: &mut BTreeSet<String>,
+    force: &mut BTreeSet<String>,
+    masked: &mut BTreeSet<String>,
+    layer: &UsePolicyLayer,
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+    stable: bool,
+) {
+    if stable {
+        apply_incremental_tokens(flags, layer.use_stable.iter().map(String::as_str));
+    }
+    if !cpv.is_empty() {
+        apply_matching_rules(flags, &layer.package_use, cpv, metadata);
+        if stable {
+            apply_matching_rules(flags, &layer.package_use_stable, cpv, metadata);
+        }
+    }
+
+    apply_incremental_tokens(force, layer.use_force.iter().map(String::as_str));
+    if stable {
+        apply_incremental_tokens(force, layer.use_stable_force.iter().map(String::as_str));
+    }
+    if !cpv.is_empty() {
+        apply_matching_rules(force, &layer.package_use_force, cpv, metadata);
+        if stable {
+            apply_matching_rules(force, &layer.package_use_stable_force, cpv, metadata);
+        }
+    }
+
+    apply_incremental_tokens(masked, layer.use_mask.iter().map(String::as_str));
+    if stable {
+        apply_incremental_tokens(masked, layer.use_stable_mask.iter().map(String::as_str));
+    }
+    if !cpv.is_empty() {
+        apply_matching_rules(masked, &layer.package_use_mask, cpv, metadata);
+        if stable {
+            apply_matching_rules(masked, &layer.package_use_stable_mask, cpv, metadata);
+        }
+    }
+}
+
+fn package_acceptance(
+    global: Option<&[String]>,
+    rules: &[PackageRule],
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+) -> Option<Vec<String>> {
+    let matching = matching_rules(rules, cpv, metadata);
+    if global.is_none() && matching.is_empty() {
+        return None;
+    }
+    let mut tokens = global.unwrap_or_default().to_vec();
+    for rule in matching {
+        tokens.extend(rule.values.iter().cloned());
+    }
+    Some(tokens)
+}
+
+fn keyword_tokens_visible(keywords: &[String], accepted: &BTreeSet<String>) -> bool {
+    let has_stable = keywords
+        .iter()
+        .any(|keyword| !matches!(keyword.as_bytes().first(), Some(b'~' | b'-')) && keyword != "*");
+    let has_testing = keywords.iter().any(|keyword| keyword.starts_with('~'));
+    keywords.iter().any(|keyword| {
+        keyword == "*"
+            || keyword == "**"
+            || accepted.contains(keyword)
+            || (keyword == "~*" && accepted.iter().any(|item| item.starts_with('~')))
+    }) || accepted.contains("**")
+        || (has_stable && accepted.contains("*"))
+        || (has_testing && accepted.contains("~*"))
+}
+
+fn token_policy_rejection(
+    metadata: &crate::dbapi::PackageMetadata,
+    key: &str,
+    accepted: Option<&[String]>,
+    use_flags: &BTreeSet<String>,
+) -> Option<String> {
+    let expression = metadata.raw(key)?.trim();
+    if expression.is_empty() {
+        return None;
+    }
+    let accepted = match accepted {
+        Some(accepted) => accepted,
+        None => return Some(format!("ACCEPT_{key} policy is not configured")),
+    };
+    let reduced = match reduce_policy(expression, use_flags) {
+        Ok(reduced) => reduced,
+        Err(error) => return Some(format!("invalid {key} expression: {error}")),
+    };
+    let mut tokens = BTreeSet::new();
+    if let Err(operator) = collect_policy_tokens(&reduced, &mut tokens) {
+        return Some(format!("unsupported {key} operator {operator}"));
+    }
+    let mut missing = Vec::new();
+    for token in tokens {
+        match token_accepted(token, accepted) {
+            Ok(true) => {}
+            Ok(false) => missing.push(token),
+            Err(reason) => return Some(reason),
+        }
+    }
+    (!missing.is_empty()).then(|| format!("{key} requires {}", missing.join(" ")))
+}
+
+fn license_policy_rejection(
+    metadata: &crate::dbapi::PackageMetadata,
+    accepted: Option<&[String]>,
+    use_flags: &BTreeSet<String>,
+) -> Option<String> {
+    let expression = metadata.raw("LICENSE")?.trim();
+    if expression.is_empty() {
+        return None;
+    }
+    let accepted = match accepted {
+        Some(accepted) => accepted,
+        None => return Some("ACCEPT_LICENSE policy is not configured".to_string()),
+    };
+    let reduced = match reduce_policy(expression, use_flags) {
+        Ok(reduced) => reduced,
+        Err(error) => return Some(format!("invalid LICENSE expression: {error}")),
+    };
+    match license_nodes_accepted(&reduced, accepted) {
+        Ok(true) => None,
+        Ok(false) => {
+            let mut tokens = BTreeSet::new();
+            if let Err(operator) = collect_license_tokens(&reduced, &mut tokens) {
+                return Some(format!("unsupported LICENSE operator {operator}"));
+            }
+            Some(format!(
+                "LICENSE requires {}",
+                tokens.into_iter().collect::<Vec<_>>().join(" ")
+            ))
+        }
+        Err(reason) => Some(reason),
+    }
+}
+
+fn reduce_policy(
+    expression: &str,
+    use_flags: &BTreeSet<String>,
+) -> Result<Vec<Dep>, crate::dep::DepError> {
+    let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+    use_reduce(
+        expression,
+        &UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        },
+    )
+}
+
+fn collect_policy_tokens<'a>(
+    nodes: &'a [Dep],
+    tokens: &mut BTreeSet<&'a str>,
+) -> Result<(), &'a str> {
+    for node in nodes {
+        match node {
+            Dep::Token(token) if matches!(token.as_str(), "||" | "^^" | "??") => {
+                return Err(token);
+            }
+            Dep::Token(token) => {
+                tokens.insert(token);
+            }
+            Dep::Group(inner) => collect_policy_tokens(inner, tokens)?,
+        }
+    }
+    Ok(())
+}
+
+fn collect_license_tokens<'a>(
+    nodes: &'a [Dep],
+    tokens: &mut BTreeSet<&'a str>,
+) -> Result<(), &'a str> {
+    for node in nodes {
+        match node {
+            Dep::Token(token) if token == "||" => {}
+            Dep::Token(token) if matches!(token.as_str(), "^^" | "??") => return Err(token),
+            Dep::Token(token) => {
+                tokens.insert(token);
+            }
+            Dep::Group(inner) => collect_license_tokens(inner, tokens)?,
+        }
+    }
+    Ok(())
+}
+
+fn license_nodes_accepted(nodes: &[Dep], accepted: &[String]) -> Result<bool, String> {
+    let mut iter = nodes.iter();
+    while let Some(node) = iter.next() {
+        let satisfied = match node {
+            Dep::Token(token) if token == "||" => {
+                let Some(Dep::Group(choices)) = iter.next() else {
+                    return Err("invalid LICENSE || group".to_string());
+                };
+                let mut any = false;
+                for choice in choices {
+                    let choice = match choice {
+                        Dep::Token(token) => token_accepted(token, accepted)?,
+                        Dep::Group(inner) => license_nodes_accepted(inner, accepted)?,
+                    };
+                    any |= choice;
+                }
+                any
+            }
+            Dep::Token(token) if matches!(token.as_str(), "^^" | "??") => {
+                return Err(format!("unsupported LICENSE operator {token}"));
+            }
+            Dep::Token(token) => token_accepted(token, accepted)?,
+            Dep::Group(inner) => license_nodes_accepted(inner, accepted)?,
+        };
+        if !satisfied {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn token_accepted(token: &str, policy: &[String]) -> Result<bool, String> {
+    let mut accepted = false;
+    for item in policy {
+        match item.as_str() {
+            "*" => accepted = true,
+            "-*" => accepted = false,
+            item if item.starts_with('@') || item.starts_with("-@") => {
+                return Err(format!("unsupported acceptance group {item}"));
+            }
+            item if item == token => accepted = true,
+            item if item.strip_prefix('-') == Some(token) => accepted = false,
+            _ => {}
+        }
+    }
+    Ok(accepted)
+}
+
+fn dependency_depth(cpv: &str, depth: usize) -> usize {
+    if depth > 0 && cpv.starts_with("virtual/") {
+        depth
+    } else {
+        depth.saturating_add(1)
+    }
+}
+
 impl GraphBuilder<'_> {
+    fn select_available(&self, atom: &Atom) -> Option<String> {
+        self.resolver
+            .select_available_search(atom, &self.pins, &self.rejected_versions)
+    }
+
+    fn select_dependency(&self, dependency: &DependencyAtom) -> Option<String> {
+        self.resolver.select_available_search_for(
+            &dependency.atom,
+            &dependency.required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+        )
+    }
+
+    fn add_edge(&mut self, owner: String, dependency: String, priority: DependencyPriority) {
+        self.edges
+            .entry(owner)
+            .or_default()
+            .entry(dependency)
+            .or_default()
+            .insert(priority);
+    }
+
+    fn remove_edge_kind(&mut self, owner: &str, dependency: &str, kind: DependencyKind) {
+        let Some(dependencies) = self.edges.get_mut(owner) else {
+            return;
+        };
+        let Some(priorities) = dependencies.get_mut(dependency) else {
+            return;
+        };
+        priorities.retain(|priority| priority.kind != kind);
+        if priorities.is_empty() {
+            dependencies.remove(dependency);
+        }
+    }
+
     /// Expands a single atom: select a package, record it, and recurse into its
     /// dependencies. `is_target` distinguishes a top-level request (always
     /// considered for merge) from a transitive dependency (may be satisfied by
     /// an installed package).
-    fn expand_atom(&mut self, atom: &Atom, is_target: bool) -> Result<(), ResolveFailure> {
-        // Record every non-blocker atom by cp for slot-conflict detection.
-        if atom.blocker.is_none() {
-            self.atoms_by_cp
-                .entry(atom.cp())
-                .or_default()
-                .push(atom.clone());
+    fn expand_atom(
+        &mut self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        is_target: bool,
+        stale_owner: Option<&str>,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
+        if self.resolver.package_provided_satisfies(atom) {
+            return Ok(());
         }
-
+        if is_target
+            && self.resolver.params.selective
+            && !self.resolver.params.newuse
+            && !self.resolver.params.changed_deps
+            && !self.resolver.params.rebuilt_binaries
+            && let Some(cpv) = self.resolver.select_available_search_for(
+                atom,
+                required_iuse,
+                &self.pins,
+                &self.rejected_versions,
+            )
+            && self
+                .resolver
+                .installed
+                .cpv_all()
+                .iter()
+                .any(|installed| installed == &cpv)
+        {
+            return Ok(());
+        }
         // A transitive dependency already satisfied by an installed package is
         // normally not re-merged. With --deep/--update/--newuse we look deeper:
         // recurse to consider an upgrade or a USE-driven reinstall.
-        if !is_target
-            && self.resolver.installed_satisfies(atom)
-            && !self.resolver.wants_reinstall(atom, &self.pins)
+        if self.resolver.installed_satisfies_for(atom, required_iuse)
+            && (!is_target || self.resolver.selective_target())
+            && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
+                || !self.resolver.wants_reinstall(
+                    atom,
+                    required_iuse,
+                    &self.pins,
+                    &self.rejected_versions,
+                ))
+        {
+            let transitive_virtual = !is_target && atom.category == "virtual";
+            let child_depth = if transitive_virtual {
+                depth
+            } else {
+                depth.saturating_add(1)
+            };
+            if transitive_virtual || self.resolver.within_depth(child_depth) {
+                self.expand_satisfied_dependencies(atom, depth)?;
+            }
+            self.installed_constraints.push(InstalledConstraint {
+                atom: atom.clone(),
+                stale_owner: stale_owner.map(str::to_string),
+            });
+            return Ok(());
+        }
+
+        // A built `:slot/subslot=` edge can be stale. In update mode the
+        // parent/source probe below decides whether to rebuild it against a
+        // current child instead of pulling the obsolete bound child back in.
+        if self.resolver.params.update
+            && stale_owner.is_some()
+            && atom.slot_operator() == Some("=")
+            && atom.sub_slot().is_some()
         {
             return Ok(());
         }
 
-        let Some(cpv) = self.resolver.select_available_pinned(atom, &self.pins) else {
+        let Some(cpv) = self.resolver.select_available_search_for(
+            atom,
+            required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+        ) else {
             // If an installed package satisfies it, accept that silently.
-            if self.resolver.installed_satisfies(atom) {
+            if self.resolver.installed_satisfies_for(atom, required_iuse) {
+                self.installed_constraints.push(InstalledConstraint {
+                    atom: atom.clone(),
+                    stale_owner: stale_owner.map(str::to_string),
+                });
                 return Ok(());
+            }
+            if let Some((cpv, reason)) =
+                self.resolver
+                    .rejected_candidate(atom, required_iuse, &self.pins)
+            {
+                return Err(ResolveFailure::PolicyRejected { cpv, reason });
             }
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };
 
-        if self.selected.contains(&cpv) {
-            return Ok(()); // Already in the graph.
-        }
-        if self.in_progress.contains(&cpv) {
-            // A build-time cycle: report the cycle path.
-            let mut cycle = self.in_progress.clone();
-            cycle.push(cpv);
-            return Err(ResolveFailure::CircularDependency(cycle));
-        }
+        let slot_key = package_slot_key(self.resolver.available, &cpv);
+        self.trace.versions.push(VersionChoice {
+            atom: atom.clone(),
+            required_iuse: required_iuse.clone(),
+            slot_key,
+            selected: cpv.clone(),
+            is_target,
+        });
+        self.record_constraint(
+            &cpv,
+            ProviderConstraint::Package {
+                atom: atom.clone(),
+                required_iuse: required_iuse.clone(),
+            },
+        );
+        self.expand_cpv(&cpv, is_target, depth)
+    }
 
-        self.selected.insert(cpv.clone());
-        self.edges.entry(cpv.clone()).or_default();
-        self.in_progress.push(cpv.clone());
+    fn expand_cpv(
+        &mut self,
+        cpv: &str,
+        is_target: bool,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
+        if self
+            .expanded_selected
+            .get(cpv)
+            .is_some_and(|expanded_depth| *expanded_depth <= depth)
+        {
+            return Ok(());
+        }
+        self.expanded_selected.insert(cpv.to_string(), depth);
 
-        let dep_atoms = self.dependencies_of(&cpv)?;
-        for (dep_atom, blocker) in dep_atoms {
-            if let Some(strong) = blocker {
+        self.selected.insert(cpv.to_string());
+        self.edges.entry(cpv.to_string()).or_default();
+
+        let dep_atoms = self.dependencies_of(cpv, is_target)?;
+        let child_depth = dependency_depth(cpv, depth);
+        for dependency in dep_atoms {
+            if let Some(strong) = dependency.blocker {
                 let _ = strong;
-                self.blockers.push((dep_atom, cpv.clone()));
+                self.blockers.push((dependency.atom, cpv.to_string()));
+                continue;
+            }
+            if dependency.kind.is_build()
+                && self.installed_self_bootstrap_satisfies(
+                    cpv,
+                    &dependency.atom,
+                    &dependency.required_iuse,
+                )
+            {
                 continue;
             }
             // Record an edge: the dependency package must precede this one.
-            if let Some(dep_cpv) = self.resolver.select_available_pinned(&dep_atom, &self.pins) {
-                self.edges.entry(cpv.clone()).or_default().insert(dep_cpv);
+            if let Some(dep_cpv) = self.select_dependency(&dependency) {
+                let direct_runtime_self = dep_cpv == cpv
+                    && !dependency.kind.is_build()
+                    && dependency.atom.category != "virtual";
+                if !direct_runtime_self {
+                    self.add_edge(
+                        cpv.to_string(),
+                        dep_cpv,
+                        DependencyPriority {
+                            kind: dependency.kind,
+                            satisfied: !self
+                                .resolver
+                                .installed
+                                .match_atom(&dependency.atom)
+                                .is_empty(),
+                            slot_operator: dependency.atom.slot_operator().is_some(),
+                        },
+                    );
+                }
             }
-            self.expand_atom(&dep_atom, false)?;
+            self.expand_atom(
+                &dependency.atom,
+                &dependency.required_iuse,
+                false,
+                None,
+                child_depth,
+            )?;
         }
 
-        self.in_progress.pop();
+        if self.resolver.params.soname_deps
+            && let Some(requires) = self
+                .resolver
+                .available
+                .metadata(cpv)
+                .and_then(|metadata| metadata.raw("REQUIRES"))
+        {
+            let requirements = parse_soname_deps(requires).map_err(|error| {
+                ResolveFailure::InvalidDependency(format!("{cpv} REQUIRES: {error}"))
+            })?;
+            self.soname_requirements
+                .extend(requirements.into_iter().map(|atom| (cpv.to_string(), atom)));
+        }
+
+        Ok(())
+    }
+
+    fn installed_self_bootstrap_satisfies(
+        &self,
+        owner: &str,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> bool {
+        if !self.resolver.installed_satisfies_for(atom, required_iuse) {
+            return false;
+        }
+        let (owner_cp, _) = crate::version::split_cpv(owner);
+        if owner_cp != atom.cp() {
+            return false;
+        }
+        let owner_slot = package_slot_key(self.resolver.available, owner);
+        self.resolver
+            .installed
+            .match_atom(atom)
+            .iter()
+            .any(|cpv| package_slot_key(self.resolver.installed, cpv) == owner_slot)
+    }
+
+    fn expand_satisfied_dependencies(
+        &mut self,
+        atom: &Atom,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
+        let Some(installed_cpv) = self.resolver.installed.match_atom(atom).pop() else {
+            return Ok(());
+        };
+        if self
+            .expanded_installed
+            .get(&installed_cpv)
+            .is_some_and(|expanded_depth| *expanded_depth <= depth)
+        {
+            return Ok(());
+        }
+        self.expanded_installed.insert(installed_cpv.clone(), depth);
+        let metadata = if self.resolver.params.dynamic_deps {
+            self.resolver
+                .source_metadata(&installed_cpv)
+                .or_else(|| self.resolver.installed.metadata(&installed_cpv))
+        } else {
+            self.resolver
+                .installed
+                .metadata(&installed_cpv)
+                .or_else(|| self.resolver.source_metadata(&installed_cpv))
+        }
+        .cloned();
+        let Some(metadata) = metadata else {
+            return Ok(());
+        };
+        if self.resolver.params.soname_deps
+            && self.resolver.params.update
+            && let Some(rebuild_cpv) = self.initially_unsatisfied_soname_rebuild(&installed_cpv)?
+        {
+            self.expand_cpv(&rebuild_cpv, false, depth)?;
+            return Ok(());
+        }
+        let child_depth = dependency_depth(&installed_cpv, depth);
+        for dependency in self.dependencies_from_metadata(&installed_cpv, &metadata, false)? {
+            if dependency.blocker.is_some() {
+                self.blockers.push((dependency.atom, installed_cpv.clone()));
+            } else {
+                self.expand_atom(
+                    &dependency.atom,
+                    &dependency.required_iuse,
+                    false,
+                    Some(&installed_cpv),
+                    child_depth,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn initially_unsatisfied_soname_rebuild(
+        &self,
+        installed_cpv: &str,
+    ) -> Result<Option<String>, ResolveFailure> {
+        let Some(installed) = self.resolver.installed.metadata(installed_cpv) else {
+            return Ok(None);
+        };
+        let Some(installed_requires) = installed.raw("REQUIRES") else {
+            return Ok(None);
+        };
+        let requirements = parse_soname_deps(installed_requires).map_err(|error| {
+            ResolveFailure::InvalidDependency(format!("{installed_cpv} REQUIRES: {error}"))
+        })?;
+        let mut missing = false;
+        for requirement in &requirements {
+            if !self.resolver.params.soname_provided.contains(requirement)
+                && self
+                    .resolver
+                    .installed
+                    .match_soname(requirement)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?
+                    .is_empty()
+            {
+                missing = true;
+                break;
+            }
+        }
+        if !missing {
+            return Ok(None);
+        }
+
+        let (cp, _) = crate::version::split_cpv(installed_cpv);
+        let slot = installed.slot.as_deref().unwrap_or("0");
+        let atom = Atom::parse_with_options(&format!("{cp}:{slot}"), DEPENDENCY_ATOM_OPTIONS)
+            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+        let Some(rebuild_cpv) = self.select_available(&atom) else {
+            return Ok(None);
+        };
+        let Some(source) = self.resolver.source_metadata(&rebuild_cpv) else {
+            return Ok(None);
+        };
+        let final_db = self.final_package_db();
+        if let Some(source_requires) = source.raw("REQUIRES") {
+            for requirement in parse_soname_deps(source_requires).map_err(|error| {
+                ResolveFailure::InvalidDependency(format!("{rebuild_cpv} REQUIRES: {error}"))
+            })? {
+                if !self.resolver.params.soname_provided.contains(&requirement)
+                    && final_db
+                        .match_soname(&requirement)
+                        .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?
+                        .is_empty()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(rebuild_cpv))
+    }
+
+    fn record_constraint(&mut self, cpv: &str, constraint: ProviderConstraint) {
+        let constraints = self
+            .constraints_by_slot
+            .entry(package_slot_key(self.resolver.available, cpv))
+            .or_default();
+        if !constraints.contains(&constraint) {
+            constraints.push(constraint);
+        }
+    }
+
+    /// Resolves deferred SONAME requirements after package dependencies. This
+    /// lets an already-selected package satisfy the requirement before another
+    /// provider is added and makes same-slot provider conflicts backtrackable.
+    fn resolve_soname_requirements(&mut self) -> Result<(), ResolveFailure> {
+        let mut index = 0;
+        while index < self.soname_requirements.len() {
+            let (owner, atom) = self.soname_requirements[index].clone();
+            index += 1;
+            self.ensure_soname_requirement(owner, atom)?;
+        }
+
+        // A later selected provider can replace an installed provider that
+        // satisfied an earlier requirement. Recheck against the final plan and
+        // add the old provider so ordinary slot backtracking can reconcile it.
+        loop {
+            let mut missing = None;
+            for (owner, atom) in self.soname_requirements.clone() {
+                if !self.soname_requirement_satisfied(&atom)? {
+                    missing = Some((owner, atom));
+                    break;
+                }
+            }
+            let Some((owner, atom)) = missing else {
+                return Ok(());
+            };
+            self.ensure_soname_requirement(owner, atom)?;
+            while index < self.soname_requirements.len() {
+                let (owner, atom) = self.soname_requirements[index].clone();
+                index += 1;
+                self.ensure_soname_requirement(owner, atom)?;
+            }
+        }
+    }
+
+    fn ensure_soname_requirement(
+        &mut self,
+        owner: String,
+        atom: SonameAtom,
+    ) -> Result<(), ResolveFailure> {
+        if self.resolver.params.soname_provided.contains(&atom) {
+            return Ok(());
+        }
+        if let Some(provider) = self.selected_soname_provider(&atom)? {
+            self.record_constraint(&provider, ProviderConstraint::Soname(atom));
+            self.add_edge(
+                owner,
+                provider,
+                DependencyPriority {
+                    kind: DependencyKind::Rdepend,
+                    satisfied: false,
+                    slot_operator: false,
+                },
+            );
+            return Ok(());
+        }
+        if self.installed_soname_provider_survives(&atom)? {
+            return Ok(());
+        }
+
+        let Some(provider) = self.resolver.select_soname_provider_pinned(
+            &atom,
+            &self.pins,
+            &self.rejected_versions,
+        )?
+        else {
+            return Err(ResolveFailure::Unsatisfied(atom.to_string()));
+        };
+        self.record_constraint(&provider, ProviderConstraint::Soname(atom));
+        self.add_edge(
+            owner,
+            provider.clone(),
+            DependencyPriority {
+                kind: DependencyKind::Rdepend,
+                satisfied: false,
+                slot_operator: false,
+            },
+        );
+        self.expand_cpv(&provider, false, 0)?;
+        Ok(())
+    }
+
+    fn soname_requirement_satisfied(&self, atom: &SonameAtom) -> Result<bool, ResolveFailure> {
+        Ok(self.resolver.params.soname_provided.contains(atom)
+            || self.selected_soname_provider(atom)?.is_some()
+            || self.installed_soname_provider_survives(atom)?)
+    }
+
+    fn selected_soname_provider(
+        &self,
+        atom: &SonameAtom,
+    ) -> Result<Option<String>, ResolveFailure> {
+        for cpv in &self.selected {
+            let Some(metadata) = self.resolver.available.metadata(cpv) else {
+                continue;
+            };
+            if metadata.provides_soname(atom).map_err(|error| {
+                ResolveFailure::InvalidDependency(format!("{cpv} PROVIDES: {error}"))
+            })? {
+                return Ok(Some(cpv.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn installed_soname_provider_survives(
+        &self,
+        atom: &SonameAtom,
+    ) -> Result<bool, ResolveFailure> {
+        let installed = self
+            .resolver
+            .installed
+            .match_soname(atom)
+            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+        Ok(installed.into_iter().any(|cpv| {
+            let installed_slot = package_slot_key(self.resolver.installed, &cpv);
+            !self.selected.iter().any(|selected| {
+                package_slot_key(self.resolver.available, selected) == installed_slot
+            })
+        }))
+    }
+
+    /// Rebuilds retained installed packages whose previously-satisfied SONAME
+    /// requirements are broken by the selected provider replacements.
+    fn apply_soname_reverse_rebuilds(&mut self) -> Result<(), ResolveFailure> {
+        if !self.resolver.params.soname_deps || self.selected.is_empty() {
+            return Ok(());
+        }
+
+        let final_db = self.final_package_db();
+        let replaced_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let installed: Vec<(String, crate::dbapi::PackageMetadata)> = self
+            .resolver
+            .installed
+            .iter()
+            .filter(|(cpv, _)| {
+                !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+            })
+            .map(|(cpv, metadata)| (cpv.to_string(), metadata.clone()))
+            .collect();
+
+        for (installed_cpv, metadata) in installed {
+            let Some(requires) = metadata.raw("REQUIRES") else {
+                continue;
+            };
+            let requirements = parse_soname_deps(requires).map_err(|error| {
+                ResolveFailure::InvalidDependency(format!("{installed_cpv} REQUIRES: {error}"))
+            })?;
+            let mut broken = false;
+            for requirement in requirements {
+                if self.resolver.params.soname_provided.contains(&requirement) {
+                    continue;
+                }
+                let satisfied_before = !self
+                    .resolver
+                    .installed
+                    .match_soname(&requirement)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?
+                    .is_empty();
+                let satisfied_after = !final_db
+                    .match_soname(&requirement)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?
+                    .is_empty();
+                if satisfied_before && !satisfied_after {
+                    broken = true;
+                    break;
+                }
+            }
+            if !broken {
+                continue;
+            }
+
+            let (consumer_cp, _) = crate::version::split_cpv(&installed_cpv);
+            let consumer_slot = metadata.slot.as_deref().unwrap_or("0");
+            let atom = Atom::parse_with_options(
+                &format!("{consumer_cp}:{consumer_slot}"),
+                DEPENDENCY_ATOM_OPTIONS,
+            )
+            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+            let Some(rebuild_cpv) = self.select_available(&atom) else {
+                if self.resolver.params.complete_graph {
+                    continue;
+                }
+                if !self.resolver.matching_available(&atom).is_empty() {
+                    self.trace.forced_rebuild_missing = true;
+                    self.trace.forced_soname_rebuild_missing = true;
+                }
+                return Err(ResolveFailure::Unsatisfied(atom_to_request(&atom)));
+            };
+
+            let slot_key = package_slot_key(self.resolver.available, &rebuild_cpv);
+            let constraint = ProviderConstraint::Package {
+                atom: atom.clone(),
+                required_iuse: BTreeSet::new(),
+            };
+            let is_new_constraint = self
+                .constraints_by_slot
+                .get(&slot_key)
+                .is_none_or(|constraints| !constraints.contains(&constraint));
+            if is_new_constraint {
+                self.trace.versions.push(VersionChoice {
+                    atom,
+                    required_iuse: BTreeSet::new(),
+                    slot_key,
+                    selected: rebuild_cpv.clone(),
+                    is_target: false,
+                });
+                self.record_constraint(&rebuild_cpv, constraint);
+            }
+            self.expand_cpv(&rebuild_cpv, false, 0)?;
+        }
+        Ok(())
+    }
+
+    fn apply_build_dependency_rebuilds(&mut self) -> Result<(), ResolveFailure> {
+        if !self.resolver.params.rebuild.enabled() {
+            return Ok(());
+        }
+        let roots = self
+            .rebuild_triggers
+            .get_or_insert_with(|| self.selected.clone())
+            .clone();
+        let triggers: Vec<String> = roots
+            .into_iter()
+            .filter(|cpv| self.resolver.selected_triggers_rebuild(cpv))
+            .collect();
+        if triggers.is_empty() {
+            return Ok(());
+        }
+
+        for (installed_cpv, installed_metadata) in self.resolver.installed.iter() {
+            if self.selected.iter().any(|selected| {
+                package_slot_key(self.resolver.available, selected)
+                    == package_slot_key(self.resolver.installed, installed_cpv)
+            }) || filter_list_matches(
+                &self.resolver.params.rebuild.exclude,
+                installed_cpv,
+                installed_metadata,
+            ) {
+                continue;
+            }
+            let (cp, _) = crate::version::split_cpv(installed_cpv);
+            let slot = installed_metadata.slot.as_deref().unwrap_or("0");
+            let atom = Atom::parse_with_options(&format!("{cp}:{slot}"), DEPENDENCY_ATOM_OPTIONS)
+                .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+            let Some(rebuild_cpv) = self.select_available(&atom) else {
+                continue;
+            };
+            let Some(metadata) = self.resolver.source_metadata(&rebuild_cpv).cloned() else {
+                continue;
+            };
+            let use_flags = self
+                .resolver
+                .params
+                .effective_use_for(&rebuild_cpv, &metadata);
+            let build_deps =
+                dependency_atoms_for_keys(&metadata, &["BDEPEND", "DEPEND"], &use_flags)?;
+            let Some(trigger) = triggers.iter().find(|trigger| {
+                build_deps.iter().any(|dependency| {
+                    package_matches_atom(self.resolver.available, trigger, dependency)
+                })
+            }) else {
+                continue;
+            };
+
+            let slot_key = package_slot_key(self.resolver.available, &rebuild_cpv);
+            let constraint = ProviderConstraint::Package {
+                atom: atom.clone(),
+                required_iuse: BTreeSet::new(),
+            };
+            if self
+                .constraints_by_slot
+                .get(&slot_key)
+                .is_none_or(|constraints| !constraints.contains(&constraint))
+            {
+                self.trace.versions.push(VersionChoice {
+                    atom,
+                    required_iuse: BTreeSet::new(),
+                    slot_key,
+                    selected: rebuild_cpv.clone(),
+                    is_target: false,
+                });
+                self.record_constraint(&rebuild_cpv, constraint);
+            }
+            self.expand_cpv(&rebuild_cpv, false, 0)?;
+            self.add_edge(
+                rebuild_cpv,
+                trigger.clone(),
+                DependencyPriority {
+                    kind: DependencyKind::Bdepend,
+                    satisfied: false,
+                    slot_operator: false,
+                },
+            );
+        }
         Ok(())
     }
 
     /// Collects the dependency atoms of `cpv` by reducing its dependency
     /// strings with the active USE flags, resolving `|| ( ... )` choices with
     /// cross-choice overlap minimization (bug 632026).
-    fn dependencies_of(&self, cpv: &str) -> Result<Vec<(Atom, Option<bool>)>, ResolveFailure> {
-        let Some(metadata) = self.resolver.available.metadata(cpv) else {
+    fn dependencies_of(
+        &mut self,
+        cpv: &str,
+        include_argument_test_deps: bool,
+    ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
+        let Some(metadata) = self.resolver.available.metadata(cpv).cloned() else {
             return Ok(Vec::new());
         };
-        let use_list: Vec<&str> = self
-            .resolver
-            .params
-            .use_flags
-            .iter()
-            .map(String::as_str)
-            .collect();
+        self.dependencies_from_metadata(cpv, &metadata, include_argument_test_deps)
+    }
+
+    fn dependencies_from_metadata(
+        &mut self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        include_argument_test_deps: bool,
+    ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
+        let selected_use = if is_binary_metadata(metadata) {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            self.resolver.params.effective_use_for(cpv, metadata)
+        };
+        let use_list: Vec<&str> = selected_use.iter().map(String::as_str).collect();
         let options = UseReduceOptions {
             uselist: &use_list,
             ..UseReduceOptions::default()
         };
+        let include_test_deps = include_argument_test_deps
+            && self.resolver.params.with_test_deps
+            && !selected_use.contains("test")
+            && metadata.iuse.iter().any(|flag| flag == "test");
+        let test_subset = ["test"];
 
         let mut atoms = Vec::new();
-        let mut or_choices: Vec<Vec<Vec<(Atom, Option<bool>)>>> = Vec::new();
+        let mut or_choices: Vec<Vec<Vec<DependencyAtom>>> = Vec::new();
         for key in &self.resolver.params.dep_keys {
+            let Some(kind) = DependencyKind::from_key(key) else {
+                continue;
+            };
+            if is_binary_metadata(metadata) && kind.is_build() {
+                continue;
+            }
             let Some(dep_str) = metadata.deps.get(key) else {
                 continue;
             };
             if dep_str.trim().is_empty() {
                 continue;
             }
+            let mut key_atoms = Vec::new();
+            let mut key_choices = Vec::new();
+            if include_test_deps {
+                let mut test_use_list = use_list.clone();
+                test_use_list.push("test");
+                let test_options = UseReduceOptions {
+                    uselist: &test_use_list,
+                    subset: Some(&test_subset),
+                    ..UseReduceOptions::default()
+                };
+                let reduced = use_reduce(dep_str, &test_options)
+                    .map_err(|err| ResolveFailure::InvalidDependency(err.to_string()))?;
+                self.collect_atoms(&reduced, &mut key_atoms, &mut key_choices)?;
+            }
             let reduced = use_reduce(dep_str, &options)
                 .map_err(|err| ResolveFailure::InvalidDependency(err.to_string()))?;
-            self.collect_atoms(&reduced, &mut atoms, &mut or_choices)?;
+            self.collect_atoms(&reduced, &mut key_atoms, &mut key_choices)?;
+            let key_required_iuse: Vec<BTreeSet<String>> = key_atoms
+                .iter()
+                .map(|(atom, _)| atom_required_iuse(atom))
+                .collect();
+            bind_parent_use_deps(&mut key_atoms, &selected_use)?;
+            atoms.extend(key_atoms.into_iter().zip(key_required_iuse).map(
+                |((atom, blocker), required_iuse)| DependencyAtom {
+                    atom,
+                    blocker,
+                    kind,
+                    required_iuse,
+                },
+            ));
+            for mut branches in key_choices {
+                let mut bound_branches = Vec::new();
+                for mut branch in branches.drain(..) {
+                    let required_iuse: Vec<BTreeSet<String>> = branch
+                        .iter()
+                        .map(|(atom, _)| atom_required_iuse(atom))
+                        .collect();
+                    bind_parent_use_deps(&mut branch, &selected_use)?;
+                    bound_branches.push(
+                        branch
+                            .into_iter()
+                            .zip(required_iuse)
+                            .map(|((atom, blocker), required_iuse)| DependencyAtom {
+                                atom,
+                                blocker,
+                                kind,
+                                required_iuse,
+                            })
+                            .collect(),
+                    );
+                }
+                or_choices.push(bound_branches);
+            }
         }
         // Resolve the package's || ( ... ) choices together so overlapping
         // alternatives like "|| ( A B ) || ( B C )" share a provider (B).
-        self.resolve_or_choices(&or_choices, &mut atoms);
+        self.resolve_or_choices(cpv, &or_choices, &mut atoms);
         Ok(atoms)
     }
 
@@ -844,16 +3981,30 @@ impl GraphBuilder<'_> {
     /// choice, a branch overlapping another unresolved choice (minimize the
     /// number of providers), then the first available branch.
     fn resolve_or_choices(
-        &self,
-        or_choices: &[Vec<Vec<(Atom, Option<bool>)>>],
-        out: &mut Vec<(Atom, Option<bool>)>,
+        &mut self,
+        owner: &str,
+        or_choices: &[Vec<Vec<DependencyAtom>>],
+        out: &mut Vec<DependencyAtom>,
     ) {
-        let mut committed: BTreeSet<String> = BTreeSet::new();
+        let mut committed: BTreeSet<String> = self
+            .selected
+            .iter()
+            .filter(|cpv| cpv.as_str() != owner)
+            .cloned()
+            .collect();
         for (index, branches) in or_choices.iter().enumerate() {
-            let chosen = self.pick_branch(branches, &committed, or_choices, index);
-            for (atom, blk) in &chosen {
-                if blk.is_none()
-                    && let Some(cpv) = self.resolver.select_available(atom)
+            let key = (owner.to_string(), index);
+            let viable = self.viable_branch_indices(branches);
+            let (selected, chosen) =
+                self.pick_branch(&key, branches, &viable, &committed, or_choices, index);
+            self.trace.choices.push(ChoicePoint {
+                key,
+                selected,
+                viable,
+            });
+            for dependency in &chosen {
+                if dependency.blocker.is_none()
+                    && let Some(cpv) = self.select_dependency(dependency)
                 {
                     committed.insert(cpv);
                 }
@@ -866,52 +4017,131 @@ impl GraphBuilder<'_> {
     /// already committed by earlier choices and the remaining choices.
     fn pick_branch(
         &self,
-        branches: &[Vec<(Atom, Option<bool>)>],
+        key: &ChoiceKey,
+        branches: &[Vec<DependencyAtom>],
+        viable: &BTreeSet<usize>,
         committed: &BTreeSet<String>,
-        all_choices: &[Vec<Vec<(Atom, Option<bool>)>>],
+        all_choices: &[Vec<Vec<DependencyAtom>>],
         index: usize,
-    ) -> Vec<(Atom, Option<bool>)> {
-        // 1. A branch already satisfied by installed packages.
-        if let Some(branch) = branches.iter().find(|b| {
-            b.iter()
-                .all(|(a, blk)| blk.is_some() || self.resolver.installed_satisfies(a))
-        }) {
-            return branch.clone();
+    ) -> (usize, Vec<DependencyAtom>) {
+        let candidates = || {
+            branches.iter().enumerate().filter(|(branch, _)| {
+                viable.contains(branch)
+                    && self
+                        .rejected_choices
+                        .get(key)
+                        .is_none_or(|rejected| !rejected.contains(branch))
+            })
+        };
+        // Identical choices share the first viable provider. This preserves
+        // dependency order without pulling one slot for each repeated group.
+        if all_choices
+            .iter()
+            .skip(index + 1)
+            .any(|choice| choice == branches)
+            && let Some((selected, branch)) = candidates().next()
+        {
+            return (selected, branch.clone());
         }
-        // 2. A branch whose providers are already committed by an earlier choice.
-        if let Some(branch) = branches.iter().find(|b| {
-            b.iter().all(|(a, blk)| {
-                blk.is_some()
+        // 1. A branch already satisfied by installed packages.
+        if let Some((selected, branch)) = candidates().find(|(_, b)| {
+            b.iter().all(|dependency| {
+                dependency.blocker.is_some()
                     || self
                         .resolver
-                        .select_available(a)
+                        .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
+            })
+        }) {
+            return (selected, branch.clone());
+        }
+        // 2. A branch whose providers are already committed by an earlier choice.
+        if let Some((selected, branch)) = candidates().find(|(_, b)| {
+            b.iter().all(|dependency| {
+                dependency.blocker.is_some()
+                    || self
+                        .select_dependency(dependency)
                         .is_some_and(|cpv| committed.contains(&cpv))
             })
         }) {
-            return branch.clone();
+            return (selected, branch.clone());
         }
         // 3. A branch whose provider also satisfies a later, not-yet-resolved
         //    choice (so one package covers both) — minimize children.
-        if let Some(branch) = branches.iter().find(|b| {
-            b.iter().any(|(a, blk)| {
-                blk.is_none()
+        if let Some((selected, branch)) = candidates().find(|(_, b)| {
+            b.iter().any(|dependency| {
+                dependency.blocker.is_none()
                     && self
-                        .resolver
-                        .select_available(a)
+                        .select_dependency(dependency)
                         .is_some_and(|cpv| self.satisfies_other_choice(&cpv, all_choices, index))
             })
         }) {
-            return branch.clone();
+            return (selected, branch.clone());
         }
-        // 4. The first branch whose atoms are all available.
-        if let Some(branch) = branches.iter().find(|b| {
-            b.iter()
-                .all(|(a, blk)| blk.is_some() || self.resolver.select_available(a).is_some())
-        }) {
-            return branch.clone();
+        // 4. Avoid replacing an unmasked installed package with an older one
+        // when another available branch does not require a downgrade.
+        if let Some((selected, branch)) =
+            candidates().find(|(_, b)| !self.branch_downgrades_unmasked(b))
+        {
+            return (selected, branch.clone());
         }
-        // 5. Fall back to the first branch (surfaces an unsatisfied error later).
-        branches.first().cloned().unwrap_or_default()
+        // 5. The first branch whose atoms are all available.
+        if let Some((selected, branch)) = candidates().next() {
+            return (selected, branch.clone());
+        }
+        // 6. Reuse a previously tried viable branch before selecting an
+        // unavailable branch merely to manufacture a different failure.
+        viable
+            .iter()
+            .next()
+            .and_then(|selected| branches.get(*selected).map(|branch| (*selected, branch)))
+            .or_else(|| {
+                branches.iter().enumerate().find(|(branch, _)| {
+                    self.rejected_choices
+                        .get(key)
+                        .is_none_or(|rejected| !rejected.contains(branch))
+                })
+            })
+            .map(|(selected, branch)| (selected, branch.clone()))
+            .unwrap_or_default()
+    }
+
+    fn viable_branch_indices(&self, branches: &[Vec<DependencyAtom>]) -> BTreeSet<usize> {
+        branches
+            .iter()
+            .enumerate()
+            .filter(|(_, branch)| {
+                branch.iter().all(|dependency| {
+                    dependency.blocker.is_some()
+                        || self
+                            .resolver
+                            .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
+                        || self.select_dependency(dependency).is_some()
+                })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn branch_downgrades_unmasked(&self, branch: &[DependencyAtom]) -> bool {
+        branch.iter().any(|dependency| {
+            if dependency.blocker.is_some() {
+                return false;
+            }
+            let Some(candidate) = self.select_dependency(dependency) else {
+                return false;
+            };
+            let slot_key = package_slot_key(self.resolver.available, &candidate);
+            self.resolver
+                .installed
+                .cpv_all()
+                .into_iter()
+                .any(|installed| {
+                    package_slot_key(self.resolver.installed, &installed) == slot_key
+                        && crate::version::cpv_cmp(&installed, &candidate)
+                            == std::cmp::Ordering::Greater
+                        && !self.resolver.is_masked(&installed)
+                })
+        })
     }
 
     /// True when `cpv` satisfies at least one branch-atom of some choice other
@@ -919,14 +4149,19 @@ impl GraphBuilder<'_> {
     fn satisfies_other_choice(
         &self,
         cpv: &str,
-        all_choices: &[Vec<Vec<(Atom, Option<bool>)>>],
+        all_choices: &[Vec<Vec<DependencyAtom>>],
         index: usize,
     ) -> bool {
         all_choices.iter().enumerate().any(|(other, branches)| {
             other != index
                 && branches.iter().any(|b| {
-                    b.iter().any(|(a, blk)| {
-                        blk.is_none() && package_matches_atom(self.resolver.available, cpv, a)
+                    b.iter().any(|dependency| {
+                        dependency.blocker.is_none()
+                            && self
+                                .resolver
+                                .matching_available_for(&dependency.atom, &dependency.required_iuse)
+                                .iter()
+                                .any(|candidate| candidate == cpv)
                     })
                 })
         })
@@ -935,52 +4170,378 @@ impl GraphBuilder<'_> {
     /// Finalizes the graph: triggers slot-operator rebuilds, checks blockers,
     /// then topologically orders the selected packages so dependencies precede
     /// dependents.
-    fn finish(mut self) -> Result<Vec<String>, ResolveFailure> {
-        self.apply_slot_operator_rebuilds();
+    fn finish(self) -> Result<Vec<ResolverPlanItem>, ResolveFailure> {
         self.check_blockers()?;
         self.check_required_use()?;
-        topological_order(&self.selected, &self.edges)
+        self.check_installed_constraints()?;
+        self.check_complete_graph()?;
+        let order = match topological_order(&self.selected, &self.edges) {
+            Err(ResolveFailure::CircularDependency(cycle))
+                if !self.slot_operator_conflicts.is_empty() =>
+            {
+                let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
+                conflicts.extend(self.slot_operator_conflicts.iter().cloned());
+                return Err(ResolveFailure::Unsolved { conflicts });
+            }
+            Err(failure) => return Err(failure),
+            Ok(order) => order,
+        };
+        let uninstalls = self.blocker_uninstalls(&order)?;
+        let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
+        let mut after: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
+        for (owner, strong, item) in uninstalls {
+            if strong {
+                before.entry(owner).or_default().push(item);
+            } else {
+                after.entry(owner).or_default().push(item);
+            }
+        }
+        let mut plan = Vec::new();
+        for cpv in order {
+            plan.append(&mut before.remove(&cpv).unwrap_or_default());
+            plan.push(ResolverPlanItem::Merge(MergeItem {
+                cpv: cpv.clone(),
+                already_installed: false,
+            }));
+            plan.append(&mut after.remove(&cpv).unwrap_or_default());
+        }
+        Ok(plan)
+    }
+
+    fn blocker_uninstalls(
+        &self,
+        order: &[String],
+    ) -> Result<Vec<(String, bool, ResolverPlanItem)>, ResolveFailure> {
+        let positions: BTreeMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(index, cpv)| (cpv.as_str(), index))
+            .collect();
+        let mut planned = BTreeSet::new();
+        let mut operations = Vec::new();
+        for (blocker, owner) in &self.blockers {
+            if !self.selected.contains(owner) {
+                continue;
+            }
+            for installed in self.resolver.installed.cpv_all() {
+                if planned.contains(&installed)
+                    || !package_matches_atom(self.resolver.installed, &installed, blocker)
+                {
+                    continue;
+                }
+                let (blocked_cp, _) = crate::version::split_cpv(&installed);
+                let replacement = self
+                    .selected
+                    .iter()
+                    .filter(|selected| crate::version::split_cpv(selected).0 == blocked_cp)
+                    .max_by(|left, right| crate::version::cpv_cmp(left, right))
+                    .cloned();
+                let Some(replacement) = replacement else {
+                    return Err(ResolveFailure::Blocked {
+                        blocker: blocker.to_string(),
+                        blocked: format!("{installed} (from {owner})"),
+                    });
+                };
+                let same_slot = package_slot_key(self.resolver.installed, &installed)
+                    == package_slot_key(self.resolver.available, &replacement);
+                if same_slot && positions.get(replacement.as_str()) <= positions.get(owner.as_str())
+                {
+                    continue;
+                }
+                planned.insert(installed.clone());
+                let blocker = blocker.to_string();
+                let strong = blocker.starts_with("!!");
+                operations.push((
+                    owner.clone(),
+                    strong,
+                    ResolverPlanItem::Uninstall {
+                        cpv: installed,
+                        blocker,
+                        replacement,
+                    },
+                ));
+            }
+        }
+        Ok(operations)
+    }
+
+    fn final_package_db(&self) -> PackageDb {
+        let replaced_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let mut final_db = PackageDb::new();
+        for (cpv, metadata) in self.resolver.installed.iter() {
+            if !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv)) {
+                final_db.insert(cpv, metadata.clone());
+            }
+        }
+        for cpv in &self.selected {
+            let Some(metadata) = self.resolver.available.metadata(cpv) else {
+                continue;
+            };
+            let mut metadata = metadata.clone();
+            metadata.use_enabled = self
+                .resolver
+                .params
+                .effective_use_for(cpv, &metadata)
+                .into_iter()
+                .collect();
+            final_db.insert(cpv, metadata);
+        }
+        final_db
+    }
+
+    fn check_installed_constraints(&self) -> Result<(), ResolveFailure> {
+        let final_db = self.final_package_db();
+        for constraint in &self.installed_constraints {
+            let stale_owner_replaced = constraint.stale_owner.as_ref().is_some_and(|owner| {
+                let owner_slot = package_slot_key(self.resolver.installed, owner);
+                self.selected.iter().any(|selected| {
+                    package_slot_key(self.resolver.available, selected) == owner_slot
+                })
+            });
+            if !stale_owner_replaced && final_db.match_atom(&constraint.atom).is_empty() {
+                return Err(ResolveFailure::Unsatisfied(atom_to_request(
+                    &constraint.atom,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn first_broken_installed_constraint(&self) -> Option<(SlotKey, ProviderConstraint)> {
+        let final_db = self.final_package_db();
+        for constraint in &self.installed_constraints {
+            let Some(stale_owner) = constraint.stale_owner.as_ref() else {
+                continue;
+            };
+            let owner_slot = package_slot_key(self.resolver.installed, stale_owner);
+            let stale_owner_replaced = self
+                .selected
+                .iter()
+                .any(|selected| package_slot_key(self.resolver.available, selected) == owner_slot);
+            if stale_owner_replaced || !final_db.match_atom(&constraint.atom).is_empty() {
+                continue;
+            }
+            let Some(selected) = self
+                .selected
+                .iter()
+                .find(|cpv| crate::version::split_cpv(cpv).0 == constraint.atom.cp())
+            else {
+                continue;
+            };
+            return Some((
+                package_slot_key(self.resolver.available, selected),
+                ProviderConstraint::Package {
+                    atom: constraint.atom.clone(),
+                    required_iuse: BTreeSet::new(),
+                },
+            ));
+        }
+        None
     }
 
     /// Each selected package's `REQUIRED_USE` must be satisfied by the active
     /// USE flags (restricted to the package's IUSE domain). Mirrors emerge
     /// rejecting a package whose REQUIRED_USE fails.
     fn check_required_use(&self) -> Result<(), ResolveFailure> {
-        let use_flags: BTreeSet<&str> = self
-            .resolver
-            .params
-            .use_flags
-            .iter()
-            .map(String::as_str)
-            .collect();
         for cpv in &self.selected {
-            let Some(meta) = self.resolver.available.metadata(cpv) else {
+            if let Some(failure) = self.resolver.required_use_failure(cpv) {
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// Probe current, non-downgrade parent ebuilds for `:=` dependencies that
+    /// can move away from an installed binding. This seeds the ordinary
+    /// reverse-rebuild closure with the new child and its parent.
+    fn apply_slot_operator_update_probes(&mut self) -> Result<(), ResolveFailure> {
+        if !self.resolver.params.update {
+            return Ok(());
+        }
+
+        let parents: Vec<String> = self.expanded_installed.keys().cloned().collect();
+        for installed_parent in parents {
+            let Some(installed_metadata) =
+                self.resolver.installed.metadata(&installed_parent).cloned()
+            else {
                 continue;
             };
-            let Some(required_use) = meta.deps.get("REQUIRED_USE") else {
+            let (parent_cp, _) = crate::version::split_cpv(&installed_parent);
+            let parent_slot = installed_metadata.slot.as_deref().unwrap_or("0");
+            let parent_atom = Atom::parse_with_options(
+                &format!("{parent_cp}:{parent_slot}"),
+                DEPENDENCY_ATOM_OPTIONS,
+            )
+            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+            let Some(replacement_parent) = self.select_available(&parent_atom) else {
                 continue;
             };
-            if required_use.trim().is_empty() {
+            if crate::version::cpv_cmp(&replacement_parent, &installed_parent)
+                == std::cmp::Ordering::Less
+                && !self.resolver.is_masked(&installed_parent)
+            {
                 continue;
             }
-            let iuse: BTreeSet<&str> = meta.iuse.iter().map(String::as_str).collect();
-            let enabled: Vec<&str> = use_flags
-                .iter()
-                .copied()
-                .filter(|f| iuse.contains(f))
-                .collect();
-            let satisfied = crate::dep::check_required_use(
-                required_use,
-                &enabled,
-                |flag| iuse.contains(flag),
-                meta.eapi.as_deref(),
-            )
-            .unwrap_or(true);
-            if !satisfied {
-                return Err(ResolveFailure::RequiredUseUnsatisfied {
-                    cpv: cpv.clone(),
-                    required_use: required_use.clone(),
-                });
+            let Some(source_metadata) = self.resolver.source_metadata(&replacement_parent).cloned()
+            else {
+                continue;
+            };
+            let installed_use: BTreeSet<String> =
+                installed_metadata.use_enabled.iter().cloned().collect();
+            let source_use = self
+                .resolver
+                .params
+                .effective_use_for(&replacement_parent, &source_metadata);
+            let Some(installed_atoms) = slot_operator_dependencies(
+                &installed_metadata,
+                &self.resolver.params.dep_keys,
+                &installed_use,
+            ) else {
+                continue;
+            };
+            let Some(source_atoms) = slot_operator_dependencies(
+                &source_metadata,
+                &self.resolver.params.dep_keys,
+                &source_use,
+            ) else {
+                continue;
+            };
+
+            for source in source_atoms {
+                let source_atom = Atom::parse_with_options(&source, DEPENDENCY_ATOM_OPTIONS)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+                let required_iuse = atom_required_iuse(&source_atom);
+                let mut bound = vec![(source_atom, None)];
+                bind_parent_use_deps(&mut bound, &source_use)?;
+                let source_atom = bound.pop().expect("one bound slot atom").0;
+
+                for installed in &installed_atoms {
+                    let installed_atom =
+                        Atom::parse_with_options(installed, DEPENDENCY_ATOM_OPTIONS).map_err(
+                            |error| ResolveFailure::InvalidDependency(error.to_string()),
+                        )?;
+                    if installed_atom.cp() != source_atom.cp()
+                        || installed_atom.sub_slot().is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(source_slot) = source_atom.slot()
+                        && source_slot != installed_atom.slot().unwrap_or("0")
+                    {
+                        continue;
+                    }
+
+                    let Some(child) = self.resolver.select_available_search_for(
+                        &source_atom,
+                        &required_iuse,
+                        &self.pins,
+                        &self.rejected_versions,
+                    ) else {
+                        continue;
+                    };
+                    let (selected_slot, selected_sub_slot) =
+                        package_slot_identity(self.resolver.available, &child);
+                    let installed_slot = installed_atom.slot().unwrap_or("0");
+                    let installed_sub_slot = installed_atom.sub_slot().unwrap_or(installed_slot);
+                    if selected_slot == installed_slot && selected_sub_slot == installed_sub_slot {
+                        continue;
+                    }
+
+                    let old_child = self.resolver.installed.cpv_all().into_iter().rfind(|cpv| {
+                        crate::version::split_cpv(cpv).0 == source_atom.cp()
+                            && self
+                                .resolver
+                                .installed
+                                .metadata(cpv)
+                                .and_then(|metadata| metadata.slot.as_deref())
+                                .unwrap_or("0")
+                                == installed_slot
+                    });
+                    let child_downgrade = old_child.as_ref().is_some_and(|old| {
+                        crate::version::cpv_cmp(&child, old) == std::cmp::Ordering::Less
+                            && !self.resolver.is_masked(old)
+                    });
+
+                    if !child_downgrade {
+                        if selected_slot != installed_slot {
+                            self.slot_replacements
+                                .insert((source_atom.cp(), installed_slot.to_string()));
+                        }
+                        self.slot_operator_conflicts.insert(
+                            ConflictDiagnostic::SlotOperatorRebuild {
+                                dependent: installed_parent.clone(),
+                                dependency: source_atom.cp(),
+                                installed_binding: format!("{installed_slot}/{installed_sub_slot}"),
+                                selected_binding: format!("{selected_slot}/{selected_sub_slot}"),
+                            },
+                        );
+
+                        if self.resolver.installed.metadata(&child).is_none()
+                            || package_slot_identity(self.resolver.installed, &child)
+                                != package_slot_identity(self.resolver.available, &child)
+                        {
+                            let slot_key = package_slot_key(self.resolver.available, &child);
+                            let constraint = ProviderConstraint::Package {
+                                atom: source_atom.clone(),
+                                required_iuse: required_iuse.clone(),
+                            };
+                            if self
+                                .constraints_by_slot
+                                .get(&slot_key)
+                                .is_none_or(|constraints| !constraints.contains(&constraint))
+                            {
+                                self.trace.versions.push(VersionChoice {
+                                    atom: source_atom.clone(),
+                                    required_iuse: required_iuse.clone(),
+                                    slot_key,
+                                    selected: child.clone(),
+                                    is_target: false,
+                                });
+                                self.record_constraint(&child, constraint);
+                            }
+                            self.expand_cpv(&child, false, 0)?;
+                        }
+                    }
+
+                    let parent_slot_key =
+                        package_slot_key(self.resolver.available, &replacement_parent);
+                    let parent_constraint = ProviderConstraint::Package {
+                        atom: parent_atom.clone(),
+                        required_iuse: BTreeSet::new(),
+                    };
+                    if self
+                        .constraints_by_slot
+                        .get(&parent_slot_key)
+                        .is_none_or(|constraints| !constraints.contains(&parent_constraint))
+                    {
+                        self.trace.versions.push(VersionChoice {
+                            atom: parent_atom.clone(),
+                            required_iuse: BTreeSet::new(),
+                            slot_key: parent_slot_key,
+                            selected: replacement_parent.clone(),
+                            is_target: false,
+                        });
+                        self.record_constraint(&replacement_parent, parent_constraint);
+                    }
+                    if let Some(failure) = self.resolver.required_use_failure(&replacement_parent) {
+                        self.trace.forced_rebuild_required_use = true;
+                        return Err(failure);
+                    }
+                    self.expand_cpv(&replacement_parent, false, 0)?;
+                    self.add_edge(
+                        replacement_parent.clone(),
+                        child,
+                        DependencyPriority {
+                            kind: DependencyKind::Rdepend,
+                            satisfied: false,
+                            slot_operator: true,
+                        },
+                    );
+                }
             }
         }
         Ok(())
@@ -993,36 +4554,234 @@ impl GraphBuilder<'_> {
     /// For each dependency cpv selected for merge, find installed packages that
     /// declare a `:=`/`:slot=` dep on its cp bound to a different sub-slot, and
     /// add the available rebuild of that dependent to the merge graph.
-    fn apply_slot_operator_rebuilds(&mut self) {
-        let mut rebuilds: Vec<(String, String)> = Vec::new();
-        for dep_cpv in self.selected.clone() {
+    fn apply_slot_operator_rebuilds(&mut self) -> Result<(), ResolveFailure> {
+        let mut scanned = BTreeSet::new();
+        while let Some(dep_cpv) = self
+            .selected
+            .iter()
+            .find(|cpv| !scanned.contains(*cpv))
+            .cloned()
+        {
+            scanned.insert(dep_cpv.clone());
             let Some(new_sub) = self.resolver.available_sub_slot(&dep_cpv) else {
                 continue;
             };
             let (dep_cp, _) = crate::version::split_cpv(&dep_cpv);
-            for (inst_cpv, bound_sub) in self.resolver.installed_slot_op_bindings(&dep_cp) {
+            if !self.resolver.params.update
+                && self.resolver.installed.metadata(&dep_cpv).is_some()
+                && package_slot_identity(self.resolver.installed, &dep_cpv)
+                    == package_slot_identity(self.resolver.available, &dep_cpv)
+            {
+                continue;
+            }
+            let new_slot = self
+                .resolver
+                .available
+                .metadata(&dep_cpv)
+                .and_then(|metadata| metadata.slot.clone())
+                .unwrap_or_else(|| "0".to_string());
+            let replaced_slot = self
+                .resolver
+                .installed
+                .metadata(&dep_cpv)
+                .map(|metadata| metadata.slot.as_deref().unwrap_or("0"))
+                .filter(|old_slot| *old_slot != new_slot.as_str())
+                .map(str::to_string);
+            for (inst_cpv, bound_slot, bound_sub) in
+                self.resolver.installed_slot_op_bindings(&dep_cp)
+            {
+                if bound_slot != new_slot
+                    && replaced_slot.as_deref() != Some(bound_slot.as_str())
+                    && !self
+                        .slot_replacements
+                        .contains(&(dep_cp.clone(), bound_slot.clone()))
+                {
+                    continue;
+                }
                 if bound_sub == new_sub {
                     continue; // Already built against this sub-slot.
                 }
                 let (inst_cp, _) = crate::version::split_cpv(&inst_cpv);
-                if let Some(rebuild) = self.resolver.select_available_cp(&inst_cp) {
-                    rebuilds.push((rebuild, dep_cpv.clone()));
+                let installed_slot = self
+                    .resolver
+                    .installed
+                    .metadata(&inst_cpv)
+                    .and_then(|metadata| metadata.slot.as_deref())
+                    .unwrap_or("0");
+                let atom = Atom::parse_with_options(
+                    &format!("{inst_cp}:{installed_slot}"),
+                    DEPENDENCY_ATOM_OPTIONS,
+                )
+                .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+                let rebuild_cpv = if let Some(available) = self.select_available(&atom) {
+                    available
+                } else {
+                    if self.resolver.matching_available(&atom).is_empty() {
+                        continue;
+                    }
+                    self.trace.forced_rebuild_missing = true;
+                    return Err(ResolveFailure::Unsatisfied(inst_cp));
+                };
+
+                if crate::version::cpv_cmp(&rebuild_cpv, &inst_cpv) == std::cmp::Ordering::Less
+                    && !self.resolver.is_masked(&inst_cpv)
+                {
+                    return Err(ResolveFailure::Unsatisfied(inst_cp));
+                }
+
+                if rebuild_cpv == dep_cpv {
+                    continue;
+                }
+                let slot_key = package_slot_key(self.resolver.available, &rebuild_cpv);
+                let constraint = ProviderConstraint::Package {
+                    atom: atom.clone(),
+                    required_iuse: BTreeSet::new(),
+                };
+                let is_new_constraint = self
+                    .constraints_by_slot
+                    .get(&slot_key)
+                    .is_none_or(|constraints| !constraints.contains(&constraint));
+                if is_new_constraint {
+                    self.trace.versions.push(VersionChoice {
+                        atom: atom.clone(),
+                        required_iuse: BTreeSet::new(),
+                        slot_key,
+                        selected: rebuild_cpv.clone(),
+                        is_target: false,
+                    });
+                    self.record_constraint(&rebuild_cpv, constraint);
+                }
+                if let Some(failure) = self.resolver.required_use_failure(&rebuild_cpv) {
+                    self.trace.forced_rebuild_required_use = true;
+                    return Err(failure);
+                }
+                self.expand_cpv(&rebuild_cpv, false, 0)?;
+                if self.post_depends_on(&dep_cpv, &rebuild_cpv)? {
+                    self.remove_edge_kind(&dep_cpv, &rebuild_cpv, DependencyKind::Pdepend);
+                }
+                // The rebuild must merge after its (new sub-slot) dependency.
+                self.add_edge(
+                    rebuild_cpv,
+                    dep_cpv.clone(),
+                    DependencyPriority {
+                        kind: DependencyKind::Rdepend,
+                        satisfied: false,
+                        slot_operator: true,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn post_depends_on(&self, cpv: &str, dependency: &str) -> Result<bool, ResolveFailure> {
+        let Some(metadata) = self.resolver.available.metadata(cpv) else {
+            return Ok(false);
+        };
+        let Some(expression) = metadata.raw("PDEPEND") else {
+            return Ok(false);
+        };
+        let selected_use = self.resolver.params.effective_use_for(cpv, metadata);
+        let use_list: Vec<&str> = selected_use.iter().map(String::as_str).collect();
+        let reduced = use_reduce(
+            expression,
+            &UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            },
+        )
+        .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+        let mut atoms = Vec::new();
+        collect_all_atoms(&reduced, &mut atoms);
+        Ok(atoms
+            .iter()
+            .any(|atom| package_matches_atom(self.resolver.available, dependency, atom)))
+    }
+
+    /// Builds the post-merge package view and verifies dependencies of every
+    /// installed package that the plan does not replace in the same cp+slot.
+    fn check_complete_graph(&self) -> Result<(), ResolveFailure> {
+        if !self.resolver.params.complete_graph {
+            return Ok(());
+        }
+
+        let replaced_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let retained: Vec<(String, crate::dbapi::PackageMetadata)> = self
+            .resolver
+            .installed
+            .iter()
+            .filter(|(cpv, _)| {
+                !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+            })
+            .map(|(cpv, metadata)| (cpv.to_string(), metadata.clone()))
+            .collect();
+
+        let final_db = self.final_package_db();
+
+        for (dependent, metadata) in retained {
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in &self.resolver.params.dep_keys {
+                let Some(expression) = metadata.raw(key) else {
+                    continue;
+                };
+                if expression.trim().is_empty() {
+                    continue;
+                }
+                let reduced = use_reduce(expression, &options)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+                let satisfied_before =
+                    dependency_nodes_satisfied(&reduced, self.resolver.installed)?;
+                if satisfied_before && !dependency_nodes_satisfied(&reduced, &final_db)? {
+                    return Err(ResolveFailure::CompleteGraphBreakage {
+                        dependent,
+                        dependency: expression.trim().to_string(),
+                    });
+                }
+            }
+
+            if self.resolver.params.soname_deps
+                && let Some(requires) = metadata.raw("REQUIRES")
+            {
+                for atom in parse_soname_deps(requires).map_err(|error| {
+                    ResolveFailure::InvalidDependency(format!("{dependent} REQUIRES: {error}"))
+                })? {
+                    if self.resolver.params.soname_provided.contains(&atom) {
+                        continue;
+                    }
+                    let satisfied_before = !self
+                        .resolver
+                        .installed
+                        .match_soname(&atom)
+                        .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?
+                        .is_empty();
+                    if satisfied_before
+                        && final_db
+                            .match_soname(&atom)
+                            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?
+                            .is_empty()
+                    {
+                        return Err(ResolveFailure::CompleteGraphBreakage {
+                            dependent,
+                            dependency: atom.to_string(),
+                        });
+                    }
                 }
             }
         }
-        for (rebuild_cpv, dep_cpv) in rebuilds {
-            if self.selected.insert(rebuild_cpv.clone()) {
-                self.edges.entry(rebuild_cpv.clone()).or_default();
-            }
-            // The rebuild must merge after its (new sub-slot) dependency.
-            self.edges.entry(rebuild_cpv).or_default().insert(dep_cpv);
-        }
+        Ok(())
     }
 
-    /// Returns the first cp with a slot conflict: two or more selected versions
-    /// that occupy the same cp+slot. Such a cp can be re-pinned to a single
-    /// shared version by the backtracker.
-    fn first_conflicting_cp(&self) -> Option<String> {
+    /// Returns the first slot conflict: two or more selected versions occupying
+    /// the same cp+slot. Other slots remain independently selectable.
+    fn first_conflicting_slot(&self) -> Option<SlotKey> {
         // Group selected cpvs by (cp, slot); a cp+slot with >1 version conflicts.
         let mut by_cp_slot: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for cpv in &self.selected {
@@ -1041,7 +4800,7 @@ impl GraphBuilder<'_> {
         by_cp_slot
             .into_iter()
             .find(|(_, cpvs)| cpvs.len() > 1)
-            .map(|((cp, _), _)| cp)
+            .map(|(slot_key, _)| slot_key)
     }
 
     /// A blocker atom must not match any package selected for merge.
@@ -1062,48 +4821,705 @@ impl GraphBuilder<'_> {
     }
 }
 
+fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
+    atom.parsed_use_deps()
+        .into_iter()
+        .flat_map(|deps| deps.tokens)
+        .filter(|token| token.default.is_none())
+        .map(|token| token.name)
+        .collect()
+}
+
+fn bind_parent_use_deps(
+    atoms: &mut [(Atom, Option<bool>)],
+    parent_use: &BTreeSet<String>,
+) -> Result<(), ResolveFailure> {
+    for (atom, _) in atoms {
+        let Some(raw) = atom.use_deps.as_deref() else {
+            continue;
+        };
+        let body = raw
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .ok_or_else(|| ResolveFailure::InvalidDependency(raw.to_string()))?;
+        let mut bound = Vec::new();
+        for raw_token in body.split(',') {
+            let (flag, negated, operator, default) = parse_conditional_use_dep(raw_token)?;
+            let parent_enabled = parent_use.contains(flag);
+            match operator {
+                Some('?') if parent_enabled != negated => {
+                    bound.push(format!("{flag}{default}"));
+                }
+                Some('?') => {}
+                Some('=') => {
+                    let enabled = parent_enabled != negated;
+                    bound.push(format!("{}{flag}{default}", if enabled { "" } else { "-" }));
+                }
+                None => bound.push(raw_token.to_string()),
+                Some(operator) => {
+                    return Err(ResolveFailure::InvalidDependency(format!(
+                        "unsupported USE dependency operator {operator}"
+                    )));
+                }
+            }
+        }
+        atom.use_deps = (!bound.is_empty()).then(|| format!("[{}]", bound.join(",")));
+    }
+    Ok(())
+}
+
+fn parse_conditional_use_dep(
+    raw: &str,
+) -> Result<(&str, bool, Option<char>, &str), ResolveFailure> {
+    let (negated, mut token) = match raw.strip_prefix('!') {
+        Some(token) => (true, token),
+        None => (false, raw),
+    };
+    if token.starts_with('-') {
+        return Ok((token.trim_start_matches('-'), false, None, ""));
+    }
+
+    let mut default = "";
+    if let Some(flag) = token.strip_suffix("(+)") {
+        token = flag;
+        default = "(+)";
+    } else if let Some(flag) = token.strip_suffix("(-)") {
+        token = flag;
+        default = "(-)";
+    }
+    let operator = token
+        .chars()
+        .next_back()
+        .filter(|operator| matches!(operator, '?' | '='));
+    if operator.is_some() {
+        token = &token[..token.len() - 1];
+    }
+    if default.is_empty() {
+        if let Some(flag) = token.strip_suffix("(+)") {
+            token = flag;
+            default = "(+)";
+        } else if let Some(flag) = token.strip_suffix("(-)") {
+            token = flag;
+            default = "(-)";
+        }
+    }
+    if token.is_empty() || (negated && operator.is_none()) {
+        return Err(ResolveFailure::InvalidDependency(format!(
+            "invalid USE dependency {raw}"
+        )));
+    }
+    Ok((token, negated, operator, default))
+}
+
+fn metadata_number(metadata: &PackageMetadata, key: &str) -> Option<u64> {
+    metadata.raw(key)?.trim().parse().ok()
+}
+
+fn is_binary_metadata(metadata: &PackageMetadata) -> bool {
+    metadata.raw(BINARY_MARKER) == Some("1")
+}
+
+fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPackageSource {
+    let Some(metadata) = db.metadata(cpv) else {
+        return ResolvedPackageSource::Source;
+    };
+    if !is_binary_metadata(metadata) {
+        return ResolvedPackageSource::Source;
+    }
+    ResolvedPackageSource::Binary {
+        build_id: metadata_number(metadata, "BUILD_ID"),
+        build_time: metadata_number(metadata, "BUILD_TIME"),
+        remote: metadata.raw(BINARY_REMOTE_MARKER) == Some("1"),
+    }
+}
+
+fn binary_profile_pins(
+    targets: &[&str],
+    candidates: &[BinaryPackageCandidate],
+) -> BTreeMap<String, (String, u64)> {
+    let requested: BTreeSet<&str> = targets.iter().copied().collect();
+    let mut pins = BTreeMap::new();
+    for candidate in candidates {
+        let Some(build_id) = candidate.build_id() else {
+            continue;
+        };
+        let plain = format!("={}-{}", candidate.cpv, build_id);
+        if requested.contains(plain.as_str()) {
+            pins.insert(plain, (candidate.cpv.clone(), build_id));
+        }
+        if let Some(repo) = candidate.metadata.repo.as_deref() {
+            let qualified = format!("={}-{}::{repo}", candidate.cpv, build_id);
+            if requested.contains(qualified.as_str()) {
+                pins.insert(qualified, (candidate.cpv.clone(), build_id));
+            }
+        }
+    }
+    pins
+}
+
+fn binary_filter_allows(
+    policy: &BinarySelectionPolicy,
+    cpv: &str,
+    metadata: &PackageMetadata,
+) -> bool {
+    let included = policy.include.is_empty() || filter_list_matches(&policy.include, cpv, metadata);
+    let explicitly_included = filter_list_matches(&policy.include, cpv, metadata);
+    included && (!filter_list_matches(&policy.exclude, cpv, metadata) || explicitly_included)
+}
+
+fn filter_list_matches(filters: &[String], cpv: &str, metadata: &PackageMetadata) -> bool {
+    filters
+        .iter()
+        .flat_map(|value| value.split_whitespace())
+        .any(|value| {
+            let value = if value.contains('/') {
+                value.to_string()
+            } else {
+                format!("*/{value}")
+            };
+            Atom::parse_with_options(&value, POLICY_ATOM_OPTIONS)
+                .ok()
+                .is_some_and(|atom| metadata.matches_atom(cpv, &atom))
+        })
+}
+
+fn binary_use_compatible(
+    params: &ResolveParams,
+    cpv: &str,
+    source: &PackageMetadata,
+    binary: &PackageMetadata,
+) -> bool {
+    let source_iuse: BTreeSet<&str> = source.iuse.iter().map(String::as_str).collect();
+    let binary_iuse: BTreeSet<&str> = binary.iuse.iter().map(String::as_str).collect();
+    if source_iuse != binary_iuse {
+        return false;
+    }
+    let desired = params.effective_use_for(cpv, source);
+    let built: BTreeSet<&str> = binary.use_enabled.iter().map(String::as_str).collect();
+    source_iuse
+        .iter()
+        .all(|flag| desired.contains(*flag) == built.contains(*flag))
+}
+
+fn binary_changed_deps_rejected(
+    params: &ResolveParams,
+    source: Option<&PackageMetadata>,
+    binary: &PackageMetadata,
+) -> bool {
+    let enforce = match params.binary.changed_deps {
+        BinaryChangedDeps::Enforce => true,
+        BinaryChangedDeps::Ignore => false,
+        BinaryChangedDeps::Automatic => params.binary.mode != BinarySelectionMode::Only,
+    };
+    enforce
+        && source
+            .is_some_and(|source| dependency_metadata_changed(binary, source, &params.dep_keys))
+}
+
+fn dependency_metadata_changed(
+    built: &PackageMetadata,
+    source: &PackageMetadata,
+    keys: &[String],
+) -> bool {
+    let use_flags: BTreeSet<String> = built.use_enabled.iter().cloned().collect();
+    match (
+        dependency_signature(built, keys, &use_flags),
+        dependency_signature(source, keys, &use_flags),
+    ) {
+        (Some(built), Some(source)) => built != source,
+        _ => true,
+    }
+}
+
+fn slot_operator_dependencies(
+    metadata: &PackageMetadata,
+    keys: &[String],
+    use_flags: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+    let options = UseReduceOptions {
+        uselist: &use_list,
+        ..UseReduceOptions::default()
+    };
+    let mut atoms = BTreeSet::new();
+    for key in keys {
+        let reduced = use_reduce(metadata.raw(key).unwrap_or_default(), &options).ok()?;
+        collect_slot_operator_dependencies(&reduced, &mut atoms);
+    }
+    Some(atoms)
+}
+
+fn collect_slot_operator_dependencies(nodes: &[Dep], atoms: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                if let Ok(atom) = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
+                    && atom.slot_operator() == Some("=")
+                {
+                    atoms.insert(atom.to_string());
+                }
+            }
+            Dep::Group(inner) => collect_slot_operator_dependencies(inner, atoms),
+        }
+    }
+}
+
+fn dependency_signature(
+    metadata: &PackageMetadata,
+    keys: &[String],
+    use_flags: &BTreeSet<String>,
+) -> Option<Vec<(String, String)>> {
+    let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+    let options = UseReduceOptions {
+        uselist: &use_list,
+        ..UseReduceOptions::default()
+    };
+    keys.iter()
+        .map(|key| {
+            let reduced = use_reduce(metadata.raw(key).unwrap_or_default(), &options).ok()?;
+            Some((key.clone(), canonical_dependency_nodes(&reduced)))
+        })
+        .collect()
+}
+
+fn canonical_dependency_nodes(nodes: &[Dep]) -> String {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Dep::Token(token) if token == "||" => "||".to_string(),
+            Dep::Token(token) => Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
+                .map(|mut atom| {
+                    atom.slot = None;
+                    atom.to_string()
+                })
+                .unwrap_or_else(|_| token.clone()),
+            Dep::Group(inner) => format!("({})", canonical_dependency_nodes(inner)),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn binary_forces_installed_downgrade(
+    metadata: &PackageMetadata,
+    available: &PackageDb,
+    installed: &PackageDb,
+    keys: &[String],
+) -> bool {
+    let use_flags: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+    let Ok(atoms) = dependency_atoms_for_keys(
+        metadata,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        &use_flags,
+    ) else {
+        return true;
+    };
+    atoms.into_iter().any(|atom| {
+        if atom.sub_slot().is_none() || !installed.match_atom(&atom).is_empty() {
+            return false;
+        }
+        let installed_match = installed.cpv_all().into_iter().rev().find(|cpv| {
+            let (cp, _) = crate::version::split_cpv(cpv);
+            cp == atom.cp()
+                && atom.slot().is_none_or(|slot| {
+                    installed
+                        .metadata(cpv)
+                        .and_then(|metadata| metadata.slot.as_deref())
+                        .unwrap_or("0")
+                        == slot
+                })
+        });
+        let Some(installed_match) = installed_match else {
+            return false;
+        };
+        available
+            .match_atom(&atom)
+            .pop()
+            .is_none_or(|available_match| {
+                crate::version::cpv_cmp(&available_match, &installed_match)
+                    != std::cmp::Ordering::Greater
+            })
+    })
+}
+
+fn dependency_atoms_for_keys(
+    metadata: &PackageMetadata,
+    keys: &[&str],
+    use_flags: &BTreeSet<String>,
+) -> Result<Vec<Atom>, ResolveFailure> {
+    let use_list: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+    let options = UseReduceOptions {
+        uselist: &use_list,
+        ..UseReduceOptions::default()
+    };
+    let mut atoms = Vec::new();
+    for key in keys {
+        let expression = metadata.raw(key).unwrap_or_default();
+        if expression.trim().is_empty() {
+            continue;
+        }
+        let reduced = use_reduce(expression, &options)
+            .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+        collect_all_atoms(&reduced, &mut atoms);
+    }
+    Ok(atoms)
+}
+
+fn version_without_revision(version: &str) -> &str {
+    version
+        .rsplit_once("-r")
+        .filter(|(_, revision)| revision.chars().all(|character| character.is_ascii_digit()))
+        .map_or(version, |(base, _)| base)
+}
+
+fn package_slot_key(db: &PackageDb, cpv: &str) -> SlotKey {
+    let (cp, _) = crate::version::split_cpv(cpv);
+    let slot = db
+        .metadata(cpv)
+        .and_then(|metadata| metadata.slot.clone())
+        .unwrap_or_else(|| "0".to_string());
+    (cp, slot)
+}
+
+fn package_slot_identity(db: &PackageDb, cpv: &str) -> (String, String) {
+    let metadata = db.metadata(cpv);
+    let slot = metadata
+        .and_then(|metadata| metadata.slot.clone())
+        .unwrap_or_else(|| "0".to_string());
+    let sub_slot = metadata
+        .and_then(|metadata| metadata.sub_slot.clone())
+        .unwrap_or_else(|| slot.clone());
+    (slot, sub_slot)
+}
+
+/// Evaluates a USE-reduced package dependency expression against a concrete
+/// package database. Sequences require every term; `||` groups require one
+/// complete branch. Blockers are satisfied only when their atom is absent.
+fn dependency_nodes_satisfied(nodes: &[Dep], packages: &PackageDb) -> Result<bool, ResolveFailure> {
+    let mut iter = nodes.iter();
+    while let Some(node) = iter.next() {
+        let satisfied = match node {
+            Dep::Token(token) if token == "||" => {
+                let Some(Dep::Group(choices)) = iter.next() else {
+                    return Err(ResolveFailure::InvalidDependency(
+                        "|| without a choice group".to_string(),
+                    ));
+                };
+                let mut any = false;
+                for choice in choices {
+                    if dependency_node_satisfied(choice, packages)? {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            }
+            Dep::Token(_) => dependency_node_satisfied(node, packages)?,
+            Dep::Group(inner) => dependency_nodes_satisfied(inner, packages)?,
+        };
+        if !satisfied {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn dependency_node_satisfied(node: &Dep, packages: &PackageDb) -> Result<bool, ResolveFailure> {
+    match node {
+        Dep::Token(token) => {
+            let (atom, blocker) = parse_dep_token(token)?;
+            let matched = package_matches_atom_set(packages, &atom);
+            Ok(if blocker.is_some() { !matched } else { matched })
+        }
+        Dep::Group(inner) => dependency_nodes_satisfied(inner, packages),
+    }
+}
+
+fn package_matches_atom_set(db: &PackageDb, atom: &Atom) -> bool {
+    let mut bare = atom.clone();
+    bare.blocker = None;
+    !db.match_atom(&bare).is_empty()
+}
+
 /// Produces a deterministic topological ordering: dependencies before
 /// dependents, ties broken by cpv order. Returns a circular-dependency error
 /// if the graph has a cycle that was not already reported.
 fn topological_order(
     nodes: &BTreeSet<String>,
-    edges: &BTreeMap<String, BTreeSet<String>>,
+    edges: &DependencyEdges,
 ) -> Result<Vec<String>, ResolveFailure> {
-    // Kahn's algorithm over "depends-on" edges. An edge cpv -> dep means dep
-    // must come first, so we emit nodes whose deps are all already emitted.
-    let mut emitted: Vec<String> = Vec::new();
+    let mut emitted = Vec::new();
     let mut remaining: BTreeSet<String> = nodes.clone();
+    let mut edges = edges.clone();
+    let mut preferred: BTreeSet<String> = edges
+        .values()
+        .flat_map(|dependencies| {
+            dependencies.iter().filter_map(|(dependency, priorities)| {
+                priorities
+                    .iter()
+                    .any(|priority| priority.kind == DependencyKind::Pdepend)
+                    .then_some(dependency.clone())
+            })
+        })
+        .collect();
+    let mut frontier: Vec<String> = preferred.iter().cloned().collect();
+    while let Some(cpv) = frontier.pop() {
+        for dependency in edges.get(&cpv).into_iter().flat_map(BTreeMap::keys) {
+            if nodes.contains(dependency) && preferred.insert(dependency.clone()) {
+                frontier.push(dependency.clone());
+            }
+        }
+    }
 
     while !remaining.is_empty() {
-        // Find ready nodes: all dependencies already emitted (or not in graph).
-        let ready: Vec<String> = remaining
+        let mut ready: Vec<String> = remaining
             .iter()
             .filter(|cpv| {
                 edges
                     .get(*cpv)
-                    .map(|deps| {
-                        deps.iter()
-                            .all(|dep| !remaining.contains(dep) || dep == *cpv)
-                    })
+                    .map(|deps| deps.keys().all(|dep| !remaining.contains(dep)))
                     .unwrap_or(true)
             })
             .cloned()
             .collect();
+        if ready.iter().any(|cpv| preferred.contains(cpv)) {
+            ready.retain(|cpv| preferred.contains(cpv));
+        }
 
-        if ready.is_empty() {
-            // Remaining nodes form a cycle.
-            let cycle: Vec<String> = remaining.into_iter().collect();
+        if !ready.is_empty() {
+            for cpv in ready {
+                remaining.remove(&cpv);
+                preferred.remove(&cpv);
+                emitted.push(cpv);
+            }
+            continue;
+        }
+
+        let cycle = shortest_cycle(&remaining, &edges)
+            .expect("a finite dependency graph without leaves contains a cycle");
+        let cycle_nodes: BTreeSet<String> = cycle[..cycle.len() - 1].iter().cloned().collect();
+        if cycle_nodes
+            .iter()
+            .all(|cpv| crate::version::split_cpv(cpv).0.starts_with("virtual/"))
+        {
             return Err(ResolveFailure::CircularDependency(cycle));
         }
 
-        // Emit in deterministic cpv order.
-        for cpv in ready {
+        let cycle_edges: Vec<(String, String, BTreeSet<DependencyPriority>)> = cycle
+            .windows(2)
+            .map(|pair| {
+                let priorities = edges[&pair[0]][&pair[1]].clone();
+                (pair[0].clone(), pair[1].clone(), priorities)
+            })
+            .collect();
+
+        // PDEPEND is explicitly allowed to lose to a dependency in the other
+        // direction, even when that dependency is required at build time.
+        if let Some((owner, dependency, _)) = cycle_edges
+            .iter()
+            .filter(|(_, _, priorities)| {
+                priorities
+                    .iter()
+                    .all(|priority| priority.kind == DependencyKind::Pdepend)
+            })
+            .max_by_key(|(owner, dependency, _)| (owner, dependency))
+        {
+            preferred.extend(cycle_nodes);
+            edges.get_mut(owner).unwrap().remove(dependency);
+            continue;
+        }
+
+        if cycle_edges
+            .iter()
+            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
+        {
+            return Err(ResolveFailure::CircularDependency(cycle));
+        }
+
+        if cycle_edges.iter().any(|(_, _, priorities)| {
+            priorities
+                .iter()
+                .any(|priority| priority.kind.is_build() && priority.satisfied)
+        }) && let Some(cpv) = satisfied_cycle_candidate(&remaining, &cycle_nodes, &edges)
+        {
             remaining.remove(&cpv);
             emitted.push(cpv);
+            continue;
         }
+
+        let (owner, dependency, _) = cycle_edges
+            .into_iter()
+            .min_by_key(|(owner, dependency, priorities)| {
+                (
+                    priorities
+                        .iter()
+                        .map(|priority| priority.break_rank())
+                        .max()
+                        .unwrap_or_default(),
+                    owner.clone(),
+                    dependency.clone(),
+                )
+            })
+            .expect("a cycle contains an edge");
+        edges.get_mut(&owner).unwrap().remove(&dependency);
     }
 
     Ok(emitted)
+}
+
+fn satisfied_cycle_candidate(
+    remaining: &BTreeSet<String>,
+    cycle: &BTreeSet<String>,
+    edges: &DependencyEdges,
+) -> Option<String> {
+    remaining
+        .iter()
+        .filter(|cpv| reaches_cycle_through_satisfied(cpv, remaining, cycle, edges))
+        .filter(|cpv| {
+            cycle.contains(*cpv)
+                || remaining.iter().any(|owner| {
+                    edges
+                        .get(owner)
+                        .and_then(|dependencies| dependencies.get(*cpv))
+                        .is_some_and(|priorities| {
+                            priorities.iter().any(|priority| !priority.satisfied)
+                        })
+                })
+        })
+        .filter(|cpv| {
+            edges.get(*cpv).is_none_or(|dependencies| {
+                dependencies.iter().all(|(dependency, priorities)| {
+                    !remaining.contains(dependency)
+                        || priorities.iter().all(|priority| {
+                            priority.satisfied || priority.kind == DependencyKind::Pdepend
+                        })
+                })
+            })
+        })
+        .filter(|cpv| {
+            edges.get(*cpv).is_some_and(|dependencies| {
+                dependencies.iter().any(|(dependency, priorities)| {
+                    remaining.contains(dependency)
+                        && priorities
+                            .iter()
+                            .any(|priority| priority.satisfied && priority.kind.is_build())
+                })
+            })
+        })
+        .min_by_key(|cpv| {
+            let rank = edges
+                .get(*cpv)
+                .into_iter()
+                .flat_map(|dependencies| dependencies.iter())
+                .filter(|(dependency, _)| remaining.contains(*dependency))
+                .flat_map(|(_, priorities)| priorities)
+                .map(|priority| priority.break_rank())
+                .max()
+                .unwrap_or_default();
+            let points_to_slot_provider = edges.get(*cpv).is_some_and(|dependencies| {
+                dependencies.keys().any(|dependency| {
+                    remaining.iter().any(|owner| {
+                        edges
+                            .get(owner)
+                            .and_then(|owner_deps| owner_deps.get(dependency))
+                            .is_some_and(|priorities| {
+                                priorities.iter().any(|priority| priority.slot_operator)
+                            })
+                    })
+                })
+            });
+            (rank, !points_to_slot_provider, *cpv)
+        })
+        .cloned()
+}
+
+fn reaches_cycle_through_satisfied(
+    start: &str,
+    remaining: &BTreeSet<String>,
+    cycle: &BTreeSet<String>,
+    edges: &DependencyEdges,
+) -> bool {
+    let mut queue = VecDeque::from([start.to_string()]);
+    let mut seen = BTreeSet::new();
+    while let Some(node) = queue.pop_front() {
+        if !seen.insert(node.clone()) {
+            continue;
+        }
+        if cycle.contains(&node) {
+            return true;
+        }
+        for (dependency, priorities) in edges.get(&node).into_iter().flatten() {
+            if remaining.contains(dependency)
+                && priorities
+                    .iter()
+                    .all(|priority| priority.satisfied || priority.kind == DependencyKind::Pdepend)
+            {
+                queue.push_back(dependency.clone());
+            }
+        }
+    }
+    false
+}
+
+fn shortest_cycle(remaining: &BTreeSet<String>, edges: &DependencyEdges) -> Option<Vec<String>> {
+    // ponytail: bounded BFS keeps cycle traces exact and deterministic; use an
+    // SCC pass first if very large resolver graphs make this scan measurable.
+    let mut best: Option<Vec<String>> = None;
+    for owner in remaining {
+        for dependency in edges
+            .get(owner)
+            .into_iter()
+            .flat_map(|dependencies| dependencies.keys())
+            .filter(|dependency| remaining.contains(*dependency))
+        {
+            let cycle = if dependency == owner {
+                Some(vec![owner.clone(), owner.clone()])
+            } else {
+                shortest_dependency_path(dependency, owner, remaining, edges).map(|path| {
+                    let mut cycle = Vec::with_capacity(path.len() + 1);
+                    cycle.push(owner.clone());
+                    cycle.extend(path);
+                    cycle
+                })
+            };
+            if let Some(cycle) = cycle
+                && best.as_ref().is_none_or(|current| {
+                    cycle.len() < current.len()
+                        || (cycle.len() == current.len() && cycle < *current)
+                })
+            {
+                best = Some(cycle);
+            }
+        }
+    }
+    best
+}
+
+fn shortest_dependency_path(
+    start: &str,
+    end: &str,
+    remaining: &BTreeSet<String>,
+    edges: &DependencyEdges,
+) -> Option<Vec<String>> {
+    let mut queue = VecDeque::from([(start.to_string(), vec![start.to_string()])]);
+    let mut seen = BTreeSet::from([start.to_string()]);
+    while let Some((node, path)) = queue.pop_front() {
+        for dependency in edges
+            .get(&node)
+            .into_iter()
+            .flat_map(|dependencies| dependencies.keys())
+            .filter(|dependency| remaining.contains(*dependency))
+        {
+            let mut next_path = path.clone();
+            next_path.push(dependency.clone());
+            if dependency == end {
+                return Some(next_path);
+            }
+            if seen.insert(dependency.clone()) {
+                queue.push_back((dependency.clone(), next_path));
+            }
+        }
+    }
+    None
 }
 
 /// Flattens every non-blocker atom in a reduced dependency structure,
@@ -1155,15 +5571,12 @@ fn atom_to_request(atom: &Atom) -> String {
 }
 
 /// If `token` is a slot-operator dependency on `dep_cp` that records a bound
-/// sub-slot (e.g. `cat/pkg:0/1=` for `dep_cp == "cat/pkg"`), returns that
-/// sub-slot. A bare `cat/pkg:=` (no recorded sub-slot) returns `None`.
-fn slot_op_binding(token: &str, dep_cp: &str) -> Option<String> {
-    let bare = token.trim_start_matches('!');
-    let suffix = bare.strip_suffix('=')?;
-    let (cp_slot, sub) = suffix.split_once(':')?;
-    if cp_slot != dep_cp {
+/// slot/sub-slot pair (e.g. `cat/pkg:0/1=` for `dep_cp == "cat/pkg"`).
+/// A bare `cat/pkg:=` has no recorded binding and returns `None`.
+fn slot_op_binding(token: &str, dep_cp: &str) -> Option<(String, String)> {
+    let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()?;
+    if atom.cp() != dep_cp || atom.slot_operator() != Some("=") {
         return None;
     }
-    // `sub` is `slot` or `slot/sub`; the bound sub-slot is after the `/`.
-    sub.split_once('/').map(|(_, sub)| sub.to_string())
+    Some((atom.slot()?.to_string(), atom.sub_slot()?.to_string()))
 }

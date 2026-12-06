@@ -5,16 +5,17 @@
 //! upstream function it reproduces. The parsers operate on the same token
 //! grammar emerge uses for `DEPEND`/`RDEPEND`/`REQUIRED_USE` strings.
 
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 
-use crate::atom::{Atom, AtomParseOptions};
-use crate::version::is_version;
+use crate::atom::{Atom, AtomParseOptions, DEPENDENCY_ATOM_OPTIONS};
+use crate::version::{is_version, split_cpv, vercmp};
 
 /// A reduced dependency node: either a bare token (atom, operator such as
 /// `||`, or a `use?` conditional) or a parenthesized group. Mirrors the
 /// nested list/str structure Portage's `paren_reduce`/`use_reduce` return.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Dep {
     Token(String),
     Group(Vec<Dep>),
@@ -46,6 +47,149 @@ impl fmt::Display for DepError {
 }
 
 impl std::error::Error for DepError {}
+
+/// A binary-package SONAME dependency, keyed by multilib category and name.
+///
+/// This mirrors Portage's `SonameAtom`; unlike package atoms, it matches the
+/// `PROVIDES` metadata of built packages.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SonameAtom {
+    pub multilib_category: String,
+    pub soname: String,
+}
+
+impl SonameAtom {
+    pub fn new(multilib_category: impl Into<String>, soname: impl Into<String>) -> Self {
+        Self {
+            multilib_category: multilib_category.into(),
+            soname: soname.into(),
+        }
+    }
+
+    /// Serializes the atom as a Python-compatible pickle tuple of strings.
+    ///
+    /// This portable representation intentionally excludes Python class and
+    /// callable metadata, which Rust cannot safely execute or reconstruct.
+    pub fn to_portable_pickle(&self) -> Result<Vec<u8>, DepError> {
+        serde_pickle::to_vec(
+            &(self.multilib_category.as_str(), self.soname.as_str()),
+            serde_pickle::SerOptions::new(),
+        )
+        .map_err(|error| DepError(format!("failed to pickle SONAME atom: {error}")))
+    }
+
+    /// Deserializes the exact two-string tuple emitted by
+    /// [`Self::to_portable_pickle`].
+    pub fn from_portable_pickle(input: &[u8]) -> Result<Self, DepError> {
+        const MAX_PICKLE_BYTES: usize = 16 * 1024;
+        if input.len() > MAX_PICKLE_BYTES {
+            return Err(DepError(format!(
+                "SONAME atom pickle exceeds {MAX_PICKLE_BYTES} bytes"
+            )));
+        }
+        let (category, soname): (String, String) =
+            serde_pickle::from_slice(input, serde_pickle::DeOptions::new())
+                .map_err(|error| DepError(format!("invalid SONAME atom pickle: {error}")))?;
+        if !valid_soname_component(&category) || !valid_soname_component(&soname) {
+            return Err(DepError(
+                "SONAME atom fields must be non-empty metadata tokens".to_string(),
+            ));
+        }
+        Ok(Self::new(category, soname))
+    }
+}
+
+fn valid_soname_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+impl fmt::Display for SonameAtom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.multilib_category, self.soname)
+    }
+}
+
+/// Parses Portage `PROVIDES`/`REQUIRES` metadata into typed SONAME atoms.
+/// Categories may contain multiple names, but each category may occur once.
+pub fn parse_soname_deps(input: &str) -> Result<Vec<SonameAtom>, DepError> {
+    let mut atoms = Vec::new();
+    let mut categories = HashSet::new();
+    let mut category: Option<&str> = None;
+    let mut category_has_soname = false;
+
+    for token in input.split_whitespace() {
+        if let Some(next_category) = token.strip_suffix(':') {
+            if let Some(category) = category
+                && !category_has_soname
+            {
+                return Err(DepError(format!(
+                    "multilib category has no SONAME: {category}"
+                )));
+            }
+            if next_category.is_empty() {
+                return Err(DepError("multilib category is empty".to_string()));
+            }
+            if !categories.insert(next_category) {
+                return Err(DepError(format!(
+                    "multilib category occurs more than once: {next_category}"
+                )));
+            }
+            category = Some(next_category);
+            category_has_soname = false;
+        } else {
+            let Some(category) = category else {
+                return Err(DepError(format!(
+                    "multilib category missing for SONAME: {token}"
+                )));
+            };
+            atoms.push(SonameAtom::new(category, token));
+            category_has_soname = true;
+        }
+    }
+
+    if let Some(category) = category
+        && !category_has_soname
+    {
+        return Err(DepError(format!(
+            "multilib category has no SONAME: {category}"
+        )));
+    }
+    Ok(atoms)
+}
+
+/// Parses one active `soname.provided` profile entry. Profile stacking must
+/// apply incremental removal tokens before values reach this typed boundary.
+pub fn parse_soname_provided_entry(input: &str) -> Result<Vec<SonameAtom>, DepError> {
+    let mut tokens = input.split_whitespace();
+    let category = tokens
+        .next()
+        .ok_or_else(|| DepError("soname.provided entry is empty".to_string()))?;
+    if category.starts_with(['#', '-']) || category.ends_with(':') {
+        return Err(DepError(format!(
+            "invalid soname.provided multilib category: {category}"
+        )));
+    }
+
+    let mut atoms = Vec::new();
+    for soname in tokens {
+        if soname.starts_with(['#', '-']) || soname.ends_with(':') {
+            return Err(DepError(format!(
+                "invalid soname.provided SONAME: {soname}"
+            )));
+        }
+        atoms.push(SonameAtom::new(category, soname));
+    }
+    if atoms.is_empty() {
+        return Err(DepError(format!(
+            "multilib category has no SONAME: {category}"
+        )));
+    }
+    Ok(atoms)
+}
 
 fn malformed(input: &str) -> DepError {
     DepError(format!("malformed syntax: '{input}'"))
@@ -429,6 +573,17 @@ pub fn use_reduce(depstr: &str, options: &UseReduceOptions<'_>) -> Result<Vec<De
     reduce_tokens(&ctx, &working)
 }
 
+/// Reduces USE conditionals and converts `|| ( ... )` pairs into canonical
+/// disjunction groups of the form `Group([Token("||"), ...])`.
+pub fn use_reduce_opconvert(
+    depstr: &str,
+    options: &UseReduceOptions<'_>,
+) -> Result<Vec<Dep>, DepError> {
+    validate_dep_input(depstr)?;
+    let reduced = use_reduce(depstr, options)?;
+    opconvert_sequence(&reduced, 0)
+}
+
 fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, DepError> {
     let mysplit: Vec<&str> = depstr.split_whitespace().collect();
     let mut stack: Vec<Vec<Dep>> = vec![Vec::new()];
@@ -656,6 +811,444 @@ fn group_children(node: &Dep) -> Vec<Dep> {
         Dep::Group(inner) => inner.clone(),
         other => vec![other.clone()],
     }
+}
+
+// ----------------------------------------------------------------------------
+// Canonical dependency forms and remaining standalone helpers
+// ----------------------------------------------------------------------------
+
+const MAX_DEP_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_DEP_TOKENS: usize = 65_536;
+const MAX_DEP_DEPTH: usize = 256;
+const MAX_DEP_NODES: usize = 65_536;
+const MAX_DNF_ALTERNATIVES: usize = 4096;
+const MAX_DNF_OUTPUT_NODES: usize = MAX_DEP_NODES;
+
+fn validate_dep_input(input: &str) -> Result<(), DepError> {
+    if input.len() > MAX_DEP_INPUT_BYTES {
+        return Err(DepError(format!(
+            "dependency string exceeds {MAX_DEP_INPUT_BYTES} bytes"
+        )));
+    }
+    if input.split_whitespace().take(MAX_DEP_TOKENS + 1).count() > MAX_DEP_TOKENS {
+        return Err(DepError(format!(
+            "dependency string exceeds {MAX_DEP_TOKENS} tokens"
+        )));
+    }
+    Ok(())
+}
+
+fn opconvert_sequence(nodes: &[Dep], depth: usize) -> Result<Vec<Dep>, DepError> {
+    if depth > MAX_DEP_DEPTH {
+        return Err(DepError(format!(
+            "dependency nesting exceeds {MAX_DEP_DEPTH} levels"
+        )));
+    }
+    let mut result = Vec::with_capacity(nodes.len());
+    let mut index = 0;
+    while index < nodes.len() {
+        match &nodes[index] {
+            Dep::Token(operator) if operator == "||" => {
+                let Some(Dep::Group(children)) = nodes.get(index + 1) else {
+                    return Err(DepError(
+                        "disjunction operator is missing its group".to_string(),
+                    ));
+                };
+                let mut disjunction = vec![Dep::token("||")];
+                disjunction.extend(opconvert_sequence(children, depth + 1)?);
+                result.push(Dep::Group(disjunction));
+                index += 2;
+            }
+            Dep::Group(children) => {
+                result.push(Dep::Group(opconvert_sequence(children, depth + 1)?));
+                index += 1;
+            }
+            node => {
+                result.push(node.clone());
+                index += 1;
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn is_disjunction(nodes: &[Dep]) -> bool {
+    matches!(nodes.first(), Some(Dep::Token(operator)) if operator == "||")
+}
+
+fn dep_node_count(nodes: &[Dep], depth: usize) -> Result<usize, DepError> {
+    if depth > MAX_DEP_DEPTH {
+        return Err(DepError(format!(
+            "dependency nesting exceeds {MAX_DEP_DEPTH} levels"
+        )));
+    }
+    let mut count = 0usize;
+    for node in nodes {
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| DepError("dependency node count overflow".to_string()))?;
+        if let Dep::Group(children) = node {
+            count = count
+                .checked_add(dep_node_count(children, depth + 1)?)
+                .ok_or_else(|| DepError("dependency node count overflow".to_string()))?;
+        }
+        if count > MAX_DEP_NODES {
+            return Err(DepError(format!(
+                "dependency structure exceeds {MAX_DEP_NODES} nodes"
+            )));
+        }
+    }
+    Ok(count)
+}
+
+fn normalized_disjunction(nodes: &[Dep], depth: usize) -> Result<Dep, DepError> {
+    if !is_disjunction(nodes) {
+        return Err(DepError(
+            "nested conjunction found where a disjunction was required".to_string(),
+        ));
+    }
+    let mut normalized = vec![Dep::token("||")];
+    for element in &nodes[1..] {
+        match element {
+            Dep::Group(children) => {
+                if children.is_empty() || is_disjunction(children) {
+                    return Err(DepError(
+                        "invalid nested dependency group in disjunction".to_string(),
+                    ));
+                }
+                let converted = dnf_convert_inner(children, depth + 1)?;
+                if let [Dep::Group(disjunction)] = converted.as_slice()
+                    && is_disjunction(disjunction)
+                {
+                    normalized.extend(disjunction[1..].iter().cloned());
+                } else {
+                    normalized.push(Dep::Group(converted));
+                }
+            }
+            node => normalized.push(node.clone()),
+        }
+    }
+    Ok(Dep::Group(normalized))
+}
+
+fn dnf_convert_inner(dep_struct: &[Dep], depth: usize) -> Result<Vec<Dep>, DepError> {
+    if depth > MAX_DEP_DEPTH {
+        return Err(DepError(format!(
+            "dependency nesting exceeds {MAX_DEP_DEPTH} levels"
+        )));
+    }
+    let normalized_top = if is_disjunction(dep_struct) {
+        vec![Dep::Group(dep_struct.to_vec())]
+    } else {
+        dep_struct.to_vec()
+    };
+    let mut conjunction = Vec::new();
+    let mut disjunctions = Vec::new();
+
+    for node in normalized_top {
+        match node {
+            Dep::Group(children) => {
+                disjunctions.push(normalized_disjunction(&children, depth + 1)?);
+            }
+            Dep::Token(operator) if operator == "||" => {
+                return Err(DepError(
+                    "disjunction operator is missing its canonical group".to_string(),
+                ));
+            }
+            node => conjunction.push(node),
+        }
+    }
+
+    if !disjunctions.is_empty() && (!conjunction.is_empty() || disjunctions.len() > 1) {
+        let mut rows = vec![conjunction];
+        for disjunction in disjunctions {
+            let Dep::Group(nodes) = disjunction else {
+                unreachable!("disjunctions are canonical groups")
+            };
+            let choices = &nodes[1..];
+            let alternative_count = rows
+                .len()
+                .checked_mul(choices.len())
+                .ok_or_else(|| DepError("DNF alternative count overflow".to_string()))?;
+            if alternative_count > MAX_DNF_ALTERNATIVES {
+                return Err(DepError(format!(
+                    "DNF expansion exceeds {MAX_DNF_ALTERNATIVES} alternatives"
+                )));
+            }
+
+            let mut expanded = Vec::with_capacity(alternative_count);
+            let mut output_nodes = 0usize;
+            let choice_nodes = choices
+                .iter()
+                .map(|choice| match choice {
+                    Dep::Group(children) if !is_disjunction(children) => {
+                        dep_node_count(children, 0)
+                    }
+                    node => dep_node_count(std::slice::from_ref(node), 0),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for row in &rows {
+                let row_nodes = dep_node_count(row, 0)?;
+                for (choice, added) in choices.iter().zip(&choice_nodes) {
+                    output_nodes = output_nodes
+                        .checked_add(row_nodes + added)
+                        .ok_or_else(|| DepError("DNF output size overflow".to_string()))?;
+                    if output_nodes > MAX_DNF_OUTPUT_NODES {
+                        return Err(DepError(format!(
+                            "DNF output exceeds {MAX_DNF_OUTPUT_NODES} nodes"
+                        )));
+                    }
+
+                    let mut next = row.clone();
+                    match choice {
+                        Dep::Group(children) if !is_disjunction(children) => {
+                            next.extend(children.iter().cloned());
+                        }
+                        node => next.push(node.clone()),
+                    }
+                    expanded.push(next);
+                }
+            }
+            rows = expanded;
+        }
+
+        let mut disjunction = vec![Dep::token("||")];
+        disjunction.extend(rows.into_iter().map(Dep::Group));
+        Ok(vec![Dep::Group(disjunction)])
+    } else {
+        conjunction.extend(disjunctions);
+        Ok(conjunction)
+    }
+}
+
+/// Converts a canonical dependency structure to disjunctive normal form.
+/// Expansion is capped to avoid attacker-controlled combinatorial growth.
+pub fn dnf_convert(dep_struct: &[Dep]) -> Result<Vec<Dep>, DepError> {
+    dep_node_count(dep_struct, 0)?;
+    let result = dnf_convert_inner(dep_struct, 0)?;
+    dep_node_count(&result, 0)?;
+    Ok(result)
+}
+
+fn collect_atom_cps(nodes: &[Dep], cps: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) if token != "||" => {
+                if let Ok(atom) = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
+                    && atom.blocker.is_none()
+                {
+                    cps.insert(atom.cp());
+                }
+            }
+            Dep::Group(children) => collect_atom_cps(children, cps),
+            Dep::Token(_) => {}
+        }
+    }
+}
+
+/// Combines only connected, overlapping disjunction groups through DNF and
+/// eliminates duplicate groups. Unrelated groups are left unexpanded.
+pub fn overlap_dnf(dep_struct: &[Dep]) -> Result<Vec<Dep>, DepError> {
+    dep_node_count(dep_struct, 0)?;
+
+    let mut passthrough = Vec::new();
+    let mut disjunctions: Vec<(usize, Dep, BTreeSet<String>)> = Vec::new();
+    for (position, node) in dep_struct.iter().enumerate() {
+        match node {
+            Dep::Group(children) if is_disjunction(children) => {
+                let mut cps = BTreeSet::new();
+                collect_atom_cps(children, &mut cps);
+                if cps.is_empty() {
+                    passthrough.push(node.clone());
+                } else {
+                    disjunctions.push((position, node.clone(), cps));
+                }
+            }
+            Dep::Group(_) => {
+                return Err(DepError(
+                    "nested conjunction found at dependency top level".to_string(),
+                ));
+            }
+            node => passthrough.push(node.clone()),
+        }
+    }
+    if disjunctions.len() < 2 {
+        return Ok(dep_struct.to_vec());
+    }
+
+    let mut cp_groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, (_, _, cps)) in disjunctions.iter().enumerate() {
+        for cp in cps {
+            cp_groups.entry(cp).or_default().push(index);
+        }
+    }
+
+    let mut visited = vec![false; disjunctions.len()];
+    let mut converted = Vec::new();
+    let mut had_overlap = false;
+    for start in 0..disjunctions.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut queue = VecDeque::from([start]);
+        let mut component = Vec::new();
+        while let Some(index) = queue.pop_front() {
+            component.push(index);
+            for cp in &disjunctions[index].2 {
+                for &neighbor in &cp_groups[cp.as_str()] {
+                    if !visited[neighbor] {
+                        visited[neighbor] = true;
+                        queue.push_back(neighbor);
+                    }
+                }
+            }
+        }
+        component.sort_by_key(|index| disjunctions[*index].0);
+        if component.len() > 1 {
+            had_overlap = true;
+        }
+
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for index in component {
+            let node = disjunctions[index].1.clone();
+            if seen.insert(node.clone()) {
+                unique.push(node);
+            }
+        }
+        if unique.len() > 1 {
+            converted.extend(dnf_convert(&unique)?);
+        } else {
+            converted.extend(unique);
+        }
+    }
+
+    if !had_overlap {
+        Ok(dep_struct.to_vec())
+    } else {
+        passthrough.extend(converted);
+        Ok(passthrough)
+    }
+}
+
+struct AffectingUseParser<'a> {
+    tokens: Vec<&'a str>,
+    position: usize,
+    target: &'a str,
+    active_flags: Vec<String>,
+    affecting: BTreeSet<String>,
+}
+
+impl AffectingUseParser<'_> {
+    fn parse_sequence(&mut self, nested: bool, depth: usize) -> Result<(), DepError> {
+        if depth > MAX_DEP_DEPTH {
+            return Err(DepError(format!(
+                "dependency nesting exceeds {MAX_DEP_DEPTH} levels"
+            )));
+        }
+        while let Some(&token) = self.tokens.get(self.position) {
+            match token {
+                ")" if nested => {
+                    self.position += 1;
+                    return Ok(());
+                }
+                ")" => return Err(malformed(&self.tokens.join(" "))),
+                "(" => {
+                    self.position += 1;
+                    self.parse_sequence(true, depth + 1)?;
+                }
+                "||" => {
+                    self.position += 1;
+                    self.parse_required_group(depth + 1)?;
+                }
+                conditional if conditional.ends_with('?') => {
+                    let flag = conditional
+                        .strip_prefix('!')
+                        .unwrap_or(conditional)
+                        .strip_suffix('?')
+                        .unwrap_or(conditional);
+                    if !valid_use_flag(flag) {
+                        return Err(DepError(format!(
+                            "invalid use flag '{flag}' in conditional '{conditional}'"
+                        )));
+                    }
+                    self.position += 1;
+                    self.active_flags.push(flag.to_string());
+                    let result = self.parse_required_group(depth + 1);
+                    self.active_flags.pop();
+                    result?;
+                }
+                atom => {
+                    if atom == self.target {
+                        self.affecting.extend(self.active_flags.iter().cloned());
+                    }
+                    self.position += 1;
+                }
+            }
+        }
+        if nested {
+            Err(malformed(&self.tokens.join(" ")))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn parse_required_group(&mut self, depth: usize) -> Result<(), DepError> {
+        if self.tokens.get(self.position) != Some(&"(") {
+            return Err(malformed(&self.tokens.join(" ")));
+        }
+        self.position += 1;
+        self.parse_sequence(true, depth)
+    }
+}
+
+/// Returns the USE flags whose conditionals govern occurrences of `target`.
+pub fn extract_affecting_use(
+    depstr: &str,
+    target: &str,
+    _eapi: Option<&str>,
+) -> Result<BTreeSet<String>, DepError> {
+    validate_dep_input(depstr)?;
+    let mut parser = AffectingUseParser {
+        tokens: depstr.split_whitespace().collect(),
+        position: 0,
+        target,
+        active_flags: Vec::new(),
+        affecting: BTreeSet::new(),
+    };
+    parser.parse_sequence(false, 0)?;
+    Ok(parser.affecting)
+}
+
+/// Returns whether an atom has the same package key as a known libc provider.
+pub fn is_libc_atom(atom: &Atom, libc_deps: &[Atom]) -> bool {
+    libc_deps.iter().any(|libc| atom.cp() == libc.cp())
+}
+
+/// Removes dependencies on known libc providers, intentionally matching by
+/// package key rather than version, slot, or USE constraints.
+pub fn strip_libc_deps(dep_struct: &mut Vec<Atom>, libc_deps: &[Atom]) {
+    dep_struct.retain(|atom| !is_libc_atom(atom, libc_deps));
+}
+
+fn split_valid_cpv(input: &str) -> Result<(String, String), DepError> {
+    let (cp, version) = split_cpv(input);
+    let version = version.ok_or_else(|| DepError(format!("invalid CPV: {input}")))?;
+    let validation_atom = if cp.contains('/') {
+        cp.clone()
+    } else {
+        format!("__standalone__/{cp}")
+    };
+    Atom::parse(&validation_atom).map_err(|_| DepError(format!("invalid CPV: {input}")))?;
+    Ok((cp, version))
+}
+
+/// Compares two category/package-version strings and rejects non-CPV input.
+pub fn cpvequal(left: &str, right: &str) -> Result<bool, DepError> {
+    let (left_cp, left_version) = split_valid_cpv(left)?;
+    let (right_cp, right_version) = split_valid_cpv(right)?;
+    Ok(left_cp == right_cp && vercmp(&left_version, &right_version) == Ordering::Equal)
 }
 
 // ----------------------------------------------------------------------------

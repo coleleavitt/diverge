@@ -124,9 +124,8 @@ fn xpak_error_display() {
 fn gpkg_error_display_all() {
     assert!(format!("{}", GpkgError::Malformed("m".into())).contains("malformed"));
     assert!(format!("{}", GpkgError::ChecksumMismatch("c".into())).contains("checksum"));
-    // From<XpakError> conversion + Display.
-    let g: GpkgError = XpakError::BadMagic.into();
-    assert!(format!("{g}").contains("metadata"));
+    assert!(format!("{}", GpkgError::MissingSignature("image".into())).contains("signature"));
+    assert!(format!("{}", GpkgError::UnsupportedCompression("zip".into())).contains("unsupported"));
 }
 
 #[test]

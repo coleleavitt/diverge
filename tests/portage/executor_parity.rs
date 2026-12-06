@@ -118,12 +118,59 @@ fn merge_overwrites_unprotected_existing_file() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn merge_replaces_destination_symlink_without_touching_target() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let image = dir.path().join("image");
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside-target");
+    write(&outside, "outside\n");
+    write(&image.join("usr/bin/tool"), "new\n");
+    fs::create_dir_all(root.join("usr/bin")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("usr/bin/tool")).unwrap();
+
+    let protect = ConfigProtect::new(&[], &[]);
+    MergeTransaction::new(&image, &root, &protect)
+        .run()
+        .expect("merge succeeds");
+
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+    assert_eq!(
+        fs::read_to_string(root.join("usr/bin/tool")).unwrap(),
+        "new\n"
+    );
+    assert!(!root.join("usr/bin/tool").is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn merge_rejects_directory_symlink_escape() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let image = dir.path().join("image");
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    write(&image.join("usr/share/tool"), "new\n");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("usr")).unwrap();
+
+    let protect = ConfigProtect::new(&[], &[]);
+    let err = MergeTransaction::new(&image, &root, &protect)
+        .run()
+        .expect_err("directory symlink must be rejected");
+
+    assert!(format!("{err}").contains("is a symlink in merge root"));
+    assert!(!outside.join("share/tool").exists());
+}
+
 #[test]
 fn merge_detects_collision_with_other_package() {
     let dir = tempfile::tempdir().expect("tempdir");
     let image = dir.path().join("image");
     let root = dir.path().join("root");
     write(&image.join("usr/bin/tool"), "mine\n");
+    write(&root.join("usr/bin/tool"), "theirs\n");
 
     let protect = ConfigProtect::new(&["/etc"], &[]);
     let err = MergeTransaction::new(&image, &root, &protect)

@@ -1,0 +1,379 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::atom::{Atom, DEPENDENCY_ATOM_OPTIONS};
+use crate::cli::{EmergeRequest, RootDeps};
+use crate::dbapi::{DbKind, PackageDb, PackageIdentity, PackageMetadata, RootRole};
+use crate::dep::{Dep, UseReduceOptions, use_reduce};
+use crate::depgraph::{ResolveOutcome, ResolveParams};
+use crate::session::Session;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TargetOrigin {
+    Argument,
+    Set(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpandedTarget {
+    pub atom: String,
+    pub origins: BTreeSet<TargetOrigin>,
+}
+
+impl ExpandedTarget {
+    pub fn new(atom: String, origin: TargetOrigin) -> Self {
+        Self {
+            atom,
+            origins: BTreeSet::from([origin]),
+        }
+    }
+
+    pub fn add_origin(&mut self, origin: TargetOrigin) {
+        self.origins.insert(origin);
+    }
+
+    pub fn allows_missing_ebuild(&self) -> bool {
+        !self.origins.is_empty()
+            && self.origins.iter().all(|origin| {
+                matches!(
+                    origin,
+                    TargetOrigin::Set(name) if name == "selected" || name == "world"
+                )
+            })
+    }
+
+    pub fn comes_from_set(&self, name: &str) -> bool {
+        self.origins
+            .iter()
+            .any(|origin| matches!(origin, TargetOrigin::Set(set) if set == name))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingSetTarget {
+    pub atom: String,
+    pub world_file_entry: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolutionTargets {
+    pub targets: Vec<ExpandedTarget>,
+    pub missing: Vec<MissingSetTarget>,
+}
+
+impl ResolutionTargets {
+    pub fn push_missing(&mut self, target: &ExpandedTarget, world_file_entry: bool) {
+        if self
+            .missing
+            .iter()
+            .any(|missing| missing.atom == target.atom)
+        {
+            return;
+        }
+        self.missing.push(MissingSetTarget {
+            atom: target.atom.clone(),
+            world_file_entry,
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PlanReason {
+    Requested,
+    Dependency {
+        requested_by: PackageIdentity,
+        parent: PackageIdentity,
+        key: String,
+    },
+}
+
+pub(crate) fn remove_requested_targets(
+    request: &EmergeRequest,
+    available: &PackageDb,
+    params: &ResolveParams,
+    outcome: &mut ResolveOutcome,
+) {
+    let reasons = plan_reasons(request, available, params, &outcome.mergelist);
+    outcome.mergelist.retain(|cpv| {
+        reasons
+            .get(&package_identity(available, cpv, RootRole::Running))
+            .is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| matches!(reason, PlanReason::Dependency { .. }))
+            })
+            || !reasons
+                .get(&package_identity(available, cpv, RootRole::Running))
+                .is_some_and(|reasons| reasons.contains(&PlanReason::Requested))
+    });
+}
+
+fn requested_cpvs(
+    request: &EmergeRequest,
+    available: &PackageDb,
+    mergelist: &[String],
+) -> BTreeSet<String> {
+    let mut cpvs = BTreeSet::new();
+    for target in &request.raw_targets {
+        if target.contains('/') {
+            if let Ok(matches) = available.match_str(target) {
+                cpvs.extend(matches);
+            }
+        } else {
+            cpvs.extend(unqualified_matches(target, mergelist));
+        }
+    }
+    cpvs
+}
+
+fn plan_reasons(
+    request: &EmergeRequest,
+    available: &PackageDb,
+    params: &ResolveParams,
+    mergelist: &[String],
+) -> BTreeMap<PackageIdentity, BTreeSet<PlanReason>> {
+    let requested = requested_cpvs(request, available, mergelist);
+    let planned: HashSet<&str> = mergelist.iter().map(String::as_str).collect();
+    let mut reasons = BTreeMap::<PackageIdentity, BTreeSet<PlanReason>>::new();
+
+    for cpv in &requested {
+        reasons
+            .entry(package_identity(available, cpv, RootRole::Running))
+            .or_default()
+            .insert(PlanReason::Requested);
+    }
+
+    for root in requested {
+        let requested_by = package_identity(available, &root, RootRole::Running);
+        let mut stack = vec![root.clone()];
+        let mut visited = HashSet::new();
+        while let Some(parent) = stack.pop() {
+            if !visited.insert(parent.clone()) {
+                continue;
+            }
+            let parent_identity = package_identity(available, &parent, RootRole::Running);
+            for (key, child) in package_dependencies(available, params, &parent, &planned) {
+                if child != root {
+                    reasons
+                        .entry(package_identity(available, &child, RootRole::Running))
+                        .or_default()
+                        .insert(PlanReason::Dependency {
+                            requested_by: requested_by.clone(),
+                            parent: parent_identity.clone(),
+                            key,
+                        });
+                }
+                stack.push(child);
+            }
+        }
+    }
+    reasons
+}
+
+pub(crate) fn package_identities(
+    session: &Session,
+    request: &EmergeRequest,
+    available: &PackageDb,
+    params: &ResolveParams,
+    outcome: &ResolveOutcome,
+) -> Vec<PackageIdentity> {
+    if !session.has_target_root() {
+        return outcome
+            .mergelist
+            .iter()
+            .map(|cpv| package_identity(available, cpv, RootRole::Running))
+            .collect();
+    }
+
+    let planned: HashSet<&str> = outcome.mergelist.iter().map(String::as_str).collect();
+    let requested = requested_cpvs(request, available, &outcome.mergelist);
+    let mut roles = BTreeMap::<String, BTreeSet<RootRole>>::new();
+    let mut stack = Vec::new();
+    for cpv in requested {
+        roles
+            .entry(cpv.clone())
+            .or_default()
+            .insert(RootRole::Target);
+        stack.push((cpv, RootRole::Target));
+    }
+
+    let mut visited = HashSet::new();
+    while let Some((parent, parent_root)) = stack.pop() {
+        if !visited.insert((parent.clone(), parent_root)) {
+            continue;
+        }
+        let eapi = available
+            .metadata(&parent)
+            .and_then(|metadata| metadata.eapi.as_deref())
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_default();
+        for (key, child) in package_dependencies(available, params, &parent, &planned) {
+            for child_root in dependency_roots(parent_root, &key, eapi, request.options.root_deps) {
+                if !installed_in_root(session, &child, child_root) {
+                    roles.entry(child.clone()).or_default().insert(child_root);
+                }
+                stack.push((child.clone(), child_root));
+            }
+        }
+    }
+
+    for cpv in &outcome.mergelist {
+        roles
+            .entry(cpv.clone())
+            .or_insert_with(|| BTreeSet::from([RootRole::Target]));
+    }
+    let mut identities = Vec::new();
+    for cpv in &outcome.mergelist {
+        let Some(cpv_roles) = roles.get(cpv) else {
+            continue;
+        };
+        for root in [RootRole::Running, RootRole::Target] {
+            if cpv_roles.contains(&root) && !installed_in_root(session, cpv, root) {
+                identities.push(package_identity(available, cpv, root));
+            }
+        }
+    }
+    identities
+}
+
+fn dependency_roots(
+    parent: RootRole,
+    key: &str,
+    eapi: u32,
+    root_deps: Option<RootDeps>,
+) -> Vec<RootRole> {
+    if parent == RootRole::Running {
+        return vec![RootRole::Running];
+    }
+    let build_root = match key {
+        "RDEPEND" | "PDEPEND" => RootRole::Target,
+        "DEPEND" if eapi >= 7 => RootRole::Target,
+        "DEPEND" | "BDEPEND" | "IDEPEND" => RootRole::Running,
+        _ => RootRole::Target,
+    };
+    match root_deps {
+        Some(RootDeps::All) if build_root == RootRole::Running => {
+            vec![RootRole::Running, RootRole::Target]
+        }
+        Some(RootDeps::Runtime) if key == "DEPEND" && eapi < 7 => Vec::new(),
+        _ => vec![build_root],
+    }
+}
+
+fn installed_in_root(session: &Session, cpv: &str, root: RootRole) -> bool {
+    session
+        .installed
+        .candidates_for_cpv(cpv)
+        .iter()
+        .any(|candidate| candidate.identity.root == root)
+}
+
+fn package_dependencies(
+    available: &PackageDb,
+    params: &ResolveParams,
+    cpv: &str,
+    planned: &HashSet<&str>,
+) -> Vec<(String, String)> {
+    let Some(metadata) = available.metadata(cpv) else {
+        return Vec::new();
+    };
+    let enabled = params.effective_use(metadata);
+    let use_list: Vec<&str> = enabled.iter().map(String::as_str).collect();
+    let options = UseReduceOptions {
+        uselist: &use_list,
+        ..UseReduceOptions::default()
+    };
+    let mut dependencies = Vec::new();
+    for key in &params.dep_keys {
+        if key == "IDEPEND" && !supports_idepend(metadata) {
+            continue;
+        }
+        let Some(value) = metadata.raw(key) else {
+            continue;
+        };
+        let Ok(nodes) = use_reduce(value, &options) else {
+            continue;
+        };
+        collect_planned_dependencies(&nodes, available, planned, key, &mut dependencies);
+    }
+    dependencies
+}
+
+fn collect_planned_dependencies(
+    nodes: &[Dep],
+    available: &PackageDb,
+    planned: &HashSet<&str>,
+    key: &str,
+    dependencies: &mut Vec<(String, String)>,
+) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                let Ok(atom) = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS) else {
+                    continue;
+                };
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                if let Some(cpv) = available
+                    .match_atom(&atom)
+                    .into_iter()
+                    .rev()
+                    .find(|cpv| planned.contains(cpv.as_str()))
+                    && !dependencies.iter().any(|(_, existing)| existing == &cpv)
+                {
+                    dependencies.push((key.to_string(), cpv));
+                }
+            }
+            Dep::Group(inner) => {
+                collect_planned_dependencies(inner, available, planned, key, dependencies);
+            }
+        }
+    }
+}
+
+fn supports_idepend(metadata: &PackageMetadata) -> bool {
+    metadata
+        .eapi
+        .as_deref()
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|eapi| eapi >= 8)
+}
+
+fn package_identity(available: &PackageDb, cpv: &str, root: RootRole) -> PackageIdentity {
+    let mut identity = available
+        .candidates_for_cpv(cpv)
+        .last()
+        .map(|candidate| candidate.identity.clone())
+        .unwrap_or_else(|| PackageIdentity {
+            cpv: cpv.to_string(),
+            repository: None,
+            root,
+            source: DbKind::Ebuild,
+            build_id: None,
+        });
+    identity.root = root;
+    if identity.source == DbKind::Legacy {
+        identity.source = DbKind::Ebuild;
+    }
+    identity
+}
+
+fn unqualified_matches(target: &str, mergelist: &[String]) -> Vec<String> {
+    let (requested_name, requested_version) = crate::version::split_cpv(target);
+    mergelist
+        .iter()
+        .filter(|cpv| {
+            let (cp, version) = crate::version::split_cpv(cpv);
+            let package = cp.rsplit('/').next().unwrap_or(&cp);
+            if package != requested_name {
+                return false;
+            }
+            match (&requested_version, version) {
+                (Some(requested), Some(actual)) => requested == &actual,
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        })
+        .cloned()
+        .collect()
+}

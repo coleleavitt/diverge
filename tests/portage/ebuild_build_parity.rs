@@ -3,18 +3,37 @@
 //! then merge it into an isolated ROOT. Requires only `bash` + coreutils — no
 //! compiler, no host Portage, and never touches the host filesystem.
 //!
-//! Reference: `research/portage/bin/phase-helpers.sh` (the install helpers).
+//! Reference:
+//! - `research/portage/bin/phase-helpers.sh` (the install helpers)
+//! - `research/portage/lib/portage/tests/bin/test_dobin.py`
+//! - `research/portage/lib/portage/tests/bin/test_dodir.py`
+//! - `research/portage/lib/portage/tests/bin/test_doins.py`
+//! - `research/portage/lib/portage/tests/ebuild/test_doebuild_spawn.py`
+//! - `research/portage/lib/portage/tests/ebuild/test_spawn.py`
 
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use diverge::cli::EmergeRequest;
 use diverge::executor::ebuild_sh::EbuildSpawner;
-use diverge::executor::phase::{BuildDirs, Phase, PhaseContext, PhaseSpawner};
+use diverge::executor::phase::{BuildDirs, Phase, PhaseContext, PhaseSpawner, build_phases};
 use diverge::session::Session;
 
 use crate::fs_fixture::write;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct UnsafeEbuildEnv;
+impl UnsafeEbuildEnv {
+    fn set() -> Self {
+        unsafe {
+            std::env::set_var("DIVERGE_ALLOW_UNSANDBOXED_EBUILD", "1");
+        }
+        Self
+    }
+}
 
 /// Runs `func` of `ebuild` against a fresh build dir and returns the image dir.
 fn run_phase(
@@ -46,7 +65,124 @@ fn run_phase(
 }
 
 #[test]
+fn phase_environment_derives_portage_package_and_path_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = BuildDirs::new(dir.path().join("build"), dir.path().join("repo/pkg"));
+    let root = dir.path().join("root");
+    let context = PhaseContext {
+        ebuild: dir.path().join("repo/pkg/libfoo-bar-1.2.3_rc1-r2.ebuild"),
+        cpv: "dev-libs/libfoo-bar-1.2.3_rc1-r2".to_string(),
+        eapi: "8".to_string(),
+        root: root.clone(),
+        dirs: dirs.clone(),
+        use_flags: vec![],
+    };
+
+    let env = context.environment(Phase::SrcCompile);
+
+    assert_eq!(env["PN"], "libfoo-bar");
+    assert_eq!(env["PV"], "1.2.3_rc1");
+    assert_eq!(env["PR"], "r2");
+    assert_eq!(env["PVR"], "1.2.3_rc1-r2");
+    assert_eq!(env["P"], "libfoo-bar-1.2.3_rc1");
+    assert_eq!(
+        env["S"],
+        dirs.work_dir.join("libfoo-bar-1.2.3_rc1").to_string_lossy()
+    );
+    assert_eq!(env["ED"], dirs.image_dir.to_string_lossy());
+    assert_eq!(env["EROOT"], root.to_string_lossy());
+    assert_eq!(env["EPREFIX"], "");
+    assert_eq!(env["BROOT"], "");
+    assert_eq!(env["SYSROOT"], "");
+}
+
+#[test]
+fn phase_environment_and_phase_list_follow_eapi_gates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut context = PhaseContext {
+        ebuild: dir.path().join("repo/pkg/pkg-1.ebuild"),
+        cpv: "cat/pkg-1".to_string(),
+        eapi: "1".to_string(),
+        root: dir.path().join("root"),
+        dirs: BuildDirs::new(dir.path().join("build"), dir.path().join("repo/pkg")),
+        use_flags: vec![],
+    };
+
+    assert!(build_phases("9").contains(&Phase::SrcPrepare));
+    let old = context.environment(Phase::SrcCompile);
+    for key in [
+        "ED",
+        "EROOT",
+        "EPREFIX",
+        "BROOT",
+        "SYSROOT",
+        "EBUILD_PHASE_FUNC",
+    ] {
+        assert!(!old.contains_key(key), "EAPI 1 exported {key}");
+    }
+    assert!(old["D"].ends_with('/'));
+    assert!(old["ROOT"].ends_with('/'));
+
+    context.eapi = "6".to_string();
+    let prefix = context.environment(Phase::SrcCompile);
+    for key in ["ED", "EROOT", "EPREFIX", "EBUILD_PHASE_FUNC"] {
+        assert!(prefix.contains_key(key), "EAPI 6 omitted {key}");
+    }
+    for key in ["BROOT", "SYSROOT"] {
+        assert!(!prefix.contains_key(key), "EAPI 6 exported {key}");
+    }
+    assert!(prefix["ED"].ends_with('/'));
+
+    context.eapi = "7".to_string();
+    let current = context.environment(Phase::SrcCompile);
+    for key in [
+        "ED",
+        "EROOT",
+        "EPREFIX",
+        "BROOT",
+        "SYSROOT",
+        "EBUILD_PHASE_FUNC",
+    ] {
+        assert!(current.contains_key(key), "EAPI 7 omitted {key}");
+    }
+    assert!(!current["D"].ends_with('/'));
+    assert!(!current["ROOT"].ends_with('/'));
+}
+
+#[test]
+fn failed_ebuild_phase_logs_stdout_and_stderr() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let dir = tempfile::tempdir().unwrap();
+    let ebuild = dir.path().join("pkg-1.ebuild");
+    write(
+        &ebuild,
+        "src_compile() { printf 'stdout-marker\\n'; printf 'stderr-marker\\n' >&2; return 1; }\n",
+    );
+    let dirs = BuildDirs::new(dir.path().join("build"), dir.path());
+    dirs.create().unwrap();
+    let context = PhaseContext {
+        ebuild,
+        cpv: "app-misc/pkg-1".to_string(),
+        eapi: "8".to_string(),
+        root: dir.path().join("root"),
+        dirs: dirs.clone(),
+        use_flags: Vec::new(),
+    };
+
+    let outcome =
+        EbuildSpawner::new().run_phase(Phase::SrcCompile, &context.environment(Phase::SrcCompile));
+
+    assert!(!outcome.success);
+    let log = std::fs::read_to_string(dirs.temp_dir.join("src_compile.log")).unwrap();
+    assert!(log.contains("stdout-marker"), "{log}");
+    assert!(log.contains("stderr-marker"), "{log}");
+}
+
+#[test]
 fn ebuild_src_install_populates_image_via_helpers() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
     let dir = tempfile::tempdir().unwrap();
     // A real ebuild whose src_install uses the bundled install helpers.
     let ebuild = dir.path().join("hello-1.ebuild");
@@ -57,6 +193,7 @@ SLOT="0"
 KEYWORDS="amd64"
 src_install() {
     dobin "${T}/hello"
+    dodir /var/lib/manual
     insinto /etc
     doins "${T}/hello.conf"
     dosym hello /usr/bin/hi
@@ -74,6 +211,7 @@ src_install() {
 
     // The helpers installed everything under $D.
     assert!(image.join("usr/bin/hello").exists(), "dobin");
+    assert!(image.join("var/lib/manual").is_dir(), "dodir");
     assert!(image.join("etc/hello.conf").exists(), "doins into /etc");
     assert!(image.join("usr/bin/hi").is_symlink(), "dosym");
     assert!(image.join("var/lib/hello/.keep").exists(), "keepdir");
@@ -85,6 +223,8 @@ src_install() {
 
 #[test]
 fn merge_with_ebuild_spawner_builds() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let repo = root.join("var/db/repos/gentoo");
@@ -147,7 +287,9 @@ src_install() {
             let mut env2 = env.clone();
             env2.insert("EBUILD".to_string(), ebuild.to_string_lossy().into_owned());
             std::fs::create_dir_all(env2.get("D").cloned().unwrap_or_default()).ok();
-            EbuildSpawner::new().run_phase(phase, &env2)
+            let outcome = EbuildSpawner::new().run_phase(phase, &env2);
+            assert!(outcome.success, "{phase:?}: {:?}", outcome.message);
+            outcome
         }
     }
     let mut spawner = RepoSpawner { repo: repo.clone() };

@@ -1,6 +1,7 @@
 //! Ports of upstream `portage.util` config-file primitives.
 //!
 //! Reference:
+//! - `research/portage/lib/portage/tests/util/test_grabdict.py`
 //! - `research/portage/lib/portage/tests/util/test_normalizedPath.py`
 //! - `research/portage/lib/portage/tests/util/test_stackLists.py`
 //! - `research/portage/lib/portage/tests/util/test_stackDicts.py`

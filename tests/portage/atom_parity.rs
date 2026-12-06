@@ -1,3 +1,7 @@
+//! Reference:
+//! - `research/portage/lib/portage/tests/dep/test_atom.py`
+//! - `research/portage/lib/portage/tests/dep/test_isvalidatom.py`
+
 use diverge::atom::{Atom, AtomParseOptions, Blocker, Operator, is_valid_atom};
 
 #[test]

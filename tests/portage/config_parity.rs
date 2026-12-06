@@ -1,5 +1,6 @@
-//! Ported from research/portage/lib/portage/tests/util/test_varExpand.py and
-//! test_getconfig.py.
+//! Reference:
+//! - `research/portage/lib/portage/tests/util/test_varExpand.py`
+//! - `research/portage/lib/portage/tests/util/test_getconfig.py`
 
 use std::collections::HashMap;
 

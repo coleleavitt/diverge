@@ -65,6 +65,9 @@ Required tests:
 - Network tests are opt-in integration tests and use local fixtures unless explicitly marked external.
 - Binary package metadata/integrity tests cite `gpkg/*.py` and `xpak/*.py`.
 - Sync tests cite `sync/*.py` and use isolated repositories.
+- Sync transport tests use local repositories or explicit fake executables and
+  assert lock contention diagnostics, failure rollback, path confinement,
+  command bounds, ownership, bounded history/RCU retention, and archive quotas.
 
 ## Test-Porting Workflow
 
@@ -91,14 +94,27 @@ cargo llvm-cov --workspace --all-targets --summary-only
 
 Long-term coverage target: every supported user-visible behavior has Rust tests and every non-trivial branch in package-manager code is exercised by unit, integration, or fixture tests. New code should either be covered or documented as unreachable/adapter-only with a follow-up test task.
 
-## Current Rust Parity Scaffold
+## Inventory Status Contract
 
-Implemented now:
+- `todo`: no executable Rust assertion with an exact upstream path citation
+  currently establishes behavior from the specific upstream file.
+- `ported-representative`: at least one material behavior from that file has a
+  passing Rust assertion with an exact upstream path citation.
+- `ported-complete`: the Rust assertions cover every material case in the
+  upstream file. Use this only after a file-level case audit.
 
-- `src/atom.rs`: representative Portage atom parsing and validation behavior.
-- `src/version.rs`: representative Portage `vercmp` behavior.
-- `src/cli.rs`: initial emerge-style request parsing.
-- `src/resolver.rs`: small fixture resolver for the cases in `resolver/test_simple.py`.
-- `tests/portage.rs` plus `tests/portage/*.rs`: representative Rust ports.
+Adjacent implementation or tests do not justify promoting a row. Every
+non-todo target must exist, be registered in a Cargo test target, contain an
+executable assertion, and cite the exact `research/portage/.../test*.py` path.
+Inventory totals must match the sorted output of:
 
-This scaffold is intentionally small. It establishes the porting pattern and coverage gate; it is not a claim that all Portage tests are fully ported yet.
+```sh
+find research/portage/lib/portage/tests -type f -name 'test*.py'
+```
+
+A zero-`todo` inventory means only that every upstream file has at least
+representative Rust coverage. It does not mean every file is
+`ported-complete` or that `diverge` is a full drop-in Portage replacement.
+
+Run `cargo test --test portage` after any inventory promotion, followed by the
+full verification gate above when the shared worktree is stable.

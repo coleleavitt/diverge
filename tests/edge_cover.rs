@@ -30,15 +30,19 @@ fn meta(keywords: &[&str]) -> PackageMetadata {
 
 #[test]
 fn keyword_visibility_empty_and_double_star() {
-    // Empty KEYWORDS -> visible (depgraph 149-150).
+    // Portage treats empty KEYWORDS as masked unless ** is explicitly accepted.
     let mut av = PackageDb::new();
     av.insert("d/A-1", meta(&[]));
     let outcome = Resolver::new(&av, &PackageDb::new(), ResolveParams::default()).resolve(&["d/A"]);
-    assert!(
-        outcome.is_success(),
-        "empty keywords visible: {:?}",
-        outcome.error
-    );
+    assert!(!outcome.is_success(), "empty keywords must be masked");
+
+    let outcome = Resolver::new(
+        &av,
+        &PackageDb::new(),
+        ResolveParams::default().with_accept_keywords(["**"]),
+    )
+    .resolve(&["d/A"]);
+    assert!(outcome.is_success(), "** accepts an empty KEYWORDS value");
 
     // `**` keyword -> visible regardless of arch (line 155).
     let mut av = PackageDb::new();

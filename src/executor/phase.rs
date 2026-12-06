@@ -1,7 +1,7 @@
 //! Ebuild phase execution: the safe shell-boundary adapter.
 //!
 //! Emerge runs an ebuild through an ordered sequence of phase functions
-//! (`pkg_setup`, `src_unpack`, ... `pkg_postinst`) by invoking `ebuild.sh` with
+//! (`pkg_setup`, `src_unpack`, ... `pkg_postrm`) by invoking `ebuild.sh` with
 //! a controlled environment. This module models that contract WITHOUT being a
 //! shell interpreter: it computes the phase order for an EAPI, builds the phase
 //! environment explicitly (`EBUILD`, `T`, `D`, `WORKDIR`, `FILESDIR`, ...), and
@@ -17,18 +17,36 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// One ebuild phase function.
+/// One ebuild callback or internal orchestration stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    /// Sources the ebuild and emits dependency metadata.
+    Depend,
+    /// Verifies that the ebuild's distfiles are available in `DISTDIR`.
+    Fetch,
+    /// Removes phase output while respecting keepwork/keeptemp.
+    Clean,
+    /// The standalone dependency/preflight check, available from EAPI 4.
+    PkgPretend,
     PkgSetup,
+    /// Displays fetch instructions when automatic fetching cannot proceed.
+    PkgNofetch,
     SrcUnpack,
     SrcPrepare,
     SrcConfigure,
     SrcCompile,
     SrcTest,
     SrcInstall,
+    /// Applies install-image preparation independently of `src_install`.
+    InstPrep,
+    /// Finalizes the prepared image for the binary-package boundary.
+    Package,
     PkgPreinst,
     PkgPostinst,
+    /// Runs immediately before an installed package is removed.
+    PkgPrerm,
+    /// Runs after an installed package has been removed from the root and VDB.
+    PkgPostrm,
     /// The standalone `pkg_config` phase, run by `emerge --config`.
     PkgConfig,
     /// The standalone `pkg_info` phase.
@@ -39,15 +57,24 @@ impl Phase {
     /// The phase function name passed to `ebuild.sh`.
     pub fn func_name(self) -> &'static str {
         match self {
+            Self::Depend => "depend",
+            Self::Fetch => "fetch",
+            Self::Clean => "clean",
+            Self::PkgPretend => "pkg_pretend",
             Self::PkgSetup => "pkg_setup",
+            Self::PkgNofetch => "pkg_nofetch",
             Self::SrcUnpack => "src_unpack",
             Self::SrcPrepare => "src_prepare",
             Self::SrcConfigure => "src_configure",
             Self::SrcCompile => "src_compile",
             Self::SrcTest => "src_test",
             Self::SrcInstall => "src_install",
+            Self::InstPrep => "instprep",
+            Self::Package => "package",
             Self::PkgPreinst => "pkg_preinst",
             Self::PkgPostinst => "pkg_postinst",
+            Self::PkgPrerm => "pkg_prerm",
+            Self::PkgPostrm => "pkg_postrm",
             Self::PkgConfig => "pkg_config",
             Self::PkgInfo => "pkg_info",
         }
@@ -55,10 +82,13 @@ impl Phase {
 
     /// Whether this phase is gated by an EAPI feature. `src_prepare` and
     /// `src_configure` only exist from EAPI 2 onward.
-    fn available_in(self, eapi: &str) -> bool {
-        let modern = matches!(eapi, "2" | "3" | "4" | "5" | "6" | "7" | "8");
+    pub(super) fn available_in(self, eapi: &str) -> bool {
+        let Some(eapi) = eapi_number(eapi) else {
+            return self == Self::PkgSetup;
+        };
         match self {
-            Self::SrcPrepare | Self::SrcConfigure => modern,
+            Self::PkgPretend => eapi >= 4,
+            Self::SrcPrepare | Self::SrcConfigure => eapi >= 2,
             _ => true,
         }
     }
@@ -117,17 +147,20 @@ impl BuildDirs {
         }
     }
 
-    /// Creates the build/work/temp/image directories on disk.
-    pub fn create(&self) -> std::io::Result<()> {
-        for dir in [
-            &self.build_dir,
-            &self.work_dir,
-            &self.temp_dir,
-            &self.image_dir,
-        ] {
+    /// Creates the build/work/temp directories without materializing an image.
+    /// [`crate::executor::EbuildSpawner`] creates the image when `src_install`
+    /// starts, which distinguishes real empty packages from skipped installs.
+    pub fn create_without_image(&self) -> std::io::Result<()> {
+        for dir in [&self.build_dir, &self.work_dir, &self.temp_dir] {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
+    }
+
+    /// Creates the build/work/temp/image directories on disk.
+    pub fn create(&self) -> std::io::Result<()> {
+        self.create_without_image()?;
+        std::fs::create_dir_all(&self.image_dir)
     }
 }
 
@@ -157,23 +190,70 @@ impl PhaseContext {
         let set = |env: &mut BTreeMap<String, String>, k: &str, v: &Path| {
             env.insert(k.to_string(), v.to_string_lossy().into_owned());
         };
+        let eapi = eapi_number(&self.eapi);
+        let trailing_slash = eapi.is_some_and(|eapi| eapi <= 6);
+        let (cp, version) = crate::version::split_cpv(&self.cpv);
+        let pn = cp.rsplit_once('/').map_or(cp.as_str(), |(_, pn)| pn);
+        let pvr = version.as_deref().unwrap_or_default();
+        let (pv, pr) = split_revision(pvr);
+        let p = if pv.is_empty() {
+            pn.to_string()
+        } else {
+            format!("{pn}-{pv}")
+        };
         env.insert(
             "EBUILD_PHASE".to_string(),
             phase.func_name().replace("pkg_", "").replace("src_", ""),
         );
-        env.insert(
-            "EBUILD_PHASE_FUNC".to_string(),
-            phase.func_name().to_string(),
-        );
+        if eapi.is_some_and(|eapi| eapi >= 5) {
+            env.insert(
+                "EBUILD_PHASE_FUNC".to_string(),
+                phase.func_name().to_string(),
+            );
+        }
         set(&mut env, "EBUILD", &self.ebuild);
         env.insert("CATEGORY".to_string(), self.category());
         env.insert("PF".to_string(), self.pf());
+        env.insert("P".to_string(), p.clone());
+        env.insert("PN".to_string(), pn.to_string());
+        env.insert("PV".to_string(), pv.to_string());
+        env.insert("PR".to_string(), pr.to_string());
+        env.insert("PVR".to_string(), pvr.to_string());
         env.insert("EAPI".to_string(), self.eapi.clone());
-        set(&mut env, "ROOT", &self.root);
+        env.insert("ROOT".to_string(), phase_path(&self.root, trailing_slash));
+        if eapi.is_some_and(|eapi| eapi >= 3) {
+            env.insert("EROOT".to_string(), phase_path(&self.root, trailing_slash));
+            env.insert("EPREFIX".to_string(), String::new());
+            env.insert(
+                "ED".to_string(),
+                phase_path(&self.dirs.image_dir, trailing_slash),
+            );
+        }
+        if eapi.is_some_and(|eapi| eapi >= 7) {
+            env.insert("BROOT".to_string(), String::new());
+            env.insert("SYSROOT".to_string(), String::new());
+            if phase == Phase::PkgSetup
+                || matches!(
+                    phase,
+                    Phase::SrcUnpack
+                        | Phase::SrcPrepare
+                        | Phase::SrcConfigure
+                        | Phase::SrcCompile
+                        | Phase::SrcTest
+                        | Phase::SrcInstall
+                )
+            {
+                env.insert("ESYSROOT".to_string(), String::new());
+            }
+        }
         set(&mut env, "PORTAGE_BUILDDIR", &self.dirs.build_dir);
         set(&mut env, "WORKDIR", &self.dirs.work_dir);
         set(&mut env, "T", &self.dirs.temp_dir);
-        set(&mut env, "D", &self.dirs.image_dir);
+        env.insert(
+            "D".to_string(),
+            phase_path(&self.dirs.image_dir, trailing_slash),
+        );
+        set(&mut env, "S", &self.dirs.work_dir.join(p));
         set(&mut env, "FILESDIR", &self.dirs.files_dir);
         env.insert("USE".to_string(), self.use_flags.join(" "));
         env
@@ -191,6 +271,29 @@ impl PhaseContext {
             .unwrap_or(&self.cpv)
             .to_string()
     }
+}
+
+fn split_revision(version: &str) -> (&str, &str) {
+    if let Some((pv, revision)) = version.rsplit_once("-r")
+        && !pv.is_empty()
+        && !revision.is_empty()
+        && revision.chars().all(|c| c.is_ascii_digit())
+    {
+        return (pv, &version[pv.len() + 1..]);
+    }
+    (version, "r0")
+}
+
+pub(super) fn eapi_number(eapi: &str) -> Option<u8> {
+    eapi.parse().ok().filter(|eapi| *eapi <= 9)
+}
+
+fn phase_path(path: &Path, trailing_slash: bool) -> String {
+    let mut value = path.to_string_lossy().into_owned();
+    if trailing_slash && !value.ends_with('/') {
+        value.push('/');
+    }
+    value
 }
 
 /// How a phase spawn finished.

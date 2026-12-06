@@ -5,6 +5,10 @@
 //!   (`_addProfile` parent-chain ordering)
 //! - `research/portage/lib/portage/package/ebuild/config.py` (incremental
 //!   stacking of `make.defaults`, `package.use`, `package.mask`)
+//! - `research/portage/lib/portage/tests/ebuild/test_use_expand_incremental.py`
+//! - `research/portage/lib/portage/tests/env/config/test_PackageKeywordsFile.py`
+//! - `research/portage/lib/portage/tests/env/config/test_PackageMaskFile.py`
+//! - `research/portage/lib/portage/tests/env/config/test_PackageUseFile.py`
 
 use diverge::profile::{ProfileStack, StackedProfile};
 
@@ -149,4 +153,66 @@ fn symlinked_profile_resolves_parents_from_target() {
         prof.variables.get("ARCH").map(String::as_str),
         Some("amd64")
     );
+}
+
+#[test]
+fn use_expand_values_stack_incrementally_across_profile_parents() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write(
+        &root.join("base/make.defaults"),
+        "USE_EXPAND=PYTHON_TARGETS\nPYTHON_TARGETS=\"python2_7 python3_3\"\n",
+    );
+    write(
+        &root.join("python34/make.defaults"),
+        "PYTHON_TARGETS=python3_4\n",
+    );
+    write(&root.join("leaf/parent"), "../base\n../python34\n");
+    write(
+        &root.join("leaf/make.defaults"),
+        "PYTHON_TARGETS=-python3_3\n",
+    );
+
+    let flags = StackedProfile::from_dir(root.join("leaf"))
+        .expect("profile")
+        .use_expand_flags();
+
+    assert!(flags.contains(&"python_targets_python2_7".to_string()));
+    assert!(flags.contains(&"python_targets_python3_4".to_string()));
+    assert!(!flags.contains(&"python_targets_python3_3".to_string()));
+}
+
+#[test]
+fn user_package_policy_files_load_atoms_and_values() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let profile_dir = dir.path().join("profile");
+    let config_dir = dir.path().join("etc/portage");
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    write(
+        &config_dir.join("package.use"),
+        "sys-apps/portage cdrom far boo flag blat\n",
+    );
+    write(
+        &config_dir.join("package.mask"),
+        "sys-apps/portage\ndev-libs/A\n",
+    );
+    write(
+        &config_dir.join("package.accept_keywords"),
+        "sys-apps/portage ~x86 amd64 -mips\n",
+    );
+
+    let profile = StackedProfile::from_dir(&profile_dir)
+        .expect("profile")
+        .with_user_config(&config_dir)
+        .expect("user config");
+
+    assert_eq!(
+        profile.package_use.get("sys-apps/portage").unwrap(),
+        &["cdrom", "far", "boo", "flag", "blat"]
+    );
+    assert_eq!(profile.package_mask, ["sys-apps/portage", "dev-libs/A"]);
+    let keywords = &profile.package_accept_keywords[0];
+    assert_eq!(keywords.atom.category, "sys-apps");
+    assert_eq!(keywords.atom.package, "portage");
+    assert_eq!(keywords.values, ["~x86", "amd64", "-mips"]);
 }

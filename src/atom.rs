@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,6 +55,131 @@ pub struct Atom {
     pub slot: Option<SlotDependency>,
     pub use_deps: Option<String>,
     pub repo: Option<String>,
+}
+
+/// A map whose package keys may contain `*` in the category or package name.
+/// Exact values are merged first, followed by matching wildcard values in
+/// insertion order, matching Portage's `ExtendedAtomDict(dict)` behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedAtomMap<K, V> {
+    normal: BTreeMap<String, BTreeMap<K, V>>,
+    extended: Vec<(String, BTreeMap<K, V>)>,
+}
+
+impl<K: Ord, V> ExtendedAtomMap<K, V> {
+    pub fn new() -> Self {
+        Self {
+            normal: BTreeMap::new(),
+            extended: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.normal.len() + self.extended.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.normal.is_empty() && self.extended.is_empty()
+    }
+
+    pub fn insert(
+        &mut self,
+        cp: impl Into<String>,
+        value: BTreeMap<K, V>,
+    ) -> Option<BTreeMap<K, V>> {
+        let cp = cp.into();
+        if cp.contains('*') {
+            if let Some((_, current)) = self.extended.iter_mut().find(|(key, _)| key == &cp) {
+                return Some(std::mem::replace(current, value));
+            }
+            self.extended.push((cp, value));
+            None
+        } else {
+            self.normal.insert(cp, value)
+        }
+    }
+
+    pub fn entry_or_default(&mut self, cp: impl Into<String>) -> &mut BTreeMap<K, V> {
+        let cp = cp.into();
+        if cp.contains('*') {
+            if let Some(index) = self.extended.iter().position(|(key, _)| key == &cp) {
+                return &mut self.extended[index].1;
+            }
+            self.extended.push((cp, BTreeMap::new()));
+            &mut self.extended.last_mut().expect("entry was inserted").1
+        } else {
+            self.normal.entry(cp).or_default()
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> ExtendedAtomMap<K, V> {
+    pub fn get(&self, cp: &str) -> Option<BTreeMap<K, V>> {
+        if cp.contains('*') {
+            return self
+                .extended
+                .iter()
+                .find(|(key, _)| key == cp)
+                .map(|(_, value)| value.clone());
+        }
+
+        let mut result = BTreeMap::new();
+        let mut matched = false;
+        if let Some(value) = self.normal.get(cp) {
+            result.extend(value.clone());
+            matched = true;
+        }
+        for (pattern, value) in &self.extended {
+            if extended_cp_match(pattern, cp) {
+                result.extend(value.clone());
+                matched = true;
+            }
+        }
+        matched.then_some(result)
+    }
+}
+
+impl<K: Ord, V> Default for ExtendedAtomMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn extended_cp_match(pattern: &str, cp: &str) -> bool {
+    let (Some((pattern_category, pattern_package)), Some((category, package))) =
+        (pattern.split_once('/'), cp.split_once('/'))
+    else {
+        return false;
+    };
+    !pattern_package.contains('/')
+        && !package.contains('/')
+        && wildcard_component_match(pattern_category, category)
+        && wildcard_component_match(pattern_package, package)
+}
+
+fn wildcard_component_match(pattern: &str, value: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let value = value.as_bytes();
+    let (mut pattern_index, mut value_index) = (0, 0);
+    let (mut star, mut star_value_index) = (None, 0);
+
+    while value_index < value.len() {
+        if pattern.get(pattern_index) == value.get(value_index) {
+            pattern_index += 1;
+            value_index += 1;
+        } else if pattern.get(pattern_index) == Some(&b'*') {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            star_value_index = value_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_value_index += 1;
+            value_index = star_value_index;
+        } else {
+            return false;
+        }
+    }
+    pattern[pattern_index..].iter().all(|byte| *byte == b'*')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
