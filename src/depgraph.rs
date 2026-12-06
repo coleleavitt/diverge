@@ -4847,8 +4847,12 @@ fn bind_parent_use_deps(
             let (flag, negated, operator, default) = parse_conditional_use_dep(raw_token)?;
             let parent_enabled = parent_use.contains(flag);
             match operator {
+                // Portage _use_dep.evaluate_conditionals: `flag?` binds to
+                // `flag` when the parent has it enabled, `!flag?` binds to
+                // `-flag` when the parent has it disabled.
                 Some('?') if parent_enabled != negated => {
-                    bound.push(format!("{flag}{default}"));
+                    let prefix = if negated { "-" } else { "" };
+                    bound.push(format!("{prefix}{flag}{default}"));
                 }
                 Some('?') => {}
                 Some('=') => {
@@ -5579,4 +5583,32 @@ fn slot_op_binding(token: &str, dep_cp: &str) -> Option<(String, String)> {
         return None;
     }
     Some((atom.slot()?.to_string(), atom.sub_slot()?.to_string()))
+}
+
+#[cfg(test)]
+mod conditional_use_dep_tests {
+    use super::*;
+
+    fn bind(dep: &str, parent_use: &[&str]) -> Option<String> {
+        let atom = Atom::parse_with_options(dep, DEPENDENCY_ATOM_OPTIONS).unwrap();
+        let mut atoms = vec![(atom, None)];
+        let parent: BTreeSet<String> = parent_use.iter().map(|flag| flag.to_string()).collect();
+        bind_parent_use_deps(&mut atoms, &parent).unwrap();
+        atoms.remove(0).0.use_deps
+    }
+
+    // Portage portage/dep/__init__.py _use_dep.evaluate_conditionals and
+    // tests/dep/test_use_reduce / testAtom: `!foo?` means `-foo` when the
+    // parent has foo disabled, `foo?` means `foo` when it is enabled.
+    #[test]
+    fn conditional_use_deps_bind_like_portage() {
+        assert_eq!(bind("app-misc/child[flag?]", &["flag"]).as_deref(), Some("[flag]"));
+        assert_eq!(bind("app-misc/child[flag?]", &[]), None);
+        assert_eq!(bind("app-misc/child[!flag?]", &[]).as_deref(), Some("[-flag]"));
+        assert_eq!(bind("app-misc/child[!flag?]", &["flag"]), None);
+        assert_eq!(bind("app-misc/child[!flag(+)?]", &[]).as_deref(), Some("[-flag(+)]"));
+        assert_eq!(bind("app-misc/child[flag=]", &[]).as_deref(), Some("[-flag]"));
+        assert_eq!(bind("app-misc/child[!flag=]", &[]).as_deref(), Some("[flag]"));
+        assert_eq!(bind("app-misc/child[!flag=]", &["flag"]).as_deref(), Some("[-flag]"));
+    }
 }
