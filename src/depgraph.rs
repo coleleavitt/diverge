@@ -355,6 +355,9 @@ pub struct ResolveParams {
     pub repository_policy: RepositoryPolicySet,
     /// Dependency variables to follow, in priority order.
     pub dep_keys: Vec<String>,
+    /// Atoms of the required sets (`@world` and `@system`). An installed
+    /// package they keep cannot be uninstalled to resolve a blocker.
+    pub protected_atoms: Vec<String>,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -405,6 +408,7 @@ impl Default for ResolveParams {
                 "RDEPEND".to_string(),
                 "PDEPEND".to_string(),
             ],
+            protected_atoms: Vec::new(),
             use_overrides: BTreeMap::new(),
         }
     }
@@ -597,6 +601,17 @@ impl ResolveParams {
     }
 
     /// Enables validation of installed reverse dependencies against the plan.
+    /// Sets the required-set atoms (`@world` and `@system`) whose installed
+    /// packages, and everything they need, must survive blocker resolution.
+    pub fn with_protected_atoms<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.protected_atoms = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn with_complete_graph(mut self, enabled: bool) -> Self {
         self.complete_graph = enabled;
         self
@@ -4175,18 +4190,19 @@ impl GraphBuilder<'_> {
         self.check_required_use()?;
         self.check_installed_constraints()?;
         self.check_complete_graph()?;
-        let order = match topological_order(&self.selected, &self.edges) {
-            Err(ResolveFailure::CircularDependency(cycle))
-                if !self.slot_operator_conflicts.is_empty() =>
-            {
-                let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
-                conflicts.extend(self.slot_operator_conflicts.iter().cloned());
-                return Err(ResolveFailure::Unsolved { conflicts });
-            }
-            Err(failure) => return Err(failure),
-            Ok(order) => order,
-        };
-        let uninstalls = self.blocker_uninstalls(&order)?;
+        let mut order = self.merge_order(&BTreeSet::new())?;
+        let mut uninstalls = self.blocker_uninstalls(&order)?;
+        // Portage serializes a package whose blocker is resolved by an
+        // uninstall after every other ready package, so the uninstall that
+        // follows it comes as late as its dependents allow.
+        let deferred: BTreeSet<String> = uninstalls
+            .iter()
+            .map(|(owner, _, _)| owner.clone())
+            .collect();
+        if !deferred.is_empty() {
+            order = self.merge_order(&deferred)?;
+            uninstalls = self.blocker_uninstalls(&order)?;
+        }
         let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
         let mut after: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
         for (owner, strong, item) in uninstalls {
@@ -4206,6 +4222,19 @@ impl GraphBuilder<'_> {
             plan.append(&mut after.remove(&cpv).unwrap_or_default());
         }
         Ok(plan)
+    }
+
+    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, ResolveFailure> {
+        match topological_order(&self.selected, &self.edges, deferred) {
+            Err(ResolveFailure::CircularDependency(cycle))
+                if !self.slot_operator_conflicts.is_empty() =>
+            {
+                let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
+                conflicts.extend(self.slot_operator_conflicts.iter().cloned());
+                Err(ResolveFailure::Unsolved { conflicts })
+            }
+            result => result,
+        }
     }
 
     fn blocker_uninstalls(
@@ -4237,10 +4266,28 @@ impl GraphBuilder<'_> {
                     .max_by(|left, right| crate::version::cpv_cmp(left, right))
                     .cloned();
                 let Some(replacement) = replacement else {
-                    return Err(ResolveFailure::Blocked {
-                        blocker: blocker.to_string(),
-                        blocked: format!("{installed} (from {owner})"),
-                    });
+                    // Portage's _validate_blockers: an installed package that a
+                    // weak blocker matches and nothing replaces is uninstalled
+                    // after every package blocking it is merged, unless the
+                    // blocker is strong or a required set still needs it.
+                    let Some(last_owner) = self.uninstallable_blocked(&installed, &positions)?
+                    else {
+                        return Err(ResolveFailure::Blocked {
+                            blocker: blocker.to_string(),
+                            blocked: format!("{installed} (from {owner})"),
+                        });
+                    };
+                    planned.insert(installed.clone());
+                    operations.push((
+                        last_owner.clone(),
+                        false,
+                        ResolverPlanItem::Uninstall {
+                            cpv: installed,
+                            blocker: blocker.to_string(),
+                            replacement: last_owner,
+                        },
+                    ));
+                    continue;
                 };
                 let same_slot = package_slot_key(self.resolver.installed, &installed)
                     == package_slot_key(self.resolver.available, &replacement);
@@ -4263,6 +4310,108 @@ impl GraphBuilder<'_> {
             }
         }
         Ok(operations)
+    }
+
+    /// For an installed package that blockers match and no selected package
+    /// replaces, the selected owner after which it can be uninstalled: the last
+    /// one in merge order. `None` when a strong blocker matches it or the final
+    /// graph still needs it (mirrors `depgraph._validate_blockers`).
+    fn uninstallable_blocked(
+        &self,
+        installed: &str,
+        positions: &BTreeMap<&str, usize>,
+    ) -> Result<Option<String>, ResolveFailure> {
+        let mut last_owner: Option<&String> = None;
+        for (blocker, owner) in &self.blockers {
+            if !self.selected.contains(owner)
+                || !package_matches_atom(self.resolver.installed, installed, blocker)
+            {
+                continue;
+            }
+            if blocker.blocker == Some(Blocker::Strong) {
+                return Ok(None);
+            }
+            if last_owner.is_none_or(|last| positions.get(last.as_str()) < positions.get(owner.as_str()))
+            {
+                last_owner = Some(owner);
+            }
+        }
+        let Some(last_owner) = last_owner.cloned() else {
+            return Ok(None);
+        };
+        if self.final_graph_needs(installed)? {
+            return Ok(None);
+        }
+        Ok(Some(last_owner))
+    }
+
+    /// True when `installed` is a member of a required set or the final graph
+    /// (the selected packages plus everything installed that the required sets
+    /// reach) is satisfied through it: it is the best match of an atom on the
+    /// branch each `|| ( ... )` keeps.
+    fn final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
+        let final_db = self.final_package_db();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut frontier: Vec<String> = Vec::new();
+        for cpv in &self.selected {
+            if seen.insert(cpv.clone()) {
+                frontier.push(cpv.clone());
+            }
+        }
+        for text in &self.resolver.params.protected_atoms {
+            let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS) else {
+                continue;
+            };
+            for cpv in final_db.match_atom(&atom) {
+                if cpv == installed {
+                    return Ok(true);
+                }
+                if seen.insert(cpv.clone()) {
+                    frontier.push(cpv);
+                }
+            }
+        }
+        while let Some(cpv) = frontier.pop() {
+            if cpv == installed {
+                continue;
+            }
+            let Some(metadata) = final_db.metadata(&cpv) else {
+                continue;
+            };
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in &self.resolver.params.dep_keys {
+                let Some(expression) = metadata.raw(key) else {
+                    continue;
+                };
+                if expression.trim().is_empty() {
+                    continue;
+                }
+                let reduced = use_reduce(expression, &options)
+                    .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
+                let mut atoms = Vec::new();
+                collect_chosen_atoms(&reduced, &final_db, &mut atoms)?;
+                for atom in atoms {
+                    let Some(best) = final_db
+                        .match_atom(&atom)
+                        .into_iter()
+                        .max_by(|left, right| crate::version::cpv_cmp(left, right))
+                    else {
+                        continue;
+                    };
+                    if best == installed {
+                        return Ok(true);
+                    }
+                    if seen.insert(best.clone()) {
+                        frontier.push(best);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn final_package_db(&self) -> PackageDb {
@@ -5241,11 +5390,14 @@ fn package_matches_atom_set(db: &PackageDb, atom: &Atom) -> bool {
 }
 
 /// Produces a deterministic topological ordering: dependencies before
-/// dependents, ties broken by cpv order. Returns a circular-dependency error
-/// if the graph has a cycle that was not already reported.
+/// dependents, ties broken by cpv order. `deferred` nodes (packages whose
+/// blockers are resolved by an uninstall) wait while any other node is ready.
+/// Returns a circular-dependency error if the graph has a cycle that was not
+/// already reported.
 fn topological_order(
     nodes: &BTreeSet<String>,
     edges: &DependencyEdges,
+    deferred: &BTreeSet<String>,
 ) -> Result<Vec<String>, ResolveFailure> {
     let mut emitted = Vec::new();
     let mut remaining: BTreeSet<String> = nodes.clone();
@@ -5283,6 +5435,9 @@ fn topological_order(
             .collect();
         if ready.iter().any(|cpv| preferred.contains(cpv)) {
             ready.retain(|cpv| preferred.contains(cpv));
+        }
+        if ready.iter().any(|cpv| !deferred.contains(cpv)) {
+            ready.retain(|cpv| !deferred.contains(cpv));
         }
 
         if !ready.is_empty() {
@@ -5520,6 +5675,42 @@ fn shortest_dependency_path(
         }
     }
     None
+}
+
+/// The non-blocker atoms a reduced dependency structure is satisfied through:
+/// each `|| ( ... )` contributes its first branch satisfied by `packages`
+/// (the branch Portage's dep_zapdeps keeps for an installed graph).
+fn collect_chosen_atoms(
+    nodes: &[Dep],
+    packages: &PackageDb,
+    out: &mut Vec<Atom>,
+) -> Result<(), ResolveFailure> {
+    let mut iter = nodes.iter();
+    while let Some(node) = iter.next() {
+        match node {
+            Dep::Token(token) if token == "||" => {
+                let Some(Dep::Group(choices)) = iter.next() else {
+                    return Err(ResolveFailure::InvalidDependency(
+                        "|| without a choice group".to_string(),
+                    ));
+                };
+                for choice in choices {
+                    if dependency_node_satisfied(choice, packages)? {
+                        collect_chosen_atoms(std::slice::from_ref(choice), packages, out)?;
+                        break;
+                    }
+                }
+            }
+            Dep::Token(token) => {
+                let (atom, blocker) = parse_dep_token(token)?;
+                if blocker.is_none() {
+                    out.push(atom);
+                }
+            }
+            Dep::Group(inner) => collect_chosen_atoms(inner, packages, out)?,
+        }
+    }
+    Ok(())
 }
 
 /// Flattens every non-blocker atom in a reduced dependency structure,

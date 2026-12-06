@@ -1,0 +1,117 @@
+[
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets (world/system graph) still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( !dev-libs/B )"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {}
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets (world/system graph) still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B:= !dev-libs/C"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "0/2"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "dev-libs/C-1": {},
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B:0/1="
+        }
+      },
+      "world": [
+        "app-misc/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets (world/system graph) still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "RDEPEND": "!dev-libs/B app-misc/Z"
+        },
+        "app-misc/Z-1": {
+          "RDEPEND": "!dev-libs/B"
+        },
+        "app-misc/Y-1": {
+          "RDEPEND": "app-misc/A"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/Y"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker matched an installed package that no selected package replaces, the port failed with Blocked, while Portage's _validate_blockers schedules an [uninstall] unless a strong blocker or the required sets (world/system graph) still need that package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-2": {
+          "RDEPEND": "!dev-libs/B"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {},
+        "app-misc/A-1": {
+          "RDEPEND": "dev-libs/B"
+        }
+      },
+      "world": [
+        "app-misc/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "app-misc/A"
+      ]
+    }
+  }
+]
