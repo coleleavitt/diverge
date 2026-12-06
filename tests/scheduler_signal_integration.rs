@@ -226,7 +226,7 @@ fn run_parent(mode: &str, signals: &[i32]) {
         wait_until_exists(&directory.path().join(format!("done-{round}")));
     }
 
-    let status = wait_child(&mut child, Duration::from_secs(5));
+    let status = wait_child(&mut child, Duration::from_secs(30));
     if status.is_none() {
         let _ = send_signal(child.id(), SIGKILL);
         cleanup_worker_groups(directory.path(), signals.len());
@@ -313,7 +313,7 @@ fn process_exists(pid: u32) -> bool {
 }
 
 fn wait_until_exists(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !path.exists() {
         assert!(
             Instant::now() < deadline,

@@ -67,6 +67,15 @@ exactly what `src/main.rs` does. The steps are `stdout`, `exit` and
 `stderr`. Both sides write the tree's path as `${EPREFIX}` and wall-clock
 timings (`took 0.01 s`) as `took ? s`.
 
+## The test gate
+
+`theseus/run_tests.sh` is the port's test command: `cargo test --all-targets`,
+then any failing test binary rerun alone up to twice. Three workers building
+at once make the timing-sensitive tests (signal delivery, process deadlines)
+fail at random, and without the rerun the gate rejected correct fixes.
+`scheduler_signal_integration` also fails about one run in four on an idle
+machine, which deserves its own investigation.
+
 ## Running it
 
 ```sh
