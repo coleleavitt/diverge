@@ -58,7 +58,7 @@ export default commandTarget({
       env: cargoEnv,
     },
   },
-  test: { command: ["cargo", "test", "--quiet", "--color", "never", "--all-targets"], env: cargoEnv },
+  test: { command: ["bash", "theseus/run_tests.sh"], env: cargoEnv },
   cases: { command: ["python3", "theseus/scenario/cases.py"] },
   timeoutMs: 60_000,
 });

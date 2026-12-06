@@ -208,6 +208,9 @@ def emerge_env(eprefix, repositories):
         "PATH": ":".join([PORTAGE_BIN_PATH, os.path.join(eprefix, "usr", "bin"), "/usr/bin", "/bin"]),
         "PYTHONPATH": LIB,
         "PYTHONDONTWRITEBYTECODE": "1",
+        # emerge's argparse usage text lists options in frozenset order, which
+        # follows the per-process string hash seed: fix it so output repeats.
+        "PYTHONHASHSEED": "0",
         "HOME": eprefix,
         "TERM": "dumb",
         "NOCOLOR": "true",
