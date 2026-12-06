@@ -136,9 +136,13 @@ where
     let resolution_failed = request.action == cli::EmergeAction::Merge
         && !request.options.resume
         && session.resolve(&request).error.is_some();
-    let output = session.dispatch(&request);
-    let dispatch_failed = output.lines().any(|line| line.starts_with("!!!"));
+    let (output, problems) = session.dispatch_streams(&request);
+    let dispatch_failed = output
+        .lines()
+        .chain(problems.lines())
+        .any(|line| line.starts_with("!!!"));
     print!("{output}");
+    eprint!("{problems}");
     Ok(i32::from(resolution_failed || dispatch_failed))
 }
 

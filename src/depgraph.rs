@@ -891,6 +891,11 @@ pub struct ResolveOutcome {
 pub struct ResolvePlanOutcome {
     pub outcome: ResolveOutcome,
     pub plan: Vec<ResolverPlanItem>,
+    /// The selected package whose dependency could not be satisfied, when the
+    /// failure is a missing (or masked) dependency rather than a missing
+    /// argument. Portage's backtracker masks this parent and retries
+    /// (`_emerge/depgraph.py` "missing dependency" backtrack info).
+    pub missing_parent: Option<String>,
 }
 
 impl std::ops::Deref for ResolvePlanOutcome {
@@ -920,6 +925,7 @@ impl ResolvePlanOutcome {
                 unstable_keywords: Vec::new(),
             },
             plan,
+            missing_parent: None,
         }
     }
 
@@ -931,7 +937,13 @@ impl ResolvePlanOutcome {
                 unstable_keywords: Vec::new(),
             },
             plan: Vec::new(),
+            missing_parent: None,
         }
+    }
+
+    fn with_missing_parent(mut self, parent: Option<String>) -> Self {
+        self.missing_parent = parent;
+        self
     }
 
     fn from_outcome(outcome: ResolveOutcome) -> Self {
@@ -946,7 +958,11 @@ impl ResolvePlanOutcome {
                 })
             })
             .collect();
-        Self { outcome, plan }
+        Self {
+            outcome,
+            plan,
+            missing_parent: None,
+        }
     }
 }
 
@@ -1202,6 +1218,8 @@ struct SearchTrace {
     forced_rebuild_missing: bool,
     forced_soname_rebuild_missing: bool,
     forced_rebuild_required_use: bool,
+    /// The selected package whose dependency failed first (innermost).
+    missing_parent: Option<String>,
 }
 
 struct InstalledConstraint {
@@ -2291,10 +2309,17 @@ impl<'a> Resolver<'a> {
         let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
         let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
+        // Portage runs a single depgraph per backtrack step, so the parent it
+        // masks is the one whose dependency failed first, before this
+        // resolver's own version retries.
+        let mut missing_parent: Option<String> = None;
         for attempt in 0..=self.params.backtrack_limit {
             match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
                 PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
                 PassResult::Failed { failure, trace } => {
+                    if missing_parent.is_none() {
+                        missing_parent.clone_from(&trace.missing_parent);
+                    }
                     if trace.forced_soname_rebuild_missing {
                         if attempt < self.params.backtrack_limit
                             && self.retry_parent_version(
@@ -2347,7 +2372,7 @@ impl<'a> Resolver<'a> {
                     {
                         return ResolvePlanOutcome::from_outcome(outcome);
                     }
-                    return ResolvePlanOutcome::failure(failure);
+                    return ResolvePlanOutcome::failure(failure).with_missing_parent(missing_parent);
                 }
                 PassResult::Conflict {
                     slot_key,
@@ -3345,13 +3370,23 @@ impl GraphBuilder<'_> {
                     );
                 }
             }
-            self.expand_atom(
+            if let Err(failure) = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
                 false,
                 None,
                 child_depth,
-            )?;
+            ) {
+                if self.trace.missing_parent.is_none()
+                    && matches!(
+                        failure,
+                        ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
+                    )
+                {
+                    self.trace.missing_parent = Some(cpv.to_string());
+                }
+                return Err(failure);
+            }
         }
 
         if self.resolver.params.soname_deps

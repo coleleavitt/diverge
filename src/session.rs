@@ -263,6 +263,15 @@ struct SessionResolveOutcome {
     outcome: ResolveOutcome,
     plan: Vec<ResolverPlanItem>,
     missing_targets: Vec<crate::session_targets::MissingSetTarget>,
+    /// The package whose dependency failed, for Portage's backtrack count.
+    missing_parent: Option<String>,
+}
+
+/// What `_spinner_stop` reports after dependency calculation.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolutionStats {
+    elapsed: std::time::Duration,
+    backtracked: usize,
 }
 
 impl Session {
@@ -566,6 +575,16 @@ impl Session {
     }
 
     fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
+        self.resolve_with_runtime_masks(request, &[])
+    }
+
+    /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
+    /// the depgraph with `runtime_pkg_mask` entries.
+    fn resolve_with_runtime_masks(
+        &self,
+        request: &EmergeRequest,
+        runtime_masks: &[String],
+    ) -> SessionResolveOutcome {
         let mut params = self.resolve_params(request);
         match self.repository_policy() {
             Ok(Some(policy)) => params = params.with_repository_policy(policy),
@@ -579,10 +598,14 @@ impl Session {
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
+                    missing_parent: None,
                 };
             }
         }
-        let available = self.resolver_available(request);
+        let mut available = self.resolver_available(request);
+        for cpv in runtime_masks {
+            available.remove(cpv);
+        }
         let installed = self.resolver_installed(request);
         let resolver = Resolver::new(&available, &installed, params.clone());
         let mut targets = match self.resolution_targets(request, &available) {
@@ -596,6 +619,7 @@ impl Session {
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
+                    missing_parent: None,
                 };
             }
         };
@@ -639,6 +663,7 @@ impl Session {
             resolved =
                 Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
         }
+        let missing_parent = resolved.missing_parent;
         let mut plan = resolved.plan;
         let mut outcome = resolved.outcome;
         outcome.mergelist = resolver_plan_merges(&plan);
@@ -667,7 +692,89 @@ impl Session {
             outcome,
             plan,
             missing_targets: targets.missing,
+            missing_parent,
         }
+    }
+
+    /// The `backtrack: N` count Portage reports for a failed resolution.
+    ///
+    /// `_emerge/depgraph.py` `_backtrack_depgraph`: an unsatisfied dependency
+    /// of a selected package records "missing dependency" backtrack info, the
+    /// `Backtracker` masks that parent and reruns, counting each rerun, until a
+    /// run needs no restart, `backtracked >= max_retries`, or the next node
+    /// exceeds `max_depth = max(1, (max_retries + 1) // 2)` mask steps.
+    fn portage_backtrack_count(
+        &self,
+        request: &EmergeRequest,
+        first_failure: Option<&ResolveFailure>,
+        first_missing_parent: Option<&str>,
+    ) -> usize {
+        let max_retries = request
+            .options
+            .backtrack
+            .map_or(20, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        if max_retries == 0 {
+            return 0;
+        }
+        let max_depth = max_retries.saturating_add(1).div_euclid(2).max(1);
+        let mut runtime_masks: Vec<String> = Vec::new();
+        let mut parent = first_missing_parent.map(str::to_string);
+        if parent.is_none() {
+            parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks);
+        }
+        let mut backtracked = 0;
+        while let Some(cpv) = parent {
+            if backtracked >= max_retries || runtime_masks.contains(&cpv) {
+                break;
+            }
+            backtracked += 1;
+            if runtime_masks.len() + 1 > max_depth {
+                break;
+            }
+            runtime_masks.push(cpv);
+            let rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
+            if rerun.outcome.error.is_none() {
+                break;
+            }
+            parent = rerun.missing_parent.or_else(|| {
+                self.unrecorded_missing_parent(
+                    request,
+                    rerun.outcome.error.as_ref(),
+                    &runtime_masks,
+                )
+            });
+        }
+        backtracked
+    }
+
+    /// The parent Portage would mask when this resolver rejected it up front
+    /// instead of selecting it and failing on its dependency: the best visible
+    /// package for an unsatisfied atom that still has visible candidates.
+    fn unrecorded_missing_parent(
+        &self,
+        request: &EmergeRequest,
+        failure: Option<&ResolveFailure>,
+        runtime_masks: &[String],
+    ) -> Option<String> {
+        let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
+            return None;
+        };
+        let parsed = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()?;
+        let mut params = self.resolve_params(request);
+        params.dep_keys.clear();
+        let mut available = self.resolver_available(request);
+        for cpv in runtime_masks {
+            available.remove(cpv);
+        }
+        let installed = self.resolver_installed(request);
+        let outcome = Resolver::new(&available, &installed, params).resolve(&[atom.as_str()]);
+        if outcome.error.is_some() {
+            return None;
+        }
+        outcome
+            .mergelist
+            .into_iter()
+            .find(|cpv| crate::version::split_cpv(cpv).0 == parsed.cp())
     }
 
     fn missing_world_node_blocks_plan(
@@ -1629,16 +1736,42 @@ impl Session {
     /// Renders a request as an emerge-style pretend plan (the `--pretend`/`-p`
     /// output), returning the human-readable report.
     pub fn pretend(&self, request: &EmergeRequest) -> String {
+        let (stdout, stderr) = self.pretend_streams(request);
+        stdout + &stderr
+    }
+
+    /// The pretend report split the way emerge writes it: the plan, preceded by
+    /// the dependency-calculation preamble, on stdout and the resolution
+    /// problems (`display_problems`) on stderr.
+    pub fn pretend_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let started = std::time::Instant::now();
         let resolved = self.resolve_with_target_context(request);
-        let mut output = render_plan_with_missing_targets(
+        let backtracked = if shows_dependency_spinner(&request.options)
+            && resolved.outcome.error.is_some()
+            && !resolved.outcome.needs_autounmask()
+        {
+            self.portage_backtrack_count(
+                request,
+                resolved.outcome.error.as_ref(),
+                resolved.missing_parent.as_deref(),
+            )
+        } else {
+            0
+        };
+        let stats = ResolutionStats {
+            elapsed: started.elapsed(),
+            backtracked,
+        };
+        let (mut stdout, stderr) = render_plan_streams(
             request,
             &resolved.outcome,
             self,
             &resolved.missing_targets,
             Some(&resolved.plan),
+            stats,
         );
-        output.push_str(&self.changed_deps_report(request));
-        output
+        stdout.push_str(&self.changed_deps_report(request));
+        (stdout, stderr)
     }
 
     /// Installs an already-built package image into this session's `eroot`:
@@ -3058,6 +3191,13 @@ impl Session {
     /// Dispatches a parsed request to the matching action renderer, returning
     /// the report text.
     pub fn dispatch(&self, request: &EmergeRequest) -> String {
+        let (stdout, stderr) = self.dispatch_streams(request);
+        stdout + &stderr
+    }
+
+    /// Dispatches a request, returning what emerge writes to stdout and to
+    /// stderr separately.
+    pub fn dispatch_streams(&self, request: &EmergeRequest) -> (String, String) {
         if !request.options.pretend
             && request.options.package_moves != crate::cli::YesNo::No
             && !matches!(
@@ -3076,12 +3216,101 @@ impl Session {
                         Ok(session) => out.push_str(&session.dispatch_action(request)),
                         Err(error) => out.push_str(&format!("!!! Global update error: {error}\n")),
                     }
-                    return out;
+                    return (out, String::new());
                 }
-                Err(error) => return format!("!!! Global update error: {error}\n"),
+                Err(error) => {
+                    return (format!("!!! Global update error: {error}\n"), String::new());
+                }
             }
         }
-        self.dispatch_action(request)
+        self.dispatch_action_streams(request)
+    }
+
+    fn dispatch_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+        if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
+            self.merge_action_streams(request)
+        } else {
+            (self.dispatch_action(request), String::new())
+        }
+    }
+
+    /// Runs a merge action, keeping emerge's split between the report on
+    /// stdout and the resolution problems it writes to stderr.
+    fn merge_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let stdout = if request.options.autounmask_only.is_yes() {
+            let unsupported = self.unsupported_merge_options(request, false);
+            if unsupported.is_empty() {
+                self.autounmask_only_action(request)
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        } else if is_resume_with_arguments(request) {
+            resume_unexpected_arguments(request)
+        } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
+            nothing_to_resume()
+        } else if let Some(report) = self.resume_fetch_report(request) {
+            report
+        } else if is_resume_pretend_request(request) {
+            self.resume_pretend_action(request)
+        } else if is_resume_local_binary_request(request) {
+            self.execute_merge_request(request)
+        } else if is_empty_resume_request(request) {
+            let unsupported = unsupported_resume_merge_options(
+                &request.options,
+                self.installed.is_empty(),
+            );
+            if unsupported.is_empty() {
+                self.execute_merge_request(request)
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        } else if request.options.pretend {
+            let unsupported = session_option_unwired(&request.options);
+            if unsupported.is_empty() {
+                return self.pretend_streams(request);
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
+            ask_requires_terminal()
+        } else if request.options.ask.is_yes() {
+            let unsupported = self.unsupported_merge_options(request, true);
+            if !unsupported.is_empty() {
+                return (
+                    format!(
+                        "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                        unsupported.join(", ")
+                    ),
+                    String::new(),
+                );
+            }
+            print!("{}", self.pretend(request));
+            match ask_user_to_continue(request) {
+                Ok(true) => self.execute_merge_request(request),
+                Ok(false) => "\nQuitting.\n".to_string(),
+                Err(err) => format!("!!! {err}\n"),
+            }
+        } else {
+            let unsupported = self.unsupported_merge_options(request, false);
+            if unsupported.is_empty() {
+                self.execute_merge_request(request)
+            } else {
+                format!(
+                    "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
+                    unsupported.join(", ")
+                )
+            }
+        };
+        (stdout, String::new())
     }
 
     fn dispatch_action(&self, request: &EmergeRequest) -> String {
@@ -3111,76 +3340,8 @@ impl Session {
         }
         match request.action {
             EmergeAction::Merge => {
-                if request.options.autounmask_only.is_yes() {
-                    let unsupported = self.unsupported_merge_options(request, false);
-                    if unsupported.is_empty() {
-                        self.autounmask_only_action(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                } else if is_resume_with_arguments(request) {
-                    resume_unexpected_arguments(request)
-                } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
-                    nothing_to_resume()
-                } else if let Some(report) = self.resume_fetch_report(request) {
-                    report
-                } else if is_resume_pretend_request(request) {
-                    self.resume_pretend_action(request)
-                } else if is_resume_local_binary_request(request) {
-                    self.execute_merge_request(request)
-                } else if is_empty_resume_request(request) {
-                    let unsupported = unsupported_resume_merge_options(
-                        &request.options,
-                        self.installed.is_empty(),
-                    );
-                    if unsupported.is_empty() {
-                        self.execute_merge_request(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                } else if request.options.pretend {
-                    let unsupported = session_option_unwired(&request.options);
-                    if unsupported.is_empty() {
-                        self.pretend(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
-                    ask_requires_terminal()
-                } else if request.options.ask.is_yes() {
-                    let unsupported = self.unsupported_merge_options(request, true);
-                    if !unsupported.is_empty() {
-                        return format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        );
-                    }
-                    print!("{}", self.pretend(request));
-                    match ask_user_to_continue(request) {
-                        Ok(true) => self.execute_merge_request(request),
-                        Ok(false) => "\nQuitting.\n".to_string(),
-                        Err(err) => format!("!!! {err}\n"),
-                    }
-                } else {
-                    let unsupported = self.unsupported_merge_options(request, false);
-                    if unsupported.is_empty() {
-                        self.execute_merge_request(request)
-                    } else {
-                        format!(
-                            "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
-                            unsupported.join(", ")
-                        )
-                    }
-                }
+                let (stdout, stderr) = self.merge_action_streams(request);
+                stdout + &stderr
             }
             EmergeAction::Search => self.search(&request.raw_targets),
             EmergeAction::Depclean if request.options.pretend => self.depclean_report(request),
@@ -7707,20 +7868,93 @@ fn render_plan_with_missing_targets(
     missing_targets: &[crate::session_targets::MissingSetTarget],
     plan: Option<&[ResolverPlanItem]>,
 ) -> String {
+    let (stdout, stderr) = render_plan_streams(
+        request,
+        outcome,
+        session,
+        missing_targets,
+        plan,
+        ResolutionStats::default(),
+    );
+    stdout + &stderr
+}
+
+/// Whether emerge shows the "Calculating dependencies" spinner and its
+/// timing line (`_emerge/depgraph.py` `_spinner_start`: not with --quiet or
+/// --nodeps).
+fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
+    !options.quiet.is_yes() && !options.nodeps
+}
+
+/// What emerge writes to stdout before the dependency calculation finishes:
+/// the "These are the packages that would be ..." header, then the spinner's
+/// "... done!" and the resolution timing (`_spinner_start`/`_spinner_stop` in
+/// `_emerge/depgraph.py`, non-tty spinner).
+fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
+    let options = &request.options;
+    let mut out = String::new();
+    if options.quiet.is_yes() {
+        return out;
+    }
+    if options.pretend || options.ask.is_yes() || options.tree || options.verbose {
+        let action = if options.fetchonly || options.fetch_all_uri {
+            "fetched"
+        } else if options.buildpkgonly {
+            "built"
+        } else {
+            "merged"
+        };
+        let order = if options.tree && action != "fetched" {
+            if options.unordered_display {
+                ""
+            } else {
+                ", in reverse order"
+            }
+        } else {
+            ", in order"
+        };
+        out.push_str(&format!(
+            "\nThese are the packages that would be {action}{order}:\n\n"
+        ));
+    }
+    if shows_dependency_spinner(options) {
+        let max_retries = options.backtrack.unwrap_or(20);
+        out.push_str("Calculating dependencies  ... done!\n");
+        out.push_str(&format!(
+            "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
+            stats.elapsed.as_secs_f64(),
+            stats.backtracked,
+        ));
+    }
+    out
+}
+
+/// Renders the resolution outcome as emerge's (stdout, stderr) pair.
+fn render_plan_streams(
+    request: &EmergeRequest,
+    outcome: &ResolveOutcome,
+    session: &Session,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
+    plan: Option<&[ResolverPlanItem]>,
+    stats: ResolutionStats,
+) -> (String, String) {
     let mut out = String::new();
 
-    // A hard failure (not an autounmask suggestion) aborts the plan render.
+    // A hard failure (not an autounmask suggestion) aborts the plan render:
+    // emerge has already printed the preamble, and `display_problems` writes
+    // the failure to stderr.
     if let Some(err) = &outcome.error
         && !outcome.needs_autounmask()
     {
+        let mut problems = String::new();
         match err {
             ResolveFailure::Unsatisfied(target) => {
-                render_unsatisfied_target(&mut out, request, session, target);
+                render_unsatisfied_target(&mut problems, request, session, target);
             }
-            _ => out.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
+            _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
         }
-        render_missing_set_targets(&mut out, request, missing_targets);
-        return out;
+        render_missing_set_targets(&mut problems, request, missing_targets);
+        return (resolution_preamble(request, stats), problems);
     }
 
     out.push_str("\nThese are the packages that would be merged, in order:\n\n");
@@ -7757,7 +7991,7 @@ fn render_plan_with_missing_targets(
         }
     }
     render_missing_set_targets(&mut out, request, missing_targets);
-    out
+    (out, String::new())
 }
 
 fn render_merge_plan_line(
