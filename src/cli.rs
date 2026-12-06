@@ -332,6 +332,23 @@ impl std::fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+impl CliError {
+    /// Whether upstream reports this error through `argparse.ArgumentParser.error`
+    /// (unknown or ambiguous options, a missing or rejected option value),
+    /// which prints the usage plus `emerge: error: <message>` to stderr and
+    /// exits with status 2. Errors Portage raises itself after parsing (multiple
+    /// actions, invalid atoms, missing search terms) are not argparse errors.
+    pub fn is_usage_error(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownOption(_)
+                | Self::AmbiguousOption { .. }
+                | Self::MissingOptionValue { .. }
+                | Self::InvalidOptionValue { .. }
+        )
+    }
+}
+
 /// Long option strings registered by Portage's `argparse.ArgumentParser`, in
 /// registration order. Exact matches win; otherwise argparse accepts only a
 /// unique prefix and reports every matching registered spelling.

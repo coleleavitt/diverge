@@ -571,3 +571,25 @@ fn config_protect_complex_scenario() {
     // /usr/local/config is not under any protect entry
     assert!(!cp.is_protected("/usr/local/config"));
 }
+
+/// argparse's `ArgumentParser.error` exits 2 (upstream `_emerge/main.py`
+/// `parse_opts` builds an `argparse.ArgumentParser`); errors Portage raises
+/// itself after parsing, like multiple actions, still exit 1.
+#[test]
+fn argparse_errors_exit_two() {
+    for args in [
+        &["-pZ", "dev-libs/foo"][..],
+        &["-p", "--bogus", "dev-libs/foo"],
+        &["-p", "--usepkg-ex=x", "dev-libs/foo"],
+        &["-p", "dev-libs/foo", "--exclude"],
+        &["-p", "--color=maybe", "dev-libs/foo"],
+        &["-p", "--jobs=abc", "dev-libs/foo"],
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("argparse error");
+        assert_eq!(error.exit_code(), 2, "{args:?}");
+        assert!(error.stderr_text().starts_with("usage: emerge "), "{args:?}");
+        assert!(error.stderr_text().contains("\nemerge: error: "), "{args:?}");
+    }
+    let error = diverge::run(["-p", "--info", "--version"]).expect_err("multiple actions");
+    assert_eq!(error.exit_code(), 1);
+}
