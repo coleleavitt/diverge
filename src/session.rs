@@ -441,7 +441,10 @@ impl Session {
             .map(|profile| profile.use_mask.clone())
             .unwrap_or_default();
         let mut accept_keywords = self.accept_keywords();
-        if request.options.autounmask_continue.is_yes() && autounmask_enabled(&request.options) {
+        if request.options.autounmask_continue.is_yes()
+            && autounmask_enabled(&request.options)
+            && !request.options.autounmask_keep_keywords.is_yes()
+        {
             accept_keywords.push(format!("~{}", self.arch()));
         }
         let mut use_tokens = self.configured_token_operations("USE");
@@ -482,6 +485,7 @@ impl Session {
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
             .with_complete_graph(request.options.complete_graph)
             .with_autounmask(autounmask_enabled(&request.options))
+            .with_autounmask_keep_keywords(request.options.autounmask_keep_keywords.is_yes())
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -7451,10 +7455,6 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             options.autounmask_unrestricted_atoms.is_yes(),
         ),
         ("--autounmask-use", options.autounmask_use.is_yes()),
-        (
-            "--autounmask-keep-keywords",
-            options.autounmask_keep_keywords.is_yes(),
-        ),
         (
             "--autounmask-keep-masks",
             options.autounmask_keep_masks.is_yes(),

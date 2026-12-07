@@ -288,6 +288,10 @@ pub struct ResolveParams {
     /// When true, propose keyword changes (accept `~arch`) for packages that
     /// are only available unstable, instead of failing (`--autounmask`).
     pub autounmask: bool,
+    /// `--autounmask-keep-keywords`: autounmask may not propose keyword
+    /// changes (Portage's depgraph only adds `allow_unstable_keywords`
+    /// autounmask levels when this option is off).
+    pub autounmask_keep_keywords: bool,
     /// `--update`: reinstall an installed dependency when a higher visible
     /// version is available (otherwise installed deps are left as-is).
     pub update: bool,
@@ -378,6 +382,7 @@ impl Default for ResolveParams {
             noreplace: false,
             selective: false,
             autounmask: false,
+            autounmask_keep_keywords: false,
             update: false,
             update_if_installed: false,
             deep: false,
@@ -453,6 +458,11 @@ impl ResolveParams {
 
     pub fn with_autounmask(mut self, enabled: bool) -> Self {
         self.autounmask = enabled;
+        self
+    }
+
+    pub fn with_autounmask_keep_keywords(mut self, keep: bool) -> Self {
+        self.autounmask_keep_keywords = keep;
         self
     }
 
@@ -2948,6 +2958,9 @@ impl<'a> Resolver<'a> {
     /// require a keyword change, with `error` still set (the caller must approve
     /// the change), mirroring emerge's `--autounmask` reporting.
     fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolveOutcome> {
+        if self.params.autounmask_keep_keywords {
+            return None;
+        }
         let relaxed = Resolver::new(
             self.available,
             self.installed,

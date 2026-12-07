@@ -84,3 +84,26 @@ fn autounmask_prefers_stable_when_available() {
     assert!(outcome.mergelist.contains(&"app-misc/W-2".to_string()));
     assert!(!outcome.mergelist.contains(&"app-misc/W-1".to_string()));
 }
+
+#[test]
+fn autounmask_keep_keywords_proposes_no_keyword_changes() {
+    // `--autounmask-keep-keywords=y`: Portage's depgraph
+    // (`_wrapped_select_pkg_highest_available_imp` autounmask levels) never
+    // adds the allow_unstable_keywords level, so an unstable-only dependency
+    // stays unsatisfied: success=False with no merge list and no keyword
+    // changes (`test_autounmask_keep_keywords.py`).
+    let available = db(&[
+        ("app-misc/Z-1", pkg_kw(&["x86"], &[("DEPEND", "app-misc/Y")])),
+        ("app-misc/Y-1", pkg_kw(&["~x86"], &[])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default()
+        .with_autounmask(true)
+        .with_autounmask_keep_keywords(true);
+    let resolver = Resolver::new(&available, &installed, params);
+    let outcome = resolver.resolve(&["app-misc/Z"]);
+    assert!(!outcome.is_success());
+    assert!(!outcome.needs_autounmask(), "{:?}", outcome);
+    assert!(outcome.unstable_keywords.is_empty());
+    assert!(outcome.mergelist.is_empty());
+}
