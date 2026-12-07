@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version<'a> {
+    raw: &'a str,
     base: &'a str,
     suffixes: Vec<Suffix>,
     revision: u64,
@@ -36,10 +37,81 @@ pub fn vercmp_checked(left: &str, right: &str) -> Option<Ordering> {
     }
     let left = left.strip_suffix('\n').unwrap_or(left);
     let right = right.strip_suffix('\n').unwrap_or(right);
-    if !is_version(left) || !is_version(right) {
-        return None;
+    portage_vercmp(left, right)
+}
+
+/// The first code point of every run of ten Unicode decimal digits
+/// (general category Nd) as of Unicode 15.0/15.1, the database of the
+/// Python that runs Portage: `ver_regexp` is a `str` pattern compiled
+/// without `re.ASCII`, so its `\d` matches every Nd character, and
+/// vercmp's `int()` reads each one as its decimal value (`int("١") == 1`).
+/// Measured against the legacy: Kawi (U+11F50, Unicode 15.0) digits compare
+/// as numbers, Garay (U+10D40, Unicode 16.0) digits make vercmp return None.
+const PY_DECIMAL_ZEROS: [u32; 68] = [
+    0x0030, 0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+    0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80,
+    0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0,
+    0xFF10, 0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0,
+    0x11650, 0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60,
+    0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0,
+    0x1E950, 0x1FBF0,
+];
+
+/// The decimal value of `c` when Python's Unicode `\d` matches it.
+fn py_decimal(c: char) -> Option<u32> {
+    let code = c as u32;
+    if c.is_ascii() {
+        return c.to_digit(10);
     }
-    Some(vercmp(left, right))
+    PY_DECIMAL_ZEROS
+        .iter()
+        .find(|zero| (**zero..**zero + 10).contains(&code))
+        .map(|zero| code - zero)
+}
+
+/// Python's `\d+` on the whole of `s`.
+fn py_digits(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| py_decimal(c).is_some())
+}
+
+/// Python's `\d*` on the whole of `s`.
+fn py_digits_or_empty(s: &str) -> bool {
+    s.chars().all(|c| py_decimal(c).is_some())
+}
+
+/// `s` with every Python decimal digit written as its ASCII digit, the
+/// text `int(s)` reads.
+fn py_ascii_digits(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            py_decimal(c)
+                .and_then(|d| char::from_digit(d, 10))
+                .unwrap_or(c)
+        })
+        .collect()
+}
+
+/// Portage's `ver_regexp` (`^` + `_vr` + `$`) with Python's Unicode
+/// `\d`: `(\d+)((\.\d+)*)([a-z]?)((_(pre|p|beta|alpha|rc)\d*)*)(-r(\d+))?`.
+/// `[a-z]` stays ASCII. Atom parsing uses the ASCII [`is_version`]
+/// instead, because the legacy's atom regex rejects these digits.
+fn is_py_version(input: &str) -> bool {
+    let without_revision = match input.rsplit_once("-r") {
+        Some((base, rev)) if py_digits(rev) => base,
+        _ => input,
+    };
+    let mut parts = without_revision.split('_');
+    let base = parts.next().unwrap_or_default();
+    let base = match base.as_bytes().last() {
+        Some(b) if b.is_ascii_lowercase() => &base[..base.len() - 1],
+        _ => base,
+    };
+    base.split('.').all(py_digits)
+        && parts.all(|token| {
+            ["alpha", "beta", "pre", "rc", "p"]
+                .iter()
+                .any(|name| token.strip_prefix(name).is_some_and(py_digits_or_empty))
+        })
 }
 
 impl<'a> Version<'a> {
@@ -47,6 +119,7 @@ impl<'a> Version<'a> {
         let (without_revision, revision) = strip_revision(input);
         let (base, suffixes) = split_suffixes(without_revision);
         Self {
+            raw: input,
             base,
             suffixes,
             revision,
@@ -56,6 +129,17 @@ impl<'a> Version<'a> {
 
 impl Ord for Version<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
+        // Every version ordering in the port (cpv sorting, best-version
+        // selection) is Portage's vercmp, the comparison `_pkg_str` ordering
+        // and best_match_to_list use (portage/versions.py vercmp).
+        if let Some(ordering) = portage_vercmp(self.raw, other.raw) {
+            return ordering;
+        }
+        // Reached only when a side fails `ver_regexp`, where Portage's
+        // vercmp has no answer: compare_base/compare_suffixes are a lenient
+        // fallback that keeps the sort total and never decide the order of
+        // two real versions. Callers that need that None use
+        // [`vercmp_checked`].
         compare_base(self.base, other.base)
             .then_with(|| compare_suffixes(&self.suffixes, &other.suffixes))
             .then_with(|| self.revision.cmp(&other.revision))
@@ -65,6 +149,183 @@ impl Ord for Version<'_> {
 impl PartialOrd for Version<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// One entry of the integer lists Portage's `vercmp` builds for the
+/// numeric part: `-1` for a missing dotted component (`Missing`), else a
+/// non-negative Python int written in decimal without leading zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerInt {
+    Missing,
+    Value(String),
+}
+
+impl VerInt {
+    fn digits(text: &str) -> Self {
+        let text = py_ascii_digits(text);
+        let trimmed = text.trim_start_matches('0');
+        Self::Value(if trimmed.is_empty() { "0" } else { trimmed }.to_string())
+    }
+}
+
+impl Ord for VerInt {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Missing, Self::Missing) => Ordering::Equal,
+            (Self::Missing, Self::Value(_)) => Ordering::Less,
+            (Self::Value(_), Self::Missing) => Ordering::Greater,
+            (Self::Value(left), Self::Value(right)) => {
+                left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+            }
+        }
+    }
+}
+
+impl PartialOrd for VerInt {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The groups of Portage's `ver_regexp` (`^` + `_vr` + `$`) that
+/// `vercmp` reads: 1 (first number), 2 (`.N` parts), 4 (letter),
+/// 5 (`_suffix` parts) and 9 (revision digits).
+struct VerMatch<'a> {
+    first: &'a str,
+    dotted: &'a str,
+    letter: Option<char>,
+    suffixes: &'a str,
+    revision: Option<&'a str>,
+}
+
+fn ver_match(input: &str) -> Option<VerMatch<'_>> {
+    if !is_py_version(input) {
+        return None;
+    }
+    let (without_revision, revision) = match input.rsplit_once("-r") {
+        Some((base, rev)) if py_digits(rev) => (base, Some(rev)),
+        _ => (input, None),
+    };
+    let (main, suffixes) = match without_revision.find('_') {
+        Some(index) => without_revision.split_at(index),
+        None => (without_revision, ""),
+    };
+    let (numbers, letter) = match main.as_bytes().last() {
+        Some(b) if b.is_ascii_lowercase() => (&main[..main.len() - 1], Some(*b as char)),
+        _ => (main, None),
+    };
+    let (first, dotted) = match numbers.find('.') {
+        Some(index) => numbers.split_at(index),
+        None => (numbers, ""),
+    };
+    Some(VerMatch {
+        first,
+        dotted,
+        letter,
+        suffixes,
+        revision,
+    })
+}
+
+/// Portage's `portage.versions.vercmp` after its identical-string shortcut,
+/// step for step: the first number as an int; each dotted component as an
+/// int, a missing one as -1, and when either side starts with `0` both
+/// right-padded with zeros to equal length (so `1.010` == `1.01`); the
+/// letter appended as its `ord` (compared against the other side's next
+/// int); then the `_suffix` list with an implicit `_p` of -1; then the
+/// revision. `None` when either side fails `ver_regexp`.
+fn portage_vercmp(left: &str, right: &str) -> Option<Ordering> {
+    let match1 = ver_match(left)?;
+    let match2 = ver_match(right)?;
+    let mut list1 = vec![VerInt::digits(match1.first)];
+    let mut list2 = vec![VerInt::digits(match2.first)];
+    if !match1.dotted.is_empty() || !match2.dotted.is_empty() {
+        let vlist1: Vec<&str> = match1.dotted.get(1..).unwrap_or("").split('.').collect();
+        let vlist2: Vec<&str> = match2.dotted.get(1..).unwrap_or("").split('.').collect();
+        for index in 0..vlist1.len().max(vlist2.len()) {
+            let one = vlist1.get(index).copied().unwrap_or("");
+            let two = vlist2.get(index).copied().unwrap_or("");
+            if one.is_empty() {
+                list1.push(VerInt::Missing);
+                list2.push(VerInt::digits(two));
+            } else if two.is_empty() {
+                list1.push(VerInt::digits(one));
+                list2.push(VerInt::Missing);
+            } else if !one.starts_with('0') && !two.starts_with('0') {
+                list1.push(VerInt::digits(one));
+                list2.push(VerInt::digits(two));
+            } else {
+                // `ljust(max_len, "0")` counts characters, not bytes.
+                let width = one.chars().count().max(two.chars().count());
+                list1.push(VerInt::digits(&format!("{one:0<width$}")));
+                list2.push(VerInt::digits(&format!("{two:0<width$}")));
+            }
+        }
+    }
+    if let Some(letter) = match1.letter {
+        list1.push(VerInt::Value((letter as u32).to_string()));
+    }
+    if let Some(letter) = match2.letter {
+        list2.push(VerInt::Value((letter as u32).to_string()));
+    }
+    for index in 0..list1.len().max(list2.len()) {
+        match (list1.get(index), list2.get(index)) {
+            (None, _) => return Some(Ordering::Less),
+            (_, None) => return Some(Ordering::Greater),
+            (Some(one), Some(two)) if one != two => return Some(one.cmp(two)),
+            _ => {}
+        }
+    }
+    let suffixes1: Vec<&str> = match1.suffixes.split('_').skip(1).collect();
+    let suffixes2: Vec<&str> = match2.suffixes.split('_').skip(1).collect();
+    for index in 0..suffixes1.len().max(suffixes2.len()) {
+        let (name1, number1) = suffixes1
+            .get(index)
+            .map_or(("p", "-1"), |s| split_suffix(s));
+        let (name2, number2) = suffixes2
+            .get(index)
+            .map_or(("p", "-1"), |s| split_suffix(s));
+        if name1 != name2 {
+            return Some(suffix_value(name1).cmp(&suffix_value(name2)));
+        }
+        if number1 != number2 {
+            let ordering = suffix_number(number1).cmp(&suffix_number(number2));
+            if ordering != Ordering::Equal {
+                return Some(ordering);
+            }
+        }
+    }
+    let revision1 = VerInt::digits(match1.revision.unwrap_or("0"));
+    let revision2 = VerInt::digits(match2.revision.unwrap_or("0"));
+    Some(revision1.cmp(&revision2))
+}
+
+/// `suffix_regexp` (`^(alpha|beta|rc|pre|p)(\d*)$`) groups of one token.
+fn split_suffix(token: &str) -> (&str, &str) {
+    let split = token
+        .find(|c: char| py_decimal(c).is_some())
+        .unwrap_or(token.len());
+    token.split_at(split)
+}
+
+fn suffix_value(name: &str) -> i64 {
+    match name {
+        "alpha" => -4,
+        "beta" => -3,
+        "pre" => -2,
+        "rc" => -1,
+        _ => 0,
+    }
+}
+
+/// `int(s)` with vercmp's fallback of 0 for an empty number; the implicit
+/// suffix's `"-1"` sorts below every written number.
+fn suffix_number(number: &str) -> VerInt {
+    match number {
+        "-1" => VerInt::Missing,
+        "" => VerInt::digits("0"),
+        digits => VerInt::digits(digits),
     }
 }
 

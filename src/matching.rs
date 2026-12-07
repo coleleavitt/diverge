@@ -252,7 +252,9 @@ fn operator_matches(atom: &Atom, atom_cp: &str, candidate: &Candidate) -> bool {
     let want = atom.version.as_deref().unwrap_or_default();
     match atom.operator {
         None => candidate.cp() == atom_cp,
-        Some(Operator::Equal) => cpv_equal(&candidate.cpv, &atom.cpv()),
+        // match_from_list's "=" branch also requires the package's build id
+        // to equal the atom's; ebuilds and installed packages have none.
+        Some(Operator::Equal) => atom.build_id.is_none() && cpv_equal(&candidate.cpv, &atom.cpv()),
         Some(Operator::EqualGlob) => {
             let version = want.trim_end_matches('*');
             candidate.cp() == atom_cp && glob_matches(atom_cp, version, candidate)

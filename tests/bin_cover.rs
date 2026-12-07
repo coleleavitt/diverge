@@ -122,7 +122,11 @@ fn binary_default_opts_checked_before_missing_search_terms() {
             1,
             ": --pkg-format is not set correctly. Format 'zip' is not supported.\n",
         ),
-        ("--jobs=many", 2, ": error: Invalid --jobs parameter: 'many'\n\n"),
+        (
+            "--jobs=many",
+            2,
+            ": error: Invalid --jobs parameter: 'many'\n\n",
+        ),
     ] {
         write(
             &dir.path().join("etc/portage/make.conf"),

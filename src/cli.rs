@@ -2073,13 +2073,15 @@ fn parse_opts_rejects(option: &str, values: &[String]) -> Option<String> {
             value.is_empty() || parse_signed_integer(value).is_some()
         }
         "--load-average" => {
-            matches!(value.as_str(), "True" | "") || parse_float(value).is_some_and(|v| v > 0.0 || v.is_nan())
+            matches!(value.as_str(), "True" | "")
+                || parse_float(value).is_some_and(|v| v > 0.0 || v.is_nan())
         }
         "--rebuilt-binaries-timestamp" => {
             value.is_empty() || parse_nonnegative_integer(value).is_some()
         }
         "--search-similarity" => {
-            value.is_empty() || parse_float(value).is_some_and(|v| v.is_nan() || (0.0..=100.0).contains(&v))
+            value.is_empty()
+                || parse_float(value).is_some_and(|v| v.is_nan() || (0.0..=100.0).contains(&v))
         }
         _ => true,
     };

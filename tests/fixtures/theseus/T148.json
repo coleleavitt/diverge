@@ -1,0 +1,60 @@
+[
+  {
+    "thread": "T148",
+    "root_cause": "The port's vercmp accepted only ASCII digits and compared versions by its own rules, and its atom parser took the rightmost version split, so Unicode-digit versions, zero-led components (1.010 vs 1.02) and build-id atoms (=cat/pkg-3-4) parsed, compared and resolved differently from Portage's ver_regexp/vercmp and _get_atom_re/Atom.__init__.",
+    "case": {
+      "kind": "vercmp",
+      "a": "1.٣",
+      "b": "1.3"
+    }
+  },
+  {
+    "thread": "T148",
+    "root_cause": "The port's vercmp accepted only ASCII digits and compared versions by its own rules, and its atom parser took the rightmost version split, so Unicode-digit versions, zero-led components (1.010 vs 1.02) and build-id atoms (=cat/pkg-3-4) parsed, compared and resolved differently from Portage's ver_regexp/vercmp and _get_atom_re/Atom.__init__.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/pick-1.010": {},
+        "app-misc/pick-1.02": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/pick"
+      ]
+    }
+  },
+  {
+    "thread": "T148",
+    "root_cause": "The port's vercmp accepted only ASCII digits and compared versions by its own rules, and its atom parser took the rightmost version split, so Unicode-digit versions, zero-led components (1.010 vs 1.02) and build-id atoms (=cat/pkg-3-4) parsed, compared and resolved differently from Portage's ver_regexp/vercmp and _get_atom_re/Atom.__init__.",
+    "case": {
+      "kind": "atom",
+      "atom": "=app-misc/top-3-4"
+    }
+  },
+  {
+    "thread": "T148",
+    "root_cause": "The port's vercmp accepted only ASCII digits and compared versions by its own rules, and its atom parser took the rightmost version split, so Unicode-digit versions, zero-led components (1.010 vs 1.02) and build-id atoms (=cat/pkg-3-4) parsed, compared and resolved differently from Portage's ver_regexp/vercmp and _get_atom_re/Atom.__init__.",
+    "case": {
+      "kind": "atom",
+      "atom": "=app-misc/top-3-4-5"
+    }
+  },
+  {
+    "thread": "T148",
+    "root_cause": "The port's vercmp accepted only ASCII digits and compared versions by its own rules, and its atom parser took the rightmost version split, so Unicode-digit versions, zero-led components (1.010 vs 1.02) and build-id atoms (=cat/pkg-3-4) parsed, compared and resolved differently from Portage's ver_regexp/vercmp and _get_atom_re/Atom.__init__.",
+    "case": {
+      "kind": "atom",
+      "atom": "=app-misc/top-3-4*"
+    }
+  },
+  {
+    "thread": "T148",
+    "root_cause": "The port's vercmp accepted only ASCII digits and compared versions by its own rules, and its atom parser took the rightmost version split, so Unicode-digit versions, zero-led components (1.010 vs 1.02) and build-id atoms (=cat/pkg-3-4) parsed, compared and resolved differently from Portage's ver_regexp/vercmp and _get_atom_re/Atom.__init__.",
+    "case": {
+      "kind": "atom",
+      "atom": "=app-misc/top-3-04"
+    }
+  }
+]

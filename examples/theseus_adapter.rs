@@ -81,7 +81,7 @@ fn run_atom(case: &Value) -> Result<Vec<Value>, String> {
             "operator",
             atom.operator.map(|op| op.as_portage_str()).unwrap_or(""),
         ),
-        piece("version", atom.version.clone().unwrap_or_default()),
+        piece("version", atom.portage_version().unwrap_or_default()),
         piece("slot", atom.slot().unwrap_or("")),
         piece("sub_slot", atom.sub_slot().unwrap_or("")),
         piece("slot_operator", atom.slot_operator().unwrap_or("")),

@@ -715,7 +715,10 @@ fn post_action_value_checks_follow_the_multiple_actions_check() {
     ] {
         let error = diverge::run(args.iter().copied()).expect_err("multiple actions");
         assert_eq!(error.exit_code(), 1, "{args:?}");
-        assert!(error.stderr_text().contains("!!! 'depclean' or 'search'"), "{args:?}");
+        assert!(
+            error.stderr_text().contains("!!! 'depclean' or 'search'"),
+            "{args:?}"
+        );
     }
     for args in [
         &["--color=maybe", "--depclean", "--search", "y"][..],
@@ -728,7 +731,9 @@ fn post_action_value_checks_follow_the_multiple_actions_check() {
         .expect_err("argparse error")
         .stderr_text();
     assert!(
-        text.ends_with(": error: argument --color: invalid choice: 'maybe' (choose from 'y', 'n')\n"),
+        text.ends_with(
+            ": error: argument --color: invalid choice: 'maybe' (choose from 'y', 'n')\n"
+        ),
         "{text}"
     );
 }
@@ -764,7 +769,10 @@ fn unsupported_pkg_format_aborts_the_emerge_command() {
         &["--pkg-format=foo", "--help"],
         &["--pkg-format=foo", "--moo"],
     ] {
-        assert!(EmergeRequest::parse_emerge_command(args.iter().copied()).is_ok(), "{args:?}");
+        assert!(
+            EmergeRequest::parse_emerge_command(args.iter().copied()).is_ok(),
+            "{args:?}"
+        );
     }
     // The request API itself keeps the value for the binary-package writer.
     assert!(EmergeRequest::parse(["--pkg-format=gpkg", "--version"]).is_ok());
@@ -789,11 +797,20 @@ fn invalid_atom_arguments_use_portage_text() {
         let error = EmergeRequest::parse(args.iter().copied())
             .and_then(|request| request.validate_targets())
             .expect_err("invalid atom");
-        let target = args.iter().find(|arg| !arg.starts_with('-') && **arg != "dev-libs/A").unwrap();
-        assert_eq!(diverge::RunError::Cli(error.clone()).exit_code(), 1, "{args:?}");
+        let target = args
+            .iter()
+            .find(|arg| !arg.starts_with('-') && **arg != "dev-libs/A")
+            .unwrap();
+        assert_eq!(
+            diverge::RunError::Cli(error.clone()).exit_code(),
+            1,
+            "{args:?}"
+        );
         assert_eq!(
             error.portage_stderr().unwrap_or_default(),
-            format!("!!! '{target}' is not a valid package atom.\n!!! Please check ebuild(5) for full details.\n"),
+            format!(
+                "!!! '{target}' is not a valid package atom.\n!!! Please check ebuild(5) for full details.\n"
+            ),
             "{args:?}"
         );
     }
@@ -812,7 +829,10 @@ fn ignored_arguments_and_missing_search_terms_are_not_errors() {
         (&["--moo", "=x/y"], EmergeAction::Moo),
         (&["--check-news", "foo"], EmergeAction::CheckNews),
     ] {
-        assert_eq!(EmergeRequest::parse(args.iter().copied()).unwrap().action, action);
+        assert_eq!(
+            EmergeRequest::parse(args.iter().copied()).unwrap().action,
+            action
+        );
     }
     assert_eq!(diverge::run(["--search"]).unwrap(), 0);
     assert_eq!(diverge::run(["-p", "--search"]).unwrap(), 0);
@@ -851,8 +871,16 @@ fn parse_opts_checks_the_last_stored_value_in_its_own_order() {
     // --getbinpkg-include before --rebuild-exclude; atom-list options are
     // append actions, so every value's bad atoms are reported together.
     for args in [
-        ["--rebuild-exclude=%a", "--getbinpkg-include=%b", "--getbinpkg-include=%c x/y"],
-        ["--getbinpkg-include=%b", "--rebuild-exclude=%a", "--getbinpkg-include=%c x/y"],
+        [
+            "--rebuild-exclude=%a",
+            "--getbinpkg-include=%b",
+            "--getbinpkg-include=%c x/y",
+        ],
+        [
+            "--getbinpkg-include=%b",
+            "--rebuild-exclude=%a",
+            "--getbinpkg-include=%c x/y",
+        ],
     ] {
         assert_eq!(
             EmergeRequest::parse(args),
@@ -864,7 +892,15 @@ fn parse_opts_checks_the_last_stored_value_in_its_own_order() {
         );
     }
     // A later valid --search-similarity overrides an invalid one.
-    assert!(EmergeRequest::parse(["--search-similarity=abc", "--search-similarity=50", "-s", "q"]).is_ok());
+    assert!(
+        EmergeRequest::parse([
+            "--search-similarity=abc",
+            "--search-similarity=50",
+            "-s",
+            "q"
+        ])
+        .is_ok()
+    );
     // argparse stores `--jobs=` as '', which the --jobs check rejects.
     let empty = EmergeRequest::parse(["--jobs=", "-p", "x/y"]).unwrap_err();
     assert_eq!(empty, CliError::EmptyParameter("--jobs".to_string()));
@@ -907,7 +943,10 @@ fn preliminary_parse_is_silent_about_value_and_run_action_checks() {
         &["-p", "foo bar"],
         &["--search"],
     ] {
-        assert!(EmergeRequest::parse_emerge_preliminary(args.iter().copied()).is_ok(), "{args:?}");
+        assert!(
+            EmergeRequest::parse_emerge_preliminary(args.iter().copied()).is_ok(),
+            "{args:?}"
+        );
     }
     assert!(matches!(
         EmergeRequest::parse_emerge_preliminary(["--depclean", "--unmerge"]),

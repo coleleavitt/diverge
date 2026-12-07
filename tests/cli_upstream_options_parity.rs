@@ -1025,7 +1025,10 @@ fn upstream_option_class_differential_table() {
         ("short required value", &["-Xcat/pkg"]),
         ("unique abbreviation", &["--pret"]),
         ("terminator", &["--", "cat/pkg"]),
-        ("terminated option as a search term", &["--search", "--", "--pretend"]),
+        (
+            "terminated option as a search term",
+            &["--search", "--", "--pretend"],
+        ),
     ];
 
     for (class, args) in cases {

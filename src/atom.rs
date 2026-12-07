@@ -55,6 +55,11 @@ pub struct Atom {
     pub slot: Option<SlotDependency>,
     pub use_deps: Option<String>,
     pub repo: Option<String>,
+    /// The build id of an `=cat/pkg-1-2` style atom: Portage's `_cp`
+    /// regex takes an optional `-<version>` after the package name, and
+    /// `Atom.__init__` (allow_build_id) moves the last `-N` into
+    /// `build_id`, leaving cpv `cat/pkg-1` and cp `cat/pkg`.
+    pub build_id: Option<String>,
 }
 
 /// A map whose package keys may contain `*` in the category or package name.
@@ -342,7 +347,7 @@ impl Atom {
             return Err(AtomError::InvalidVersion);
         }
 
-        let (package, version) = if operator.is_some() {
+        let (package, version, build_id) = if operator.is_some() {
             split_package_version(package_version, glob_version, options.allow_wildcard)?
         } else if looks_versioned(package_version, false) {
             // Without an operator, Atom's extended (wildcard) syntax matches
@@ -351,7 +356,7 @@ impl Atom {
             // is part of the name.
             return Err(AtomError::VersionWithoutOperator);
         } else {
-            (package_version.to_string(), None)
+            (package_version.to_string(), None, None)
         };
 
         if package.contains('*') {
@@ -382,6 +387,7 @@ impl Atom {
             slot,
             use_deps,
             repo,
+            build_id,
         })
     }
 
@@ -394,6 +400,22 @@ impl Atom {
             Some(version) => format!("{}-{version}", self.cp()),
             None => self.cp(),
         }
+    }
+
+    /// Portage's `Atom.version`: the version `_pkg_str(cpv)` reads from the
+    /// cpv (portage/dep/__init__.py Atom.__init__). `_pkg_str` splits the
+    /// cpv with catpkgsplit, and versions.py `_pkgsplit` returns None when
+    /// its `_pv` match sets `pn_inval` ("package name appears to have a
+    /// version-like suffix"); Atom.__init__ catches the InvalidData and the
+    /// version is None. That happens for a build-id atom whose package name
+    /// itself ends in `-<version>` (`=cat/pkg-1-2-3`: cpv `cat/pkg-1-2`).
+    pub fn portage_version(&self) -> Option<&str> {
+        let version = self.version.as_deref()?;
+        let pv = format!("{}-{version}", self.package);
+        if !pkgsplit_accepts(&pv) {
+            return None;
+        }
+        Some(version)
     }
 
     pub fn slot(&self) -> Option<&str> {
@@ -486,6 +508,9 @@ impl fmt::Display for Atom {
             })?;
         }
         write!(f, "{}", self.cpv())?;
+        if let Some(build_id) = &self.build_id {
+            write!(f, "-{build_id}")?;
+        }
         if matches!(self.operator, Some(Operator::EqualGlob)) {
             f.write_str("*")?;
         }
@@ -721,24 +746,111 @@ fn split_category_package(input: &str) -> Result<(&str, &str), AtomError> {
     Ok((category, package))
 }
 
+/// Splits the `pkg-version` part of an atom with an operator into
+/// (package, version, build id), in the order Portage's atom regex
+/// (portage/dep/__init__.py `_get_atom_re`) finds its match: the cpv is
+/// `_cp + '-' + _vr` with `_cp = cat/_pkg(-_vr)?`, and `_pkg` is the
+/// lazy `[\w+][\w+-]*?`. So the shortest package name wins, and at each
+/// length the optional `-_vr` inside `_cp` is tried before it is left
+/// out. When that optional group matched, `Atom.__init__` treats the
+/// last `-N` as a build id (`=cat/pkg-1-2`: cpv `cat/pkg-1`, cp
+/// `cat/pkg`), and for the `=cpv*` branch it raises InvalidAtom
+/// (`if m.group(base + 3) is not None`).
 fn split_package_version(
     input: &str,
     glob: bool,
     allow_wildcard: bool,
-) -> Result<(String, Option<String>), AtomError> {
+) -> Result<(String, Option<String>, Option<String>), AtomError> {
     let candidate = if glob {
         input.strip_suffix('*').ok_or(AtomError::InvalidVersion)?
     } else {
         input
     };
-    for index in candidate.match_indices('-').map(|(index, _)| index).rev() {
+    if allow_wildcard {
+        // Extended atoms keep the rightmost split (no build ids).
+        for index in candidate.match_indices('-').map(|(index, _)| index).rev() {
+            let package = &candidate[..index];
+            let version = &candidate[index + 1..];
+            if !package.is_empty() && is_version(version, allow_wildcard) {
+                return Ok((package.to_string(), Some(version.to_string()), None));
+            }
+        }
+        return Err(AtomError::OperatorRequiresVersion);
+    }
+    let dashes: Vec<usize> = candidate
+        .match_indices('-')
+        .map(|(index, _)| index)
+        .collect();
+    for (position, &index) in dashes.iter().enumerate() {
         let package = &candidate[..index];
+        if package.is_empty() {
+            continue;
+        }
+        // `_pkg` never contains a dot, so the lazy name can't grow past one.
+        if package.contains('.') {
+            break;
+        }
+        for &next in &dashes[position + 1..] {
+            let version = &candidate[index + 1..next];
+            let build_id = &candidate[next + 1..];
+            if is_version(version, false) && is_version(build_id, false) {
+                // Atom.__init__ reads the build id with int() after
+                // rejecting a leading zero; anything but plain digits
+                // makes the atom invalid rather than retrying the match.
+                if !is_build_id(build_id) {
+                    return Err(AtomError::InvalidVersion);
+                }
+                if glob {
+                    return Err(AtomError::InvalidVersion);
+                }
+                return Ok((
+                    package.to_string(),
+                    Some(version.to_string()),
+                    Some(build_id.to_string()),
+                ));
+            }
+        }
         let version = &candidate[index + 1..];
-        if !package.is_empty() && is_version(version, allow_wildcard) {
-            return Ok((package.to_string(), Some(version.to_string())));
+        if is_version(version, false) {
+            return Ok((package.to_string(), Some(version.to_string()), None));
         }
     }
     Err(AtomError::OperatorRequiresVersion)
+}
+
+/// Portage's build id: decimal digits without a leading zero (`0` itself is
+/// accepted).
+fn is_build_id(input: &str) -> bool {
+    !input.is_empty()
+        && input.bytes().all(|b| b.is_ascii_digit())
+        && !(input.len() > 1 && input.starts_with('0'))
+}
+
+/// Whether versions.py `_pkgsplit` accepts `pv`: it matches
+/// `^_pv$` with `_pv = (?P<pn>_pkg(?P<pn_inval>-_vr)?)-(?P<ver>_v)(-r(?P<rev>_rev))?`
+/// and returns None when `pn_inval` took part in the match. `_pkg` is the
+/// lazy `[\w+][\w+-]*?`, so the regex tries the package-name ends from the
+/// first `-` on, and at each one tries the optional `pn_inval` group (a
+/// `-_vr` up to a later `-`) before leaving it out; the first end where
+/// either form matches the rest decides. The name itself was already
+/// checked by the atom parser.
+fn pkgsplit_accepts(pv: &str) -> bool {
+    let dashes: Vec<usize> = pv.match_indices('-').map(|(index, _)| index).collect();
+    for (position, &index) in dashes.iter().enumerate() {
+        if index == 0 {
+            continue;
+        }
+        let pn_inval = dashes[position + 1..].iter().any(|&next| {
+            is_version(&pv[index + 1..next], false) && is_version(&pv[next + 1..], false)
+        });
+        if pn_inval {
+            return false;
+        }
+        if is_version(&pv[index + 1..], false) {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_versioned(input: &str, allow_wildcard: bool) -> bool {

@@ -10896,7 +10896,10 @@ fn atom_has_use_conditional(atom_text: &str) -> bool {
     let Some(start) = atom_text.find('[') else {
         return false;
     };
-    let end = atom_text.rfind(']').unwrap_or(atom_text.len()).max(start + 1);
+    let end = atom_text
+        .rfind(']')
+        .unwrap_or(atom_text.len())
+        .max(start + 1);
     atom_text[start + 1..end]
         .split(',')
         .map(|flag| flag.split('(').next().unwrap_or(flag).trim())

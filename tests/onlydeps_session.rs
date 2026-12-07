@@ -97,7 +97,8 @@ fn onlydeps_rejects_versioned_short_names_and_resolves_bare_ones() {
     // "leaf-1" ("'leaf-1' is not a valid package atom."). The unqualified name
     // itself resolves through cpv_expand.
     assert!(matches!(
-        diverge::parse(["--pretend", "--onlydeps", "leaf-1"]).and_then(|request| request.validate_targets()),
+        diverge::parse(["--pretend", "--onlydeps", "leaf-1"])
+            .and_then(|request| request.validate_targets()),
         Err(diverge::cli::CliError::InvalidTarget { .. })
     ));
     let request = diverge::parse(["--pretend", "--onlydeps", "leaf"]).unwrap();

@@ -121,8 +121,8 @@ where
     // emerge_main's first, silent parse_opts pass: only the options that
     // locate the config matter here. The search-term and target checks belong
     // to run_action/action_search, after the second pass below.
-    let command_line =
-        cli::EmergeRequest::parse_emerge_preliminary(argv.iter().cloned()).map_err(RunError::Cli)?;
+    let command_line = cli::EmergeRequest::parse_emerge_preliminary(argv.iter().cloned())
+        .map_err(RunError::Cli)?;
 
     // Resolve the `--color y|n` policy (else auto) into a single colorize flag.
     let color_mode = match command_line.options.color {
@@ -152,13 +152,14 @@ where
         .map_or("", String::as_str);
     // run_action: the --pkg-format check (in the parse), then action_search's
     // missing search terms, then the target check.
-    let request = match cli::EmergeRequest::parse_emerge_command_with_default_opts(argv, default_opts)
-        .and_then(|request| request.validate_targets().map(|()| request))
-    {
-        Ok(request) => request,
-        Err(cli::CliError::MissingSearchTerm) => return Ok(missing_search_terms()),
-        Err(error) => return cli_failure(error),
-    };
+    let request =
+        match cli::EmergeRequest::parse_emerge_command_with_default_opts(argv, default_opts)
+            .and_then(|request| request.validate_targets().map(|()| request))
+        {
+            Ok(request) => request,
+            Err(cli::CliError::MissingSearchTerm) => return Ok(missing_search_terms()),
+            Err(error) => return cli_failure(error),
+        };
 
     let color_mode = match request.options.color {
         cli::YesNo::Yes => color::ColorMode::Always,

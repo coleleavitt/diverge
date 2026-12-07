@@ -129,7 +129,10 @@ fn nothing_selected_fails() {
     );
     assert_eq!(
         stderr,
-        format!("{}\n--- Couldn't find 'media-gfx/none' to unmerge.\n", warning())
+        format!(
+            "{}\n--- Couldn't find 'media-gfx/none' to unmerge.\n",
+            warning()
+        )
     );
     assert!(failed);
 }
@@ -177,10 +180,16 @@ fn a_version_without_the_equals_prefix_is_accepted() {
     assert_eq!(stderr, warning());
     assert!(!failed);
     let (stdout, stderr, failed) = run(&["--pretend", "--unmerge", "x11-libs/qq-9"]);
-    assert!(stdout.ends_with(">>> No packages selected for removal by unmerge\n"), "{stdout}");
+    assert!(
+        stdout.ends_with(">>> No packages selected for removal by unmerge\n"),
+        "{stdout}"
+    );
     assert_eq!(
         stderr,
-        format!("{}\n--- Couldn't find '=x11-libs/qq-9' to unmerge.\n", warning())
+        format!(
+            "{}\n--- Couldn't find '=x11-libs/qq-9' to unmerge.\n",
+            warning()
+        )
     );
     assert!(failed);
 }
@@ -189,7 +198,8 @@ fn a_version_without_the_equals_prefix_is_accepted() {
 fn an_invalid_argument_aborts_before_the_warning() {
     // action_uninstall checks every argument before unmerge() and returns 1
     // on "'x' is not a valid package atom." or a USE conditional.
-    let (stdout, stderr, failed) = run(&["--pretend", "--unmerge", "media-gfx/pix", "!!x11-libs/qq"]);
+    let (stdout, stderr, failed) =
+        run(&["--pretend", "--unmerge", "media-gfx/pix", "!!x11-libs/qq"]);
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
@@ -212,7 +222,8 @@ fn a_wildcard_argument_stands_for_the_installed_cps_it_matches() {
     // A cat/pkg wildcard keeps the rest of the atom; one matching nothing
     // drops out, and with no argument left action_uninstall returns 1
     // silently ("files and not valid_atoms").
-    let (stdout, stderr, failed) = run(&["--pretend", "--unmerge", "media-gfx/nope*", "x11-*/qq:2"]);
+    let (stdout, stderr, failed) =
+        run(&["--pretend", "--unmerge", "media-gfx/nope*", "x11-*/qq:2"]);
     assert_eq!(
         stdout,
         format!(
@@ -234,7 +245,13 @@ fn sets_that_do_not_support_unmerge_are_refused() {
     // set whose supportsOperation("unmerge") is false is refused for every
     // such argument before action_uninstall runs; @installed warns first.
     let program = diverge::cli::program_name();
-    let (stdout, stderr, failed) = run_with_world(&["--pretend", "--unmerge", "media-gfx/pix", "world", "@installed"]);
+    let (stdout, stderr, failed) = run_with_world(&[
+        "--pretend",
+        "--unmerge",
+        "media-gfx/pix",
+        "world",
+        "@installed",
+    ]);
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,

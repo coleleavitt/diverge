@@ -8616,6 +8616,7 @@ fn cp_only_atom(atom: &Atom) -> Atom {
         slot: None,
         use_deps: None,
         repo: None,
+        build_id: None,
     }
 }
 

@@ -46,3 +46,35 @@ fn valid_versions_still_compare() {
     assert_eq!(vercmp_checked("x", "x"), Some(Ordering::Equal));
     assert_eq!(vercmp_checked("x", "y"), None);
 }
+
+/// `ver_regexp` is a `str` pattern without `re.ASCII`, so `\d` matches every
+/// Unicode decimal digit (category Nd) and vercmp's `int()` reads its value;
+/// `[a-z]` stays ASCII and the `ljust` zero check looks for an ASCII "0".
+/// Upstream: research/portage/lib/portage/versions.py (vercmp, ver_regexp).
+#[test]
+fn unicode_decimal_digits_follow_python_re_and_int() {
+    // Arabic-Indic digits: `int("٣") == 3`, `int("١") == 1`.
+    assert_eq!(vercmp_checked("1.\u{663}", "1.3"), Some(Ordering::Equal));
+    assert_eq!(vercmp_checked("\u{661}", "2"), Some(Ordering::Less));
+    assert_eq!(
+        vercmp_checked("1_p\u{665}", "1_p4"),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(vercmp_checked("1-r\u{967}", "1-r1"), Some(Ordering::Equal));
+    // Fullwidth and mathematical digits are Nd too; Kawi (Unicode 15.0) is
+    // in the legacy Python's database.
+    assert_eq!(vercmp_checked("\u{FF12}", "1"), Some(Ordering::Greater));
+    assert_eq!(vercmp_checked("1.\u{1D7CE}", "1.0"), Some(Ordering::Equal));
+    assert_eq!(vercmp_checked("1.\u{11F50}", "1.0"), Some(Ordering::Equal));
+    // ljust pads by characters: "\u{660}1".ljust(2) vs "01" -> 1 == 1.
+    assert_eq!(
+        vercmp_checked("1.\u{661}\u{660}", "1.01"),
+        Some(Ordering::Greater)
+    );
+    // Not Nd: superscript two (No), Garay (Unicode 16.0), a non-ASCII letter.
+    assert_eq!(vercmp_checked("1\u{B2}", "1"), None);
+    assert_eq!(vercmp_checked("1.\u{10D40}", "1.0"), None);
+    assert_eq!(vercmp_checked("1\u{E9}", "1"), None);
+    // Atoms keep the ASCII rule: the legacy atom regex rejects these digits.
+    assert!(!is_version("1.\u{663}"));
+}
