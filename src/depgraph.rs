@@ -50,6 +50,9 @@ const DEPRECATED_EAPIS: &[&str] = &[
     "3_pre1", "3_pre2", "4_pre1", "5_pre1", "5_pre2", "6_pre1", "7_pre1",
 ];
 
+/// Portage's `Package._dep_keys`, the keys dynamic deps take from the ebuild.
+const DYNAMIC_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
 const BINARY_MARKER: &str = "__DIVERGE_BINARY";
 const BINARY_EBUILD_MARKER: &str = "__DIVERGE_BINARY_EBUILD";
 const BINARY_REMOTE_MARKER: &str = "__DIVERGE_BINARY_REMOTE";
@@ -288,6 +291,10 @@ pub struct ResolveParams {
     /// When true, propose keyword changes (accept `~arch`) for packages that
     /// are only available unstable, instead of failing (`--autounmask`).
     pub autounmask: bool,
+    /// `--autounmask-keep-keywords`: autounmask may not propose keyword
+    /// changes (Portage's depgraph only adds `allow_unstable_keywords`
+    /// autounmask levels when this option is off).
+    pub autounmask_keep_keywords: bool,
     /// `--update`: reinstall an installed dependency when a higher visible
     /// version is available (otherwise installed deps are left as-is).
     pub update: bool,
@@ -378,6 +385,7 @@ impl Default for ResolveParams {
             noreplace: false,
             selective: false,
             autounmask: false,
+            autounmask_keep_keywords: false,
             update: false,
             update_if_installed: false,
             deep: false,
@@ -453,6 +461,11 @@ impl ResolveParams {
 
     pub fn with_autounmask(mut self, enabled: bool) -> Self {
         self.autounmask = enabled;
+        self
+    }
+
+    pub fn with_autounmask_keep_keywords(mut self, keep: bool) -> Self {
+        self.autounmask_keep_keywords = keep;
         self
     }
 
@@ -665,6 +678,18 @@ impl ResolveParams {
     /// The unstable variant of the system arch (e.g. `~x86` for `x86`).
     fn unstable_arch(&self) -> String {
         format!("~{}", self.arch)
+    }
+
+    /// The KEYWORDS mask reason of Portage's `_getmaskingstatus` for a
+    /// package whose keywords are not accepted: `~arch keyword` when it is
+    /// keyworded unstable for the arch, else `missing keyword`.
+    pub(crate) fn keyword_mask_reason(&self, metadata: &crate::dbapi::PackageMetadata) -> String {
+        let unstable = self.unstable_arch();
+        if metadata.keywords.contains(&unstable) {
+            format!("{unstable} keyword")
+        } else {
+            "missing keyword".to_string()
+        }
     }
 
     pub fn with_use<I, S>(mut self, flags: I) -> Self
@@ -968,6 +993,31 @@ impl ResolveParams {
         keyword_tokens_visible(keywords, &accepted)
     }
 
+    /// The keyword column emerge's merge list shows for an ebuild (`~` for a
+    /// testing keyword, `*` for a missing one) when the global
+    /// `ACCEPT_KEYWORDS` alone would not accept it, so only a
+    /// package.accept_keywords entry made it visible.
+    pub(crate) fn keyword_mask_display(&self, metadata: &crate::dbapi::PackageMetadata) -> Option<char> {
+        let mut accepted = BTreeSet::from([self.arch.clone()]);
+        apply_incremental_tokens(
+            &mut accepted,
+            self.accept_keywords.iter().map(String::as_str),
+        );
+        if keyword_tokens_visible(&metadata.keywords, &accepted) {
+            return None;
+        }
+        let unstable = self.unstable_arch();
+        if metadata
+            .keywords
+            .iter()
+            .any(|keyword| keyword == &unstable || keyword == "~*")
+        {
+            Some('~')
+        } else {
+            Some('*')
+        }
+    }
+
     /// True when `keywords` are visible if we also accept the unstable arch
     /// (used by autounmask to find packages reachable via a keyword change).
     fn keyword_visible_with_unstable(
@@ -1069,6 +1119,18 @@ pub struct MissingUseCandidate {
     pub cpv: String,
     pub repo: String,
     pub reason: String,
+}
+
+/// One package of Portage's "All ebuilds that could satisfy ... have been
+/// masked" report (`show_masked_packages`): `- <cpv>::<repo> (masked by:
+/// <reasons>)`, plus the `package.mask` atom that masks it, for the comment
+/// `portage.getmaskingreason` prints under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskedCandidate {
+    pub cpv: String,
+    pub repo: String,
+    pub reasons: Vec<String>,
+    pub mask_atom: Option<String>,
 }
 
 impl std::ops::Deref for ResolvePlanOutcome {
@@ -2064,6 +2126,95 @@ impl<'a> Resolver<'a> {
         (!iuse_reasons.is_empty() && !masked_with_iuse).then_some(iuse_reasons)
     }
 
+    /// The packages Portage's `_show_unsatisfied_dep` lists under "All
+    /// ebuilds that could satisfy ... have been masked", or `None` when it
+    /// would not take that branch (no match, or a match that is visible).
+    ///
+    /// Every ebuild matching the atom without its USE deps, newest first,
+    /// with its `get_masking_status` reasons in Portage's order:
+    /// `package.mask`, the KEYWORDS reason, then `invalid: ...` metadata.
+    pub fn masked_report(&self, atom: &str) -> Option<Vec<MaskedCandidate>> {
+        let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
+        if atom.blocker.is_some() {
+            return None;
+        }
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let mut cpvs = self.available.match_atom(&structural);
+        cpvs.sort_by(|left, right| {
+            let left = crate::version::split_cpv(left).1.unwrap_or_default();
+            let right = crate::version::split_cpv(right).1.unwrap_or_default();
+            crate::version::vercmp(&right, &left)
+        });
+        cpvs.dedup();
+        let mut candidates = Vec::new();
+        for cpv in cpvs {
+            let Some(metadata) = self.available.metadata(&cpv) else {
+                continue;
+            };
+            let mut reasons = Vec::new();
+            let mask_atom = self.mask_atom_for(&cpv, metadata);
+            if mask_atom.is_some() {
+                reasons.push("package.mask".to_string());
+            }
+            if !self.params.keyword_visible(&cpv, metadata) {
+                reasons.push(self.params.keyword_mask_reason(metadata));
+            }
+            if self.policy_rejection(&cpv).is_some() {
+                // Only invalid metadata has a reason rendered here; any other
+                // policy mask keeps the plain report.
+                reasons.push(invalid_mask_reason(
+                    &self.params.invalid_dependency_metadata(metadata)?,
+                ));
+            }
+            if reasons.is_empty() {
+                // An unmasked match that fails the USE deps is a
+                // `missing_use` package, not a masked one.
+                let fails_use = atom.use_deps.is_some()
+                    && self.selected_use(&cpv).is_some_and(|use_enabled| {
+                        !self.available.matches_atom_with_use(&cpv, &atom, &use_enabled)
+                    });
+                if fails_use {
+                    continue;
+                }
+                return None;
+            }
+            candidates.push(MaskedCandidate {
+                cpv: cpv.clone(),
+                repo: metadata.repo.clone().unwrap_or_default(),
+                reasons,
+                mask_atom,
+            });
+        }
+        (!candidates.is_empty()).then_some(candidates)
+    }
+
+    /// The first `package.mask` atom masking `cpv` (Portage's
+    /// `config._getMaskAtom`), when it is masked.
+    fn mask_atom_for(&self, cpv: &str, metadata: &PackageMetadata) -> Option<String> {
+        if !self.metadata_is_masked(cpv, metadata) {
+            return None;
+        }
+        let cp = crate::version::split_cpv(cpv).0;
+        let first = |masks: &[String]| {
+            masks
+                .iter()
+                .filter(|mask| policy_text_may_match_cp(mask, &cp))
+                .find(|mask| self.policy_atom_matches(mask, cpv, metadata))
+                .cloned()
+        };
+        if let Some(repository) = metadata.repo.as_deref()
+            && self.params.repository_policy.get(repository).is_some()
+            && let Ok(policy) = self
+                .params
+                .repository_policy
+                .effective_masks(repository, &self.params.profile_policy)
+        {
+            return first(&policy.package_mask);
+        }
+        first(&self.params.masks)
+    }
+
     /// True when `cpv` matches any configured `package.mask` atom.
     fn is_masked(&self, cpv: &str) -> bool {
         self.available
@@ -2286,13 +2437,88 @@ impl<'a> Resolver<'a> {
             .or_else(|| self.available.metadata(cpv))
     }
 
+    /// The metadata whose dependencies an installed package contributes.
+    ///
+    /// Mirrors Portage's `FakeVartree._apply_dynamic_deps` (dynamic deps are
+    /// on unless `--dynamic-deps=n`): when the repository still has an ebuild
+    /// for the installed cpv, its dependency keys, EAPI and KEYWORDS replace
+    /// the installed ones, while the installed USE and IUSE stay. Built
+    /// `:slot/sub-slot=` atoms of the installed package are appended to the
+    /// live dependency strings (`find_built_slot_operator_atoms`); when the
+    /// live EAPI has no slot operators, or either EAPI is unsupported, the
+    /// installed metadata is kept.
+    fn installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
+        let installed = self.installed.metadata(cpv)?;
+        if !self.params.dynamic_deps {
+            return Some(installed.clone());
+        }
+        let live = self
+            .params
+            .candidate_sources
+            .get(cpv)
+            .or_else(|| self.available.metadata(cpv))
+            .filter(|live| !is_binary_metadata(live))
+            .filter(|live| match (&installed.repo, &live.repo) {
+                (Some(installed_repo), Some(live_repo)) => installed_repo == live_repo,
+                _ => true,
+            });
+        let Some(live) = live else {
+            return Some(installed.clone());
+        };
+        let installed_eapi = installed.eapi.as_deref().unwrap_or("0");
+        let live_eapi = live.eapi.as_deref().unwrap_or("0");
+        if !SUPPORTED_EAPIS.contains(&installed_eapi) || !SUPPORTED_EAPIS.contains(&live_eapi) {
+            return Some(installed.clone());
+        }
+        let use_list: Vec<&str> = installed.use_enabled.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        let mut built_atoms: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        if eapi_supports_slot_operator(installed_eapi) {
+            for key in DYNAMIC_DEP_KEYS {
+                let Some(dep_str) = installed.raw(key) else {
+                    continue;
+                };
+                let Ok(reduced) = use_reduce(dep_str, &options) else {
+                    continue;
+                };
+                let mut atoms = Vec::new();
+                collect_all_atoms(&reduced, &mut atoms);
+                let built: Vec<String> = atoms
+                    .iter()
+                    .filter(|atom| atom.slot_operator() == Some("=") && atom.sub_slot().is_some())
+                    .map(ToString::to_string)
+                    .collect();
+                if !built.is_empty() {
+                    built_atoms.insert(key, built);
+                }
+            }
+        }
+        if !built_atoms.is_empty() && !eapi_supports_slot_operator(live_eapi) {
+            return Some(installed.clone());
+        }
+        let mut merged = installed.clone();
+        for key in DYNAMIC_DEP_KEYS {
+            let mut value = live.raw(key).unwrap_or_default().to_string();
+            if let Some(built) = built_atoms.get(key) {
+                value.push(' ');
+                value.push_str(&built.join(" "));
+            }
+            merged.deps.insert(key.to_string(), value);
+        }
+        merged.eapi = live.eapi.clone();
+        merged.keywords = live.keywords.clone();
+        Some(merged)
+    }
+
     fn selective_target(&self) -> bool {
         self.params.update
             || self.params.selective
             || self.params.noreplace
             || self.params.newuse
             || self.params.changed_deps
-            || self.params.dynamic_deps
             || self.params.rebuilt_binaries
             || self.params.binary.buildpkg_proactive
     }
@@ -2886,7 +3112,11 @@ impl<'a> Resolver<'a> {
                         pins.clear();
                         continue;
                     }
+                    // Portage's _add_dep does not record "missing dependency"
+                    // backtrack info (so no older parent is tried) when the
+                    // unsatisfied atom fails only on its USE deps.
                     if attempt < self.params.backtrack_limit
+                        && !self.fails_only_on_use_deps(&failure)
                         && self.retry_parent_version(
                             &trace,
                             &mut pins,
@@ -2960,6 +3190,9 @@ impl<'a> Resolver<'a> {
     /// require a keyword change, with `error` still set (the caller must approve
     /// the change), mirroring emerge's `--autounmask` reporting.
     fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolveOutcome> {
+        if self.params.autounmask_keep_keywords {
+            return None;
+        }
         let relaxed = Resolver::new(
             self.available,
             self.installed,
@@ -3291,6 +3524,29 @@ impl<'a> Resolver<'a> {
         atoms
     }
 
+    /// Whether an unsatisfied dependency atom fails only on its USE deps:
+    /// `_add_dep` in Portage's depgraph.py selects `dep.atom.without_use`
+    /// and skips the "missing dependency" backtrack when that finds a
+    /// package ("Do not backtrack if only USE have to be changed").
+    fn fails_only_on_use_deps(&self, failure: &ResolveFailure) -> bool {
+        let ResolveFailure::Unsatisfied(atom) = failure else {
+            return false;
+        };
+        let Ok(mut atom) = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS) else {
+            return false;
+        };
+        if atom.blocker.is_some() || atom.use_deps.is_none() {
+            return false;
+        }
+        // A package satisfying the whole atom means this pass failed on the
+        // packages it pinned, not on the USE deps themselves.
+        if !self.matching_visible(&atom).is_empty() || self.installed_satisfies_for(&atom, &BTreeSet::new()) {
+            return false;
+        }
+        atom.use_deps = None;
+        !self.matching_visible(&atom).is_empty() || !self.installed.match_atom(&atom).is_empty()
+    }
+
     fn retry_parent_version(
         &self,
         trace: &SearchTrace,
@@ -3389,6 +3645,10 @@ fn retry_or_choice(
         }
     }
     false
+}
+
+fn eapi_supports_slot_operator(eapi: &str) -> bool {
+    !matches!(eapi, "0" | "1" | "2" | "3" | "4" | "3_pre1" | "3_pre2" | "4_pre1")
 }
 
 fn eapi_supports_iuse_effective(eapi: &str) -> bool {
@@ -3543,6 +3803,19 @@ fn package_acceptance(
         tokens.extend(rule.values.iter().cloned());
     }
     Some(tokens)
+}
+
+/// Portage `_get_masking_status`: an invalid package's reason is
+/// `invalid: <msg>`, where `Package._validate_deps` words a dependency syntax
+/// error as `<KEY>: <error>`.
+fn invalid_mask_reason(reason: &str) -> String {
+    match reason.split_once(": ") {
+        Some((category, message)) => match category.split_once('.') {
+            Some((key, "syntax")) => format!("invalid: {key}: {message}"),
+            _ => format!("invalid: {message}"),
+        },
+        None => format!("invalid: {reason}"),
+    }
 }
 
 fn keyword_tokens_visible(keywords: &[String], accepted: &BTreeSet<String>) -> bool {
@@ -4037,18 +4310,7 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         self.expanded_installed.insert(installed_cpv.clone(), depth);
-        let metadata = if self.resolver.params.dynamic_deps {
-            self.resolver
-                .source_metadata(&installed_cpv)
-                .or_else(|| self.resolver.installed.metadata(&installed_cpv))
-        } else {
-            self.resolver
-                .installed
-                .metadata(&installed_cpv)
-                .or_else(|| self.resolver.source_metadata(&installed_cpv))
-        }
-        .cloned();
-        let Some(metadata) = metadata else {
+        let Some(metadata) = self.resolver.installed_dependency_metadata(&installed_cpv) else {
             return Ok(());
         };
         if self.resolver.params.soname_deps

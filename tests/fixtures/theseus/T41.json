@@ -1,0 +1,138 @@
+[
+  {
+    "thread": "T41",
+    "root_cause": "Below --verbose the port printed a bare '[ebuild  N     ] cpv' line plus a 'Total:' counter, while Portage's resolver/output.py Display prints the attribute columns (N/S/R/U/D and the keyword mask), the old-version list, the _create_use_string USE flags with its trailing space, and counters only at verbosity 3.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo +bar"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--nodeps",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T41",
+    "root_cause": "Below --verbose the port printed a bare '[ebuild  N     ] cpv' line plus a 'Total:' counter, while Portage's resolver/output.py Display prints the attribute columns (N/S/R/U/D and the keyword mask), the old-version list, the _create_use_string USE flags with its trailing space, and counters only at verbosity 3.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "IUSE": "foo +bar baz"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar qux",
+          "USE": "foo qux"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--nodeps",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T41",
+    "root_cause": "Below --verbose the port printed a bare '[ebuild  N     ] cpv' line plus a 'Total:' counter, while Portage's resolver/output.py Display prints the attribute columns (N/S/R/U/D and the keyword mask), the old-version list, the _create_use_string USE flags with its trailing space, and counters only at verbosity 3.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pq",
+        "--nodeps",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T41",
+    "root_cause": "Below --verbose the port printed a bare '[ebuild  N     ] cpv' line plus a 'Total:' counter, while Portage's resolver/output.py Display prints the attribute columns (N/S/R/U/D and the keyword mask), the old-version list, the _create_use_string USE flags with its trailing space, and counters only at verbosity 3.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pt",
+        "--nodeps",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T41",
+    "root_cause": "Below --verbose the port printed a bare '[ebuild  N     ] cpv' line plus a 'Total:' counter, while Portage's resolver/output.py Display prints the attribute columns (N/S/R/U/D and the keyword mask), the old-version list, the _create_use_string USE flags with its trailing space, and counters only at verbosity 3.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.accept_keywords": [
+          "dev-libs/A ~x86"
+        ]
+      },
+      "args": [
+        "-p",
+        "--nodeps",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T41",
+    "root_cause": "Below --verbose the port printed a bare '[ebuild  N     ] cpv' line plus a 'Total:' counter, while Portage's resolver/output.py Display prints the attribute columns (N/S/R/U/D and the keyword mask), the old-version list, the _create_use_string USE flags with its trailing space, and counters only at verbosity 3.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

@@ -141,6 +141,58 @@ fn dynamic_deps_uses_current_source_metadata_only_when_enabled() {
     assert!(session.resolve(&disabled).mergelist.is_empty());
 }
 
+/// Portage's `create_depgraph_params` turns dynamic deps on unless
+/// `--dynamic-deps=n`, and `FakeVartree._apply_dynamic_deps` takes only the
+/// dependency keys from the ebuild: conditionals still follow the installed
+/// USE.
+#[test]
+fn dynamic_deps_are_on_by_default_and_keep_installed_use() {
+    let root = tempfile::tempdir().unwrap();
+    let mut live_parent = metadata("gentoo", "0", &[("RDEPEND", "bar? ( app-misc/new-dep )")]);
+    live_parent.iuse = vec!["bar".to_string()];
+    let mut installed_parent = metadata("gentoo", "0", &[]);
+    installed_parent.iuse = vec!["bar".to_string()];
+    installed_parent.use_enabled = vec!["bar".to_string()];
+    let available = db(&[
+        ("app-misc/parent-1", live_parent),
+        ("app-misc/new-dep-1", metadata("gentoo", "0", &[])),
+    ]);
+    let installed = db(&[("app-misc/parent-1", installed_parent)]);
+    let session = session(root.path(), available, installed);
+
+    let request = EmergeRequest::parse(["--update", "--deep", "app-misc/parent"]).unwrap();
+    let outcome = session.resolve(&request);
+    assert_eq!(outcome.error, None, "{outcome:?}");
+    assert_eq!(outcome.mergelist, ["app-misc/new-dep-1"], "{outcome:?}");
+}
+
+/// `find_built_slot_operator_atoms`: the installed package's built
+/// `:slot/sub-slot=` atoms are appended to the live deps, so a sub-slot
+/// upgrade still rebuilds the installed consumer.
+#[test]
+fn dynamic_deps_keep_built_slot_operator_atoms() {
+    let root = tempfile::tempdir().unwrap();
+    let mut lib1 = metadata("gentoo", "0", &[]);
+    lib1.sub_slot = Some("1".to_string());
+    let mut lib2 = metadata("gentoo", "0", &[]);
+    lib2.sub_slot = Some("2".to_string());
+    let available = db(&[
+        ("app-misc/parent-1", metadata("gentoo", "0", &[("RDEPEND", "app-misc/lib")])),
+        ("app-misc/lib-1", lib1.clone()),
+        ("app-misc/lib-2", lib2),
+    ]);
+    let installed = db(&[
+        ("app-misc/parent-1", metadata("gentoo", "0", &[("RDEPEND", "app-misc/lib:0/1=")])),
+        ("app-misc/lib-1", lib1),
+    ]);
+    let session = session(root.path(), available, installed);
+
+    let request = EmergeRequest::parse(["--update", "--deep", "app-misc/parent"]).unwrap();
+    let outcome = session.resolve(&request);
+    assert_eq!(outcome.error, None, "{outcome:?}");
+    assert_eq!(outcome.mergelist, ["app-misc/lib-2", "app-misc/parent-1"], "{outcome:?}");
+}
+
 #[test]
 fn complete_graph_if_new_ver_runs_only_when_enabled() {
     let root = tempfile::tempdir().unwrap();

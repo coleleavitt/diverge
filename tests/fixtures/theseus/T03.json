@@ -1,0 +1,29 @@
+[
+  {
+    "thread": "T03",
+    "root_cause": "With --autounmask-keep-keywords=y the port still retried the resolution accepting ~arch and reported keyword changes plus a merge list, while Portage never adds the unstable-keywords autounmask level, so the dependency stays unsatisfied and there is no merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "DEPEND": "|| ( dev-libs/B dev-libs/C )"
+        },
+        "dev-libs/B-1": {
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/C-1": {
+          "KEYWORDS": "~x86",
+          "SLOT": "1"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "--autounmask-keep-keywords=y",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

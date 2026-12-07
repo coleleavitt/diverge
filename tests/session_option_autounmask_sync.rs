@@ -91,6 +91,16 @@ fn explicit_autounmask_no_disables_autounmask_only() {
     let output = session.dispatch(&request);
 
     assert!(!output.contains("=app-misc/unstable-1 ~amd64"), "{output}");
+    // Portage _show_unsatisfied_dep's masked_packages branch.
+    assert!(
+        output.contains("- app-misc/unstable-1::gentoo (masked by: ~amd64 keyword)"),
+        "{output}"
+    );
+
+    // A package with no ebuild at all is still reported as unsatisfiable.
+    let request =
+        diverge::parse(["--autounmask=n", "--autounmask-only=y", "app-misc/absent"]).unwrap();
+    let output = session.dispatch(&request);
     assert!(output.contains("no ebuilds to satisfy"), "{output}");
 }
 
