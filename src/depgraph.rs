@@ -1382,6 +1382,8 @@ pub struct UnsatisfiedChain {
     /// The failed dependency atom as written, before its USE conditionals
     /// were evaluated, when the failure is that dependency's.
     pub atom: Option<String>,
+    /// The parents traversed as installed (nomerge) packages.
+    pub installed: Vec<String>,
 }
 
 /// One candidate line of Portage's "there are no ebuilds built with USE flags"
@@ -1479,6 +1481,7 @@ impl ResolvePlanOutcome {
                 parents: trace.missing_chain.clone(),
                 argument: argument.clone(),
                 atom: trace.missing_atom.clone(),
+                installed: trace.missing_chain_installed.clone(),
             }),
             _ => None,
         };
@@ -1769,6 +1772,9 @@ struct SearchTrace {
     /// The failure passed through a package this trace does not record (an
     /// installed package's dependencies), so `missing_chain` is incomplete.
     missing_chain_broken: bool,
+    /// The packages of `missing_chain` traversed as installed (nomerge)
+    /// packages, which `_show_unsatisfied_dep` names `[installed]`.
+    missing_chain_installed: Vec<String>,
     /// The argument whose expansion failed.
     missing_argument: Option<String>,
     /// The unevaluated form of the dependency atom that failed.
@@ -3247,9 +3253,14 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        // _select_pkg_highest_available_imp compares the ebuild's flags with
+        // the installed package of its own slot (vardb.match_pkgs on
+        // pkg.slot_atom), not with installed versions in other slots.
+        let available_slot = package_slot_key(self.available, &available_cpv);
         if self.params.newuse
             && installed
                 .iter()
+                .filter(|inst| package_slot_key(self.installed, inst) == available_slot)
                 .any(|inst| self.reinstall_for_flags(inst, &available_cpv))
         {
             return true;
@@ -4905,6 +4916,11 @@ impl GraphBuilder<'_> {
                 .iter()
                 .any(|installed| installed == &cpv)
         {
+            // The installed package stays, but under --deep _add_pkg_deps
+            // still traverses its (dynamic) dependencies.
+            if self.resolver.within_depth(depth.saturating_add(1)) {
+                self.expand_installed_dependencies(&cpv, depth)?;
+            }
             return Ok(());
         }
         // _wrapped_select_pkg_highest_available_imp skips every candidate
@@ -5370,6 +5386,18 @@ impl GraphBuilder<'_> {
         let Some(installed_cpv) = self.resolver.installed.match_atom(atom).pop() else {
             return Ok(());
         };
+        self.expand_installed_dependencies(&installed_cpv, depth)
+    }
+
+    /// Adds the dependencies of the installed (nomerge) package
+    /// `installed_cpv`, as `_add_pkg_deps` does for an installed package
+    /// in the graph.
+    fn expand_installed_dependencies(
+        &mut self,
+        installed_cpv: &str,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
+        let installed_cpv = installed_cpv.to_string();
         if self
             .expanded_installed
             .get(&installed_cpv)
@@ -5416,7 +5444,35 @@ impl GraphBuilder<'_> {
                     Some(&installed_cpv),
                     child_depth,
                 ) {
-                    self.trace.missing_chain_broken = true;
+                    // Portage's _add_dep records "missing dependency"
+                    // backtrack info for the installed parent too
+                    // (runtime_pkg_mask then masks that installed instance).
+                    // and _show_unsatisfied_dep names it in the chain as
+                    // `[installed]`.
+                    if matches!(
+                        failure,
+                        ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
+                    ) {
+                        if self.trace.missing_parent.is_none() {
+                            self.trace.missing_parent = Some(installed_cpv.clone());
+                        }
+                        if self.trace.missing_chain.is_empty()
+                            && !self.trace.missing_chain_broken
+                            && failure
+                                == ResolveFailure::Unsatisfied(atom_to_request(&dependency.atom))
+                        {
+                            self.trace.missing_atom = Some(dependency.unevaluated.clone());
+                        }
+                        self.trace.missing_chain.push(installed_cpv.clone());
+                        self.trace.missing_chain_installed.push(installed_cpv.clone());
+                    }
+                    if matches!(failure, ResolveFailure::Unsatisfied(_)) {
+                        self.trace.chain_entry(&failure).parents.push(ChainParent {
+                            cpv: installed_cpv.clone(),
+                            atom: atom_to_request(&dependency.atom),
+                            unevaluated: dependency.unevaluated.clone(),
+                        });
+                    }
                     return Err(failure);
                 }
                 let _ = self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom);

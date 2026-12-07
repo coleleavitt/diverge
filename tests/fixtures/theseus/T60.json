@@ -192,5 +192,216 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "Portage's backtracker masks Package instances: an unsatisfied dependency of an installed (nomerge) package records 'missing dependency' for the installed instance (_add_dep), the ebuild of the same version is masked in a further step, and get_best_run shows the root run's failure naming the parent [installed]. The port masked versions, never recorded the installed parent, and so stopped with fewer backtracks or succeeded.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "--pretend",
+        "--deep",
+        "--update",
+        "media-libs/libpng"
+      ],
+      "ebuilds": {
+        "media-libs/libpng-1": {
+          "EAPI": "7",
+          "IUSE": "doc",
+          "RDEPEND": "<media-libs/glib-2"
+        },
+        "media-libs/glib-2-r1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "media-libs/libpng-1": {
+          "EAPI": "7",
+          "IUSE": "doc",
+          "USE": "doc",
+          "RDEPEND": "<media-libs/glib-2",
+          "COUNTER": "1"
+        },
+        "media-libs/glib-2-r1": {
+          "EAPI": "7",
+          "COUNTER": "2"
+        }
+      },
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "_select_pkg_highest_available_imp compares --changed-use/--newuse flags with the installed package of the ebuild's own slot; the port compared every installed version, so an installed version in another slot forced a reinstall.",
+    "case": {
+      "args": [
+        "--pretend",
+        "--deep",
+        "--changed-use",
+        "media-libs/libpng"
+      ],
+      "ebuilds": {
+        "media-libs/libpng-2-r1": {
+          "EAPI": "8",
+          "PDEPEND": "=media-libs/glib-1",
+          "SLOT": "1/2"
+        }
+      },
+      "features": {
+        "blocker": true,
+        "installed": true,
+        "iuse": true,
+        "kind_resolve": true,
+        "opt_changed_use": true,
+        "opt_deep": true,
+        "slots": true,
+        "use_conditional": true
+      },
+      "installed": {
+        "media-libs/libpng-1": {
+          "COUNTER": "1",
+          "EAPI": "7",
+          "IUSE": "doc",
+          "RDEPEND": "<media-libs/glib-2 doc? ( <media-libs/glib-1.5 )",
+          "USE": "doc"
+        },
+        "media-libs/libpng-2-r1": {
+          "COUNTER": "2",
+          "EAPI": "8",
+          "SLOT": "1/2"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "With --selective --deep, _add_pkg_deps still traverses the installed argument package's dynamic dependencies; the port's selective shortcut returned before traversing them.",
+    "case": {
+      "args": [
+        "--pretend",
+        "--deep",
+        "--selective",
+        "sys-apps/foo"
+      ],
+      "ebuilds": {
+        "sys-apps/foo-1": {
+          "EAPI": "8",
+          "RDEPEND": "dev-libs/core:0",
+          "SLOT": "2/1"
+        }
+      },
+      "features": {
+        "any_of": true,
+        "blocker": true,
+        "installed": true,
+        "invalid_conditional": true,
+        "iuse": true,
+        "kind_resolve": true,
+        "opt_deep": true,
+        "opt_selective": true,
+        "opt_with_test_deps": true,
+        "slots": true,
+        "unstable": true,
+        "use_conditional": true
+      },
+      "installed": {
+        "sys-apps/foo-1": {
+          "COUNTER": "1",
+          "EAPI": "8",
+          "SLOT": "2/1"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "dev-libs/core",
+        "sys-apps/zlib"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "Portage's backtracker masks Package instances: an unsatisfied dependency of an installed (nomerge) package records 'missing dependency' for the installed instance (_add_dep), the ebuild of the same version is masked in a further step, and get_best_run shows the root run's failure naming the parent [installed]. The port masked versions, never recorded the installed parent, and so stopped with fewer backtracks or succeeded.",
+    "case": {
+      "args": [
+        "-puDN",
+        "@world"
+      ],
+      "ebuilds": {
+        "app-misc/ncurses-1.5": {
+          "EAPI": "8",
+          "IUSE": "ipv6",
+          "PDEPEND": "|| ( >=sys-apps/glib-3[-ipv6] <sys-apps/libpng-3 ) sys-apps/bar",
+          "SLOT": "2/1"
+        },
+        "app-misc/ncurses-3": {
+          "EAPI": "6",
+          "IUSE": "+ipv6 test",
+          "SLOT": "2"
+        },
+        "sys-apps/bar-2-r1": {
+          "EAPI": "8",
+          "KEYWORDS": "~x86",
+          "PDEPEND": "=sys-apps/core-1",
+          "RDEPEND": "sys-apps/glib"
+        },
+        "sys-apps/core-1": {
+          "EAPI": "6",
+          "IUSE": "+gtk",
+          "SLOT": "0"
+        },
+        "sys-apps/core-1.5": {
+          "EAPI": "7",
+          "IUSE": "+static-libs qt",
+          "SLOT": "2/2"
+        },
+        "sys-apps/glib-2": {
+          "DEPEND": "!!=app-misc/ncurses-3 <app-misc/ncurses-2",
+          "EAPI": "8",
+          "KEYWORDS": "~x86",
+          "PDEPEND": ">=sys-apps/libpng-2",
+          "SLOT": "1"
+        },
+        "sys-apps/libpng-1": {
+          "EAPI": "7",
+          "IUSE": "doc",
+          "SLOT": "1/2"
+        },
+        "sys-apps/libpng-2": {
+          "DEPEND": "sys-apps/glib >=sys-apps/core-1",
+          "EAPI": "7",
+          "PDEPEND": "|| ( =sys-apps/bar-3 >=app-misc/ncurses-1 ) =sys-apps/core-2",
+          "RDEPEND": "sys-apps/bar sys-apps/core !app-misc/ncurses"
+        }
+      },
+      "features": {
+        "any_of": true,
+        "blocker": true,
+        "cmd_puDN": true,
+        "installed": true,
+        "iuse": true,
+        "kind_emerge": true,
+        "slots": true,
+        "unstable": true,
+        "use_dep": true
+      },
+      "installed": {
+        "sys-apps/glib-2": {
+          "COUNTER": "1",
+          "DEPEND": "!!=app-misc/ncurses-3 <app-misc/ncurses-2",
+          "EAPI": "8",
+          "SLOT": "1"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "sys-apps/glib"
+      ]
+    }
   }
 ]

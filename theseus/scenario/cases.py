@@ -178,6 +178,10 @@ def resolve_case(r):
         meta = {k: v for k, v in ebuilds[cpv].items() if k in ("EAPI", "SLOT", "IUSE", "RDEPEND", "DEPEND")}
         if "IUSE" in meta and r.random() < 0.6:
             meta["USE"] = " ".join(f.lstrip("+-") for f in meta["IUSE"].split() if r.random() < 0.5)
+        # A real vardb gives every merge a higher COUNTER; Portage's FakeVartree
+        # keeps the highest one per slot, so two installed versions in one slot
+        # (which the sample allows) resolve the same way every run.
+        meta["COUNTER"] = str(len(installed) + 1)
         installed[cpv] = meta
         feats["installed"] = True
     world = sorted({cpv.rsplit("-", 1)[0] if not cpv.split("-")[-1].startswith("r") else cpv.rsplit("-", 2)[0]

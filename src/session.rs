@@ -279,6 +279,18 @@ struct SessionResolveOutcome {
     has_mergelist: bool,
     /// Portage's backtrack count for this result (`backtrack: N/20`).
     backtracked: usize,
+    /// Whether `missing_parent` is the installed (nomerge) package rather
+    /// than an ebuild selected for merge: Portage's runtime_pkg_mask holds
+    /// Package instances, so the two are masked by separate backtrack steps.
+    missing_parent_installed: bool,
+}
+
+/// One `runtime_pkg_mask` entry of Portage's backtracker: a package
+/// instance, the installed one or the ebuild of the same version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeMask {
+    cpv: String,
+    installed: bool,
 }
 
 /// One entry of Portage's `_needed_use_config_changes`: the package, its
@@ -298,6 +310,8 @@ struct UnsatisfiedParents {
     roots: Vec<String>,
     /// The failed dependency atom as written (`unevaluated_atom`).
     atom: Option<String>,
+    /// The packages traversed as installed (nomerge) packages.
+    installed: Vec<String>,
     /// Each parent's dependency atom the failure came through (evaluated and
     /// as written), aligned with `packages` when the traces agree.
     use_atoms: Vec<crate::depgraph::ChainParent>,
@@ -705,10 +719,14 @@ impl Session {
             && !resolved.outcome.needs_autounmask()
             && !keyword_change_halts
         {
+            let first_parent = resolved.missing_parent.clone().map(|cpv| RuntimeMask {
+                cpv,
+                installed: resolved.missing_parent_installed,
+            });
             let (backtracked, rerun) = self.portage_backtrack(
                 request,
                 resolved.outcome.error.as_ref(),
-                resolved.missing_parent.as_deref(),
+                first_parent.as_ref(),
             );
             if let Some(mut rerun) = rerun {
                 rerun.backtracked = backtracked;
@@ -724,7 +742,7 @@ impl Session {
     fn resolve_with_runtime_masks(
         &self,
         request: &EmergeRequest,
-        runtime_masks: &[String],
+        runtime_masks: &[RuntimeMask],
     ) -> SessionResolveOutcome {
         self.resolve_with_use_overrides(request, runtime_masks, &BTreeMap::new())
     }
@@ -735,7 +753,7 @@ impl Session {
     fn resolve_with_use_overrides(
         &self,
         request: &EmergeRequest,
-        runtime_masks: &[String],
+        runtime_masks: &[RuntimeMask],
         use_overrides: &crate::depgraph::UseChanges,
     ) -> SessionResolveOutcome {
         let mut params = self.resolve_params(request).with_use_overrides(use_overrides);
@@ -761,14 +779,11 @@ impl Session {
                     unsatisfied_chain: None,
                     has_mergelist: false,
                     backtracked: 0,
+                    missing_parent_installed: false,
                 };
             }
         }
-        let mut available = self.resolver_available(request);
-        for cpv in runtime_masks {
-            available.remove(cpv);
-        }
-        let installed = self.resolver_installed(request);
+        let (available, installed) = self.masked_dbs(request, runtime_masks);
         let mut targets = match self.resolution_targets(request, &available) {
             Ok(targets) => targets,
             Err(error) => {
@@ -785,6 +800,7 @@ impl Session {
                     unsatisfied_chain: None,
                     has_mergelist: false,
                     backtracked: 0,
+                    missing_parent_installed: false,
                 };
             }
         };
@@ -845,6 +861,13 @@ impl Session {
                 Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);
+        // The parent traversed as an installed package was never selected
+        // for merge (expand_satisfied_dependencies), so it is not among the
+        // packages the failed pass selected.
+        let missing_parent_installed = resolved
+            .missing_parent
+            .as_ref()
+            .is_some_and(|parent| !resolved.selected_before_failure.contains(parent));
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
@@ -870,6 +893,7 @@ impl Session {
                 packages: chain.parents,
                 roots,
                 atom: chain.atom,
+                installed: chain.installed,
             }
         });
         let mut plan = resolved.plan;
@@ -926,6 +950,7 @@ impl Session {
             plan,
             missing_targets: targets.missing,
             missing_parent,
+            missing_parent_installed,
             missing_chain,
             unsatisfied_chain,
             has_mergelist,
@@ -947,7 +972,7 @@ impl Session {
         &self,
         request: &EmergeRequest,
         first_failure: Option<&ResolveFailure>,
-        first_missing_parent: Option<&str>,
+        first_missing_parent: Option<&RuntimeMask>,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
             .options
@@ -957,15 +982,15 @@ impl Session {
             return (0, None);
         }
         let max_depth = max_retries.saturating_add(1).div_euclid(2).max(1);
-        let mut runtime_masks: Vec<String> = Vec::new();
-        let mut parent = first_missing_parent.map(str::to_string);
+        let mut runtime_masks: Vec<RuntimeMask> = Vec::new();
+        let mut parent = first_missing_parent.cloned();
         if parent.is_none() {
             parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks);
         }
         let mut backtracked = 0;
         let mut failure = first_failure.cloned();
-        while let Some(cpv) = parent {
-            if backtracked >= max_retries || runtime_masks.contains(&cpv) {
+        while let Some(mask) = parent {
+            if backtracked >= max_retries || runtime_masks.contains(&mask) {
                 break;
             }
             if self.only_use_change_needed(request, failure.as_ref(), &runtime_masks) {
@@ -975,19 +1000,26 @@ impl Session {
             if runtime_masks.len() + 1 > max_depth {
                 break;
             }
-            runtime_masks.push(cpv);
+            runtime_masks.push(mask);
             let rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
             if rerun.outcome.error.is_none() {
                 return (backtracked, Some(rerun));
             }
             failure.clone_from(&rerun.outcome.error);
-            parent = rerun.missing_parent.or_else(|| {
-                self.unrecorded_missing_parent(
-                    request,
-                    rerun.outcome.error.as_ref(),
-                    &runtime_masks,
-                )
-            });
+            parent = rerun
+                .missing_parent
+                .clone()
+                .map(|cpv| RuntimeMask {
+                    cpv,
+                    installed: rerun.missing_parent_installed,
+                })
+                .or_else(|| {
+                    self.unrecorded_missing_parent(
+                        request,
+                        rerun.outcome.error.as_ref(),
+                        &runtime_masks,
+                    )
+                });
         }
         (backtracked, None)
     }
@@ -1000,7 +1032,7 @@ impl Session {
         &self,
         request: &EmergeRequest,
         failure: Option<&ResolveFailure>,
-        runtime_masks: &[String],
+        runtime_masks: &[RuntimeMask],
     ) -> bool {
         let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
             return false;
@@ -1014,11 +1046,7 @@ impl Session {
         let without_use = parsed.to_string();
         let mut params = self.resolve_params(request);
         params.dep_keys.clear();
-        let mut available = self.resolver_available(request);
-        for cpv in runtime_masks {
-            available.remove(cpv);
-        }
-        let installed = self.resolver_installed(request);
+        let (available, installed) = self.masked_dbs(request, runtime_masks);
         Resolver::new(&available, &installed, params)
             .resolve(&[without_use.as_str()])
             .error
@@ -1032,27 +1060,50 @@ impl Session {
         &self,
         request: &EmergeRequest,
         failure: Option<&ResolveFailure>,
-        runtime_masks: &[String],
-    ) -> Option<String> {
+        runtime_masks: &[RuntimeMask],
+    ) -> Option<RuntimeMask> {
         let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
             return None;
         };
         let parsed = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()?;
         let mut params = self.resolve_params(request);
         params.dep_keys.clear();
-        let mut available = self.resolver_available(request);
-        for cpv in runtime_masks {
-            available.remove(cpv);
-        }
-        let installed = self.resolver_installed(request);
+        let (available, installed) = self.masked_dbs(request, runtime_masks);
         let outcome = Resolver::new(&available, &installed, params).resolve(&[atom.as_str()]);
         if outcome.error.is_some() {
             return None;
         }
+        // The merge list holds ebuilds selected for merge.
         outcome
             .mergelist
             .into_iter()
             .find(|cpv| crate::version::split_cpv(cpv).0 == parsed.cp())
+            .map(|cpv| RuntimeMask {
+                cpv,
+                installed: false,
+            })
+    }
+
+    /// The available and installed packages the resolver sees with
+    /// `runtime_masks` applied: a masked ebuild leaves the available
+    /// packages, a masked installed instance leaves the installed ones (as an
+    /// installed package `--reinstall` names does), so the ebuild of that
+    /// version stays selectable.
+    fn masked_dbs(
+        &self,
+        request: &EmergeRequest,
+        runtime_masks: &[RuntimeMask],
+    ) -> (PackageDb, PackageDb) {
+        let mut available = self.resolver_available(request);
+        let mut installed = self.resolver_installed(request);
+        for mask in runtime_masks {
+            if mask.installed {
+                installed.remove(&mask.cpv);
+            } else {
+                available.remove(&mask.cpv);
+            }
+        }
+        (available, installed)
     }
 
     fn missing_world_node_blocks_plan(
@@ -1392,7 +1443,7 @@ impl Session {
 
     fn resolver_installed(&self, request: &EmergeRequest) -> PackageDb {
         let mut installed = PackageDb::new();
-        for candidate in self.installed.candidates() {
+        for candidate in fake_vartree_view(self.installed.candidates()) {
             if self.has_target_root() && candidate.identity.root != RootRole::Target {
                 continue;
             }
@@ -7853,6 +7904,53 @@ fn preserved_libs_error(error: crate::preserved_libs::PreservedLibsError) -> Ses
     SessionError::Vardb(format!("preserved-libs: {error}"))
 }
 
+/// Portage `FakeVartree._sync`, the installed packages the depgraph sees:
+/// one per slot atom (`PackageVirtualDbapi.cpv_inject` replaces a package
+/// of the same slot), keeping the highest COUNTER. A vardb holding two
+/// versions in one slot is damaged (a merge never leaves that); Portage keeps
+/// whichever its unordered cpv set visits last on a COUNTER tie, so a tie
+/// here keeps the higher version.
+fn fake_vartree_view<'a>(
+    candidates: impl Iterator<Item = &'a crate::dbapi::PackageCandidate>,
+) -> Vec<&'a crate::dbapi::PackageCandidate> {
+    let counter = |candidate: &crate::dbapi::PackageCandidate| {
+        candidate
+            .metadata
+            .raw("COUNTER")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut kept: Vec<&crate::dbapi::PackageCandidate> = Vec::new();
+    for candidate in candidates {
+        let slot_atom = |c: &crate::dbapi::PackageCandidate| {
+            (
+                c.identity.root,
+                crate::version::split_cpv(&c.identity.cpv).0,
+                c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
+            )
+        };
+        match kept.iter().position(|other| slot_atom(other) == slot_atom(candidate)) {
+            None => kept.push(candidate),
+            Some(index) => {
+                let other = kept[index];
+                let wins = counter(candidate)
+                    .cmp(&counter(other))
+                    .then_with(|| {
+                        let version = |c: &crate::dbapi::PackageCandidate| {
+                            crate::version::split_cpv(&c.identity.cpv).1.unwrap_or_default()
+                        };
+                        crate::version::vercmp(&version(candidate), &version(other))
+                    })
+                    .is_gt();
+                if wins {
+                    kept[index] = candidate;
+                }
+            }
+        }
+    }
+    kept
+}
+
 fn next_install_counter(installed: &PackageDb) -> Result<u64, SessionError> {
     let mut maximum = 0u64;
     for (cpv, metadata) in installed.iter() {
@@ -10051,11 +10149,18 @@ fn render_unsatisfied_parents(
         return;
     }
     for (index, cpv) in chain.packages.iter().enumerate() {
-        let metadata = session.available.metadata(cpv);
+        let installed = chain.installed.contains(cpv);
+        let metadata = if installed {
+            session.installed.metadata(cpv)
+        } else {
+            session.available.metadata(cpv)
+        };
         let repo = metadata
             .and_then(|metadata| metadata.repo.clone())
             .unwrap_or_default();
-        let type_name = if metadata.is_some_and(crate::depgraph::is_binary_metadata) {
+        let type_name = if installed {
+            "installed"
+        } else if metadata.is_some_and(crate::depgraph::is_binary_metadata) {
             "binary"
         } else {
             "ebuild"
@@ -10405,5 +10510,58 @@ mod misspell_tests {
             Some((Some("net-misc".to_string()), "qur".to_string()))
         );
         assert_eq!(unsatisfied_target_cp("qur"), Some((None, "qur".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod fake_vartree_tests {
+    use super::fake_vartree_view;
+    use crate::dbapi::{DbKind, PackageCandidate, PackageIdentity, PackageMetadata, RootRole};
+
+    fn installed(cpv: &str, slot: &str, counter: &str) -> PackageCandidate {
+        let mut metadata = PackageMetadata {
+            slot: Some(slot.to_string()),
+            ..PackageMetadata::default()
+        };
+        metadata.deps.insert("COUNTER".to_string(), counter.to_string());
+        PackageCandidate::new(
+            PackageIdentity::new(cpv, "gentoo", RootRole::Target, DbKind::Installed),
+            metadata,
+            0,
+        )
+    }
+
+    fn kept(candidates: &[PackageCandidate]) -> Vec<&str> {
+        fake_vartree_view(candidates.iter())
+            .into_iter()
+            .map(|candidate| candidate.identity.cpv.as_str())
+            .collect()
+    }
+
+    // _emerge/FakeVartree.py _sync: one installed package per slot atom, the
+    // highest COUNTER (PackageVirtualDbapi.cpv_inject replaces the other).
+    #[test]
+    fn one_installed_package_per_slot_with_the_highest_counter() {
+        let low_new = [installed("dev-libs/a-1", "0", "2"), installed("dev-libs/a-2", "0", "1")];
+        assert_eq!(kept(&low_new), ["dev-libs/a-1"]);
+        let high_new = [installed("dev-libs/a-1", "0", "1"), installed("dev-libs/a-2", "0", "2")];
+        assert_eq!(kept(&high_new), ["dev-libs/a-2"]);
+        // Other slots and other packages are kept.
+        let slots = [
+            installed("dev-libs/a-1", "0", "1"),
+            installed("dev-libs/a-2", "2", "2"),
+            installed("dev-libs/b-1", "0", "3"),
+        ];
+        assert_eq!(
+            kept(&slots),
+            ["dev-libs/a-1", "dev-libs/a-2", "dev-libs/b-1"]
+        );
+        // A COUNTER tie (Portage's pick depends on set order) keeps the
+        // higher version.
+        let tie = [
+            installed("dev-libs/a-2", "0", "0"),
+            installed("dev-libs/a-1", "0", "0"),
+        ];
+        assert_eq!(kept(&tie), ["dev-libs/a-2"]);
     }
 }

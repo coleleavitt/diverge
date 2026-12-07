@@ -370,5 +370,178 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "With --selective --deep, _add_pkg_deps still traverses the installed argument package's dynamic dependencies; the port's selective shortcut returned before traversing them.",
+    "case": {
+      "args": [
+        "--deep",
+        "--selective",
+        "--with-test-deps=y",
+        "sys-apps/foo"
+      ],
+      "ebuilds": {
+        "dev-libs/bar-1.5": {
+          "EAPI": "8",
+          "IUSE": "X +static-libs",
+          "PDEPEND": "sys-apps/zlib || ( sys-apps/zlib sys-apps/util:* )"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "8",
+          "RDEPEND": "!!<sys-apps/util-2"
+        },
+        "dev-libs/core-1": {
+          "EAPI": "6",
+          "SLOT": "2/1"
+        },
+        "dev-libs/core-2-r1": {
+          "DEPEND": "sys-apps/foo !!>=sys-apps/zlib-1.5",
+          "EAPI": "8",
+          "KEYWORDS": "~x86",
+          "PDEPEND": "!ssl? ( =dev-libs/bar-2 )",
+          "RDEPEND": "!dev-libs/bar",
+          "SLOT": "0"
+        },
+        "dev-libs/core-3": {
+          "EAPI": "8",
+          "PDEPEND": "sys-apps/foo",
+          "RDEPEND": "=sys-apps/foo-1.5 =sys-apps/foo-1.5:* || ( >=sys-apps/zlib-1.5 sys-apps/zlib )",
+          "SLOT": "0/2"
+        },
+        "sys-apps/foo-1": {
+          "EAPI": "8",
+          "RDEPEND": "dev-libs/core:0",
+          "SLOT": "2/1"
+        },
+        "sys-apps/util-2-r1": {
+          "DEPEND": "dev-libs/core",
+          "EAPI": "7"
+        },
+        "sys-apps/zlib-1": {
+          "BDEPEND": "dev-libs/core sys-apps/foo <sys-apps/foo-3:2",
+          "EAPI": "7"
+        },
+        "sys-apps/zlib-1.5": {
+          "EAPI": "7",
+          "SLOT": "1/1"
+        },
+        "sys-apps/zlib-2-r1": {
+          "EAPI": "6",
+          "IUSE": "qt",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "features": {
+        "any_of": true,
+        "blocker": true,
+        "installed": true,
+        "invalid_conditional": true,
+        "iuse": true,
+        "kind_resolve": true,
+        "opt_deep": true,
+        "opt_selective": true,
+        "opt_with_test_deps": true,
+        "slots": true,
+        "unstable": true,
+        "use_conditional": true
+      },
+      "installed": {
+        "dev-libs/core-1": {
+          "COUNTER": "3",
+          "EAPI": "6",
+          "SLOT": "2/1"
+        },
+        "sys-apps/foo-1": {
+          "COUNTER": "1",
+          "EAPI": "8",
+          "RDEPEND": "dev-libs/core:0",
+          "SLOT": "2/1"
+        },
+        "sys-apps/zlib-2-r1": {
+          "COUNTER": "2",
+          "EAPI": "6",
+          "IUSE": "qt",
+          "USE": "qt"
+        }
+      },
+      "kind": "resolve",
+      "user_config": {},
+      "world": [
+        "dev-libs/core",
+        "sys-apps/zlib"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "_select_pkg_highest_available_imp compares --changed-use/--newuse flags with the installed package of the ebuild's own slot; the port compared every installed version, so an installed version in another slot forced a reinstall.",
+    "case": {
+      "args": [
+        "--deep",
+        "--changed-use",
+        "media-libs/libpng"
+      ],
+      "ebuilds": {
+        "media-libs/glib-2": {
+          "EAPI": "8",
+          "IUSE": "+ssl"
+        },
+        "media-libs/glib-2-r1": {
+          "EAPI": "7",
+          "IUSE": "ipv6",
+          "RDEPEND": "!<media-libs/libpng-2 !media-libs/libpng"
+        },
+        "media-libs/glib-3": {
+          "EAPI": "6",
+          "RDEPEND": "<media-libs/libpng-1.5",
+          "SLOT": "2"
+        },
+        "media-libs/libpng-1": {
+          "EAPI": "7",
+          "IUSE": "doc",
+          "RDEPEND": "<media-libs/glib-2 doc? ( <media-libs/glib-1.5 )"
+        },
+        "media-libs/libpng-2-r1": {
+          "EAPI": "8",
+          "PDEPEND": "=media-libs/glib-1",
+          "SLOT": "1/2"
+        }
+      },
+      "features": {
+        "blocker": true,
+        "installed": true,
+        "iuse": true,
+        "kind_resolve": true,
+        "opt_changed_use": true,
+        "opt_deep": true,
+        "slots": true,
+        "use_conditional": true
+      },
+      "installed": {
+        "media-libs/glib-2-r1": {
+          "COUNTER": "3",
+          "EAPI": "7",
+          "IUSE": "ipv6",
+          "RDEPEND": "!<media-libs/libpng-2 !media-libs/libpng",
+          "USE": "ipv6"
+        },
+        "media-libs/libpng-1": {
+          "COUNTER": "1",
+          "EAPI": "7",
+          "IUSE": "doc",
+          "RDEPEND": "<media-libs/glib-2 doc? ( <media-libs/glib-1.5 )",
+          "USE": "doc"
+        },
+        "media-libs/libpng-2-r1": {
+          "COUNTER": "2",
+          "EAPI": "8",
+          "SLOT": "1/2"
+        }
+      },
+      "kind": "resolve",
+      "user_config": {},
+      "world": []
+    }
   }
 ]
