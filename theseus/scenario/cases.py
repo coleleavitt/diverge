@@ -260,12 +260,130 @@ def emerge_case(r):
     return tree, feats
 
 
+HOST_ROOT = os.environ.get("DIVERGE_HOST_ROOT") or os.path.join(
+    os.path.expanduser("~"), ".cache", "diverge", "host-root")
+# Read-only commands on the copy of this machine (theseus/host_snapshot.sh),
+# with what they take: any package of the repositories, an installed one, an
+# installed version (=cpv) or a package name to search for.
+HOST_COMMANDS = [
+    (["-p"], "any"), (["-pv"], "any"), (["-p", "--nodeps"], "any"), (["-pq"], "any"),
+    (["-p", "--oneshot"], "any"), (["-pv", "--nodeps"], "installed_cpv"), (["-pu"], "installed"),
+    (["-pvN"], "installed"), (["-pc"], "installed"), (["-pe", "--nodeps"], "installed"),
+    (["--search"], "name"), (["-puDN"], "world"),
+]
+_host = None
+
+
+def host_packages():
+    """(installed cpvs, repository cps) of the host snapshot, or None without one."""
+    global _host
+    if _host is None:
+        vdb = os.path.join(HOST_ROOT, "var", "db", "pkg")
+        if not os.path.isdir(vdb):
+            _host = False
+            return None
+        installed = sorted(f"{c}/{p}" for c in os.listdir(vdb) if os.path.isdir(os.path.join(vdb, c))
+                           for p in os.listdir(os.path.join(vdb, c)) if not p.startswith("-MERGING-"))
+        repo = os.path.join(HOST_ROOT, "var", "db", "repos", "gentoo")
+        cps = []
+        try:
+            for c in open(os.path.join(repo, "profiles", "categories")).read().split():
+                d = os.path.join(repo, c)
+                if os.path.isdir(d):
+                    cps += [f"{c}/{p}" for p in os.listdir(d) if os.path.isdir(os.path.join(d, p))]
+        except OSError:
+            pass
+        _host = (installed, sorted(cps))
+    return _host or None
+
+
+def cp_of(cpv):
+    cat, pf = cpv.split("/", 1)
+    parts = pf.split("-")
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i][:1].isdigit():
+            return f"{cat}/{'-'.join(parts[:i])}"
+    return cpv
+
+
+def host_case(r, host):
+    installed, cps = host
+    head, takes = r.choice(HOST_COMMANDS)
+    if takes == "world":
+        target = "@world"
+    elif takes == "installed_cpv":
+        target = "=" + r.choice(installed)
+    elif takes == "installed":
+        target = cp_of(r.choice(installed))
+    elif takes == "name":
+        target = r.choice(cps or [cp_of(c) for c in installed]).split("/", 1)[1]
+    else:
+        pool = cps if cps and r.random() < 0.5 else [cp_of(c) for c in installed]
+        target = r.choice(pool)
+    feats = {"kind_host": True, "cmd_" + "_".join(a.lstrip("-").replace("-", "_") for a in head): True}
+    return {"kind": "host", "args": [*head, target]}, feats
+
+
+# Phase bodies for merge cases: real files, directories, symlinks, a failing
+# build, a message. S is the work directory (no sources to unpack).
+MERGE_BODIES = [
+    'S="${WORKDIR}"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< "${PV}"\n}',
+    'S="${WORKDIR}"\nsrc_install() {\n\texeinto /usr/bin\n\tnewexe - ${PN} <<< "#!/bin/sh"\n\tinsinto /etc/${PN}\n\tnewins - ${PN}.conf <<< "version=${PV}"\n}',
+    'S="${WORKDIR}"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< "${PF}"\n\tdosym data /usr/share/${PN}/link\n}',
+    'S="${WORKDIR}"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< "${PV}"\n}\npkg_postinst() {\n\telog "${PN} ${PV} is installed"\n}',
+    'S="${WORKDIR}"\nsrc_compile() {\n\tdie "the build is broken"\n}',
+]
+
+
+def merge_case(r):
+    """A real merge (no --pretend) of a small tree whose ebuilds install files."""
+    feats = {"kind_merge": True}
+    names = r.sample(["app-misc/alpha", "app-misc/beta", "dev-libs/gamma", "dev-libs/delta"], r.randint(1, 3))
+    ebuilds = {}
+    for i, cp in enumerate(names):
+        for v in sorted(r.sample(["1", "1.5", "2", "2-r1", "3"], r.randint(1, 2))):
+            body = r.choices(range(len(MERGE_BODIES)), weights=[4, 3, 3, 2, 1])[0]
+            feats[f"merge_body_{body}"] = True
+            meta = {"EAPI": r.choice(["7", "8"]), "MISC_CONTENT": MERGE_BODIES[body]}
+            later = names[i + 1:]
+            if later and r.random() < 0.5:
+                meta["RDEPEND"] = r.choice(later)
+                feats["deps"] = True
+            ebuilds[f"{cp}-{v}"] = meta
+    installed = {}
+    if r.random() < 0.4:
+        cpv = r.choice(sorted(ebuilds))
+        installed[cpv] = {"EAPI": ebuilds[cpv]["EAPI"], "COUNTER": "1"}
+        feats["installed"] = True
+    world = sorted({cpv.rsplit("-", 1)[0] if not cpv.split("-")[-1].startswith("r") else cpv.rsplit("-", 2)[0]
+                    for cpv in installed if r.random() < 0.7})
+    target = names[0]
+    inst_cps = sorted({cp for cp in names if any(c.startswith(cp + "-") for c in installed)})
+    options = [([], target), (["--oneshot"], target), (["--nodeps"], target), (["--update"], target),
+               (["--noreplace"], target)]
+    if inst_cps:
+        options += [(["--unmerge"], inst_cps[0]), (["--deselect"], inst_cps[0])]
+    head, atom = r.choice(options)
+    feats["cmd_" + ("_".join(a.lstrip("-") for a in head) or "merge")] = True
+    return {"kind": "merge", "ebuilds": ebuilds, "installed": installed, "world": world,
+            "user_config": {}, "args": ["--quiet-build=y", *head, atom]}, feats
+
+
 def make_case(r):
-    shares = [("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
+    # A few cases a pass run on the copy of this machine, when there is one.
+    # The draw happens either way, so a machine without a snapshot generates
+    # the same other cases.
+    if r.random() < 0.025 * BOOST.get("host", 1.0):
+        host = host_packages()
+        if host:
+            return host_case(r, host)
+    shares = [("merge", 0.05 * BOOST.get("merge", 1.0)), ("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
               ("atom", 0.1 * BOOST.get("atom", 1.0)), ("resolve", 0.45 * BOOST.get("resolve", 1.0))]
     pick = r.choices([s for s, _ in shares], weights=[w for _, w in shares])[0]
     if pick == "emerge":
         return emerge_case(r)
+    if pick == "merge":
+        return merge_case(r)
     k = {"vercmp": 0.0, "atom": 0.2, "resolve": 0.5}[pick]
     if k < 0.15:
         return {"kind": "vercmp", "a": version(r, 0.08), "b": version(r, 0.08)}, {"kind_vercmp": True}

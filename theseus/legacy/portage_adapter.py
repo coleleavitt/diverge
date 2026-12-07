@@ -25,6 +25,7 @@ very same files (the port adapter runs this mode; it never resolves here).
 """
 
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -253,7 +254,171 @@ def run_emerge(case):
         shutil.rmtree(eprefix, ignore_errors=True)
 
 
-KINDS = {"vercmp": run_vercmp, "atom": run_atom, "resolve": run_resolve, "emerge": run_emerge}
+# What a merge leaves in the tree that is not the merge's result: Portage's own
+# config and caches, build directories, the repositories, binary packages.
+MERGE_SKIP = (
+    "etc/portage", "home", "pkgdir", "tmp", "usr/share/portage", "var/cache", "var/db/pkg",
+    "var/lib/portage", "var/log", "var/portage", "var/repositories", "var/tmp",
+)
+
+
+def sandboxed(cmd, eprefix):
+    """Run a merge under bubblewrap when it is installed: everything read-only
+    but the case's tree (and the gpg home), no network. A merge
+    that tries to write outside its tree fails there instead of touching the
+    machine."""
+    if not shutil.which("bwrap"):
+        return list(cmd)
+    # /tmp stays visible (read-only, like the rest): the tree, the gpg home and
+    # a build of the port can live there. Temporary files go in the tree.
+    tmp = os.path.join(eprefix, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    return [
+        "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--bind", eprefix, eprefix, "--bind", GPG_HOME, GPG_HOME, "--setenv", "TMPDIR", tmp,
+        "--unshare-net", "--die-with-parent", "--", *cmd,
+    ]
+
+
+def merge_output(text, eprefix):
+    """Build output without what changes from run to run: the job and load lines."""
+    text = normalize(text, eprefix)
+    return "\n".join(l for l in text.split("\n") if not re.match(r"^>>> Jobs: |.*Load avg: ", l))
+
+
+def merge_state(eprefix):
+    """The tree after a merge: installed packages (vdb), the world file, and every
+    file the merges left, as steps."""
+    def rel(p):
+        return p.replace(eprefix, "${EPREFIX}")
+
+    vdb = os.path.join(eprefix, "var", "db", "pkg")
+    installed = []
+    for cat in sorted(os.listdir(vdb)) if os.path.isdir(vdb) else []:
+        for pf in sorted(os.listdir(os.path.join(vdb, cat))):
+            d = os.path.join(vdb, cat, pf)
+
+            def key(name):
+                try:
+                    return open(os.path.join(d, name), encoding="utf-8", errors="replace").read().strip()
+                except OSError:
+                    return ""
+
+            use = " ".join(sorted(key("USE").split()))
+            installed.append(f"{cat}/{pf} SLOT={key('SLOT')} USE={use} repository={key('repository')}")
+            for line in key("CONTENTS").splitlines():
+                parts = line.split(" ")
+                if parts[0] == "obj":  # obj path md5 mtime
+                    installed.append("  obj " + rel(" ".join(parts[1:-2])) + " " + parts[-2])
+                elif parts[0] == "sym":  # sym path -> target mtime
+                    installed.append("  sym " + rel(" ".join(parts[1:-1])))
+                elif parts[0] == "dir":
+                    installed.append("  dir " + rel(" ".join(parts[1:])))
+    try:
+        world = open(os.path.join(eprefix, "var", "lib", "portage", "world")).read()
+    except OSError:
+        world = ""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(eprefix):
+        r = os.path.relpath(dirpath, eprefix)
+        r = "" if r == "." else r
+        dirnames[:] = sorted(d for d in dirnames if os.path.join(r, d) not in MERGE_SKIP)
+        links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+        dirnames[:] = [d for d in dirnames if d not in links]
+        for name in sorted(filenames + links):
+            p = os.path.join(dirpath, name)
+            rp = os.path.join(r, name)
+            if os.path.islink(p):
+                files.append(f"{rp} -> {os.readlink(p)}")
+            else:
+                with open(p, "rb") as f:
+                    h = hashlib.sha256(f.read()).hexdigest()[:16]
+                files.append(f"{rp} {oct(os.stat(p).st_mode & 0o7777)} {h}")
+        if not filenames and not dirnames and not links and r:
+            files.append(r + "/")
+    return [
+        {"step": "installed", "pieces": [piece("installed", "\n".join(installed))]},
+        {"step": "world", "pieces": [piece("world", world)]},
+        {"step": "files", "pieces": [piece("files", "\n".join(files))]},
+    ]
+
+
+def merge_steps(code, out, err, eprefix):
+    """The steps of a merge case, the same for both sides: the result first."""
+    return [
+        {"step": "exit", "pieces": [piece("code", str(code))]},
+        *merge_state(eprefix),
+        {"step": "stdout", "pieces": [piece("stdout", merge_output(out, eprefix))]},
+        {"step": "stderr", "pieces": [piece("stderr", merge_output(err, eprefix))]},
+    ]
+
+
+def run_merge(case):
+    """bin/emerge merging for real (no --pretend) into the case's tree, sandboxed."""
+    eprefix, repositories = materialize(case)
+    try:
+        proc = subprocess.run(
+            sandboxed([sys.executable, EMERGE, *case.get("args", [])], eprefix),
+            cwd=eprefix,
+            env=emerge_env(eprefix, repositories),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=140,
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
+        return merge_steps(proc.returncode, out, err, eprefix)
+    finally:
+        stop_gpg()
+        shutil.rmtree(eprefix, ignore_errors=True)
+
+
+def host_root():
+    """The copy of this machine's Portage state (theseus/host_snapshot.sh)."""
+    root = os.environ.get("DIVERGE_HOST_ROOT") or os.path.join(
+        os.path.expanduser("~"), ".cache", "diverge", "host-root"
+    )
+    if not os.path.isdir(os.path.join(root, "var", "db", "pkg")):
+        raise RuntimeError("no host snapshot: run theseus/host_snapshot.sh")
+    return root
+
+
+def host_env(root):
+    """emerge_env on the snapshot run as a prefix: its own repos.conf names the
+    repositories (copied into it), and every cache Portage writes stays inside."""
+    env = emerge_env(root, "")
+    del env["PORTAGE_REPOSITORIES"]
+    return env
+
+
+def run_host(case):
+    """bin/emerge on the copy of this machine, read-only commands only."""
+    root = host_root()
+    proc = subprocess.run(
+        [sys.executable, EMERGE, *case.get("args", [])],
+        cwd=root,
+        env=host_env(root),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=140,
+    )
+    out = proc.stdout.decode("utf-8", "replace")
+    err = proc.stderr.decode("utf-8", "replace")
+    return [
+        {"step": "stdout", "pieces": [piece("stdout", normalize(out, root))]},
+        {"step": "exit", "pieces": [piece("code", str(proc.returncode))]},
+        {"step": "stderr", "pieces": [piece("stderr", normalize(err, root))]},
+    ]
+
+
+KINDS = {
+    "vercmp": run_vercmp,
+    "atom": run_atom,
+    "resolve": run_resolve,
+    "emerge": run_emerge,
+    "host": run_host,
+    "merge": run_merge,
+}
 
 
 def materialize(case):
@@ -290,9 +455,18 @@ def main():
                 continue
             try:
                 case = json.loads(line)
-                if mode_materialize:
+                if mode_materialize and case.get("kind") == "merge-state":
+                    # The port merged into a tree: its result, normalized like ours.
+                    answer = {"steps": merge_steps(case["code"], case["stdout"], case["stderr"], case["eprefix"])}
+                elif mode_materialize and case.get("kind") == "host":
+                    # The snapshot is shared and kept: the port must not delete it.
+                    root = host_root()
+                    answer = {"eprefix": root, "env": host_env(root), "keep": True}
+                elif mode_materialize:
                     eprefix, repositories = materialize(case)
                     answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
+                    if case.get("kind") == "merge":
+                        answer["wrap"] = sandboxed([], eprefix)
                 else:
                     answer = {"steps": KINDS[case["kind"]](case)}
             except Exception as e:  # noqa: BLE001

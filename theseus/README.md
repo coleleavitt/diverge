@@ -67,6 +67,39 @@ exactly what `src/main.rs` does. The steps are `stdout`, `exit` and
 `stderr`. Both sides write the tree's path as `${EPREFIX}` and wall-clock
 timings (`took 0.01 s`) as `took ? s`.
 
+## How a merge case runs (real installs, sandboxed)
+
+A `merge` case is an `emerge` without `--pretend`: both sides build and
+install (or unmerge, or deselect) into the case's playground tree. The
+ebuilds carry phase bodies (`MISC_CONTENT`) that install files, directories,
+symlinks and config files, log a message, or fail the build on purpose.
+
+Each side runs under bubblewrap (`bwrap`) when it is installed: the whole
+filesystem read-only except the case's tree and the gpg home, no network,
+`TMPDIR` inside the tree. A merge that tries to write anywhere else fails
+inside the sandbox instead of touching the machine.
+
+The steps put the result first: `exit`, then `installed` (each vdb entry's
+cpv, SLOT, USE and repository and its CONTENTS without mtimes), `world`,
+`files` (every file the merge left in the tree outside Portage's own
+directories, with mode and content hash), then `stdout` and `stderr` without
+the job and load lines. The legacy adapter reads both trees
+(`merge_state`), so they are normalized the same way.
+
+## How a host case runs (this machine, copied)
+
+`theseus/host_snapshot.sh` copies this machine's Portage state, `/etc/portage`,
+`/var/db/pkg`, the world file and every repository `repos.conf` names, into
+`~/.cache/diverge/host-root` (`DIVERGE_HOST_ROOT`), with `repos.conf`
+pointing inside the copy. The copy stays local: `/etc/portage` can hold
+credentials. Rerun the script to refresh it.
+
+A `host` case runs one read-only command (`-p`, `-pv`, `--nodeps`, `-pc`,
+`-pu`, `-pvN`, `--search`, `-puDN @world`) on real package names from the
+copy, run as a prefix (`PORTAGE_OVERRIDE_EPREFIX`), so every cache either side
+writes stays in the copy. The generator draws them only when the copy
+exists, so a machine without one generates the same other cases.
+
 ## The test gate
 
 `theseus/run_tests.sh` is the port's test command: `cargo test --all-targets`,
@@ -75,6 +108,12 @@ at once make the timing-sensitive tests (signal delivery, process deadlines)
 fail at random, and without the rerun the gate rejected correct fixes.
 `scheduler_signal_integration` also fails about one run in four on an idle
 machine, which deserves its own investigation.
+
+Formatting and lints: the harness runs `cargo fmt --all` before it commits a
+change (the target's `format` hook), and `run_tests.sh` ends with
+`clippy_ratchet.sh`, which fails a change that adds a clippy warning main does
+not have (`clippy-baseline.txt`, compared without line numbers; regenerate
+with `bash theseus/clippy_ratchet.sh --baseline`).
 
 ## Running it
 

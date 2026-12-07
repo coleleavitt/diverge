@@ -168,7 +168,59 @@ impl Materializer {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Materialized { eprefix, env })
+        // The host snapshot is shared: it is kept after the case.
+        let keep = answer.get("keep").and_then(Value::as_bool).unwrap_or(false);
+        // A merge case runs inside the sandbox command the legacy uses.
+        let wrap = answer
+            .get("wrap")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Materialized {
+            eprefix,
+            env,
+            keep,
+            wrap,
+        })
+    }
+
+    /// The steps of a merge the port ran in `eprefix`: the legacy adapter reads
+    /// the tree and normalizes the output exactly as for its own merge.
+    fn merge_state(
+        &mut self,
+        eprefix: &Path,
+        code: &str,
+        stdout: &str,
+        stderr: &str,
+    ) -> Result<Vec<Value>, String> {
+        let request = json!({
+            "kind": "merge-state",
+            "eprefix": eprefix.to_string_lossy(),
+            "code": code,
+            "stdout": stdout,
+            "stderr": stderr,
+        });
+        writeln!(self.stdin, "{request}").map_err(|e| e.to_string())?;
+        self.stdin.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        self.stdout
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        let answer: Value = serde_json::from_str(&line)
+            .map_err(|e| format!("merge state answered {line:?}: {e}"))?;
+        if let Some(crash) = answer.get("crash").and_then(Value::as_str) {
+            return Err(format!("merge state: {crash}"));
+        }
+        answer
+            .get("steps")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| format!("merge state answered {line:?}"))
     }
 }
 
@@ -176,6 +228,9 @@ impl Materializer {
 struct Materialized {
     eprefix: PathBuf,
     env: Vec<(String, String)>,
+    keep: bool,
+    /// The sandbox command (bubblewrap) a merge runs under, if any.
+    wrap: Vec<String>,
 }
 
 /// Removes a materialized tree when the case is done, whatever happened.
@@ -285,7 +340,7 @@ fn case_args(case: &Value) -> Vec<String> {
 /// re-run in `--emerge` mode, which is `src/main.rs` exactly.
 fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
     let tree = materializer.materialize(case)?;
-    let _cleanup = Tree(tree.eprefix.clone());
+    let _cleanup = (!tree.keep).then(|| Tree(tree.eprefix.clone()));
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let output = Command::new(exe)
         .arg("--emerge")
@@ -316,21 +371,56 @@ fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value
     ])
 }
 
+/// diverge merging for real (no --pretend) into the case's tree, inside the
+/// same sandbox as the legacy; the result is read back by the legacy adapter.
+fn run_merge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
+    let tree = materializer.materialize(case)?;
+    let _cleanup = Tree(tree.eprefix.clone());
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut argv: Vec<std::ffi::OsString> = tree.wrap.iter().map(Into::into).collect();
+    argv.push(exe.into_os_string());
+    argv.push("--emerge".into());
+    argv.extend(case_args(case).into_iter().map(Into::into));
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(&tree.eprefix)
+        .env_clear()
+        .envs(tree.env.iter().map(|(k, v)| (k, v)))
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("spawn diverge: {e}"))?;
+    let code = output.status.code().map_or_else(
+        || {
+            use std::os::unix::process::ExitStatusExt;
+            format!("-{}", output.status.signal().unwrap_or(0))
+        },
+        |code| code.to_string(),
+    );
+    materializer.merge_state(
+        &tree.eprefix,
+        &code,
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
 fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
     let result = serde_json::from_str::<Value>(line)
         .map_err(|e| format!("case is not JSON: {e}"))
         .and_then(|case| match case.get("kind").and_then(Value::as_str) {
             Some("vercmp") => run_vercmp(&case),
             Some("atom") => run_atom(&case),
-            Some(kind @ ("resolve" | "emerge")) => {
+            // "host": an emerge command on the copy of this machine (theseus/host_snapshot.sh).
+            Some(kind @ ("resolve" | "emerge" | "host" | "merge")) => {
                 if materializer.is_none() {
                     *materializer = Some(Materializer::start()?);
                 }
                 let m = materializer.as_mut().ok_or("no materializer")?;
-                let r = if kind == "resolve" {
-                    run_resolve(&case, m)
-                } else {
-                    run_emerge(&case, m)
+                let r = match kind {
+                    "resolve" => run_resolve(&case, m),
+                    "merge" => run_merge(&case, m),
+                    _ => run_emerge(&case, m),
                 };
                 if r.is_err() {
                     // A broken pipe or a stuck child is not carried into the next case.

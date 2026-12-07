@@ -36,6 +36,18 @@ export default commandTarget({
     "  --version, --info, --list-sets, --search/-s/-S, -p with -v/-t/-q/--columns/-N/-e/-u/-D/--nodeps/--onlydeps/-f, @world,",
     "  --depclean/-c/-P/-C/--deselect with --pretend, and bad options. Match emerge's output byte for byte; the emerge code is in",
     "  research/portage/lib/_emerge/ (main.py, actions.py, depgraph.py display, resolver/output.py, search.py).",
+    '- {"kind":"merge", <tree fields; ebuilds carry MISC_CONTENT phase bodies>, "args":["--quiet-build=y","cat/pkg"]}: a real merge,',
+    "  no --pretend: emerge and diverge build and install (or --unmerge, --deselect) into the case's tree, each under bubblewrap",
+    "  (only the tree is writable, no network). Steps, the result first: exit (code); installed (each vdb entry: cpv, SLOT, USE,",
+    "  repository, then CONTENTS without mtimes); world (the world file); files (every file the merge left in the tree, outside",
+    "  Portage's own dirs: path, mode and a content hash, symlink targets, empty dirs); stdout and stderr (job and load lines",
+    "  dropped). The legacy adapter reads both trees (merge_state in theseus/legacy/portage_adapter.py). Port what emerge does:",
+    "  research/portage/lib/_emerge/Scheduler.py, EbuildBuild.py, EbuildPhase.py, EbuildMerge.py, PackageUninstall.py,",
+    "  portage/dbapi/vartree.py (dblink merge/unmerge, CONTENTS), portage/package/ebuild/doebuild.py, bin/*.sh, env-update.",
+    '- {"kind":"host","args":["-pv","cat/pkg"]}: an emerge command on a copy of this machine\'s Portage state (installed packages,',
+    "  /etc/portage, world, every repository; theseus/host_snapshot.sh), run as a prefix (PORTAGE_OVERRIDE_EPREFIX). Read-only",
+    "  commands only (-p, -pv, --nodeps, -pc, -pu, -pvN, --search, -puDN @world). Steps as for emerge, with the snapshot's path",
+    "  written as ${EPREFIX}. These are real repositories and a real vdb: thousands of packages, real eclasses and profiles.",
     "",
     "examples/theseus_adapter.rs only projects diverge's answers into this text; the behavior belongs in src/.",
     "Portage's own resolver tests (research/portage/lib/portage/tests/resolver/) are the best place to find how a feature should behave.",
@@ -78,5 +90,6 @@ export default commandTarget({
   // The coverage check: least-covered source files after a sample of cases,
   // fed back to the case generator through THESEUS_HINTS.
   coverage: { command: ["bash", "theseus/coverage.sh"], timeoutMs: 1_800_000 },
-  timeoutMs: 60_000,
+  // Host cases (the copy of this machine) take up to a minute or two a side.
+  timeoutMs: 150_000,
 });
