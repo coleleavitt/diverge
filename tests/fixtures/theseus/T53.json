@@ -1,0 +1,109 @@
+[
+  {
+    "thread": "T53",
+    "root_cause": "For depclean/prune/unmerge/deselect, emerge expands each target against the installed db and aborts on an ambiguous short name, and aborts depclean-with-arguments and prune when @world is empty, printing only to stderr; diverge skipped both checks and printed a removal list on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "IUSE": "foo"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1"
+        },
+        "dev-libs/c-1": {},
+        "app-misc/c-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "IUSE": "foo",
+          "USE": "",
+          "RDEPEND": "dev-libs/b"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1"
+        },
+        "dev-libs/c-1": {},
+        "app-misc/c-1": {}
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pc",
+        "c"
+      ]
+    }
+  },
+  {
+    "thread": "T53",
+    "root_cause": "For depclean/prune/unmerge/deselect, emerge expands each target against the installed db and aborts on an ambiguous short name, and aborts depclean-with-arguments and prune when @world is empty, printing only to stderr; diverge skipped both checks and printed a removal list on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "IUSE": "foo"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1"
+        },
+        "dev-libs/c-1": {},
+        "app-misc/c-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "IUSE": "foo",
+          "USE": "",
+          "RDEPEND": "dev-libs/b"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1"
+        },
+        "dev-libs/c-1": {},
+        "app-misc/c-1": {}
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pC",
+        "c"
+      ]
+    }
+  },
+  {
+    "thread": "T53",
+    "root_cause": "For depclean/prune/unmerge/deselect, emerge expands each target against the installed db and aborts on an ambiguous short name, and aborts depclean-with-arguments and prune when @world is empty, printing only to stderr; diverge skipped both checks and printed a removal list on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {}
+      },
+      "installed": {
+        "dev-libs/foo-1": {}
+      },
+      "world": [],
+      "args": [
+        "-pP"
+      ]
+    }
+  },
+  {
+    "thread": "T53",
+    "root_cause": "For depclean/prune/unmerge/deselect, emerge expands each target against the installed db and aborts on an ambiguous short name, and aborts depclean-with-arguments and prune when @world is empty, printing only to stderr; diverge skipped both checks and printed a removal list on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {}
+      },
+      "installed": {
+        "dev-libs/foo-1": {}
+      },
+      "world": [],
+      "args": [
+        "-pc",
+        "dev-libs/foo"
+      ]
+    }
+  }
+]
