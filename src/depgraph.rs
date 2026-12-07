@@ -1353,11 +1353,22 @@ pub struct ResolvePlanOutcome {
 /// autounmask comments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MissingChain {
-    /// (parent cpv, the parent's dependency atom the failure came through),
-    /// innermost parent first.
-    pub parents: Vec<(String, String)>,
+    /// The parents the failure came through, innermost parent first.
+    pub parents: Vec<ChainParent>,
     /// The argument atom whose expansion led to the failure.
     pub target: Option<String>,
+}
+
+/// One parent in a [`MissingChain`]: the package and the dependency atom
+/// that led from it toward the failure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChainParent {
+    pub cpv: String,
+    /// The atom with its USE conditionals bound to the parent's USE.
+    pub atom: String,
+    /// The atom as written in the parent's dependency string
+    /// (Portage's `Atom.unevaluated_atom`).
+    pub unevaluated: String,
 }
 
 /// The path from an unsatisfied dependency back to the argument that pulled
@@ -1712,7 +1723,7 @@ struct PendingDisjunction {
     choices: Vec<Vec<Vec<DependencyAtom>>>,
     is_target: bool,
     depth: usize,
-    path: Vec<(String, Atom)>,
+    path: Vec<(String, Atom, String)>,
     target: Option<Atom>,
 }
 
@@ -1854,9 +1865,10 @@ struct GraphBuilder<'a> {
     /// graph; `_create_graph` pops them (last in, first out) only once its
     /// `_dep_stack` is empty.
     disjunctions: Vec<PendingDisjunction>,
-    /// The (parent, dependency atom) frames of the expansion in progress, so
-    /// a deferred group's failure still names its whole dependency chain.
-    expansion_path: Vec<(String, Atom)>,
+    /// The (parent, dependency atom, unevaluated atom) frames of the
+    /// expansion in progress, so a deferred group's failure still names its
+    /// whole dependency chain.
+    expansion_path: Vec<(String, Atom, String)>,
     /// The argument atom being expanded, if any.
     current_target: Option<Atom>,
     /// Installed slots intentionally replaced by a selected package in a
@@ -2535,7 +2547,20 @@ impl<'a> Resolver<'a> {
         }
         let mut structural = atom.clone();
         structural.use_deps = None;
-        let mut cpvs = self.available.match_atom(&structural);
+        // _show_unsatisfied_dep lists the porttree's candidates with
+        // `db.xmatch("match-all-cpv-only", atom.without_use)`: match_from_list
+        // over bare cpv strings, which have no slot to test, so the slot does
+        // not filter them. The repo still does: xmatch takes `mytree` from
+        // `mydep.repo`, so cp_list only reads that repo's tree, and
+        // _show_unsatisfied_dep sets `repo_list = [atom.repo]` and skips a
+        // cpv when `not db.cpv_exists(cpv, myrepo=repo)`, before get_mask_info.
+        // A cpv whose EAPI is unsupported (no Package is built) or whose
+        // Package is invalid goes to masked_packages before
+        // `atom_set.findAtomForPackage(pkg)` checks the slot; every other one
+        // must match the whole atom.
+        let mut cpv_only = structural.clone();
+        cpv_only.slot = None;
+        let mut cpvs = self.available.match_atom(&cpv_only);
         cpvs.sort_by(|left, right| {
             let left = crate::version::split_cpv(left).1.unwrap_or_default();
             let right = crate::version::split_cpv(right).1.unwrap_or_default();
@@ -2550,7 +2575,16 @@ impl<'a> Resolver<'a> {
             // Portage get_mask_info: an unsupported EAPI builds no Package;
             // its only reason is `EAPI <eapi>` (no package.mask or keywords).
             let eapi = metadata.eapi.as_deref().unwrap_or("0");
-            if !SUPPORTED_EAPIS.contains(&eapi.trim()) {
+            let unsupported_eapi = !SUPPORTED_EAPIS.contains(&eapi.trim());
+            let invalid = !unsupported_eapi
+                && matches!(
+                    self.policy_rejection(&cpv),
+                    Some(PolicyRejection::InvalidMetadata(_))
+                );
+            if !unsupported_eapi && !invalid && !metadata.matches_atom(&cpv, &structural) {
+                continue;
+            }
+            if unsupported_eapi {
                 candidates.push(MaskedCandidate {
                     cpv: cpv.clone(),
                     repo: metadata.repo.clone().unwrap_or_default(),
@@ -5093,7 +5127,7 @@ impl GraphBuilder<'_> {
             self.expansion_path = saved_path;
             self.current_target = saved_target;
             if let Err(failure) = result {
-                for (parent, atom) in pending.path.iter().rev() {
+                for (parent, atom, unevaluated) in pending.path.iter().rev() {
                     if matches!(
                         failure,
                         ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
@@ -5104,7 +5138,11 @@ impl GraphBuilder<'_> {
                         self.trace
                             .chain_entry(&failure)
                             .parents
-                            .push((parent.clone(), atom_to_request(atom)));
+                            .push(ChainParent {
+                                cpv: parent.clone(),
+                                atom: atom_to_request(atom),
+                                unevaluated: unevaluated.clone(),
+                            });
                     }
                 }
                 if let Some(target) = &pending.target {
@@ -5178,8 +5216,11 @@ impl GraphBuilder<'_> {
                     );
                 }
             }
-            self.expansion_path
-                .push((cpv.to_string(), dependency.atom.clone()));
+            self.expansion_path.push((
+                cpv.to_string(),
+                dependency.atom.clone(),
+                dependency.unevaluated.clone(),
+            ));
             let expanded = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
@@ -5208,7 +5249,11 @@ impl GraphBuilder<'_> {
                     self.trace
                         .chain_entry(&failure)
                         .parents
-                        .push((cpv.to_string(), atom_to_request(&dependency.atom)));
+                        .push(ChainParent {
+                            cpv: cpv.to_string(),
+                            atom: atom_to_request(&dependency.atom),
+                            unevaluated: dependency.unevaluated.clone(),
+                        });
                 }
                 return Err(failure);
             }

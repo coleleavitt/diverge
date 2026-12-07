@@ -1,0 +1,121 @@
+[
+  {
+    "thread": "T144",
+    "root_cause": "The masked report matched candidates on the full atom, so it left out invalid or unsupported-EAPI ebuilds in another slot that Portage's match-all-cpv-only lists. The dependency chain compared tokens by package key without USE deps, so it showed affecting flags that Portage's extract_affecting_use (exact string equality) does not.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "cat/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "cat/c:2"
+        },
+        "cat/c-1": {
+          "EAPI": "5",
+          "RDEPEND": "foo? ( cat/x )"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "cat/a"
+      ]
+    }
+  },
+  {
+    "thread": "T144",
+    "root_cause": "The masked report matched candidates on the full atom, so it left out invalid or unsupported-EAPI ebuilds in another slot that Portage's match-all-cpv-only lists. The dependency chain compared tokens by package key without USE deps, so it showed affecting flags that Portage's extract_affecting_use (exact string equality) does not.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "cat/a-1": {
+          "EAPI": "5",
+          "IUSE": "+foo",
+          "RDEPEND": "foo? ( cat/d[foo=] )"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "cat/a"
+      ]
+    }
+  },
+  {
+    "thread": "T144",
+    "root_cause": "The masked report matched candidates on the full atom, so it left out invalid or unsupported-EAPI ebuilds in another slot that Portage's match-all-cpv-only lists. The dependency chain compared tokens by package key without USE deps, so it showed affecting flags that Portage's extract_affecting_use (exact string equality) does not.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "cat/top-1": {
+          "EAPI": "5",
+          "IUSE": "+foo bar",
+          "RDEPEND": "foo? ( cat/a ) bar? ( cat/a[baz] )"
+        },
+        "cat/a-1": {
+          "EAPI": "5",
+          "IUSE": "baz",
+          "RDEPEND": "cat/d"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "cat/top"
+      ]
+    }
+  },
+  {
+    "thread": "T144",
+    "root_cause": "The masked report matched candidates on the full atom, so it left out invalid or unsupported-EAPI ebuilds in another slot that Portage's match-all-cpv-only lists. The dependency chain compared tokens by package key without USE deps, so it showed affecting flags that Portage's extract_affecting_use (exact string equality) does not.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "cat/top-1": {
+          "EAPI": "5",
+          "IUSE": "+foo bar",
+          "RDEPEND": "foo? ( cat/b[x] ) bar? ( cat/b[y] )"
+        },
+        "cat/b-1": {
+          "EAPI": "5",
+          "IUSE": "x y"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "cat/top"
+      ]
+    }
+  },
+  {
+    "thread": "T144",
+    "root_cause": "The masked report matched candidates on the full atom, so it left out invalid or unsupported-EAPI ebuilds in another slot that Portage's match-all-cpv-only lists. The dependency chain compared tokens by package key without USE deps, so it showed affecting flags that Portage's extract_affecting_use (exact string equality) does not.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "cat/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "cat/c:2"
+        },
+        "cat/c-1": {
+          "EAPI": "99"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "cat/a"
+      ]
+    }
+  }
+]

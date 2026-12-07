@@ -298,9 +298,9 @@ struct UnsatisfiedParents {
     roots: Vec<String>,
     /// The failed dependency atom as written (`unevaluated_atom`).
     atom: Option<String>,
-    /// Each parent's dependency atom (evaluated) the failure came through,
-    /// aligned with `packages` when the traces agree.
-    use_atoms: Vec<String>,
+    /// Each parent's dependency atom the failure came through (evaluated and
+    /// as written), aligned with `packages` when the traces agree.
+    use_atoms: Vec<crate::depgraph::ChainParent>,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -833,10 +833,10 @@ impl Session {
             let use_atoms = if missing_chain
                 .parents
                 .iter()
-                .map(|(cpv, _)| cpv)
+                .map(|parent| &parent.cpv)
                 .eq(chain.parents.iter())
             {
-                missing_chain.parents.iter().map(|(_, atom)| atom.clone()).collect()
+                missing_chain.parents.clone()
             } else {
                 Vec::new()
             };
@@ -9238,19 +9238,24 @@ fn render_plan_streams(
 /// whose conditionals decide whether the parent pulls in `atom`
 /// (`extract_affecting_use`, without masked or forced flags), each as
 /// `flag` or `-flag` by the parent's USE.
+///
+/// `extract_affecting_use` keeps only the tokens equal to `atom` as
+/// strings (`if token == atom`), so `atom` must be the form Portage passes:
+/// the evaluated dependency atom for the start node of `_show_unsatisfied_dep`'s
+/// chain (its `target_atom`), and `patom.unevaluated_atom` for every other
+/// parent and for the autounmask comments.
 fn dep_chain_package_name(session: &Session, params: &ResolveParams, cpv: &str, atom: &str) -> String {
     let Some(metadata) = session.available.metadata(cpv) else {
         return cpv.to_string();
     };
     let mut name = format!("{cpv}::{}", metadata.repo.as_deref().unwrap_or_default());
-    let Ok(target) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
-        return name;
-    };
-    let target_key = structural_atom_key(&target);
     let mut flags = BTreeSet::new();
     for key in PACKAGE_DEPENDENCY_KEYS {
         if let Some(value) = metadata.raw(key) {
-            flags.extend(extract_affecting_use(value, &target_key));
+            flags.extend(
+                crate::dep::extract_affecting_use(value, atom, metadata.eapi.as_deref())
+                    .unwrap_or_default(),
+            );
         }
     }
     let forced = params.forced_flags_for(cpv, metadata);
@@ -9273,46 +9278,6 @@ fn dep_chain_package_name(session: &Session, params: &ResolveParams, cpv: &str, 
     name
 }
 
-/// An atom without its USE dependencies or blocker, for comparing a
-/// dependency string's token with an evaluated atom.
-fn structural_atom_key(atom: &Atom) -> String {
-    let mut bare = atom.clone();
-    bare.use_deps = None;
-    bare.blocker = None;
-    bare.to_string()
-}
-
-/// `portage.dep.extract_affecting_use`: the flags of the USE conditionals
-/// enclosing `target_key` anywhere in `dep`.
-fn extract_affecting_use(dep: &str, target_key: &str) -> BTreeSet<String> {
-    let mut groups: Vec<Option<String>> = Vec::new();
-    let mut pending: Option<String> = None;
-    let mut flags = BTreeSet::new();
-    for token in dep.split_whitespace() {
-        if token == "(" {
-            groups.push(pending.take());
-        } else if token == ")" {
-            groups.pop();
-        } else if token == "||" {
-            pending = None;
-        } else if let Some(conditional) = token.strip_suffix('?') {
-            pending = Some(conditional.trim_start_matches('!').to_string());
-        } else {
-            pending = None;
-            if token.starts_with('!') {
-                continue;
-            }
-            let Ok(atom) = Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
-                continue;
-            };
-            if structural_atom_key(&atom) == target_key {
-                flags.extend(groups.iter().flatten().cloned());
-            }
-        }
-    }
-    flags
-}
-
 /// `depgraph._display_autounmask` for USE changes, then the rest of
 /// `display_problems`: the merge list when the graph is complete, otherwise
 /// the failure that stopped it (with backtracking cut short by the change).
@@ -9332,10 +9297,12 @@ fn render_use_change_streams(
     let resolver = Resolver::new(&available, &installed, params.clone());
     for change in changes {
         let mut comment = Vec::new();
-        for (cpv, atom) in &change.chain.parents {
+        // _get_dep_chain(pkg): every node is a parent, named through
+        // `patom.unevaluated_atom`.
+        for parent in &change.chain.parents {
             comment.push(format!(
                 "required by {}",
-                dep_chain_package_name(session, params, cpv, atom)
+                dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated)
             ));
         }
         if let Some(target) = &change.chain.target {
@@ -9926,12 +9893,21 @@ fn render_unsatisfied_parents(
         } else {
             "ebuild"
         };
-        // `_get_dep_chain` appends the flags whose conditionals pull the
-        // dependency in (`extract_affecting_use`).
+        // `_get_dep_chain(myparent, atom)` appends the flags whose
+        // conditionals pull the dependency in (`extract_affecting_use`): for
+        // the start node, those around the evaluated unsatisfied atom
+        // (`target_atom`); for each parent above it, those around the
+        // `patom.unevaluated_atom` it pulled the child through.
         let atom = chain
             .use_atoms
             .get(index)
-            .map(String::as_str)
+            .map(|parent| {
+                if index == 0 {
+                    parent.atom.as_str()
+                } else {
+                    parent.unevaluated.as_str()
+                }
+            })
             .or_else(|| (index == 0).then_some(chain.atom.as_deref()).flatten());
         let name = match atom {
             Some(atom) => dep_chain_package_name(session, params, cpv, atom),
