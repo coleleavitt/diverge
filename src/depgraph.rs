@@ -1497,8 +1497,9 @@ struct GraphBuilder<'a> {
     selected: BTreeSet<String>,
     /// Shallowest depth at which each selected package's deps were expanded.
     expanded_selected: BTreeMap<String, usize>,
-    /// Blockers collected as (blocker atom, owning cpv).
-    blockers: Vec<(Atom, String)>,
+    /// Blockers collected as (blocker atom, owning cpv, whether the owner is
+    /// the installed package rather than the one selected for merge).
+    blockers: Vec<(Atom, String, bool)>,
     /// Backtracking pins: cp+slot -> the single cpv allowed in that slot.
     pins: BTreeMap<SlotKey, String>,
     /// OR branches and package versions already rejected by earlier passes.
@@ -3930,7 +3931,7 @@ impl GraphBuilder<'_> {
         for dependency in dep_atoms {
             if let Some(strong) = dependency.blocker {
                 let _ = strong;
-                self.blockers.push((dependency.atom, cpv.to_string()));
+                self.blockers.push((dependency.atom, cpv.to_string(), false));
                 continue;
             }
             if dependency.kind.is_build()
@@ -4073,7 +4074,7 @@ impl GraphBuilder<'_> {
         let child_depth = dependency_depth(&installed_cpv, depth);
         for dependency in self.dependencies_from_metadata(&installed_cpv, &metadata, false)? {
             if dependency.blocker.is_some() {
-                self.blockers.push((dependency.atom, installed_cpv.clone()));
+                self.blockers.push((dependency.atom, installed_cpv.clone(), true));
             } else {
                 if let Err(failure) = self.expand_atom(
                     &dependency.atom,
@@ -4824,12 +4825,11 @@ impl GraphBuilder<'_> {
         if let Err(failure) = self.check_blockers() {
             let mergelist = self.merge_order(&BTreeSet::new()).ok().map(|order| {
                 let mut mergelist = order;
-                for (blocker, _) in &self.blockers {
+                for (blocker, owner, owner_installed) in &self.blockers {
                     let text = blocker.to_string();
                     let conflicts = self
-                        .selected
-                        .iter()
-                        .any(|cpv| package_matches_atom(self.resolver.available, cpv, blocker));
+                        .blocked_merge(blocker, owner, *owner_installed)
+                        .is_some();
                     if conflicts && !mergelist.contains(&text) {
                         mergelist.push(text);
                     }
@@ -4928,8 +4928,10 @@ impl GraphBuilder<'_> {
         let mut planned = BTreeSet::new();
         let mut operations = Vec::new();
         let mut unsolved = Vec::new();
-        for (blocker, owner) in &self.blockers {
-            if !self.selected.contains(owner) {
+        for (blocker, owner, owner_installed) in &self.blockers {
+            // Portage ignores an installed package's blocker against other
+            // installed packages: the damage is already done.
+            if *owner_installed || !self.selected.contains(owner) {
                 continue;
             }
             for installed in self.resolver.installed.cpv_all() {
@@ -5008,8 +5010,9 @@ impl GraphBuilder<'_> {
         positions: &BTreeMap<&str, usize>,
     ) -> Result<Option<String>, ResolveFailure> {
         let mut last_owner: Option<&String> = None;
-        for (blocker, owner) in &self.blockers {
-            if !self.selected.contains(owner)
+        for (blocker, owner, owner_installed) in &self.blockers {
+            if *owner_installed
+                || !self.selected.contains(owner)
                 || !package_matches_atom(self.resolver.installed, installed, blocker)
             {
                 continue;
@@ -5641,14 +5644,36 @@ impl GraphBuilder<'_> {
             .map(|(slot_key, _)| slot_key)
     }
 
-    /// A blocker atom must not match any package selected for merge.
-    fn check_blockers(&self) -> Result<(), ResolveFailure> {
-        for (blocker, owner) in &self.blockers {
-            let conflict = self
+    /// The package selected for merge that a blocker leaves unresolved, as
+    /// Portage's `depgraph._validate_blockers` decides for its final state:
+    /// the blockers of an installed package whose slot a selected package
+    /// replaces are gone with it, and a weak (`!atom`) blocker never blocks a
+    /// package in its owner's own slot (`pkg.slot_atom == parent.slot_atom`).
+    fn blocked_merge(&self, blocker: &Atom, owner: &str, owner_installed: bool) -> Option<&String> {
+        let owner_slot = if owner_installed {
+            package_slot_key(self.resolver.installed, owner)
+        } else {
+            package_slot_key(self.resolver.available, owner)
+        };
+        if owner_installed
+            && self
                 .selected
                 .iter()
-                .find(|cpv| package_matches_atom(self.resolver.available, cpv, blocker));
-            if let Some(cpv) = conflict {
+                .any(|cpv| package_slot_key(self.resolver.available, cpv) == owner_slot)
+        {
+            return None;
+        }
+        let weak = blocker.blocker != Some(Blocker::Strong);
+        self.selected.iter().find(|cpv| {
+            package_matches_atom(self.resolver.available, cpv, blocker)
+                && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
+        })
+    }
+
+    /// A blocker atom must not match any package selected for merge.
+    fn check_blockers(&self) -> Result<(), ResolveFailure> {
+        for (blocker, owner, owner_installed) in &self.blockers {
+            if let Some(cpv) = self.blocked_merge(blocker, owner, *owner_installed) {
                 return Err(ResolveFailure::Blocked {
                     blocker: format!("!{}", atom_to_request(blocker)),
                     blocked: format!("{cpv} (from {owner})"),
@@ -6244,13 +6269,10 @@ fn topological_order(
             continue;
         }
 
-        if cycle_edges
-            .iter()
-            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
-        {
-            return Err(ResolveFailure::CircularDependency(cycle));
-        }
-
+        // Portage's DepPrioritySatisfiedRange ranks a build-time dependency
+        // that an installed package already satisfies as soft: a node whose
+        // remaining dependencies are all soft is merged first, even when the
+        // cycle also holds an unsatisfied (hard) build-time edge.
         if cycle_edges.iter().any(|(_, _, priorities)| {
             priorities
                 .iter()
@@ -6260,6 +6282,13 @@ fn topological_order(
             remaining.remove(&cpv);
             emitted.push(cpv);
             continue;
+        }
+
+        if cycle_edges
+            .iter()
+            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
+        {
+            return Err(ResolveFailure::CircularDependency(cycle));
         }
 
         let (owner, dependency, _) = cycle_edges

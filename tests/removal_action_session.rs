@@ -84,6 +84,9 @@ fn prune_pretend_reports_without_removing_old_versions() {
         )
         .expect("record install");
     }
+    // emerge aborts prune when @world is empty, so select the package.
+    std::fs::create_dir_all(root.join("var/lib/portage")).expect("world dir");
+    std::fs::write(root.join("var/lib/portage/world"), "dev-libs/fixture\n").expect("world");
     let session = Session::load(root, root).expect("session");
     let request = EmergeRequest::parse(["--prune", "--pretend"]).expect("request");
 
