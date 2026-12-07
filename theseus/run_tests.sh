@@ -8,6 +8,8 @@
 # (scheduler_signal_integration's repeated-handler test also fails about one
 # run in four on an idle machine: a signal race worth its own look.)
 set -u
+# Several workers test at once: each test binary gets a few threads, not one per core.
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 if cargo test --quiet --color never --all-targets --no-fail-fast >"$log" 2>&1; then
