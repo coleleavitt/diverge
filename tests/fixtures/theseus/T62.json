@@ -70,5 +70,133 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When every ebuild matching an atom (argument or dependency, with or without USE deps) was masked by keywords or package.mask, Portage's _show_unsatisfied_dep takes its masked_packages branch and prints the 'have been masked' report with show_masked_packages and show_mask_docs, while diverge printed only 'there are no ebuilds to satisfy'.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/B[foo]"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When every ebuild matching an atom (argument or dependency, with or without USE deps) was masked by keywords or package.mask, Portage's _show_unsatisfied_dep takes its masked_packages branch and prints the 'have been masked' report with show_masked_packages and show_mask_docs, while diverge printed only 'there are no ebuilds to satisfy'.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/B[foo]"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When every ebuild matching an atom (argument or dependency, with or without USE deps) was masked by keywords or package.mask, Portage's _show_unsatisfied_dep takes its masked_packages branch and prints the 'have been masked' report with show_masked_packages and show_mask_docs, while diverge printed only 'there are no ebuilds to satisfy'.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "# masked for testing",
+          "# second line",
+          "dev-libs/B"
+        ]
+      },
+      "args": [
+        "-p",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When every ebuild matching an atom (argument or dependency, with or without USE deps) was masked by keywords or package.mask, Portage's _show_unsatisfied_dep takes its masked_packages branch and prints the 'have been masked' report with show_masked_packages and show_mask_docs, while diverge printed only 'there are no ebuilds to satisfy'.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When every ebuild matching an atom (argument or dependency, with or without USE deps) was masked by keywords or package.mask, Portage's _show_unsatisfied_dep takes its masked_packages branch and prints the 'have been masked' report with show_masked_packages and show_mask_docs, while diverge printed only 'there are no ebuilds to satisfy'.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "KEYWORDS": ""
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/B-3": {
+          "EAPI": "7",
+          "KEYWORDS": "-x86"
+        },
+        "dev-libs/B-4": {
+          "EAPI": "7",
+          "KEYWORDS": "~amd64"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/B"
+      ]
+    }
   }
 ]

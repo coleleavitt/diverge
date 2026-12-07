@@ -153,6 +153,35 @@ fn a_dependency_failing_only_on_use_deps_does_not_backtrack() {
 }
 
 #[test]
+fn a_use_only_failure_keeps_the_newest_parent_instead_of_trying_an_older_one() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-misc/top-1", "app-misc/missing");
+    add_ebuild(dir.path(), "app-misc/top-2", "app-misc/lib[foo]");
+    add_ebuild(dir.path(), "app-misc/lib-1", "");
+
+    // `_add_dep` records no "missing dependency" for top-2's app-misc/lib[foo]
+    // (app-misc/lib selects a package), so Portage never masks top-2 to try
+    // top-1: it reports top-2's dependency after zero backtracks.
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/top"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies  ... done!\n\
+             Dependency resolution took ? s (backtrack: 0/20).\n\n"
+        )
+    );
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"app-misc/lib[foo]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - app-misc/lib-1::gentoo (Missing IUSE: foo)\n\
+         (dependency required by \"app-misc/top-2::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/top\" [argument])\n"
+    );
+}
+
+#[test]
 fn an_unsatisfied_dependency_names_its_parents_and_the_argument_as_typed() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
