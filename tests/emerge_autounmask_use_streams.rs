@@ -137,3 +137,51 @@ fn an_unsatisfied_dependency_shows_its_chain() {
          (dependency required by \"app-misc/top\" [argument])\n"
     );
 }
+
+/// `_minimize_children` yields a dependency no package can be selected
+/// for before the atoms that select one, so the missing dependency fails the
+/// first run before the sibling's USE change is recorded; backtracking to the
+/// older version only meets a blocker, and the rerun with the backtracker's
+/// best parameters shows the first run's problem.
+#[test]
+fn a_missing_dependency_is_reported_before_a_sibling_use_change_or_a_later_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/A-2", "", "dev-libs/B[foo] dev-libs/Z");
+    add_ebuild(dir.path(), "dev-libs/A-1", "", "dev-libs/C");
+    add_ebuild(dir.path(), "dev-libs/B-1", "foo", "");
+    add_ebuild(dir.path(), "dev-libs/C-1", "", "!dev-libs/A");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A"]),
+        "\nemerge: there are no ebuilds to satisfy \"dev-libs/Z\".\n\
+         (dependency required by \"dev-libs/A-2::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-libs/A\" [argument])\n"
+    );
+}
+
+/// With a USE change recorded, `_autounmask_backtrack_disabled` stops
+/// before the backtrack that would select the blocked older version, and the
+/// missing dependency of the changed package is reported.
+#[test]
+fn a_use_change_stops_backtracking_before_a_blocked_older_version() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/A-1", "", "dev-libs/B[foo]");
+    add_ebuild(dir.path(), "dev-libs/B-2", "foo", "dev-libs/Z");
+    add_ebuild(dir.path(), "dev-libs/B-1", "+foo", "!dev-libs/A");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A"]),
+        format!(
+            "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             >=dev-libs/B-2 foo\n\
+             {BACKTRACK_NOTE}\n\
+             emerge: there are no ebuilds to satisfy \"dev-libs/Z\".\n\
+             (dependency required by \"dev-libs/B-2::gentoo\" [ebuild])\n\
+             (dependency required by \"dev-libs/A-1::gentoo\" [ebuild])\n\
+             (dependency required by \"dev-libs/A\" [argument])\n"
+        )
+    );
+}

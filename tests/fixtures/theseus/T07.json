@@ -1,0 +1,38 @@
+[
+  {
+    "thread": "T07",
+    "root_cause": "The port's is_version accepted any digit-led alphanumeric string (e.g. 1.0ab, 1.0_foo), so vercmp returned a sign where Portage's ver_regexp fails and vercmp returns None; it also missed Portage's identical-string shortcut and the trailing-newline match of `$`.",
+    "case": {
+      "kind": "vercmp",
+      "a": "1.0",
+      "b": "1.0ab"
+    }
+  },
+  {
+    "thread": "T07",
+    "root_cause": "The port's is_version accepted any digit-led alphanumeric string (e.g. 1.0ab, 1.0_foo), so vercmp returned a sign where Portage's ver_regexp fails and vercmp returns None; it also missed Portage's identical-string shortcut and the trailing-newline match of `$`.",
+    "case": {
+      "kind": "vercmp",
+      "a": "1.0",
+      "b": "1.0_foo"
+    }
+  },
+  {
+    "thread": "T07",
+    "root_cause": "The port's is_version accepted any digit-led alphanumeric string (e.g. 1.0ab, 1.0_foo), so vercmp returned a sign where Portage's ver_regexp fails and vercmp returns None; it also missed Portage's identical-string shortcut and the trailing-newline match of `$`.",
+    "case": {
+      "kind": "vercmp",
+      "a": "1.0",
+      "b": "1.0\n"
+    }
+  },
+  {
+    "thread": "T07",
+    "root_cause": "The port's is_version accepted any digit-led alphanumeric string (e.g. 1.0ab, 1.0_foo), so vercmp returned a sign where Portage's ver_regexp fails and vercmp returns None; it also missed Portage's identical-string shortcut and the trailing-newline match of `$`.",
+    "case": {
+      "kind": "vercmp",
+      "a": "x",
+      "b": "x"
+    }
+  }
+]

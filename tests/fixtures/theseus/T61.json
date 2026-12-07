@@ -1,0 +1,98 @@
+[
+  {
+    "thread": "T61",
+    "root_cause": "When a missing dependency made the port backtrack to an older version that met an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency, checking a package's unselectable atoms before the sibling atoms that select a package (depgraph._minimize_children).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/Z"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "+foo",
+          "RDEPEND": "!dev-libs/A"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When a missing dependency made the port backtrack to an older version that met an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency, checking a package's unselectable atoms before the sibling atoms that select a package (depgraph._minimize_children).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "7",
+          "IUSE": "",
+          "RDEPEND": "dev-libs/B[foo] dev-libs/Z"
+        },
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/A"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When a missing dependency made the port backtrack to an older version that met an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency, checking a package's unselectable atoms before the sibling atoms that select a package (depgraph._minimize_children).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo] dev-libs/Z"
+        },
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "!dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/B"
+      ],
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
