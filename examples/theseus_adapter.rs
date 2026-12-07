@@ -216,14 +216,14 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
     )];
 
     let session = Session::load(root, root).map_err(|e| format!("Session::load: {e}"))?;
-    let outcome = session.resolve(&request);
+    let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
     let success = outcome.error.is_none();
     steps.push(step(
         "resolve",
         vec![piece("success", if success { "true" } else { "false" })],
     ));
     // Portage has no merge list when the graph could not be serialized.
-    let mergelist = if !success && outcome.mergelist.is_empty() {
+    let mergelist = if !success && outcome.mergelist.is_empty() && !has_mergelist {
         "None".to_string()
     } else {
         lines(&outcome.mergelist)

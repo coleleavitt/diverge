@@ -160,5 +160,97 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "With --onlydeps the port removed only the command-line atoms from the merge list, so packages pulled from @world/@set arguments were still merged; it also kept a co-argument because an unselected or installed-satisfied argument version 'depended' on it, and it left argument packages in the list when autounmask stopped the resolution, while depgraph._resolve adds every argument atom (SetArg included) with Dependency(onlydeps=...).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/c-1": {}
+      },
+      "installed": {},
+      "world": [
+        "cat/c"
+      ],
+      "user_config": {},
+      "args": [
+        "--onlydeps",
+        "--nodeps",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "With --onlydeps the port removed only the command-line atoms from the merge list, so packages pulled from @world/@set arguments were still merged; it also kept a co-argument because an unselected or installed-satisfied argument version 'depended' on it, and it left argument packages in the list when autounmask stopped the resolution, while depgraph._resolve adds every argument atom (SetArg included) with Dependency(onlydeps=...).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/c-1": {
+          "RDEPEND": "cat/d"
+        },
+        "cat/d-1": {}
+      },
+      "installed": {
+        "cat/c-1": {
+          "RDEPEND": "cat/d"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--onlydeps",
+        "--noreplace",
+        "cat/c",
+        "cat/d"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "With --onlydeps the port removed only the command-line atoms from the merge list, so packages pulled from @world/@set arguments were still merged; it also kept a co-argument because an unselected or installed-satisfied argument version 'depended' on it, and it left argument packages in the list when autounmask stopped the resolution, while depgraph._resolve adds every argument atom (SetArg included) with Dependency(onlydeps=...).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/c-1": {
+          "RDEPEND": "cat/d"
+        },
+        "cat/c-2": {
+          "KEYWORDS": "~x86",
+          "RDEPEND": "cat/e"
+        },
+        "cat/d-1": {},
+        "cat/e-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--onlydeps",
+        "cat/c",
+        "cat/e"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "With --onlydeps the port removed only the command-line atoms from the merge list, so packages pulled from @world/@set arguments were still merged; it also kept a co-argument because an unselected or installed-satisfied argument version 'depended' on it, and it left argument packages in the list when autounmask stopped the resolution, while depgraph._resolve adds every argument atom (SetArg included) with Dependency(onlydeps=...).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/b-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--onlydeps",
+        "--autounmask",
+        "cat/b"
+      ]
+    }
   }
 ]

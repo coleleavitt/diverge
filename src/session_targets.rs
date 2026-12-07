@@ -97,13 +97,18 @@ enum PlanReason {
     },
 }
 
+/// Drops the `--onlydeps` argument packages from the merge list. Portage's
+/// `depgraph.select_files` gives every argument the `onlydeps` flag,
+/// including the atoms of `@set` arguments (SetArg), so `set_atoms` (the
+/// expanded atoms of the set targets) count as requested too.
 pub(crate) fn remove_requested_targets(
     request: &EmergeRequest,
+    set_atoms: &[String],
     available: &PackageDb,
     params: &ResolveParams,
     outcome: &mut ResolveOutcome,
 ) {
-    let reasons = plan_reasons(request, available, params, &outcome.mergelist);
+    let reasons = plan_reasons(request, set_atoms, available, params, &outcome.mergelist);
     outcome.mergelist.retain(|cpv| {
         reasons
             .get(&package_identity(available, cpv, RootRole::Running))
@@ -120,10 +125,16 @@ pub(crate) fn remove_requested_targets(
 
 fn requested_cpvs(
     request: &EmergeRequest,
+    set_atoms: &[String],
     available: &PackageDb,
     mergelist: &[String],
 ) -> BTreeSet<String> {
     let mut cpvs = BTreeSet::new();
+    for atom in set_atoms {
+        if let Ok(matches) = available.match_str(atom) {
+            cpvs.extend(matches);
+        }
+    }
     for target in &request.raw_targets {
         if target.contains('/') {
             if let Ok(matches) = available.match_str(target) {
@@ -138,11 +149,12 @@ fn requested_cpvs(
 
 fn plan_reasons(
     request: &EmergeRequest,
+    set_atoms: &[String],
     available: &PackageDb,
     params: &ResolveParams,
     mergelist: &[String],
 ) -> BTreeMap<PackageIdentity, BTreeSet<PlanReason>> {
-    let requested = requested_cpvs(request, available, mergelist);
+    let requested = requested_cpvs(request, set_atoms, available, mergelist);
     let planned: HashSet<&str> = mergelist.iter().map(String::as_str).collect();
     let mut reasons = BTreeMap::<PackageIdentity, BTreeSet<PlanReason>>::new();
 
@@ -153,7 +165,15 @@ fn plan_reasons(
             .insert(PlanReason::Requested);
     }
 
+    // Only the version the resolver selected for an argument pulls in its
+    // dependencies: an unselected (e.g. keyword-masked) match adds none, and
+    // for an argument satisfied by its installed package depgraph._add_pkg
+    // routes the installed package's deps to `_ignored_deps` when "deep" is
+    // not set. Neither gives a co-argument a dependency reason to stay merged.
     for root in requested {
+        if !planned.contains(root.as_str()) {
+            continue;
+        }
         let requested_by = package_identity(available, &root, RootRole::Running);
         let mut stack = vec![root.clone()];
         let mut visited = HashSet::new();
@@ -196,7 +216,7 @@ pub(crate) fn package_identities(
     }
 
     let planned: HashSet<&str> = outcome.mergelist.iter().map(String::as_str).collect();
-    let requested = requested_cpvs(request, available, &outcome.mergelist);
+    let requested = requested_cpvs(request, &[], available, &outcome.mergelist);
     let mut roles = BTreeMap::<String, BTreeSet<RootRole>>::new();
     let mut stack = Vec::new();
     for cpv in requested {

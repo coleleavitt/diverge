@@ -272,6 +272,11 @@ struct SessionResolveOutcome {
     missing_chain: crate::depgraph::MissingChain,
     /// The path from the failed dependency back to its argument.
     unsatisfied_chain: Option<UnsatisfiedParents>,
+    /// Whether there is a merge list to report: always for a successful
+    /// graph, and for a failed one whose list was non-empty before the
+    /// `--onlydeps` argument packages were removed from it (so an emptied
+    /// list stays an empty list rather than None).
+    has_mergelist: bool,
 }
 
 /// One entry of Portage's `_needed_use_config_changes`: the package, its
@@ -607,6 +612,16 @@ impl Session {
         self.resolve_with_target_context(request).outcome
     }
 
+    /// Resolves like [`Session::resolve`] and also says whether Portage would
+    /// have a merge list for the result (`_mergelist_str` versus None). A
+    /// failed resolution keeps its (possibly empty) list when it selected
+    /// packages, e.g. an `--onlydeps` argument stopped by an autounmask change.
+    pub fn resolve_with_mergelist_state(&self, request: &EmergeRequest) -> (ResolveOutcome, bool) {
+        let resolved = self.resolve_with_target_context(request);
+        let has_mergelist = resolved.has_mergelist;
+        (resolved.outcome, has_mergelist)
+    }
+
     /// Resolves the plan while retaining repository/source/root identity.
     pub fn resolve_identities(
         &self,
@@ -665,6 +680,7 @@ impl Session {
                     missing_parent: None,
                     missing_chain: crate::depgraph::MissingChain::default(),
                     unsatisfied_chain: None,
+                    has_mergelist: false,
                 };
             }
         }
@@ -687,6 +703,7 @@ impl Session {
                     missing_parent: None,
                     missing_chain: crate::depgraph::MissingChain::default(),
                     unsatisfied_chain: None,
+                    has_mergelist: false,
                 };
             }
         };
@@ -746,6 +763,7 @@ impl Session {
             resolved =
                 Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
         }
+        let set_atoms = set_target_atoms(&targets.targets);
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
@@ -792,9 +810,15 @@ impl Session {
         if outcome.error.is_none() && !request.options.onlydeps {
             self.apply_rebuild_controls(request, &available, &params, &mut outcome);
         }
-        if request.options.onlydeps && outcome.error.is_none() {
+        let has_mergelist = outcome.error.is_none()
+            || !outcome.mergelist.is_empty()
+            || failed_mergelist.is_some();
+        // Portage never merges an --onlydeps argument package, also when the
+        // resolution stops on an autounmask change and still shows its list.
+        if request.options.onlydeps {
             crate::session_targets::remove_requested_targets(
                 request,
+                &set_atoms,
                 &available,
                 &params,
                 &mut outcome,
@@ -809,6 +833,7 @@ impl Session {
             if request.options.onlydeps {
                 crate::session_targets::remove_requested_targets(
                     request,
+                    &set_atoms,
                     &available,
                     &params,
                     &mut outcome,
@@ -822,6 +847,7 @@ impl Session {
             missing_parent,
             missing_chain,
             unsatisfied_chain,
+            has_mergelist,
         }
     }
 
@@ -1049,10 +1075,11 @@ impl Session {
         let available = self.resolver_available(request);
         let installed = self.resolver_installed(request);
         let params = self.resolve_params(request).with_binary_policy(binary);
-        let targets = self
-            .expand_request_targets(request)
+        let expanded = self
+            .expand_request_targets_with_origin(request)
             .map_err(|error| SessionError::Config(error.to_string()))?;
-        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let set_atoms = set_target_atoms(&expanded);
+        let targets: Vec<&str> = expanded.iter().map(|target| target.atom.as_str()).collect();
         let resolver = Resolver::new(&available, &installed, params.clone());
         let mut resolved_plan = resolver.resolve_plan(&targets);
         let mut resolved = resolver.resolve_candidates(&targets);
@@ -1060,6 +1087,7 @@ impl Session {
         if request.options.onlydeps && resolved_plan.outcome.error.is_none() {
             crate::session_targets::remove_requested_targets(
                 request,
+                &set_atoms,
                 &available,
                 &params,
                 &mut resolved_plan.outcome,
@@ -8156,6 +8184,22 @@ fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
         .into_iter()
         .map(|path| config_root.join(path))
         .find(|path| path.exists())
+}
+
+/// The atoms of the targets that came from an `@set` argument. Portage's
+/// `select_files` builds each SetArg with the same `onlydeps` flag as an
+/// atom argument, so under `--onlydeps` their packages are not merged either.
+fn set_target_atoms(targets: &[crate::session_targets::ExpandedTarget]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|target| {
+            target
+                .origins
+                .iter()
+                .any(|origin| matches!(origin, crate::session_targets::TargetOrigin::Set(_)))
+        })
+        .map(|target| target.atom.clone())
+        .collect()
 }
 
 fn resolver_plan_merges(plan: &[ResolverPlanItem]) -> Vec<String> {
