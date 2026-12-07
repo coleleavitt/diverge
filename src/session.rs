@@ -630,7 +630,7 @@ impl Session {
 
     /// Resolves a request's targets (and `@set` expansions) into a plan.
     pub fn resolve(&self, request: &EmergeRequest) -> ResolveOutcome {
-        self.resolve_with_target_context(request).outcome
+        self.resolve_with_autounmask_use(request).0.outcome
     }
 
     /// Resolves like [`Session::resolve`] and also says whether Portage would
@@ -638,7 +638,7 @@ impl Session {
     /// failed resolution keeps its (possibly empty) list when it selected
     /// packages, e.g. an `--onlydeps` argument stopped by an autounmask change.
     pub fn resolve_with_mergelist_state(&self, request: &EmergeRequest) -> (ResolveOutcome, bool) {
-        let resolved = self.resolve_with_target_context(request);
+        let (resolved, _, _) = self.resolve_with_autounmask_use(request);
         let has_mergelist = resolved.has_mergelist;
         (resolved.outcome, has_mergelist)
     }
@@ -659,6 +659,31 @@ impl Session {
         Ok(crate::session_targets::package_identities(
             self, request, &available, &params, &outcome,
         ))
+    }
+
+    /// The depgraph Portage's `backtrack_depgraph` hands back, with the
+    /// autounmask USE changes it recorded on the way.
+    ///
+    /// `_select_pkg_highest_available_imp` selects a package that needs a
+    /// USE change, records it in `_needed_use_config_changes` and the graph
+    /// keeps resolving with the changed USE; `_backtrack_depgraph` then stops
+    /// on need_config_change (`_have_autounmask_changes`). When that run
+    /// completes, `_select_files` still serializes it (`altlist` ->
+    /// `_serialize_tasks`), so the failed depgraph has the relaxed run's
+    /// merge list (what ResolverPlayground reports from
+    /// `_serialized_tasks_cache`), not None. The pretend display and
+    /// [`Session::resolve`] both take this one result.
+    fn resolve_with_autounmask_use(
+        &self,
+        request: &EmergeRequest,
+    ) -> (
+        SessionResolveOutcome,
+        Vec<NeededUseChange>,
+        crate::depgraph::UseChanges,
+    ) {
+        let mut resolved = self.resolve_with_target_context(request);
+        let (use_changes, use_overrides) = self.autounmask_use_changes(request, &mut resolved);
+        (resolved, use_changes, use_overrides)
     }
 
     /// Portage's `_backtrack_depgraph` around one resolution: a failed run
@@ -2103,8 +2128,7 @@ impl Session {
     /// The pretend report's streams and whether the resolution failed.
     fn pretend_streams_resolved(&self, request: &EmergeRequest) -> (String, String, bool) {
         let started = std::time::Instant::now();
-        let mut resolved = self.resolve_with_target_context(request);
-        let (use_changes, use_overrides) = self.autounmask_use_changes(request, &mut resolved);
+        let (resolved, use_changes, use_overrides) = self.resolve_with_autounmask_use(request);
         if !use_changes.is_empty() {
             let stats = ResolutionStats {
                 elapsed: started.elapsed(),

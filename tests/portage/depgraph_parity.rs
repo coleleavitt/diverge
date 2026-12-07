@@ -283,6 +283,75 @@ fn build_cycle_breaks_at_runtime_dependency_installed_package_satisfies() {
 }
 
 #[test]
+fn unsolvable_blocker_does_not_hide_a_cycle_an_or_choice_closes() {
+    // _validate_blockers only records the unsolvable !media-libs/kb; the
+    // graph is still serialized (altlist -> _serialize_tasks), the build
+    // cycle kd -BDEPEND-> ke -RDEPEND-> kd found there makes the backtracker
+    // rerun with _circular_dependency, and dep_zapdeps then takes ke's other
+    // || ( ) choice. The rerun keeps the merge list with the blocker.
+    let available = db(&[
+        ("media-libs/kb-1", pkg(&[])),
+        ("media-libs/kc-3", pkg(&[])),
+        (
+            "media-libs/kd-2",
+            pkg(&[("RDEPEND", "media-libs/kb"), ("BDEPEND", "media-libs/ke")]),
+        ),
+        (
+            "media-libs/ke-1",
+            pkg(&[(
+                "RDEPEND",
+                "!media-libs/kb || ( media-libs/kd media-libs/kc )",
+            )]),
+        ),
+    ]);
+    let installed = PackageDb::new();
+    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let outcome = resolver.resolve(&["media-libs/kd"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::Blocked { .. })),
+        "{:?}",
+        outcome.error
+    );
+    assert_eq!(
+        outcome.mergelist,
+        vec![
+            "media-libs/kb-1",
+            "media-libs/kc-3",
+            "media-libs/ke-1",
+            "media-libs/kd-2",
+            "!media-libs/kb",
+        ]
+    );
+}
+
+#[test]
+fn unsolvable_blocker_in_an_unbreakable_cycle_reports_the_cycle() {
+    // Without a || ( ) choice to retry, _serialize_tasks' circular
+    // dependency is what emerge reports ("Error: circular dependencies"),
+    // not the unsolvable blocker _validate_blockers recorded before it.
+    let available = db(&[
+        ("media-libs/kb-1", pkg(&[])),
+        (
+            "media-libs/kd-2",
+            pkg(&[("RDEPEND", "media-libs/kb"), ("BDEPEND", "media-libs/ke")]),
+        ),
+        (
+            "media-libs/ke-1",
+            pkg(&[("RDEPEND", "!media-libs/kb media-libs/kd")]),
+        ),
+    ]);
+    let installed = PackageDb::new();
+    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let outcome = resolver.resolve(&["media-libs/kd"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome.error
+    );
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+}
+
+#[test]
 fn build_cycle_with_unsatisfied_runtime_edge_is_circular() {
     // Without an installed A, B's runtime dependency on A is needed when A
     // builds, so Portage cannot break the cycle and the resolution fails.

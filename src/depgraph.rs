@@ -6380,7 +6380,18 @@ impl GraphBuilder<'_> {
     fn finish(mut self) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Vec<String>>)> {
         self.collect_installed_blockers();
         if let Err(failure) = self.check_blockers() {
-            let mergelist = self.merge_order(&BTreeSet::new()).ok().map(|order| {
+            // Portage's _validate_blockers only records an unsolvable
+            // blocker (_unsolvable_blockers); the graph is still serialized
+            // (altlist -> _serialize_tasks), and a circular dependency found
+            // there raises _serialize_tasks_retry / records
+            // _circular_dependency for the backtracker before any blocker is
+            // displayed. So an ordering failure wins over the blocker, exactly
+            // as on the blocker-free path below, and the || ( ) choice that
+            // closed the cycle is retried (dep_zapdeps then avoids it).
+            let order = self
+                .merge_order(&BTreeSet::new())
+                .map_err(|ordering| (ordering, None))?;
+            let mergelist = Some(order).map(|order| {
                 let mut mergelist = order;
                 for (blocker, owner, owner_installed) in &self.blockers {
                     let text = blocker.to_string();

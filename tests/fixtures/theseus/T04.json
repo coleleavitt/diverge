@@ -162,5 +162,37 @@
         "app-misc/y"
       ]
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "When a resolution had an unsolvable blocker and its graph also had a cycle closed by an || ( ) choice, GraphBuilder::finish checked blockers first and turned the ordering failure into 'no merge list', so the || retry never ran; Portage's _validate_blockers only records the blocker, _serialize_tasks then hits the cycle and the backtracker reruns with the other choice, printing the merge list plus the blocker. Separately, Session::resolve never applied the autounmask USE changes the pretend path applies, so a run that needed a USE change had no merge list where Portage serializes the relaxed run.",
+    "case": {
+      "kind": "resolve",
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "make.conf": []
+      },
+      "ebuilds": {
+        "x/b-1": {
+          "EAPI": "7"
+        },
+        "x/c-3": {
+          "EAPI": "7"
+        },
+        "x/d-2": {
+          "EAPI": "7",
+          "RDEPEND": "x/b",
+          "BDEPEND": "x/e"
+        },
+        "x/e-1": {
+          "EAPI": "7",
+          "RDEPEND": "!x/b || ( x/d x/c )"
+        }
+      },
+      "args": [
+        "x/d"
+      ]
+    }
   }
 ]

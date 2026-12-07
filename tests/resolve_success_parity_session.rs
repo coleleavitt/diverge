@@ -156,3 +156,29 @@ fn a_missing_dependency_of_an_update_falls_back_to_the_installed_version() {
     let outcome = resolve(dir.path(), &["--update", "net-misc/fresh"]);
     assert!(outcome.error.is_some(), "{:?}", outcome.mergelist);
 }
+
+/// `_backtrack_depgraph` stops on need_config_change after the run that
+/// recorded the USE change in `_needed_use_config_changes`, but
+/// `_select_files` has already serialized that completed graph, so the
+/// failed depgraph has the relaxed run's merge list rather than none.
+#[test]
+fn a_needed_use_change_keeps_the_relaxed_runs_merge_list() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "media-gfx/viewer-1", "", "media-gfx/codec[webp]");
+    add_ebuild(dir.path(), "media-gfx/codec-1", "webp", "");
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let request = EmergeRequest::parse(["media-gfx/viewer"]).unwrap();
+    let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
+    assert!(outcome.error.is_some());
+    assert!(has_mergelist);
+    assert_eq!(outcome.mergelist, ["media-gfx/codec-1", "media-gfx/viewer-1"]);
+    assert_eq!(session.resolve(&request).mergelist, outcome.mergelist);
+
+    // --autounmask=n records no USE change, so nothing is serialized.
+    let request = EmergeRequest::parse(["--autounmask=n", "media-gfx/viewer"]).unwrap();
+    let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
+    assert!(outcome.error.is_some());
+    assert!(!has_mergelist, "{:?}", outcome.mergelist);
+}
