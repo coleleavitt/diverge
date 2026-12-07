@@ -50,6 +50,9 @@ const DEPRECATED_EAPIS: &[&str] = &[
     "3_pre1", "3_pre2", "4_pre1", "5_pre1", "5_pre2", "6_pre1", "7_pre1",
 ];
 
+/// Portage's `Package._dep_keys`, the keys dynamic deps take from the ebuild.
+const DYNAMIC_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
 const BINARY_MARKER: &str = "__DIVERGE_BINARY";
 const BINARY_EBUILD_MARKER: &str = "__DIVERGE_BINARY_EBUILD";
 const BINARY_REMOTE_MARKER: &str = "__DIVERGE_BINARY_REMOTE";
@@ -2399,13 +2402,88 @@ impl<'a> Resolver<'a> {
             .or_else(|| self.available.metadata(cpv))
     }
 
+    /// The metadata whose dependencies an installed package contributes.
+    ///
+    /// Mirrors Portage's `FakeVartree._apply_dynamic_deps` (dynamic deps are
+    /// on unless `--dynamic-deps=n`): when the repository still has an ebuild
+    /// for the installed cpv, its dependency keys, EAPI and KEYWORDS replace
+    /// the installed ones, while the installed USE and IUSE stay. Built
+    /// `:slot/sub-slot=` atoms of the installed package are appended to the
+    /// live dependency strings (`find_built_slot_operator_atoms`); when the
+    /// live EAPI has no slot operators, or either EAPI is unsupported, the
+    /// installed metadata is kept.
+    fn installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
+        let installed = self.installed.metadata(cpv)?;
+        if !self.params.dynamic_deps {
+            return Some(installed.clone());
+        }
+        let live = self
+            .params
+            .candidate_sources
+            .get(cpv)
+            .or_else(|| self.available.metadata(cpv))
+            .filter(|live| !is_binary_metadata(live))
+            .filter(|live| match (&installed.repo, &live.repo) {
+                (Some(installed_repo), Some(live_repo)) => installed_repo == live_repo,
+                _ => true,
+            });
+        let Some(live) = live else {
+            return Some(installed.clone());
+        };
+        let installed_eapi = installed.eapi.as_deref().unwrap_or("0");
+        let live_eapi = live.eapi.as_deref().unwrap_or("0");
+        if !SUPPORTED_EAPIS.contains(&installed_eapi) || !SUPPORTED_EAPIS.contains(&live_eapi) {
+            return Some(installed.clone());
+        }
+        let use_list: Vec<&str> = installed.use_enabled.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        let mut built_atoms: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        if eapi_supports_slot_operator(installed_eapi) {
+            for key in DYNAMIC_DEP_KEYS {
+                let Some(dep_str) = installed.raw(key) else {
+                    continue;
+                };
+                let Ok(reduced) = use_reduce(dep_str, &options) else {
+                    continue;
+                };
+                let mut atoms = Vec::new();
+                collect_all_atoms(&reduced, &mut atoms);
+                let built: Vec<String> = atoms
+                    .iter()
+                    .filter(|atom| atom.slot_operator() == Some("=") && atom.sub_slot().is_some())
+                    .map(ToString::to_string)
+                    .collect();
+                if !built.is_empty() {
+                    built_atoms.insert(key, built);
+                }
+            }
+        }
+        if !built_atoms.is_empty() && !eapi_supports_slot_operator(live_eapi) {
+            return Some(installed.clone());
+        }
+        let mut merged = installed.clone();
+        for key in DYNAMIC_DEP_KEYS {
+            let mut value = live.raw(key).unwrap_or_default().to_string();
+            if let Some(built) = built_atoms.get(key) {
+                value.push(' ');
+                value.push_str(&built.join(" "));
+            }
+            merged.deps.insert(key.to_string(), value);
+        }
+        merged.eapi = live.eapi.clone();
+        merged.keywords = live.keywords.clone();
+        Some(merged)
+    }
+
     fn selective_target(&self) -> bool {
         self.params.update
             || self.params.selective
             || self.params.noreplace
             || self.params.newuse
             || self.params.changed_deps
-            || self.params.dynamic_deps
             || self.params.rebuilt_binaries
             || self.params.binary.buildpkg_proactive
     }
@@ -2999,7 +3077,11 @@ impl<'a> Resolver<'a> {
                         pins.clear();
                         continue;
                     }
+                    // Portage's _add_dep does not record "missing dependency"
+                    // backtrack info (so no older parent is tried) when the
+                    // unsatisfied atom fails only on its USE deps.
                     if attempt < self.params.backtrack_limit
+                        && !self.fails_only_on_use_deps(&failure)
                         && self.retry_parent_version(
                             &trace,
                             &mut pins,
@@ -3404,6 +3486,29 @@ impl<'a> Resolver<'a> {
         atoms
     }
 
+    /// Whether an unsatisfied dependency atom fails only on its USE deps:
+    /// `_add_dep` in Portage's depgraph.py selects `dep.atom.without_use`
+    /// and skips the "missing dependency" backtrack when that finds a
+    /// package ("Do not backtrack if only USE have to be changed").
+    fn fails_only_on_use_deps(&self, failure: &ResolveFailure) -> bool {
+        let ResolveFailure::Unsatisfied(atom) = failure else {
+            return false;
+        };
+        let Ok(mut atom) = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS) else {
+            return false;
+        };
+        if atom.blocker.is_some() || atom.use_deps.is_none() {
+            return false;
+        }
+        // A package satisfying the whole atom means this pass failed on the
+        // packages it pinned, not on the USE deps themselves.
+        if !self.matching_visible(&atom).is_empty() || self.installed_satisfies_for(&atom, &BTreeSet::new()) {
+            return false;
+        }
+        atom.use_deps = None;
+        !self.matching_visible(&atom).is_empty() || !self.installed.match_atom(&atom).is_empty()
+    }
+
     fn retry_parent_version(
         &self,
         trace: &SearchTrace,
@@ -3502,6 +3607,10 @@ fn retry_or_choice(
         }
     }
     false
+}
+
+fn eapi_supports_slot_operator(eapi: &str) -> bool {
+    !matches!(eapi, "0" | "1" | "2" | "3" | "4" | "3_pre1" | "3_pre2" | "4_pre1")
 }
 
 fn eapi_supports_iuse_effective(eapi: &str) -> bool {
@@ -4163,18 +4272,7 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         self.expanded_installed.insert(installed_cpv.clone(), depth);
-        let metadata = if self.resolver.params.dynamic_deps {
-            self.resolver
-                .source_metadata(&installed_cpv)
-                .or_else(|| self.resolver.installed.metadata(&installed_cpv))
-        } else {
-            self.resolver
-                .installed
-                .metadata(&installed_cpv)
-                .or_else(|| self.resolver.source_metadata(&installed_cpv))
-        }
-        .cloned();
-        let Some(metadata) = metadata else {
+        let Some(metadata) = self.resolver.installed_dependency_metadata(&installed_cpv) else {
             return Ok(());
         };
         if self.resolver.params.soname_deps
