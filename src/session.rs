@@ -4267,12 +4267,18 @@ impl Session {
             match self.apply_global_updates() {
                 Ok(0) => {}
                 Ok(count) => {
-                    let mut out = format!(">>> Applied {count} global update command(s).\n");
-                    match self.refreshed_installed() {
-                        Ok(session) => out.push_str(&session.dispatch_action(request)),
-                        Err(error) => out.push_str(&format!("!!! Global update error: {error}\n")),
-                    }
-                    return (out, String::new(), None);
+                    let out = format!(">>> Applied {count} global update command(s).\n");
+                    return match self.refreshed_installed() {
+                        Ok(session) => {
+                            let (stdout, stderr, code) = session.dispatch_action_streams(request);
+                            (out + &stdout, stderr, code)
+                        }
+                        Err(error) => (
+                            out + &format!("!!! Global update error: {error}\n"),
+                            String::new(),
+                            None,
+                        ),
+                    };
                 }
                 Err(error) => {
                     return (
@@ -5350,8 +5356,9 @@ impl Session {
     fn apply_global_updates(&self) -> Result<usize, SessionError> {
         use crate::update::UpdateCommand;
 
-        let commands = self.global_update_commands()?;
+        let (commands, timestamps) = self.global_update_commands()?;
         if commands.is_empty() {
+            self.record_global_update_mtimes(timestamps)?;
             return Ok(0);
         }
         if !self.mutation_allowed() {
@@ -5401,12 +5408,34 @@ impl Session {
         let installed =
             crate::vardb::load(&vdb).map_err(|error| SessionError::Vardb(error.to_string()))?;
         self.apply_global_world_updates(&commands, &installed)?;
+        self.record_global_update_mtimes(timestamps)?;
         Ok(commands.len())
     }
 
+    /// Commits the processed update files' mtimes to mtimedb["updates"], so
+    /// the next run applies only files that changed since.
+    fn record_global_update_mtimes(&self, timestamps: Vec<(String, i64)>) -> Result<(), SessionError> {
+        if timestamps.is_empty() || !self.mutation_allowed() {
+            return Ok(());
+        }
+        let mut mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot)
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+        mtimedb.record_update_mtimes(timestamps);
+        mtimedb
+            .commit()
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+        Ok(())
+    }
+
+    /// `grab_updates(updpath, prev_mtimes)`: the update commands of the
+    /// profiles/updates files whose mtime differs from the one recorded in
+    /// mtimedb["updates"], with the mtimes to record once they are applied.
     fn global_update_commands(
         &self,
-    ) -> Result<Vec<(String, crate::update::UpdateCommand)>, SessionError> {
+    ) -> Result<(Vec<(String, crate::update::UpdateCommand)>, Vec<(String, i64)>), SessionError>
+    {
+        let mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot).ok();
+        let mut timestamps = Vec::new();
         let mut commands = Vec::new();
         for repo in &self.repos {
             let updates = repo.location.join("profiles/updates");
@@ -5433,6 +5462,19 @@ impl Session {
             }
             files.sort();
             for path in files {
+                use std::os::unix::fs::MetadataExt as _;
+                let key = path.to_string_lossy().into_owned();
+                let mtime = std::fs::metadata(&path)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?
+                    .mtime();
+                if mtimedb
+                    .as_ref()
+                    .and_then(|db| db.update_mtime(&key))
+                    .is_some_and(|recorded| recorded == mtime)
+                {
+                    continue;
+                }
+                timestamps.push((key, mtime));
                 let text = std::fs::read_to_string(&path)
                     .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
                 let parsed = crate::update::parse_updates(&text).map_err(|error| {
@@ -5445,7 +5487,7 @@ impl Session {
                 );
             }
         }
-        Ok(commands)
+        Ok((commands, timestamps))
     }
 
     fn apply_binary_dependency_updates(
