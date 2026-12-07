@@ -1,0 +1,44 @@
+[
+  {
+    "thread": "T145",
+    "root_cause": "When a requested set (@world, @selected) had atoms with no ebuild, the port appended the 'Ebuilds for the following packages are either all masked or don't exist' report (and the world-file note) to stdout and exited 1 because of its '!!!' lines, while Portage's depgraph.display_problems writes it with writemsg to stderr and action_build still exits 0 on a successful graph; the port also printed the world-file note for @selected alone, which Portage only prints when the \"world\" set was requested.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "installed": {
+        "net-misc/qq-1": {}
+      },
+      "world": [
+        "net-misc/qq",
+        "net-misc/zz"
+      ],
+      "args": [
+        "-p",
+        "@selected"
+      ]
+    }
+  },
+  {
+    "thread": "T145",
+    "root_cause": "When a requested set (@world, @selected) had atoms with no ebuild, the port appended the 'Ebuilds for the following packages are either all masked or don't exist' report (and the world-file note) to stdout and exited 1 because of its '!!!' lines, while Portage's depgraph.display_problems writes it with writemsg to stderr and action_build still exits 0 on a successful graph; the port also printed the world-file note for @selected alone, which Portage only prints when the \"world\" set was requested.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "installed": {
+        "net-misc/qq-1": {}
+      },
+      "world": [
+        "net-misc/qq",
+        "net-misc/zz"
+      ],
+      "args": [
+        "-pu",
+        "@world"
+      ]
+    }
+  }
+]
