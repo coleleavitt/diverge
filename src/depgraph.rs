@@ -2822,12 +2822,29 @@ impl<'a> Resolver<'a> {
         // masks is the one whose dependency failed first, before this
         // resolver's own version retries.
         let mut missing_parent: Option<String> = None;
+        // The first run's failure when it was a missing dependency of a
+        // selected package: Portage backtracks by masking that parent, and
+        // when the later runs fail too it reruns with the backtracker's best
+        // parameters, which display the first run's problems.
+        let mut first_missing_failure: Option<ResolvePlanOutcome> = None;
         for attempt in 0..=self.params.backtrack_limit {
             match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
                 PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
                 PassResult::Failed { failure, trace } => {
                     if missing_parent.is_none() {
                         missing_parent.clone_from(&trace.missing_parent);
+                    }
+                    if attempt == 0
+                        && trace.missing_parent.is_some()
+                        && matches!(&failure, ResolveFailure::Unsatisfied(_))
+                    {
+                        let chain = trace.chain_for(&failure);
+                        first_missing_failure = Some(
+                            ResolvePlanOutcome::failure(failure.clone())
+                                .with_missing_parent(trace.missing_parent.clone())
+                                .with_missing_chain(chain)
+                                .with_unsatisfied_chain(&trace),
+                        );
                     }
                     if trace.forced_soname_rebuild_missing {
                         if attempt < self.params.backtrack_limit
@@ -2861,6 +2878,11 @@ impl<'a> Resolver<'a> {
                     // blocker as a conflict; it never backtracks to an older
                     // version (or the installed one) to avoid it.
                     if matches!(&failure, ResolveFailure::Blocked { .. }) {
+                        // A blocker met only after backtracking on a missing
+                        // dependency: the first run's problems are shown.
+                        if let Some(first) = first_missing_failure {
+                            return first;
+                        }
                         let mut outcome = ResolvePlanOutcome::failure(failure)
                             .with_missing_parent(missing_parent)
                             .with_unsatisfied_chain(&trace);
@@ -3875,6 +3897,7 @@ impl GraphBuilder<'_> {
         self.edges.entry(cpv.to_string()).or_default();
 
         let dep_atoms = self.dependencies_of(cpv, is_target)?;
+        let dep_atoms = self.unselectable_first(dep_atoms);
         let child_depth = dependency_depth(cpv, depth);
         for dependency in dep_atoms {
             if let Some(strong) = dependency.blocker {
@@ -3959,6 +3982,44 @@ impl GraphBuilder<'_> {
         }
 
         Ok(())
+    }
+
+    /// Orders each dependency string's atoms the way Portage's
+    /// `depgraph._minimize_children` yields them: blockers and atoms no
+    /// package can be selected for (not even with an autounmask USE change)
+    /// come first, in their order, and the atoms that select a package
+    /// follow. So a missing dependency of a package is reported before a USE
+    /// change a sibling atom would need.
+    fn unselectable_first(&self, dep_atoms: Vec<DependencyAtom>) -> Vec<DependencyAtom> {
+        let mut kinds: Vec<DependencyKind> = Vec::new();
+        for dependency in &dep_atoms {
+            if !kinds.contains(&dependency.kind) {
+                kinds.push(dependency.kind);
+            }
+        }
+        let mut ordered = Vec::with_capacity(dep_atoms.len());
+        for kind in kinds {
+            let (first, rest): (Vec<_>, Vec<_>) = dep_atoms
+                .iter()
+                .filter(|dependency| dependency.kind == kind)
+                .cloned()
+                .partition(|dependency| {
+                    dependency.blocker.is_some() || !self.dependency_selectable(dependency)
+                });
+            ordered.extend(first);
+            ordered.extend(rest);
+        }
+        ordered
+    }
+
+    /// Whether Portage's `_select_package` would find a package for the
+    /// dependency: a visible ebuild, an installed or provided match, or an
+    /// ebuild after an autounmask USE change.
+    fn dependency_selectable(&self, dependency: &DependencyAtom) -> bool {
+        let atom = &dependency.atom;
+        self.resolver.installed_satisfies_for(atom, &dependency.required_iuse)
+            || self.select_dependency(dependency).is_some()
+            || self.resolver.use_change_candidate(atom).is_some()
     }
 
     fn installed_self_bootstrap_satisfies(
