@@ -24,6 +24,7 @@ adapter only writes that layout and prints its EPREFIX, so the port reads the
 very same files (the port adapter runs this mode; it never resolves here).
 """
 
+import base64
 import grp
 import hashlib
 import json
@@ -129,13 +130,25 @@ def run_atom(case):
 
 
 def playground(case):
-    return ResolverPlayground(
+    # Source archives (distfiles) travel base64-encoded in the case.
+    distfiles = {name: base64.b64decode(data) for name, data in case.get("distfiles", {}).items()}
+    pg = ResolverPlayground(
         ebuilds=case.get("ebuilds", {}),
         installed=case.get("installed", {}),
+        binpkgs=case.get("binpkgs", {}),
+        distfiles=distfiles,
         world=case.get("world", []),
         profile=case.get("profile", {}),
         user_config=case.get("user_config", {}),
     )
+    # Files already in the root before the command (config files a merge may
+    # protect, say), owned by no package.
+    for path, content in case.get("root_files", {}).items():
+        full = os.path.join(pg.eprefix, path.lstrip("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(content)
+    return pg
 
 
 def request(args):
@@ -350,10 +363,20 @@ def merge_state(eprefix):
                 files.append(f"{rp} {oct(os.stat(p).st_mode & 0o7777)} {h}")
         if not filenames and not dirnames and not links and r:
             files.append(r + "/")
+    # The binary packages in PKGDIR (--buildpkg): their paths; the archives
+    # themselves hold build times.
+    pkgdir = os.path.join(eprefix, "pkgdir")
+    packages = []
+    for dirpath, dirnames, filenames in os.walk(pkgdir):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name != "Packages":
+                packages.append(os.path.relpath(os.path.join(dirpath, name), pkgdir))
     return [
         {"step": "installed", "pieces": [piece("installed", "\n".join(installed))]},
         {"step": "world", "pieces": [piece("world", world)]},
         {"step": "files", "pieces": [piece("files", "\n".join(files))]},
+        {"step": "packages", "pieces": [piece("packages", "\n".join(packages))]},
     ]
 
 

@@ -335,6 +335,26 @@ MERGE_BODIES = [
 ]
 
 
+CONF_BODY = 'S="${WORKDIR}"\nsrc_install() {\n\tinsinto /etc/${PN}\n\tnewins - ${PN}.conf <<< "version=${PV}"\n}'
+TARBALL_BODY = 'SRC_URI="${P}.tar.gz"\nS="${WORKDIR}/${P}"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tdoins data.txt\n}'
+NO_SIGNING = {"make.conf": ['FEATURES="${FEATURES} -binpkg-signing -gpg-keepalive"']}
+
+
+def tarball(p):
+    """A deterministic <p>.tar.gz holding <p>/data.txt, base64-encoded."""
+    import base64, gzip, io, tarfile
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        data = f"{p}\n".encode()
+        info = tarfile.TarInfo(f"{p}/data.txt")
+        info.size, info.mtime, info.mode = len(data), 0, 0o644
+        tar.addfile(info, io.BytesIO(data))
+    packed = io.BytesIO()
+    with gzip.GzipFile(fileobj=packed, mode="wb", mtime=0) as gz:
+        gz.write(raw.getvalue())
+    return base64.b64encode(packed.getvalue()).decode()
+
+
 def merge_case(r):
     """A real merge (no --pretend) of a small tree whose ebuilds install files."""
     feats = {"kind_merge": True}
@@ -363,10 +383,35 @@ def merge_case(r):
                (["--noreplace"], target)]
     if inst_cps:
         options += [(["--unmerge"], inst_cps[0]), (["--deselect"], inst_cps[0])]
+    options += [(["--buildpkg"], target)]
+    if installed and world:
+        options += [(["--depclean"], None)]
     head, atom = r.choice(options)
     feats["cmd_" + ("_".join(a.lstrip("-") for a in head) or "merge")] = True
-    return {"kind": "merge", "ebuilds": ebuilds, "installed": installed, "world": world,
-            "user_config": {}, "args": ["--quiet-build=y", *head, atom]}, feats
+    case = {"kind": "merge", "ebuilds": ebuilds, "installed": installed, "world": world,
+            "user_config": {}, "args": ["--quiet-build=y", *head, *([atom] if atom else [])]}
+    if head == ["--buildpkg"]:
+        case["user_config"] = NO_SIGNING
+    # Source tarballs (fetch from DISTDIR, unpack ${A}) and config
+    # protection (an edited /etc file the merge must not overwrite).
+    variant = r.random()
+    target_cpvs = [cpv for cpv in sorted(ebuilds) if cpv.startswith(target + "-")]
+    pn = target.split("/")[1]
+    if variant < 0.2:
+        feats["merge_tarball"] = True
+        case["distfiles"] = {}
+        for cpv in target_cpvs:
+            p = cpv.split("/")[1]
+            if p.rsplit("-", 1)[-1].startswith("r") and p.rsplit("-", 1)[-1][1:].isdigit():
+                p = p.rsplit("-", 1)[0]  # ${P} has no revision
+            ebuilds[cpv]["MISC_CONTENT"] = TARBALL_BODY
+            case["distfiles"][f"{p}.tar.gz"] = tarball(p)
+    elif variant < 0.4:
+        feats["merge_confprotect"] = True
+        for cpv in target_cpvs:
+            ebuilds[cpv]["MISC_CONTENT"] = CONF_BODY
+        case["root_files"] = {f"/etc/{pn}/{pn}.conf": "locally edited\n"}
+    return case, feats
 
 
 def make_case(r):

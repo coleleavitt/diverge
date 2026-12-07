@@ -3868,6 +3868,13 @@ impl Session {
 
     fn phase_environment_for_request(&self, request: &EmergeRequest) -> BTreeMap<String, String> {
         let mut environment = self.phase_environment();
+        // doebuild's DISTDIR (and PORTAGE_ACTUAL_DISTDIR): where src_unpack's
+        // `unpack ${A}` finds the fetched archives.
+        if let Ok(distdir) = crate::session_fetch::distdir_path(self) {
+            let distdir = distdir.to_string_lossy().into_owned();
+            environment.insert("DISTDIR".to_string(), distdir.clone());
+            environment.insert("PORTAGE_ACTUAL_DISTDIR".to_string(), distdir);
+        }
         if request.options.fail_clean != crate::cli::YesNo::Unset {
             let mut features = self.configured_tokens("FEATURES");
             features.retain(|feature| feature != "fail-clean");
@@ -4047,6 +4054,8 @@ impl Session {
         if !noinfo && Path::new("/usr/bin/install-info").exists() && !self.info_dirs_changed() {
             out.push_str("\n * GNU info directory index is up-to-date.\n");
         }
+        // post_emerge: chk_updated_cfg_files(EROOT, CONFIG_PROTECT).
+        out.push_str(&self.updated_config_notice_for(&self.configured_tokens("CONFIG_PROTECT")));
         out
     }
 
@@ -4223,7 +4232,8 @@ impl Session {
             return (String::new(), problem, Some(1));
         }
         if (request.action == EmergeAction::Depclean || prune)
-            && request.options.pretend
+            && (request.options.pretend
+                || (request.action == EmergeAction::Depclean && !request.options.ask.is_yes()))
             && request.options.sync_submodule.is_empty()
         {
             if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
@@ -4616,43 +4626,73 @@ impl Session {
         self.merge_action_streams_inner(request)
     }
 
-    /// `chk_updated_cfg_files` over `find_updated_config_files` for
-    /// /etc/portage: the `._cfg????_*` files `find` lists (dot directories
-    /// pruned, `*~` and `*.bak` skipped), only when the directory is
-    /// writable (`os.access(x, W_OK)`).
+    /// `chk_updated_cfg_files(EROOT, ["/etc/portage"])`, which action_build
+    /// runs first.
     fn updated_config_notice(&self) -> String {
-        let dir = self.eroot.join("etc/portage");
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|metadata| {
-            std::fs::metadata(&dir).is_ok_and(|target| target.is_dir()) || metadata.is_dir()
-        }) || !writable_by_this_process(&dir)
-        {
-            return String::new();
+        self.updated_config_notice_for(&["/etc/portage".to_string()])
+    }
+
+    /// `chk_updated_cfg_files` over `find_updated_config_files`: for each
+    /// writable protected path, the `._cfg????_*` files `find` lists (a
+    /// directory: recursively, dot directories pruned; a file: its
+    /// `._cfg????_<name>` siblings), `*~` and `*.bak` skipped.
+    fn updated_config_notice_for(&self, protected: &[String]) -> String {
+        let mut out = String::new();
+        for entry in protected {
+            let path = self.eroot.join(entry.trim_start_matches('/'));
+            if !writable_by_this_process(&path) {
+                continue;
+            }
+            let is_dir = std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir());
+            let mut found: Vec<PathBuf> = Vec::new();
+            if is_dir {
+                find_cfg_files(&path, &mut found);
+            } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                let name = name.to_string_lossy().into_owned();
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for sibling in entries.filter_map(Result::ok) {
+                        let sibling_name = sibling.file_name().to_string_lossy().into_owned();
+                        if is_cfg_name(&sibling_name)
+                            && sibling_name.get(10..) == Some(name.as_str())
+                        {
+                            found.push(sibling.path());
+                        }
+                    }
+                }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            out.push_str("\n * IMPORTANT: ");
+            if !is_dir {
+                out.push_str(&format!(
+                    "config file '{}' needs updating.\n",
+                    path.display()
+                ));
+            } else if let [single] = found.as_slice() {
+                let name = single
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let target = single.with_file_name(name.get(10..).unwrap_or_default());
+                out.push_str(&format!(
+                    "config file '{}' needs updating.\n",
+                    target.display()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{} config files in '{}' need updating.\n",
+                    found.len(),
+                    path.display()
+                ));
+            }
         }
-        let mut found: Vec<PathBuf> = Vec::new();
-        find_cfg_files(&dir, &mut found);
-        if found.is_empty() {
-            return String::new();
+        if !out.is_empty() {
+            out.push_str(" * See the CONFIGURATION FILES and CONFIGURATION FILES UPDATE TOOLS\n");
+            out.push_str(
+                " * sections of the emerge man page to learn how to update config files.\n",
+            );
         }
-        let mut out = String::from("\n * IMPORTANT: ");
-        if let [single] = found.as_slice() {
-            let name = single
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let target = single.with_file_name(name.get(10..).unwrap_or_default());
-            out.push_str(&format!(
-                "config file '{}' needs updating.\n",
-                target.display()
-            ));
-        } else {
-            out.push_str(&format!(
-                "{} config files in '{}' need updating.\n",
-                found.len(),
-                dir.display()
-            ));
-        }
-        out.push_str(" * See the CONFIGURATION FILES and CONFIGURATION FILES UPDATE TOOLS\n");
-        out.push_str(" * sections of the emerge man page to learn how to update config files.\n");
         out
     }
 
@@ -6067,7 +6107,6 @@ impl Session {
                 .package_phase_environments()
                 .map_err(|error| error.to_string()),
         };
-        let spawner: &mut dyn crate::executor::PhaseSpawner = &mut session_spawner;
 
         let resolve_started = std::time::Instant::now();
         let mut resolve_backtracked = 0;
@@ -6138,6 +6177,7 @@ impl Session {
 
         // Build phases for every package via the scheduler.
         let resolve_params = self.resolve_params(request);
+        let spawner: &mut dyn crate::executor::PhaseSpawner = &mut session_spawner;
         let ebuilds = self.ebuild_paths(&mergelist);
         let dependencies = self.planned_dependencies(&mergelist, request);
         struct Plan {
@@ -7546,14 +7586,56 @@ impl Session {
             }
             let (order, ordered) = self.depclean_removal_order(&cleanlist, &resolver);
             let entries: Vec<Vec<String>> = order.iter().map(|cpv| vec![cpv.clone()]).collect();
-            let (preview, problems) = self.unmerge_preview(&entries, ordered, quiet);
+            let (preview, problems) =
+                self.unmerge_preview_with_header(&entries, ordered, quiet, options.pretend);
             out.push_str(&preview);
             err.push_str(&problems);
             cleanlist = order;
+            // action_depclean without --pretend: unmerge(..., "unmerge",
+            // cleanlist, ordered=ordered), the CLEAN_DELAY countdown first.
+            if !options.pretend {
+                let delay = self
+                    .variables
+                    .get("CLEAN_DELAY")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if delay > 0 {
+                    use std::io::Write as _;
+                    print!(
+                        "{out}>>> Waiting {delay} seconds before starting...\n>>> (Control-C to abort)...\n>>> Unmerging in:"
+                    );
+                    out.clear();
+                    for second in (1..=delay).rev() {
+                        print!(" {second}");
+                        let _ = std::io::stdout().flush();
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    println!();
+                }
+                let total = cleanlist.len();
+                for (index, cpv) in cleanlist.iter().enumerate() {
+                    out.push_str(&format!(
+                        ">>> Unmerging ({} of {total}) {cpv}...\n",
+                        index + 1
+                    ));
+                    if let Err(error) =
+                        self.unmerge_action_with_deselect(&[format!("={cpv}")], false)
+                    {
+                        err.push_str(&format!("!!! {error}\n"));
+                        return (out, err, 1);
+                    }
+                }
+            }
         }
         if prune || (cleanlist.is_empty() && quiet) {
             return (out, err, 0);
         }
+        // action_depclean counts vardb.cpv_all() after the unmerge.
+        let installed_count = if options.pretend {
+            installed_count
+        } else {
+            installed_count.saturating_sub(cleanlist.len())
+        };
         out.push_str(&format!("Packages installed:   {installed_count}\n"));
         out.push_str(&format!("Packages in world:    {}\n", selected_atoms.len()));
         out.push_str(&format!(
@@ -7561,7 +7643,12 @@ impl Session {
             system_atoms + profile_atoms
         ));
         out.push_str(&format!("Required packages:    {}\n", graph.required.len()));
-        out.push_str(&format!("Number to remove:     {}\n", cleanlist.len()));
+        if options.pretend {
+            out.push_str(&format!("Number to remove:     {}\n", cleanlist.len()));
+        } else {
+            out.push_str(&format!("Number removed:       {}\n", cleanlist.len()));
+            out.push_str(&self.post_emerge_report(request, !cleanlist.is_empty()));
+        }
         (out, err, 0)
     }
 
@@ -7932,15 +8019,6 @@ impl Session {
     /// `_unmerge_display`). `entries` holds one pkgmap entry per argument,
     /// each with the cpvs it selects: one "=cpv" each for depclean, every
     /// vardb match not selected earlier for the unmerge action.
-    fn unmerge_preview(
-        &self,
-        entries: &[Vec<String>],
-        ordered: bool,
-        quiet: bool,
-    ) -> (String, String) {
-        self.unmerge_preview_with_header(entries, ordered, quiet, true)
-    }
-
     /// `_unmerge_display`; the "These are the packages that would be
     /// unmerged" header only under --pretend (`header`).
     fn unmerge_preview_with_header(
@@ -9174,6 +9252,10 @@ fn write_selected_file(path: &Path, content: &str) -> Result<(), SessionError> {
 }
 
 fn root_scoped_path(root: &Path, path: &Path) -> PathBuf {
+    // A path already inside the root (a prefix's make.conf) as is.
+    if path.is_absolute() && root != Path::new("/") && path.starts_with(root) {
+        return path.to_path_buf();
+    }
     if path.is_absolute() && root != Path::new("/") {
         root.join(path.strip_prefix("/").unwrap_or(path))
     } else if path.is_relative() {
@@ -9224,15 +9306,23 @@ fn find_cfg_files(dir: &Path, out: &mut Vec<PathBuf>) {
         if is_dir && name.starts_with('.') {
             continue;
         }
-        let bytes = name.as_bytes();
-        let cfg = bytes.len() >= 10 && name.starts_with("._cfg") && bytes[9] == b'_';
-        if cfg && !name.ends_with('~') && !name.to_ascii_lowercase().ends_with(".bak") {
+        if is_cfg_name(&name) {
             out.push(path.clone());
         }
         if is_dir {
             find_cfg_files(&path, out);
         }
     }
+}
+
+/// `._cfg????_*`, not `.*~` and not `.*.bak` (case-insensitive).
+fn is_cfg_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 10
+        && name.starts_with("._cfg")
+        && bytes[9] == b'_'
+        && !name.ends_with('~')
+        && !name.to_ascii_lowercase().ends_with(".bak")
 }
 
 /// `os.access(path, W_OK)` from the mode bits and this process's

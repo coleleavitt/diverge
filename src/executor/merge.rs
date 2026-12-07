@@ -944,10 +944,7 @@ impl<'a> MergeTransaction<'a> {
         };
 
         if reused {
-            contents.push(ContentEntry::File {
-                path: self.relative(&final_dest),
-                protected,
-            });
+            contents.push(self.file_entry(rel, &final_dest, protected));
             return Ok(());
         }
 
@@ -987,12 +984,35 @@ impl<'a> MergeTransaction<'a> {
             hardlinks.insert(identity, final_dest.clone());
         }
 
-        let recorded = self.relative(&final_dest);
-        contents.push(ContentEntry::File {
-            path: recorded,
-            protected,
-        });
+        contents.push(self.file_entry(rel, &final_dest, protected));
         Ok(())
+    }
+
+    /// The CONTENTS entry of a merged file. dblink records a protected
+    /// config under its real name (`obj /etc/foo.conf <md5> <mtime>`, the
+    /// new version's digest and mtime) although it was written as
+    /// `._cfgNNNN_foo.conf`.
+    fn file_entry(&self, rel: &str, final_dest: &Path, protected: bool) -> ContentEntry {
+        if protected
+            && let Some(digest) = crate::manifest::checksum_file(final_dest, "MD5")
+                .ok()
+                .flatten()
+        {
+            let mtime = std::fs::metadata(final_dest)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_secs());
+            return ContentEntry::RecordedFile {
+                path: rel.trim_start_matches('/').to_string(),
+                digest,
+                mtime,
+            };
+        }
+        ContentEntry::File {
+            path: self.relative(final_dest),
+            protected,
+        }
     }
 
     fn rewritten_lafile(&self, src: &Path, rel: &str) -> Result<Option<Vec<u8>>, MergeError> {

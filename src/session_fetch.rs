@@ -196,6 +196,11 @@ fn fetch_cpv(
     Ok(())
 }
 
+/// The directory distfiles are fetched into (DISTDIR, inside the root).
+pub(crate) fn distdir_path(session: &Session) -> Result<PathBuf, SessionError> {
+    prepare_distdir(session).map_err(fetch_session_error)
+}
+
 fn parse_sources(
     src_uri: &str,
     enabled_use: &BTreeSet<String>,
@@ -1886,6 +1891,7 @@ fn prepare_distdir(session: &Session) -> Result<PathBuf, FetchError> {
         .get("DISTDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("var/cache/distfiles"));
+    let configured = within_root(&root, &session.eroot, configured);
     let relative = rooted_relative_path(&configured)?;
     ensure_safe_directory(&root, &relative)
 }
@@ -1902,7 +1908,8 @@ fn configured_readonly_distdirs(session: &Session) -> Result<Vec<PathBuf>, Fetch
         .map_err(|error| fetch_config_error(format!("invalid PORTAGE_RO_DISTDIRS: {error}")))?;
     let mut directories = Vec::new();
     for value in configured {
-        let relative = rooted_relative_path(Path::new(&value))?;
+        let value = within_root(&root, &session.eroot, PathBuf::from(value));
+        let relative = rooted_relative_path(&value)?;
         let path = root.join(&relative);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -1932,6 +1939,20 @@ fn configured_readonly_distdirs(session: &Session) -> Result<Vec<PathBuf>, Fetch
         }
     }
     Ok(directories)
+}
+
+/// A configured path that already names a place inside the root (a
+/// prefix's make.conf writes DISTDIR with EPREFIX in it, as Portage's
+/// defaults do), relative to the root; other paths are left to the rooting.
+fn within_root(canonical_root: &Path, root: &Path, path: PathBuf) -> PathBuf {
+    for base in [canonical_root, root] {
+        if base != Path::new("/")
+            && let Ok(rest) = path.strip_prefix(base)
+        {
+            return rest.to_path_buf();
+        }
+    }
+    path
 }
 
 fn rooted_relative_path(path: &Path) -> Result<PathBuf, FetchError> {

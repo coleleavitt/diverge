@@ -92,10 +92,17 @@ fn merge_redirects_protected_existing_config() {
     assert!(protected.exists(), "protected file written");
     assert_eq!(fs::read_to_string(&protected).unwrap(), "package-default\n");
 
-    // CONTENTS records the protected redirect.
+    // dblink records the config under its real name with the new
+    // version's md5 (md5("package-default\n")), never the ._cfg name.
     assert!(result.contents.iter().any(|e| matches!(
         e,
-        ContentEntry::File { path, protected: true } if path.contains("._cfg0000_app.conf")
+        ContentEntry::RecordedFile { path, digest, .. }
+            if path == "etc/app.conf" && digest == "85e3a33fc7bc3b9827b42f87234b505b"
+    )));
+    assert!(!result.contents.iter().any(|e| matches!(
+        e,
+        ContentEntry::File { path, .. } | ContentEntry::RecordedFile { path, .. }
+            if path.contains("._cfg")
     )));
 }
 

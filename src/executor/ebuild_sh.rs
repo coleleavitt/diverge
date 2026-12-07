@@ -3537,6 +3537,40 @@ __diverge_on_exit() {
 	fi
 	exit "${status}"
 }
+# ebuild.sh gets A (the distfiles) from doebuild: SRC_URI with its USE
+# conditionals evaluated, "->" renames applied, each file once.
+__diverge_compute_A() {
+	local -a active=(1) files=()
+	local token pending=1 rename= flag negate name existing seen
+	local -
+	set -f
+	for token in ${SRC_URI:-}; do
+		case ${token} in
+			*\?)
+				flag=${token%\?}; negate=
+				[[ ${flag} == !* ]] && { negate=1; flag=${flag#!}; }
+				if [[ " ${USE:-} " == *" ${flag} "* ]]; then pending=1; else pending=0; fi
+				[[ -n ${negate} ]] && pending=$(( ! pending ))
+				;;
+			"(") active+=( $(( ${active[-1]} && pending )) ); pending=1 ;;
+			")") (( ${#active[@]} > 1 )) && unset "active[-1]"; pending=1 ;;
+			"->") rename=1 ;;
+			*)
+				(( ${active[-1]} )) || { rename=; continue; }
+				name=${token##*/}
+				if [[ -n ${rename} ]]; then
+					(( ${#files[@]} )) && unset "files[-1]"
+					rename=
+				fi
+				seen=
+				for existing in "${files[@]}"; do [[ ${existing} == "${name}" ]] && seen=1; done
+				[[ -n ${seen} ]] || files+=( "${name}" )
+				;;
+		esac
+	done
+	A=${files[*]}
+	export A
+}
 trap __diverge_on_exit EXIT
 __diverge_enable_unprivileged_ownership
 if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
@@ -3551,6 +3585,7 @@ if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
 	unset ___diverge_saved_bashopts ___diverge_saved_ifs
 else
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
+	[[ -n ${A+set} ]] || __diverge_compute_A
 fi
 case "$1" in
 	src_unpack) cd "$WORKDIR" || die "could not enter WORKDIR" ;;

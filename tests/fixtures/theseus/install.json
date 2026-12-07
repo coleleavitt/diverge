@@ -304,5 +304,109 @@
       "user_config": {},
       "world": []
     }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Source tarballs: DISTDIR is the fetched-file directory and A lists SRC_URI files (USE-evaluated, renames applied), so the default src_unpack unpacks them.",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--quiet-build=y",
+        "app-misc/a"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "SRC_URI=\"src-1.tar.gz\"\nS=\"${WORKDIR}/src-1\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tdoins data.txt\n}"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "distfiles": {
+        "src-1.tar.gz": "H4sIAHH+FmsC/+3QQQqDMBCF4Vn3FLlA7VhDPU+0liwiQpxCj290I3RfKfh/mze8zYOZc3+tb89gobKPyU9o8fB+y+I7Ve/tfq99rY1vxKkc4D1byGVezikOKU3ulafRWRxc+UUXUroIAAAAAAAAAAAAAAAAAOC/LfpQRTYAKAAA"
+      }
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Config protection: an edited /etc file gets ._cfg0000_<name>, CONTENTS records the real name with the new md5, and post_emerge prints the CONFIG_PROTECT update notice.",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--quiet-build=y",
+        "app-misc/a"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /etc/${PN}\n\tnewins - ${PN}.conf <<< \"version=${PV}\"\n}"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "root_files": {
+        "/etc/a/a.conf": "locally edited\n"
+      }
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "A real --depclean: the removal display without the pretend header, Unmerging (i of n), the counts with \"Number removed\" taken after the unmerge, and the GNU info line.",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--quiet-build=y",
+        "--depclean"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8"
+        },
+        "app-misc/b-1": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "8",
+          "COUNTER": "1"
+        },
+        "app-misc/b-1": {
+          "EAPI": "8",
+          "COUNTER": "2"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "--buildpkg writes the binary package to PKGDIR (signing disabled).",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--quiet-build=y",
+        "--buildpkg",
+        "app-misc/a"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "FEATURES=\"${FEATURES} -binpkg-signing -gpg-keepalive\""
+        ]
+      }
+    }
   }
 ]

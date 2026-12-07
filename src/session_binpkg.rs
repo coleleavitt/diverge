@@ -602,6 +602,10 @@ pub(crate) fn pkgdir_path(session: &Session) -> PathBuf {
 }
 
 fn root_path(root: &Path, path: &Path) -> PathBuf {
+    // A path already inside the root (a prefix's make.conf PKGDIR) as is.
+    if path.is_absolute() && root != Path::new("/") && path.starts_with(root) {
+        return path.to_path_buf();
+    }
     if path.is_absolute() && root != Path::new("/") {
         root.join(path.strip_prefix("/").unwrap_or(path))
     } else if path.is_relative() {
