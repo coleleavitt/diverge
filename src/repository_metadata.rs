@@ -2865,10 +2865,7 @@ fn read_contained(root: &Path, path: &Path) -> Result<SourceFile, RepositoryErro
 /// rejects is never sourced. Its metadata is `{"EAPI": eapi}` alone, so the
 /// package stays in the tree and `get_mask_info` masks it as `EAPI <eapi>`.
 /// Returns that EAPI, or `None` when the head EAPI is supported or unreadable.
-pub(super) fn unsupported_head_eapi(
-    cache: &MetadataCache,
-    ebuild_path: &Path,
-) -> Option<String> {
+pub(super) fn unsupported_head_eapi(cache: &MetadataCache, ebuild_path: &Path) -> Option<String> {
     let canonical_root = cache.canonical_root().ok()?;
     let ebuild = read_contained(&canonical_root, ebuild_path).ok()?;
     let eapi = declared_head_eapi(&String::from_utf8_lossy(&ebuild.content), ebuild_path).ok()?;
@@ -2887,7 +2884,11 @@ fn parse_eapi_head(content: &str, path: &Path) -> Result<String, RepositoryError
             .lines()
             .position(|raw| raw.trim().starts_with("EAPI="))
             .map_or(0, |index| index + 1);
-        return Err(metadata_error(path, line, format!("unsupported EAPI '{eapi}'")));
+        return Err(metadata_error(
+            path,
+            line,
+            format!("unsupported EAPI '{eapi}'"),
+        ));
     }
     Ok(eapi)
 }

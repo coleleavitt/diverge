@@ -78,7 +78,11 @@ pub fn tuple_hash(items: &[i64]) -> i64 {
         acc = acc.wrapping_mul(PY_HASH_XXPRIME_1);
     }
     acc = acc.wrapping_add((items.len() as u64) ^ (PY_HASH_XXPRIME_5 ^ 3_527_539));
-    if acc == u64::MAX { 1_546_275_796 } else { acc as i64 }
+    if acc == u64::MAX {
+        1_546_275_796
+    } else {
+        acc as i64
+    }
 }
 
 /// A CPython set of keys (with their hashes), kept as its hash table so its
@@ -115,7 +119,11 @@ impl<K: PartialEq + Clone> PySet<K> {
         let mut i = (hash as u64 as usize) & mask;
         let mut perturb = hash as u64;
         loop {
-            let probes = if i + LINEAR_PROBES <= mask { LINEAR_PROBES } else { 0 };
+            let probes = if i + LINEAR_PROBES <= mask {
+                LINEAR_PROBES
+            } else {
+                0
+            };
             for offset in 0..=probes {
                 match &self.table[i + offset] {
                     None => {
@@ -134,7 +142,11 @@ impl<K: PartialEq + Clone> PySet<K> {
                 }
             }
             perturb >>= PERTURB_SHIFT;
-            i = (i.wrapping_mul(5).wrapping_add(1).wrapping_add(perturb as usize)) & mask;
+            i = (i
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(perturb as usize))
+                & mask;
         }
     }
 
@@ -164,7 +176,11 @@ impl<K: PartialEq + Clone> PySet<K> {
                     }
                 }
                 perturb >>= PERTURB_SHIFT;
-                i = (i.wrapping_mul(5).wrapping_add(1).wrapping_add(perturb as usize)) & mask;
+                i = (i
+                    .wrapping_mul(5)
+                    .wrapping_add(1)
+                    .wrapping_add(perturb as usize))
+                    & mask;
             }
         }
     }

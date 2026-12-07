@@ -258,7 +258,8 @@ impl Atom {
             let Some(flag) = use_dep_item_flag(item) else {
                 return false;
             };
-            let (own, others): (&mut Vec<&str>, [&Vec<&str>; 2]) = match use_dep_item_default(item) {
+            let (own, others): (&mut Vec<&str>, [&Vec<&str>; 2]) = match use_dep_item_default(item)
+            {
                 Some("(+)") => (&mut missing_enabled, [&missing_disabled, &no_default]),
                 Some(_) => (&mut missing_disabled, [&missing_enabled, &no_default]),
                 None => (&mut no_default, [&missing_enabled, &missing_disabled]),
@@ -528,7 +529,10 @@ fn validate_use_deps(body: &str) -> Result<(), AtomError> {
     if body.is_empty() || body.starts_with(',') || body.ends_with(',') {
         return Err(AtomError::InvalidUseDependency);
     }
-    if body.split(',').any(|item| use_dep_item_flag(item).is_none()) {
+    if body
+        .split(',')
+        .any(|item| use_dep_item_flag(item).is_none())
+    {
         return Err(AtomError::InvalidUseDependency);
     }
     Ok(())
@@ -545,7 +549,8 @@ pub(crate) fn invalid_use_dep_item(atom: &str, options: AtomParseOptions) -> Opt
     if body.is_empty() || Atom::parse_syntax(&atom[..open], options).is_err() {
         return None;
     }
-    body.split(',').find(|item| use_dep_item_flag(item).is_none())
+    body.split(',')
+        .find(|item| use_dep_item_flag(item).is_none())
 }
 
 /// The `(+)`/`(-)` default of a USE dependency item that matched
@@ -759,7 +764,9 @@ fn validate_wildcard_name(input: &str) -> Result<(), AtomError> {
 /// Portage's `_repo_name` regex: `[\w][\w-]*` (no dots, no leading hyphen).
 fn is_valid_repo(input: &str) -> bool {
     let bytes = input.as_bytes();
-    bytes.first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
@@ -780,7 +787,9 @@ fn is_valid_flag(input: &str) -> bool {
 /// (checked against emerge: `:+1`, `:-1` and `:.1` are invalid).
 fn is_valid_slot_part(input: &str) -> bool {
     let bytes = input.as_bytes();
-    bytes.first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.'))

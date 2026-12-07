@@ -809,7 +809,9 @@ impl Session {
         runtime_masks: &[RuntimeMask],
         use_overrides: &crate::depgraph::UseChanges,
     ) -> SessionResolveOutcome {
-        let mut params = self.resolve_params(request).with_use_overrides(use_overrides);
+        let mut params = self
+            .resolve_params(request)
+            .with_use_overrides(use_overrides);
         // need_config_change can only see USE changes autounmask records,
         // which --autounmask=n / --autounmask-use=n turn off.
         params.autounmask_halts_backtrack = !request.options.autounmask_backtrack.is_yes()
@@ -973,9 +975,8 @@ impl Session {
         if outcome.error.is_none() && !request.options.onlydeps {
             self.apply_rebuild_controls(request, &available, &params, &mut outcome);
         }
-        let has_mergelist = outcome.error.is_none()
-            || !outcome.mergelist.is_empty()
-            || failed_mergelist.is_some();
+        let has_mergelist =
+            outcome.error.is_none() || !outcome.mergelist.is_empty() || failed_mergelist.is_some();
         // Portage never merges an --onlydeps argument package, also when the
         // resolution stops on an autounmask change and still shows its list.
         if request.options.onlydeps {
@@ -2025,7 +2026,11 @@ impl Session {
                             .rev()
                             .enumerate()
                             .map(|(index, name)| {
-                                let kind = if index + 1 == path.len() { "argument" } else { "set" };
+                                let kind = if index + 1 == path.len() {
+                                    "argument"
+                                } else {
+                                    "set"
+                                };
                                 format!("\"@{name}\" [{kind}]")
                             })
                             .collect()
@@ -2225,7 +2230,10 @@ impl Session {
     /// package would be removed.
     fn removal_set_configuration_problem(&self) -> Option<String> {
         let (system_empty, profile_empty) = self.profile.as_ref().map_or((true, true), |profile| {
-            (profile.system_set.is_empty(), profile.profile_set.is_empty())
+            (
+                profile.system_set.is_empty(),
+                profile.profile_set.is_empty(),
+            )
         });
         let selected_sets = std::fs::read_to_string(self.world_sets_path()).unwrap_or_default();
         let selected_empty = self.world_atoms().is_empty()
@@ -2330,7 +2338,11 @@ impl Session {
         // actions.py `action_build`: --tree is dropped under --nodeps.
         if request.options.tree && request.options.nodeps {
             let name = |flag| crate::cli::short_to_long(flag).unwrap_or_default();
-            let warning = format!(" * {} is broken with {}. Disabling...\n", name('t'), name('O'));
+            let warning = format!(
+                " * {} is broken with {}. Disabling...\n",
+                name('t'),
+                name('O')
+            );
             return (stdout, format!("{warning}{stderr}"), status);
         }
         (stdout, stderr, status)
@@ -2345,15 +2357,11 @@ impl Session {
                 elapsed: started.elapsed(),
                 backtracked: 0,
             };
-            let params = self.resolve_params(request).with_use_overrides(&use_overrides);
-            let (stdout, stderr) = render_use_change_streams(
-                request,
-                &resolved,
-                self,
-                &params,
-                &use_changes,
-                stats,
-            );
+            let params = self
+                .resolve_params(request)
+                .with_use_overrides(&use_overrides);
+            let (stdout, stderr) =
+                render_use_change_streams(request, &resolved, self, &params, &use_changes, stats);
             return (stdout, stderr, resolved.outcome.error.is_some());
         }
         let stats = ResolutionStats {
@@ -2433,7 +2441,9 @@ impl Session {
             // autounmask level and then refuses stays unsatisfied: the USE
             // change is never applied (see refused_installed_argument_change).
             if resolved.missing_chain.parents.is_empty()
-                && resolver.refused_installed_argument_change(&parsed).is_some()
+                && resolver
+                    .refused_installed_argument_change(&parsed)
+                    .is_some()
             {
                 break;
             }
@@ -2441,7 +2451,10 @@ impl Session {
                 break;
             };
             let entry = overrides.entry(cpv.clone()).or_default();
-            if changes.iter().all(|(flag, enabled)| entry.get(flag) == Some(enabled)) {
+            if changes
+                .iter()
+                .all(|(flag, enabled)| entry.get(flag) == Some(enabled))
+            {
                 break;
             }
             entry.extend(changes.clone());
@@ -3897,7 +3910,10 @@ impl Session {
 
     /// Like `dispatch_streams`, plus the exit status when the action decides
     /// it itself (`None`: the caller derives it from the output).
-    pub fn dispatch_streams_status(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
+    pub fn dispatch_streams_status(
+        &self,
+        request: &EmergeRequest,
+    ) -> (String, String, Option<i32>) {
         // run_action sends --prune to action_depclean like --depclean, unless
         // --nodeps is given (then action_uninstall handles it).
         let prune = request.action == EmergeAction::Prune && !request.options.nodeps;
@@ -3944,7 +3960,11 @@ impl Session {
                     return (out, String::new(), None);
                 }
                 Err(error) => {
-                    return (format!("!!! Global update error: {error}\n"), String::new(), None);
+                    return (
+                        format!("!!! Global update error: {error}\n"),
+                        String::new(),
+                        None,
+                    );
                 }
             }
         }
@@ -3962,10 +3982,13 @@ impl Session {
             // A bare depclean prints its warning banner before this check.
             let checks_sets = request.action == EmergeAction::Prune
                 || (request.action == EmergeAction::Depclean
-                    && request.raw_targets.iter().chain(&request.sets).next().is_some());
-            if checks_sets
-                && let Some(problem) = self.removal_set_configuration_problem()
-            {
+                    && request
+                        .raw_targets
+                        .iter()
+                        .chain(&request.sets)
+                        .next()
+                        .is_some());
+            if checks_sets && let Some(problem) = self.removal_set_configuration_problem() {
                 return (String::new(), problem, None);
             }
             if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
@@ -4004,10 +4027,8 @@ impl Session {
         } else if is_resume_local_binary_request(request) {
             self.execute_merge_request(request)
         } else if is_empty_resume_request(request) {
-            let unsupported = unsupported_resume_merge_options(
-                &request.options,
-                self.installed.is_empty(),
-            );
+            let unsupported =
+                unsupported_resume_merge_options(&request.options, self.installed.is_empty());
             if unsupported.is_empty() {
                 self.execute_merge_request(request)
             } else {
@@ -6651,7 +6672,9 @@ impl Session {
             }
             if !matched {
                 if !quiet {
-                    out.push_str(&format!(">>> No packages selected for removal by {action}\n"));
+                    out.push_str(&format!(
+                        ">>> No packages selected for removal by {action}\n"
+                    ));
                 }
                 return (out, err, 1);
             }
@@ -6715,7 +6738,9 @@ impl Session {
                 65,
             ));
             msg.push(String::new());
-            msg.push(format!("  {prog} --update --newuse --deep --with-bdeps=y @world"));
+            msg.push(format!(
+                "  {prog} --update --newuse --deep --with-bdeps=y @world"
+            ));
             msg.push(String::new());
             msg.extend(python_textwrap(
                 &format!(
@@ -6761,7 +6786,10 @@ impl Session {
             let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
             let mut matches = Vec::new();
             for atom_string in crate::pyset::str_set_order(&atom_strings) {
-                let Some(atom) = arg_atoms.iter().find(|atom| atom.to_string() == atom_string) else {
+                let Some(atom) = arg_atoms
+                    .iter()
+                    .find(|atom| atom.to_string() == atom_string)
+                else {
                     continue;
                 };
                 let mut pkgs: Vec<String> = self
@@ -6800,7 +6828,9 @@ impl Session {
         }
         if cleanlist.is_empty() {
             if !quiet {
-                out.push_str(&format!(">>> No packages selected for removal by {action}\n"));
+                out.push_str(&format!(
+                    ">>> No packages selected for removal by {action}\n"
+                ));
                 if !options.verbose {
                     out.push_str(">>> To see reverse dependencies, use --verbose\n");
                 }
@@ -6980,7 +7010,8 @@ impl Session {
                     }
                 });
                 for token in tokens {
-                    let Ok(atom) = Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    let Ok(atom) =
+                        Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
                     else {
                         continue;
                     };
@@ -7039,7 +7070,9 @@ impl Session {
                 qualified.next().cloned()
             };
             if let Some(atom) = atom
-                && !atoms.iter().any(|seen| seen.to_string() == atom.to_string())
+                && !atoms
+                    .iter()
+                    .any(|seen| seen.to_string() == atom.to_string())
             {
                 atoms.push(atom);
             }
@@ -7112,7 +7145,8 @@ impl Session {
                     dependency_token_satisfied(token, &self.installed)
                 });
                 for token in tokens {
-                    let Ok(atom) = Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    let Ok(atom) =
+                        Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
                     else {
                         continue;
                     };
@@ -7163,9 +7197,9 @@ impl Session {
                         !parents.get(*node).is_some_and(|edges| {
                             edges.iter().any(|(parent, priorities)| {
                                 remaining.contains(parent)
-                                    && priorities
-                                        .iter()
-                                        .any(|priority| level.is_none_or(|ignore| *priority > ignore))
+                                    && priorities.iter().any(|priority| {
+                                        level.is_none_or(|ignore| *priority > ignore)
+                                    })
                             })
                         })
                     })
@@ -7252,7 +7286,10 @@ impl Session {
         }
         let version_of = |cpv: &str| -> String {
             let version = crate::version::split_cpv(cpv).1.unwrap_or_default();
-            version.strip_suffix("-r0").map(str::to_string).unwrap_or(version)
+            version
+                .strip_suffix("-r0")
+                .map(str::to_string)
+                .unwrap_or(version)
         };
         for (cp, selected) in &pkgmap {
             let mut selected = selected.clone();
@@ -8099,7 +8136,10 @@ fn fake_vartree_view<'a>(
                 c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
             )
         };
-        match kept.iter().position(|other| slot_atom(other) == slot_atom(candidate)) {
+        match kept
+            .iter()
+            .position(|other| slot_atom(other) == slot_atom(candidate))
+        {
             None => kept.push(candidate),
             Some(index) => {
                 let other = kept[index];
@@ -8107,7 +8147,9 @@ fn fake_vartree_view<'a>(
                     .cmp(&counter(other))
                     .then_with(|| {
                         let version = |c: &crate::dbapi::PackageCandidate| {
-                            crate::version::split_cpv(&c.identity.cpv).1.unwrap_or_default()
+                            crate::version::split_cpv(&c.identity.cpv)
+                                .1
+                                .unwrap_or_default()
                         };
                         crate::version::vercmp(&version(candidate), &version(other))
                     })
@@ -9066,16 +9108,18 @@ const MOO: &str = concat!(
 fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<PackageDb, SessionError> {
     let indexed = repos.iter().enumerate().collect::<Vec<_>>();
     let loaded = crate::parallel::parallel_map(&indexed, |(index, repo)| {
-        repo.location.is_dir().then(|| {
-            Repository::load_best_effort(
-                &repo.location,
-                root_role,
-                i32::try_from(*index).unwrap_or(i32::MAX),
-            )
-            .ok()
-            .map(|repository| repository.db)
-        })
-        .flatten()
+        repo.location
+            .is_dir()
+            .then(|| {
+                Repository::load_best_effort(
+                    &repo.location,
+                    root_role,
+                    i32::try_from(*index).unwrap_or(i32::MAX),
+                )
+                .ok()
+                .map(|repository| repository.db)
+            })
+            .flatten()
     });
 
     let mut combined = PackageDb::new();
@@ -9456,7 +9500,10 @@ impl DepcleanGraph {
     /// `_calc_depclean`'s `show_parents` (--verbose): "<parent> requires
     /// <atoms>" per parent, sorted.
     fn show_parents(&self, child: &str) -> String {
-        let Some(parent_atoms) = self.parent_atoms.get(child).filter(|atoms| !atoms.is_empty())
+        let Some(parent_atoms) = self
+            .parent_atoms
+            .get(child)
+            .filter(|atoms| !atoms.is_empty())
         else {
             return String::new();
         };
@@ -9678,7 +9725,12 @@ fn render_plan_streams(
 /// the evaluated dependency atom for the start node of `_show_unsatisfied_dep`'s
 /// chain (its `target_atom`), and `patom.unevaluated_atom` for every other
 /// parent and for the autounmask comments.
-fn dep_chain_package_name(session: &Session, params: &ResolveParams, cpv: &str, atom: &str) -> String {
+fn dep_chain_package_name(
+    session: &Session,
+    params: &ResolveParams,
+    cpv: &str,
+    atom: &str,
+) -> String {
     let Some(metadata) = session.available.metadata(cpv) else {
         return cpv.to_string();
     };
@@ -9977,7 +10029,11 @@ fn render_merge_list_line(
             previous.map(|previous| {
                 (
                     previous.iuse.iter().cloned().collect::<BTreeSet<String>>(),
-                    previous.use_enabled.iter().cloned().collect::<BTreeSet<String>>(),
+                    previous
+                        .use_enabled
+                        .iter()
+                        .cloned()
+                        .collect::<BTreeSet<String>>(),
                 )
             }),
             quiet,
@@ -10005,7 +10061,10 @@ fn create_use_string(
 ) -> String {
     let is_new = previous.is_none();
     let (old_iuse, old_use) = previous.unwrap_or_default();
-    let old_use: BTreeSet<&String> = old_use.iter().filter(|flag| old_iuse.contains(*flag)).collect();
+    let old_use: BTreeSet<&String> = old_use
+        .iter()
+        .filter(|flag| old_iuse.contains(*flag))
+        .collect();
     let mut enabled = Vec::new();
     let mut disabled = Vec::new();
     let mut removed = Vec::new();
@@ -10252,15 +10311,16 @@ fn render_unsatisfied_target(
     let masked = {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params)
-            .masked_report(requested)
+        Resolver::new(&available, &installed, report_params).masked_report(requested)
     };
     if let Some(candidates) = masked {
         out.truncate(message_start);
         out.push_str(&format!(
             "\n!!! All ebuilds that could satisfy \"{target}\" have been masked.\n"
         ));
-        out.push_str("!!! One of the following masked packages is required to complete your request:\n");
+        out.push_str(
+            "!!! One of the following masked packages is required to complete your request:\n",
+        );
         render_masked_packages(out, session, &candidates);
         out.push('\n');
         // _show_unsatisfied_dep: when show_masked_packages saw an EAPI mask,
@@ -10486,11 +10546,7 @@ fn misspell_suggestions(
             return None;
         }
     }
-    Some(session.similar_package_names(
-        category.as_deref(),
-        &package,
-        !request.options.usepkgonly,
-    ))
+    Some(session.similar_package_names(category.as_deref(), &package, !request.options.usepkgonly))
 }
 
 /// Python's `textwrap.wrap(text, width)` with its default options: words
@@ -10511,7 +10567,9 @@ fn python_textwrap(text: &str, width: usize) -> Vec<String> {
         let hyphen_break = ch == '-'
             && index > 0
             && chars[index - 1].is_alphanumeric()
-            && chars.get(index + 1).is_some_and(|next| next.is_alphanumeric());
+            && chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_alphanumeric());
         if hyphen_break {
             chunks.push(std::mem::take(&mut current));
         }
@@ -10690,7 +10748,12 @@ fn matching_characters(a: &[char], b: &[char]) -> usize {
                 if j >= bhi {
                     break;
                 }
-                let k = j.checked_sub(1).and_then(|p| j2len.get(&p)).copied().unwrap_or(0) + 1;
+                let k = j
+                    .checked_sub(1)
+                    .and_then(|p| j2len.get(&p))
+                    .copied()
+                    .unwrap_or(0)
+                    + 1;
                 next.insert(j, k);
                 if k > bestsize {
                     besti = i + 1 - k;
@@ -10713,11 +10776,11 @@ fn matching_characters(a: &[char], b: &[char]) -> usize {
     total
 }
 
-
 #[cfg(test)]
 mod use_string_tests {
-    use super::create_use_string;
     use std::collections::BTreeSet;
+
+    use super::create_use_string;
 
     fn set(flags: &[&str]) -> BTreeSet<String> {
         flags.iter().map(|flag| flag.to_string()).collect()
@@ -10728,7 +10791,13 @@ mod use_string_tests {
     #[test]
     fn marks_flags_against_the_previous_version() {
         assert_eq!(
-            create_use_string(&set(&["foo", "bar"]), &set(&[]), &set(&["bar"]), None, false),
+            create_use_string(
+                &set(&["foo", "bar"]),
+                &set(&[]),
+                &set(&["bar"]),
+                None,
+                false
+            ),
             "USE=\"bar -foo\" "
         );
         let previous = Some((set(&["foo", "bar", "qux"]), set(&["foo", "qux"])));
@@ -10744,7 +10813,10 @@ mod use_string_tests {
         );
         // An unchanged reinstall shows nothing at verbosity 2.
         let same = Some((set(&["foo"]), set(&["foo"])));
-        assert_eq!(create_use_string(&set(&["foo"]), &set(&[]), &set(&["foo"]), same, false), "");
+        assert_eq!(
+            create_use_string(&set(&["foo"]), &set(&[]), &set(&["foo"]), same, false),
+            ""
+        );
     }
 }
 
@@ -10756,7 +10828,12 @@ mod misspell_tests {
     // `_show_unsatisfied_dep` uses for its misspell suggestions.
     #[test]
     fn close_matches_follow_difflib() {
-        let names = ["net-misc/qux", "net-misc/abc", "net-misc/libqur", "sys-fs/zzz"];
+        let names = [
+            "net-misc/qux",
+            "net-misc/abc",
+            "net-misc/libqur",
+            "sys-fs/zzz",
+        ];
         assert_eq!(
             close_matches("net-misc/qur", names.into_iter()),
             vec!["net-misc/qux", "net-misc/libqur", "net-misc/abc"]
@@ -10775,7 +10852,10 @@ mod misspell_tests {
             unsatisfied_target_cp("<net-misc/qur-3:1"),
             Some((Some("net-misc".to_string()), "qur".to_string()))
         );
-        assert_eq!(unsatisfied_target_cp("qur"), Some((None, "qur".to_string())));
+        assert_eq!(
+            unsatisfied_target_cp("qur"),
+            Some((None, "qur".to_string()))
+        );
     }
 }
 
@@ -10789,7 +10869,9 @@ mod fake_vartree_tests {
             slot: Some(slot.to_string()),
             ..PackageMetadata::default()
         };
-        metadata.deps.insert("COUNTER".to_string(), counter.to_string());
+        metadata
+            .deps
+            .insert("COUNTER".to_string(), counter.to_string());
         PackageCandidate::new(
             PackageIdentity::new(cpv, "gentoo", RootRole::Target, DbKind::Installed),
             metadata,
@@ -10808,9 +10890,15 @@ mod fake_vartree_tests {
     // highest COUNTER (PackageVirtualDbapi.cpv_inject replaces the other).
     #[test]
     fn one_installed_package_per_slot_with_the_highest_counter() {
-        let low_new = [installed("dev-libs/a-1", "0", "2"), installed("dev-libs/a-2", "0", "1")];
+        let low_new = [
+            installed("dev-libs/a-1", "0", "2"),
+            installed("dev-libs/a-2", "0", "1"),
+        ];
         assert_eq!(kept(&low_new), ["dev-libs/a-1"]);
-        let high_new = [installed("dev-libs/a-1", "0", "1"), installed("dev-libs/a-2", "0", "2")];
+        let high_new = [
+            installed("dev-libs/a-1", "0", "1"),
+            installed("dev-libs/a-2", "0", "2"),
+        ];
         assert_eq!(kept(&high_new), ["dev-libs/a-2"]);
         // Other slots and other packages are kept.
         let slots = [

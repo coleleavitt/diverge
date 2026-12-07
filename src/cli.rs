@@ -334,10 +334,7 @@ impl std::fmt::Display for CliError {
                     "argument {}: invalid choice: {} (choose from {})",
                     argument_label(option),
                     python_str_repr(value),
-                    choices
-                        .map(python_str_repr)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    choices.map(python_str_repr).collect::<Vec<_>>().join(", ")
                 ),
                 // Checks `_emerge.main.parse_opts` makes after argparse, each
                 // reported through parser.error with a trailing newline.
@@ -682,7 +679,10 @@ const USAGE_ACTIONS: &[(&str, &str)] = &[
     ("--ignore-world", "{True,y,n}"),
     ("--implicit-system-deps", "{y,n}"),
     ("--jobs", "JOBS"),
-    ("--jobs-tmpdir-require-free-gb", "JOBS_TMPDIR_REQUIRE_FREE_GB"),
+    (
+        "--jobs-tmpdir-require-free-gb",
+        "JOBS_TMPDIR_REQUIRE_FREE_GB",
+    ),
     ("--keep-going", "{True,y,n}"),
     ("--load-average", "LOAD_AVERAGE"),
     ("--misspell-suggestions", "{y,n}"),
@@ -755,7 +755,10 @@ pub fn usage_parts(indent: usize) -> String {
         }
     });
     let mut lines = wrap_usage(options, indent);
-    lines.extend(wrap_usage(std::iter::once("[positional_args ...]".to_string()), indent));
+    lines.extend(wrap_usage(
+        std::iter::once("[positional_args ...]".to_string()),
+        indent,
+    ));
     lines.join(&format!("\n{pad}"))
 }
 
@@ -1914,29 +1917,25 @@ fn is_valid_atom_list_token(token: &str, less_strict: bool) -> bool {
         allow_wildcard: true,
         allow_repo: less_strict,
     };
-    let Ok(atom) = Atom::parse_with_options(&atom_text, options)
-        .or_else(|error| {
-            let mut wildcard_atom = String::with_capacity(atom_text.len() + 1);
-            let mut follows_hyphen = false;
-            for ch in atom_text.chars() {
-                if follows_hyphen && (ch.is_ascii_digit() || ch == '*') {
-                    wildcard_atom.push('x');
-                }
-                wildcard_atom.push(ch);
-                follows_hyphen = ch == '-';
+    let Ok(atom) = Atom::parse_with_options(&atom_text, options).or_else(|error| {
+        let mut wildcard_atom = String::with_capacity(atom_text.len() + 1);
+        let mut follows_hyphen = false;
+        for ch in atom_text.chars() {
+            if follows_hyphen && (ch.is_ascii_digit() || ch == '*') {
+                wildcard_atom.push('x');
             }
-            if wildcard_atom != atom_text && atom_text.contains('*') {
-                Atom::parse_with_options(&wildcard_atom, options)
-            } else {
-                Err(error)
-            }
-        })
-    else {
+            wildcard_atom.push(ch);
+            follows_hyphen = ch == '-';
+        }
+        if wildcard_atom != atom_text && atom_text.contains('*') {
+            Atom::parse_with_options(&wildcard_atom, options)
+        } else {
+            Err(error)
+        }
+    }) else {
         return false;
     };
-    atom.blocker.is_none()
-        && atom.use_deps.is_none()
-        && (less_strict || atom.operator.is_none())
+    atom.blocker.is_none() && atom.use_deps.is_none() && (less_strict || atom.operator.is_none())
 }
 
 /// Pops the next argument as the option's value, but only when it plausibly is

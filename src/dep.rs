@@ -771,10 +771,14 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
                 if let Err(error) = token_class(token) {
                     return Err(InvalidDependString {
                         message: format!("Invalid atom ({}), token {}", error.message, pos + 1),
-                        errors: error.category.map(|category| CategorizedError {
-                            category,
-                            message: error.message,
-                        }).into_iter().collect(),
+                        errors: error
+                            .category
+                            .map(|category| CategorizedError {
+                                category,
+                                message: error.message,
+                            })
+                            .into_iter()
+                            .collect(),
                     });
                 }
             }
@@ -783,10 +787,14 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
     }
 
     if level != 0 {
-        return Err(InvalidDependString::plain("Missing ')' at end of string".to_string()));
+        return Err(InvalidDependString::plain(
+            "Missing ')' at end of string".to_string(),
+        ));
     }
     if need_bracket {
-        return Err(InvalidDependString::plain("Missing '(' at end of string".to_string()));
+        return Err(InvalidDependString::plain(
+            "Missing '(' at end of string".to_string(),
+        ));
     }
 
     Ok(stack.pop().expect("base level present"))

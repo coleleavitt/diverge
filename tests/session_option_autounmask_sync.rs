@@ -124,7 +124,10 @@ fn keyword_changes_need_explicit_autounmask_or_keep_keywords_n() {
         let mut args: Vec<&str> = options.to_vec();
         args.push("app-misc/unstable");
         let outcome = session.resolve(&diverge::parse(args).unwrap());
-        assert!(outcome.unstable_keywords.is_empty(), "{options:?}: {outcome:?}");
+        assert!(
+            outcome.unstable_keywords.is_empty(),
+            "{options:?}: {outcome:?}"
+        );
         assert!(outcome.mergelist.is_empty(), "{options:?}: {outcome:?}");
         assert!(!outcome.is_success(), "{options:?}: {outcome:?}");
     }
@@ -136,7 +139,11 @@ fn keyword_changes_need_explicit_autounmask_or_keep_keywords_n() {
         let mut args: Vec<&str> = options.to_vec();
         args.push("app-misc/unstable");
         let outcome = session.resolve(&diverge::parse(args).unwrap());
-        assert_eq!(outcome.unstable_keywords, ["app-misc/unstable-1"], "{options:?}");
+        assert_eq!(
+            outcome.unstable_keywords,
+            ["app-misc/unstable-1"],
+            "{options:?}"
+        );
         assert_eq!(outcome.mergelist, ["app-misc/unstable-1"], "{options:?}");
     }
 }
@@ -224,11 +231,17 @@ fn autounmask_prefers_the_any_of_choice_visible_without_a_keyword_change() {
     assert!(!outcome.is_success(), "outcome: {outcome:?}");
     assert_eq!(outcome.unstable_keywords, ["sys-apps/edge-1"]);
     assert!(
-        outcome.mergelist.iter().any(|cpv| cpv == "sys-apps/steady-1"),
+        outcome
+            .mergelist
+            .iter()
+            .any(|cpv| cpv == "sys-apps/steady-1"),
         "{outcome:?}"
     );
     assert!(
-        !outcome.mergelist.iter().any(|cpv| cpv == "sys-apps/testing-1"),
+        !outcome
+            .mergelist
+            .iter()
+            .any(|cpv| cpv == "sys-apps/testing-1"),
         "{outcome:?}"
     );
 }
@@ -319,7 +332,6 @@ fn write(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
 }
 
-
 /// Portage's _backtrack_depgraph stops when need_config_change finds the
 /// keyword change the run recorded (_needed_unstable_keywords), also when that
 /// run failed on a missing dependency: the session must not mask the parent
@@ -334,17 +346,24 @@ fn recorded_keyword_change_stops_the_session_backtrack() {
         eapi: Some("8".to_string()),
         keywords: vec![keywords.to_string()],
         deps: rdepend
-            .map(|atom| [("RDEPEND".to_string(), atom.to_string())].into_iter().collect())
+            .map(|atom| {
+                [("RDEPEND".to_string(), atom.to_string())]
+                    .into_iter()
+                    .collect()
+            })
             .unwrap_or_default(),
         ..PackageMetadata::default()
     };
-    session.available.insert("app-misc/top-1", meta("amd64", None));
+    session
+        .available
+        .insert("app-misc/top-1", meta("amd64", None));
     session
         .available
         .insert("app-misc/top-2", meta("amd64", Some("app-misc/unstable")));
-    session
-        .available
-        .insert("app-misc/unstable-1", meta("~amd64", Some("app-misc/missing")));
+    session.available.insert(
+        "app-misc/unstable-1",
+        meta("~amd64", Some("app-misc/missing")),
+    );
     let request = diverge::parse(["--pretend", "--autounmask=y", "app-misc/top"]).unwrap();
 
     let outcome = session.resolve(&request);
@@ -356,7 +375,6 @@ fn recorded_keyword_change_stops_the_session_backtrack() {
         "outcome: {outcome:?}"
     );
 }
-
 
 /// A USE-only autounmask run is not sent through the session's
 /// portage_backtrack: Portage's need_config_change (_have_autounmask_changes
@@ -374,7 +392,11 @@ fn use_only_autounmask_change_does_not_backtrack_in_the_session() {
         keywords: vec!["amd64".to_string()],
         iuse: iuse.iter().map(|flag| flag.to_string()).collect(),
         deps: rdepend
-            .map(|atom| [("RDEPEND".to_string(), atom.to_string())].into_iter().collect())
+            .map(|atom| {
+                [("RDEPEND".to_string(), atom.to_string())]
+                    .into_iter()
+                    .collect()
+            })
             .unwrap_or_default(),
         ..PackageMetadata::default()
     };
@@ -382,13 +404,18 @@ fn use_only_autounmask_change_does_not_backtrack_in_the_session() {
     session
         .available
         .insert("app-misc/top-2", meta(Some("app-misc/lib[foo]"), &[]));
-    session.available.insert("app-misc/lib-1", meta(None, &["foo"]));
+    session
+        .available
+        .insert("app-misc/lib-1", meta(None, &["foo"]));
     let request = diverge::parse(["--pretend", "app-misc/top"]).unwrap();
 
     let output = session.dispatch(&request);
 
     assert!(output.contains("backtrack: 0/20"), "{output}");
-    assert!(output.contains("The following USE changes are necessary"), "{output}");
+    assert!(
+        output.contains("The following USE changes are necessary"),
+        "{output}"
+    );
     assert!(output.contains("app-misc/lib-1 foo"), "{output}");
     assert!(!output.contains("app-misc/top-1"), "{output}");
 }

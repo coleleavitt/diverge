@@ -13,10 +13,10 @@ mod autounmask_parity;
 mod backtracking_parity;
 #[path = "portage/bash_syntax_full.rs"]
 mod bash_syntax_full;
-#[path = "portage/blocker_uninstall_parity.rs"]
-mod blocker_uninstall_parity;
 #[path = "portage/binpkg_sets_parity.rs"]
 mod binpkg_sets_parity;
+#[path = "portage/blocker_uninstall_parity.rs"]
+mod blocker_uninstall_parity;
 #[path = "portage/cli_request_parity.rs"]
 mod cli_request_parity;
 #[path = "portage/config_parity.rs"]
@@ -94,10 +94,10 @@ mod resolver_backtracking_full;
 mod resolver_binary_rebuild_full;
 #[path = "portage/resolver_existing_behavior_full.rs"]
 mod resolver_existing_behavior_full;
-#[path = "portage/resolver_order_cycles_full.rs"]
-mod resolver_order_cycles_full;
 #[path = "portage/resolver_merge_order_serialization.rs"]
 mod resolver_merge_order_serialization;
+#[path = "portage/resolver_order_cycles_full.rs"]
+mod resolver_order_cycles_full;
 #[path = "portage/resolver_session_remaining_full.rs"]
 mod resolver_session_remaining_full;
 #[path = "portage/resolver_simple_parity.rs"]

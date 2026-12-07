@@ -66,7 +66,8 @@ fn normalize_timing(stdout: &str) -> String {
 
 fn streams(root: &Path, args: &[&str]) -> (String, String) {
     let session = Session::load(root, root).unwrap();
-    let (stdout, stderr) = session.pretend_streams(&EmergeRequest::parse(args.iter().copied()).unwrap());
+    let (stdout, stderr) =
+        session.pretend_streams(&EmergeRequest::parse(args.iter().copied()).unwrap());
     (normalize_timing(&stdout), stderr)
 }
 
@@ -208,7 +209,11 @@ fn a_missing_dependency_masks_its_parent_not_a_sibling_dependency() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
     add_ebuild(dir.path(), "app-misc/top-1", "");
-    add_ebuild(dir.path(), "app-misc/top-2", "alpha/omega >=app-misc/absent-2");
+    add_ebuild(
+        dir.path(),
+        "app-misc/top-2",
+        "alpha/omega >=app-misc/absent-2",
+    );
     add_ebuild(dir.path(), "app-misc/absent-1", "");
     add_ebuild(dir.path(), "alpha/omega-1", "");
     add_ebuild(dir.path(), "alpha/omega-2", "");
@@ -245,7 +250,11 @@ fn every_parent_version_missing_a_dependency_reports_the_first_run() {
 fn every_any_of_choice_missing_a_dependency_reports_the_first_run() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "dev-util/tool-1", "|| ( dev-libs/first dev-libs/second )");
+    add_ebuild(
+        dir.path(),
+        "dev-util/tool-1",
+        "|| ( dev-libs/first dev-libs/second )",
+    );
     add_ebuild(dir.path(), "dev-libs/first-1", "sys-libs/first-gone");
     add_ebuild(dir.path(), "dev-libs/second-1", "sys-libs/second-gone");
 
@@ -314,7 +323,11 @@ fn a_missing_dependency_after_a_slot_conflict_reports_the_slot_conflict_run() {
 fn a_root_run_failing_on_a_blocker_keeps_that_failure() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "app-misc/host-1", "app-misc/guest app-misc/rival");
+    add_ebuild(
+        dir.path(),
+        "app-misc/host-1",
+        "app-misc/guest app-misc/rival",
+    );
     add_ebuild(dir.path(), "app-misc/guest-1", "");
     add_ebuild(dir.path(), "app-misc/rival-1", "");
     add_ebuild(dir.path(), "app-misc/rival-2", "!!app-misc/guest");
@@ -331,7 +344,10 @@ fn a_root_run_failing_on_a_blocker_keeps_that_failure() {
              Dependency resolution took ? s (backtrack: 0/20).\n\n"
         )
     );
-    assert!(stderr.contains("app-misc/guest-1 (from app-misc/rival-2)"), "{stderr}");
+    assert!(
+        stderr.contains("app-misc/guest-1 (from app-misc/rival-2)"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("no ebuilds to satisfy"), "{stderr}");
 }
 
@@ -342,7 +358,8 @@ fn an_older_parent_run_needing_a_use_change_is_shown_as_it_is() {
     add_ebuild(dir.path(), "app-office/suite-1", "dev-libs/engine[foo]");
     add_ebuild(dir.path(), "app-office/suite-2", "app-office/gone-dep");
     write(
-        &dir.path().join("var/db/repos/gentoo/dev-libs/engine/engine-1.ebuild"),
+        &dir.path()
+            .join("var/db/repos/gentoo/dev-libs/engine/engine-1.ebuild"),
         "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nIUSE=\"foo\"\n",
     );
 

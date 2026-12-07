@@ -110,8 +110,17 @@ fn the_dependency_stack_is_last_in_first_out() {
         ("dev-libs/Y-1", pkg(&[])),
     ]);
     assert_eq!(
-        mergelist(&available, &["dev-libs/B", "dev-libs/C"], ResolveParams::default()),
-        ["dev-libs/Y-1", "dev-libs/X-1", "dev-libs/B-1", "dev-libs/C-1"]
+        mergelist(
+            &available,
+            &["dev-libs/B", "dev-libs/C"],
+            ResolveParams::default()
+        ),
+        [
+            "dev-libs/Y-1",
+            "dev-libs/X-1",
+            "dev-libs/B-1",
+            "dev-libs/C-1"
+        ]
     );
 }
 
@@ -146,7 +155,11 @@ fn packages_with_more_parents_come_first() {
         ("dev-libs/X-1", pkg(&[])),
     ]);
     assert_eq!(
-        mergelist(&available, &["dev-libs/X", "dev-libs/Q"], ResolveParams::default()),
+        mergelist(
+            &available,
+            &["dev-libs/X", "dev-libs/Q"],
+            ResolveParams::default()
+        ),
         ["dev-libs/C-1", "dev-libs/X-1", "dev-libs/Q-1"]
     );
 }
@@ -159,7 +172,11 @@ fn an_argument_that_is_also_a_dependency_keeps_its_argument_position() {
         ("dev-libs/C-1", pkg(&[])),
     ]);
     assert_eq!(
-        mergelist(&available, &["dev-libs/B", "dev-libs/C"], ResolveParams::default()),
+        mergelist(
+            &available,
+            &["dev-libs/B", "dev-libs/C"],
+            ResolveParams::default()
+        ),
         ["dev-libs/C-1", "app-misc/A-1", "dev-libs/B-1"]
     );
 }
@@ -170,7 +187,10 @@ fn an_installed_argument_orders_its_dependencies_by_dependency_kind() {
     // child enters the digraph before its DEPEND child, even when the
     // RDEPEND child is in DEPEND too (checked against
     // emerge --pretend --update --deep @world).
-    let deps = [("DEPEND", "dev-libs/B sys-libs/D"), ("RDEPEND", "sys-libs/D")];
+    let deps = [
+        ("DEPEND", "dev-libs/B sys-libs/D"),
+        ("RDEPEND", "sys-libs/D"),
+    ];
     let available = db(&[
         ("dev-libs/B-1", pkg(&[])),
         ("dev-libs/C-1", pkg(&deps)),
@@ -286,7 +306,12 @@ fn a_runtime_cycle_is_merged_as_one_group() {
     ]);
     assert_eq!(
         mergelist(&available, &["dev-libs/T"], ResolveParams::default()),
-        ["dev-libs/X-1", "dev-libs/Z-1", "dev-libs/Y-1", "dev-libs/T-1"]
+        [
+            "dev-libs/X-1",
+            "dev-libs/Z-1",
+            "dev-libs/Y-1",
+            "dev-libs/T-1"
+        ]
     );
 }
 
@@ -319,8 +344,8 @@ fn a_runtime_edge_back_into_an_unsatisfied_build_dependency_is_a_circular_depend
         ("dev-libs/C-1", pkg(&[("DEPEND", "dev-libs/A")])),
         ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/C")])),
     ]);
-    let outcome =
-        Resolver::new(&available, &PackageDb::new(), ResolveParams::default()).resolve(&["dev-libs/C"]);
+    let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
+        .resolve(&["dev-libs/C"]);
     assert!(
         matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
         "{:?}",

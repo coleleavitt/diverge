@@ -312,13 +312,8 @@ pub fn regen_md5_cache_with_backend(
                     continue;
                 };
                 let ebuild_path = package_path.join(&file);
-                let metadata = metadata_cache.evaluate(
-                    &ebuild_path,
-                    &category,
-                    &package,
-                    version,
-                    backend,
-                )?;
+                let metadata =
+                    metadata_cache.evaluate(&ebuild_path, &category, &package, version, backend)?;
                 let entry_dir = cache_root.join(&category);
                 std::fs::create_dir_all(&entry_dir).map_err(|error| {
                     RepositoryError::Io(format!("{}: {error}", entry_dir.display()))

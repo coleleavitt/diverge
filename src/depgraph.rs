@@ -25,11 +25,13 @@ use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency};
 use crate::dbapi::{PackageDb, PackageMetadata};
 use crate::dep::{
     Dep,
+    InvalidAtomError,
     SonameAtom,
     UseReduceOptions,
     parse_soname_deps,
     parse_soname_provided_entry,
-    use_reduce, use_reduce_checked, InvalidAtomError,
+    use_reduce,
+    use_reduce_checked,
 };
 use crate::profile::{PackageRule, ProfilePolicy, RepositoryPolicySet, UsePolicyLayer};
 
@@ -502,10 +504,11 @@ impl ResolveParams {
     /// autounmask `_needed_use_config_changes`).
     pub fn with_use_overrides(mut self, overrides: &UseChanges) -> Self {
         for (cpv, changes) in overrides {
-            self.use_overrides
-                .entry(cpv.clone())
-                .or_default()
-                .extend(changes.iter().map(|(flag, enabled)| (flag.clone(), *enabled)));
+            self.use_overrides.entry(cpv.clone()).or_default().extend(
+                changes
+                    .iter()
+                    .map(|(flag, enabled)| (flag.clone(), *enabled)),
+            );
         }
         self
     }
@@ -901,11 +904,23 @@ impl ResolveParams {
     ) -> BTreeSet<&'a str> {
         let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
         if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
-            declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
+            declared.extend(
+                self.profile_policy
+                    .use_expand
+                    .implicit
+                    .iter()
+                    .map(String::as_str),
+            );
         } else {
             declared.insert(self.arch.as_str());
             declared.extend(["build", "bootstrap", "test"]);
-            declared.extend(self.profile_policy.use_expand.hidden.iter().map(String::as_str));
+            declared.extend(
+                self.profile_policy
+                    .use_expand
+                    .hidden
+                    .iter()
+                    .map(String::as_str),
+            );
             declared.extend(self.use_mask.iter().map(String::as_str));
             declared.extend(self.use_force.iter().map(String::as_str));
             declared.extend(self.profile_policy.use_mask.iter().map(String::as_str));
@@ -1064,7 +1079,12 @@ impl ResolveParams {
             }
         }
         for category in categories {
-            grouped.extend(recorded.iter().filter(|entry| entry.category == category).cloned());
+            grouped.extend(
+                recorded
+                    .iter()
+                    .filter(|entry| entry.category == category)
+                    .cloned(),
+            );
         }
         grouped
     }
@@ -1162,15 +1182,7 @@ impl ResolveParams {
             }
         }
         for layer in &self.profile_policy.use_policy {
-            apply_use_policy_layer(
-                flags,
-                &mut force,
-                &mut masked,
-                layer,
-                cpv,
-                metadata,
-                stable,
-            );
+            apply_use_policy_layer(flags, &mut force, &mut masked, layer, cpv, metadata, stable);
         }
         if self.profile_policy.use_policy.is_empty() && stable {
             apply_incremental_tokens(
@@ -1239,10 +1251,7 @@ impl ResolveParams {
     ) -> bool {
         let keywords = &metadata.keywords;
         let mut accepted = BTreeSet::from([self.arch.clone()]);
-        apply_incremental_tokens(
-            &mut accepted,
-            accept_keywords.iter().map(String::as_str),
-        );
+        apply_incremental_tokens(&mut accepted, accept_keywords.iter().map(String::as_str));
         let rules = matching_rules(&self.profile_policy.package_accept_keywords, cpv, metadata);
         for rule in rules {
             if rule.values.is_empty() {
@@ -1258,7 +1267,10 @@ impl ResolveParams {
     /// testing keyword, `*` for a missing one) when the global
     /// `ACCEPT_KEYWORDS` alone would not accept it, so only a
     /// package.accept_keywords entry made it visible.
-    pub(crate) fn keyword_mask_display(&self, metadata: &crate::dbapi::PackageMetadata) -> Option<char> {
+    pub(crate) fn keyword_mask_display(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Option<char> {
         let mut accepted = BTreeSet::from([self.arch.clone()]);
         apply_incremental_tokens(
             &mut accepted,
@@ -2168,8 +2180,7 @@ impl<'a> Resolver<'a> {
         configured.use_overrides.remove(cpv);
         let without = configured.effective_use_for(cpv, metadata);
         let with = self.params.effective_use_for(cpv, metadata);
-        !self.matches_with_use(cpv, atom, &without)
-            && self.matches_with_use(cpv, atom, &with)
+        !self.matches_with_use(cpv, atom, &without) && self.matches_with_use(cpv, atom, &with)
     }
 
     /// Returns the effective USE set for one available package.
@@ -2198,16 +2209,17 @@ impl<'a> Resolver<'a> {
                         metadata_has_required_iuse(metadata, required_iuse, true)
                     } else {
                         let valid = self.params.valid_iuse_flags(metadata);
-                        required_iuse.iter().all(|flag| valid.contains(flag.as_str()))
+                        required_iuse
+                            .iter()
+                            .all(|flag| valid.contains(flag.as_str()))
                     }
                 })
             });
         }
         if atom.use_deps.is_some() {
             matches.retain(|cpv| {
-                self.selected_use(cpv).is_some_and(|use_enabled| {
-                    self.matches_with_use(cpv, atom, &use_enabled)
-                })
+                self.selected_use(cpv)
+                    .is_some_and(|use_enabled| self.matches_with_use(cpv, atom, &use_enabled))
             });
         }
         matches
@@ -2289,7 +2301,9 @@ impl<'a> Resolver<'a> {
         // it loop over `self._autounmask_levels()`, re-selecting with each
         // level (allow_unstable_keywords among them) until a package is found.
         if self.params.autounmask_strict_accept_keywords.is_some()
-            && matches.iter().any(|cpv| self.visible_without_autounmask(cpv))
+            && matches
+                .iter()
+                .any(|cpv| self.visible_without_autounmask(cpv))
         {
             matches.retain(|cpv| self.visible_without_autounmask(cpv));
         }
@@ -2305,9 +2319,10 @@ impl<'a> Resolver<'a> {
     /// True when `cpv`'s keywords are accepted without the autounmask pass's
     /// `~arch`.
     fn visible_without_autounmask(&self, cpv: &str) -> bool {
-        self.available
-            .metadata(cpv)
-            .is_some_and(|metadata| self.params.keyword_visible_without_autounmask(cpv, metadata))
+        self.available.metadata(cpv).is_some_and(|metadata| {
+            self.params
+                .keyword_visible_without_autounmask(cpv, metadata)
+        })
     }
 
     /// Portage `depgraph._wrapped_select_pkg_highest_available_imp` collects
@@ -2450,7 +2465,11 @@ impl<'a> Resolver<'a> {
     /// USE change win: the newest one besides the parent, then the parent.
     /// Otherwise the unmasked ones missing IUSE are listed, unless a masked
     /// version has all the IUSE.
-    pub fn missing_use_report(&self, atom: &str, parent: Option<&str>) -> Option<Vec<MissingUseCandidate>> {
+    pub fn missing_use_report(
+        &self,
+        atom: &str,
+        parent: Option<&str>,
+    ) -> Option<Vec<MissingUseCandidate>> {
         let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
         if atom.blocker.is_some() {
             return None;
@@ -2505,7 +2524,10 @@ impl<'a> Resolver<'a> {
                 reason,
             };
             if !missing_iuse.is_empty() {
-                iuse_reasons.push(candidate(format!("Missing IUSE: {}", missing_iuse.join(" "))));
+                iuse_reasons.push(candidate(format!(
+                    "Missing IUSE: {}",
+                    missing_iuse.join(" ")
+                )));
                 continue;
             }
             let enabled = self.params.effective_use_for(&cpv, metadata);
@@ -2531,7 +2553,10 @@ impl<'a> Resolver<'a> {
                 .map(|flag| format!("+{flag}"))
                 .chain(need_disable.iter().map(|flag| format!("-{flag}")))
                 .collect();
-            use_reasons.push((cpv.clone(), candidate(format!("Change USE: {}", changes.join(" ")))));
+            use_reasons.push((
+                cpv.clone(),
+                candidate(format!("Change USE: {}", changes.join(" "))),
+            ));
         }
         if !use_reasons.is_empty() {
             let pkg_reason = use_reasons
@@ -2764,7 +2789,12 @@ impl<'a> Resolver<'a> {
         } else {
             self.params.effective_use_for(cpv, metadata)
         };
-        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, is_binary_metadata(metadata))
+        self.metadata_policy_rejection_with_use(
+            cpv,
+            metadata,
+            &use_flags,
+            is_binary_metadata(metadata),
+        )
     }
 
     fn binary_metadata_policy_rejection(
@@ -2861,10 +2891,13 @@ impl<'a> Resolver<'a> {
         // only masked (get_masking_status: `invalid: ...`): with nothing else
         // selectable the atom is unsatisfied and _show_unsatisfied_dep prints
         // the masked-packages report, so it is not a policy failure here.
-        matches.into_iter().rev().find_map(|cpv| match self.policy_rejection(&cpv)? {
-            PolicyRejection::InvalidMetadata(_) => None,
-            PolicyRejection::Other(reason) => Some((cpv, reason)),
-        })
+        matches
+            .into_iter()
+            .rev()
+            .find_map(|cpv| match self.policy_rejection(&cpv)? {
+                PolicyRejection::InvalidMetadata(_) => None,
+                PolicyRejection::Other(reason) => Some((cpv, reason)),
+            })
     }
 
     fn validate_policy(&self) -> Result<(), String> {
@@ -4328,7 +4361,9 @@ impl<'a> Resolver<'a> {
         }
         // A package satisfying the whole atom means this pass failed on the
         // packages it pinned, not on the USE deps themselves.
-        if !self.matching_visible(&atom).is_empty() || self.installed_satisfies_for(&atom, &BTreeSet::new()) {
+        if !self.matching_visible(&atom).is_empty()
+            || self.installed_satisfies_for(&atom, &BTreeSet::new())
+        {
             return false;
         }
         atom.use_deps = None;
@@ -4398,9 +4433,9 @@ impl<'a> Resolver<'a> {
         // unsatisfied, so the masks walk up the dependency path. Packages
         // selected beside that path (a sibling dependency) are never
         // masked, so only the failure path's version choices are retried.
-        let failure_path: Option<Vec<&String>> =
-            (!trace.missing_chain.is_empty() && !trace.missing_chain_broken)
-                .then(|| trace.missing_chain.iter().collect());
+        let failure_path: Option<Vec<&String>> = (!trace.missing_chain.is_empty()
+            && !trace.missing_chain_broken)
+            .then(|| trace.missing_chain.iter().collect());
         for choice in trace.versions.iter().rev() {
             if !include_targets && choice.is_target {
                 continue;
@@ -4499,7 +4534,10 @@ fn retry_or_choice(
 }
 
 fn eapi_supports_slot_operator(eapi: &str) -> bool {
-    !matches!(eapi, "0" | "1" | "2" | "3" | "4" | "3_pre1" | "3_pre2" | "4_pre1")
+    !matches!(
+        eapi,
+        "0" | "1" | "2" | "3" | "4" | "3_pre1" | "3_pre2" | "4_pre1"
+    )
 }
 
 /// Portage eapi.py `eapi_has_required_use` (`_get_eapi_attrs` required_use):
@@ -5073,7 +5111,8 @@ impl GraphBuilder<'_> {
             // rejected_candidate skips invalid metadata (a mask, not a policy
             // failure), so only other policy rejections fail here.
             if let Some((cpv, reason)) =
-                self.resolver.rejected_candidate(atom, required_iuse, &self.pins)
+                self.resolver
+                    .rejected_candidate(atom, required_iuse, &self.pins)
             {
                 return Err(ResolveFailure::PolicyRejected { cpv, reason });
             }
@@ -5179,12 +5218,15 @@ impl GraphBuilder<'_> {
     fn drain_disjunctions(&mut self) -> Result<(), ResolveFailure> {
         while let Some(pending) = self.disjunctions.pop() {
             let saved_path = std::mem::replace(&mut self.expansion_path, pending.path.clone());
-            let saved_target =
-                std::mem::replace(&mut self.current_target, pending.target.clone());
+            let saved_target = std::mem::replace(&mut self.current_target, pending.target.clone());
             let mut atoms = Vec::new();
             self.resolve_or_choices(&pending.owner, &pending.choices, &mut atoms, pending.depth);
-            let result =
-                self.expand_dependency_atoms(&pending.owner, atoms, pending.is_target, pending.depth);
+            let result = self.expand_dependency_atoms(
+                &pending.owner,
+                atoms,
+                pending.is_target,
+                pending.depth,
+            );
             self.expansion_path = saved_path;
             self.current_target = saved_target;
             if let Err(failure) = result {
@@ -5196,14 +5238,11 @@ impl GraphBuilder<'_> {
                         self.trace.missing_chain.push(parent.clone());
                     }
                     if matches!(failure, ResolveFailure::Unsatisfied(_)) {
-                        self.trace
-                            .chain_entry(&failure)
-                            .parents
-                            .push(ChainParent {
-                                cpv: parent.clone(),
-                                atom: atom_to_request(atom),
-                                unevaluated: unevaluated.clone(),
-                            });
+                        self.trace.chain_entry(&failure).parents.push(ChainParent {
+                            cpv: parent.clone(),
+                            atom: atom_to_request(atom),
+                            unevaluated: unevaluated.clone(),
+                        });
                     }
                 }
                 if let Some(target) = &pending.target {
@@ -5243,7 +5282,8 @@ impl GraphBuilder<'_> {
                 // Portage never merges an --onlydeps argument package, so
                 // _validate_blockers has no blocker of its to resolve.
                 if !(self.resolver.params.onlydeps && is_target && depth == 0) {
-                    self.blockers.push((dependency.atom, cpv.to_string(), false));
+                    self.blockers
+                        .push((dependency.atom, cpv.to_string(), false));
                 }
                 continue;
             }
@@ -5307,14 +5347,11 @@ impl GraphBuilder<'_> {
                     self.trace.missing_chain.push(cpv.to_string());
                 }
                 if matches!(failure, ResolveFailure::Unsatisfied(_)) {
-                    self.trace
-                        .chain_entry(&failure)
-                        .parents
-                        .push(ChainParent {
-                            cpv: cpv.to_string(),
-                            atom: atom_to_request(&dependency.atom),
-                            unevaluated: dependency.unevaluated.clone(),
-                        });
+                    self.trace.chain_entry(&failure).parents.push(ChainParent {
+                        cpv: cpv.to_string(),
+                        atom: atom_to_request(&dependency.atom),
+                        unevaluated: dependency.unevaluated.clone(),
+                    });
                 }
                 return Err(failure);
             }
@@ -5366,7 +5403,10 @@ impl GraphBuilder<'_> {
             let mut rest = Vec::new();
             let mut group_probed = Vec::new();
             let mut missing_seen = false;
-            for dependency in dep_atoms.iter().filter(|dependency| dependency.kind == kind) {
+            for dependency in dep_atoms
+                .iter()
+                .filter(|dependency| dependency.kind == kind)
+            {
                 if dependency.blocker.is_some() {
                     first.push(dependency.clone());
                 } else if !self.dependency_selectable(dependency) {
@@ -5397,7 +5437,8 @@ impl GraphBuilder<'_> {
     /// ebuild after an autounmask USE change.
     fn dependency_selectable(&self, dependency: &DependencyAtom) -> bool {
         let atom = &dependency.atom;
-        self.resolver.installed_satisfies_for(atom, &dependency.required_iuse)
+        self.resolver
+            .installed_satisfies_for(atom, &dependency.required_iuse)
             || self.select_dependency(dependency).is_some()
             || self.resolver.use_change_candidate(atom).is_some()
     }
@@ -5462,7 +5503,9 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         let child_depth = dependency_depth(&installed_cpv, depth);
-        for dependency in self.dependencies_from_metadata(&installed_cpv, &metadata, false, depth)? {
+        for dependency in
+            self.dependencies_from_metadata(&installed_cpv, &metadata, false, depth)?
+        {
             if dependency.blocker.is_some() {
                 // The blockers of every installed package are collected in
                 // `collect_installed_blockers`, traversed or not.
@@ -5509,7 +5552,9 @@ impl GraphBuilder<'_> {
                             self.trace.missing_atom = Some(dependency.unevaluated.clone());
                         }
                         self.trace.missing_chain.push(installed_cpv.clone());
-                        self.trace.missing_chain_installed.push(installed_cpv.clone());
+                        self.trace
+                            .missing_chain_installed
+                            .push(installed_cpv.clone());
                     }
                     if matches!(failure, ResolveFailure::Unsatisfied(_)) {
                         self.trace.chain_entry(&failure).parents.push(ChainParent {
@@ -5520,7 +5565,8 @@ impl GraphBuilder<'_> {
                     }
                     return Err(failure);
                 }
-                let _ = self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom);
+                let _ =
+                    self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom);
             }
         }
         Ok(())
@@ -5611,15 +5657,15 @@ impl GraphBuilder<'_> {
             .all(|atom| {
                 let mut atom = atom.clone();
                 if atom.slot_operator() == Some("=") {
-                    atom.slot = atom
-                        .slot
-                        .take()
-                        .and_then(|slot| slot.slot)
-                        .map(|slot| SlotDependency {
-                            slot: Some(slot),
-                            sub_slot: None,
-                            operator: None,
-                        });
+                    atom.slot =
+                        atom.slot
+                            .take()
+                            .and_then(|slot| slot.slot)
+                            .map(|slot| SlotDependency {
+                                slot: Some(slot),
+                                sub_slot: None,
+                                operator: None,
+                            });
                 }
                 self.resolver
                     .matching_available_for(&atom, &BTreeSet::new())
@@ -6042,14 +6088,16 @@ impl GraphBuilder<'_> {
                         branch
                             .into_iter()
                             .zip(required_iuse)
-                            .map(|((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
-                                atom,
-                                unevaluated,
-                                blocker,
-                                kind,
-                                required_iuse,
-                                disjunctive: true,
-                            })
+                            .map(
+                                |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
+                                    atom,
+                                    unevaluated,
+                                    blocker,
+                                    kind,
+                                    required_iuse,
+                                    disjunctive: true,
+                                },
+                            )
                             .collect(),
                     );
                 }
@@ -6165,8 +6213,9 @@ impl GraphBuilder<'_> {
         for (index, branches) in or_choices.iter().enumerate() {
             let key = (owner.to_string(), index);
             let viable = self.viable_branch_indices(branches);
-            let (selected, chosen) =
-                self.pick_branch(&key, owner, depth, branches, &viable, &committed, or_choices, index);
+            let (selected, chosen) = self.pick_branch(
+                &key, owner, depth, branches, &viable, &committed, or_choices, index,
+            );
             self.trace.choices.push(ChoicePoint {
                 key,
                 selected,
@@ -6304,7 +6353,10 @@ impl GraphBuilder<'_> {
         let installed = self.resolver.installed;
         let mut all_installed = true;
         let mut some_installed = false;
-        for dependency in atoms.iter().filter(|dependency| dependency.blocker.is_none()) {
+        for dependency in atoms
+            .iter()
+            .filter(|dependency| dependency.blocker.is_none())
+        {
             if installed.match_atom(&dependency.atom).is_empty() {
                 all_installed = false;
             } else {
@@ -6318,7 +6370,11 @@ impl GraphBuilder<'_> {
         } else if atoms
             .iter()
             .filter(|dependency| dependency.blocker.is_none())
-            .any(|dependency| !installed.match_atom(&cp_only_atom(&dependency.atom)).is_empty())
+            .any(|dependency| {
+                !installed
+                    .match_atom(&cp_only_atom(&dependency.atom))
+                    .is_empty()
+            })
         {
             2
         } else {
@@ -6395,9 +6451,12 @@ impl GraphBuilder<'_> {
             .match_atom(&dependency.atom)
             .into_iter()
             .filter(|cpv| {
-                self.resolver.installed.metadata(cpv).is_some_and(|metadata| {
-                    metadata_has_required_iuse(metadata, &dependency.required_iuse, true)
-                })
+                self.resolver
+                    .installed
+                    .metadata(cpv)
+                    .is_some_and(|metadata| {
+                        metadata_has_required_iuse(metadata, &dependency.required_iuse, true)
+                    })
             })
             .filter(|cpv| {
                 !self.resolver.params.update
@@ -6512,7 +6571,10 @@ impl GraphBuilder<'_> {
             let mut cp_map: BTreeMap<String, String> = BTreeMap::new();
             let mut slots: Vec<(String, String)> = Vec::new();
             let mut want_update = false;
-            for dependency in branch.iter().filter(|dependency| dependency.blocker.is_none()) {
+            for dependency in branch
+                .iter()
+                .filter(|dependency| dependency.blocker.is_none())
+            {
                 let Some((cpv, installed)) = self.choice_package(dependency) else {
                     continue;
                 };
@@ -6541,9 +6603,7 @@ impl GraphBuilder<'_> {
                 .map(|cpv| package_slot_key(self.resolver.installed, cpv))
                 .collect();
             let all_installed_slots = self.choice_all_installed(branch)
-                && slots
-                    .iter()
-                    .all(|slot| installed_slots.contains(slot));
+                && slots.iter().all(|slot| installed_slots.contains(slot));
             Facts {
                 cp_map,
                 all_installed_slots,
@@ -6711,10 +6771,12 @@ impl GraphBuilder<'_> {
             });
             return Err((failure, mergelist));
         }
-        self.check_required_use().map_err(|failure| (failure, None))?;
+        self.check_required_use()
+            .map_err(|failure| (failure, None))?;
         self.check_installed_constraints()
             .map_err(|failure| (failure, None))?;
-        self.check_complete_graph().map_err(|failure| (failure, None))?;
+        self.check_complete_graph()
+            .map_err(|failure| (failure, None))?;
         let mut order = self
             .merge_order(&BTreeSet::new())
             .map_err(|failure| (failure, None))?;
@@ -6905,11 +6967,14 @@ impl GraphBuilder<'_> {
             !self.selected.contains(cpv)
                 && self.resolver.installed.metadata(cpv).is_some()
                 && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
-                && !self.blockers.iter().any(|(blocker, owner, owner_installed)| {
-                    !*owner_installed
-                        && self.selected.contains(owner)
-                        && package_matches_atom(self.resolver.installed, cpv, blocker)
-                })
+                && !self
+                    .blockers
+                    .iter()
+                    .any(|(blocker, owner, owner_installed)| {
+                        !*owner_installed
+                            && self.selected.contains(owner)
+                            && package_matches_atom(self.resolver.installed, cpv, blocker)
+                    })
         };
         let mut nomerge: BTreeSet<String> = BTreeSet::new();
         let mut stack: Vec<&String> = Vec::new();
@@ -7157,7 +7222,11 @@ impl GraphBuilder<'_> {
     /// graph still needs the owner. `_serialize_tasks` lists every such
     /// blocker, so both the uninstall planning and the failure merge list use
     /// this one rule.
-    fn installed_blocker_unsolved(&self, blocker: &Atom, owner: &str) -> Result<bool, ResolveFailure> {
+    fn installed_blocker_unsolved(
+        &self,
+        blocker: &Atom,
+        owner: &str,
+    ) -> Result<bool, ResolveFailure> {
         if self.blocked_merges(blocker, owner, true).is_empty() {
             return Ok(false);
         }
@@ -7184,7 +7253,8 @@ impl GraphBuilder<'_> {
             if blocker.blocker == Some(Blocker::Strong) {
                 return Ok(None);
             }
-            if last_owner.is_none_or(|last| positions.get(last.as_str()) < positions.get(owner.as_str()))
+            if last_owner
+                .is_none_or(|last| positions.get(last.as_str()) < positions.get(owner.as_str()))
             {
                 last_owner = Some(owner);
             }
@@ -7549,7 +7619,12 @@ impl GraphBuilder<'_> {
             if self.replace_installed.contains(&installed_parent)
                 && !self.selected.contains(&replacement_parent)
             {
-                self.rebuild_probe_parent(&installed_parent, &parent_atom, &replacement_parent, None)?;
+                self.rebuild_probe_parent(
+                    &installed_parent,
+                    &parent_atom,
+                    &replacement_parent,
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -7580,7 +7655,9 @@ impl GraphBuilder<'_> {
                 .iter()
                 .any(|parent| parent == installed_parent)
         {
-            self.trace.replace_installed.push(installed_parent.to_string());
+            self.trace
+                .replace_installed
+                .push(installed_parent.to_string());
         }
         let parent_slot_key = package_slot_key(self.resolver.available, replacement_parent);
         let parent_constraint = ProviderConstraint::Package {
@@ -7924,7 +8001,8 @@ impl GraphBuilder<'_> {
     /// so blockers inside `|| ( )` count). Build-time blockers of installed
     /// packages are ignored.
     fn collect_installed_blockers(&mut self) {
-        self.blockers.retain(|(_, _, owner_installed)| !owner_installed);
+        self.blockers
+            .retain(|(_, _, owner_installed)| !owner_installed);
         for cpv in self.resolver.installed.cpv_all() {
             let Some(metadata) = self.resolver.installed_dependency_metadata(&cpv) else {
                 continue;
@@ -8270,7 +8348,9 @@ fn metadata_has_required_iuse(
     built: bool,
 ) -> bool {
     let valid = metadata.valid_iuse(built);
-    required_iuse.iter().all(|flag| valid.contains(flag.as_str()))
+    required_iuse
+        .iter()
+        .all(|flag| valid.contains(flag.as_str()))
 }
 
 fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPackageSource {
@@ -8776,7 +8856,13 @@ impl OrderGraph<'_> {
                     if !seen.insert((node.clone(), built)) {
                         continue;
                     }
-                    for next in self.edges.get(&node).into_iter().flatten().map(|(next, _)| next) {
+                    for next in self
+                        .edges
+                        .get(&node)
+                        .into_iter()
+                        .flatten()
+                        .map(|(next, _)| next)
+                    {
                         if self.remaining.contains(next) && edge_on_path(&node, next) {
                             stack.push((next.clone(), built || hard_build(&node, next)));
                         }
@@ -8890,53 +8976,53 @@ fn topological_order(
 
         // The leaf levels NONE..MEDIUM_SOFT of `range`, in digraph order
         // (`by_name` false) or in cpv order.
-        let leaf_levels = |graph: &OrderGraph, by_name: bool| -> Option<(Vec<String>, IgnoreLevel)> {
-            for index in 0..=range.medium_soft() {
-                let mut nodes = if index == 0 {
-                    strict.clone()
-                } else {
-                    get_nodes(graph, range.level(index))
-                };
-                if nodes.is_empty() {
-                    continue;
+        let leaf_levels =
+            |graph: &OrderGraph, by_name: bool| -> Option<(Vec<String>, IgnoreLevel)> {
+                for index in 0..=range.medium_soft() {
+                    let mut nodes = if index == 0 {
+                        strict.clone()
+                    } else {
+                        get_nodes(graph, range.level(index))
+                    };
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    if by_name {
+                        nodes.sort();
+                    }
+                    // "Greedily pop all of these nodes since no relationship has
+                    // been ignored" (not in --tree mode, and, as measured with
+                    // local_check, not while asap nodes are pending: with one
+                    // asap node pending at ignore_priority None emerge pops a
+                    // single node).
+                    if index == 0 && asap_nodes.is_empty() && !tree_mode {
+                        return Some((nodes, None));
+                    }
+                    // "For optimal merge order: Only pop one node. Removing a
+                    // root node (node without a parent) will not produce a leaf
+                    // node, so avoid it": first a node with an asap parent
+                    // (parent_nodes ignoring DepPrioritySatisfiedRange.ignore_soft,
+                    // i.e. through an unsatisfied edge), then one with any
+                    // parent (mygraph.parent_nodes(node)), else nodes[0].
+                    // Measured with local_check: under drop_satisfied a level
+                    // whose nodes all lack a parent selects nothing (emerge
+                    // leaves an argument whose satisfied runtime dependency is
+                    // in a build cycle for last), and the next level is tried.
+                    let chosen = nodes
+                        .iter()
+                        .find(|cpv| {
+                            graph.remaining.iter().any(|owner| {
+                                asap_nodes.contains(owner) && graph.kept(owner, cpv, soft)
+                            })
+                        })
+                        .or_else(|| nodes.iter().find(|cpv| graph.has_parent(cpv, None)))
+                        .or_else(|| (range == PriorityRange::Normal).then(|| &nodes[0]));
+                    if let Some(chosen) = chosen {
+                        return Some((vec![chosen.clone()], range.level(index)));
+                    }
                 }
-                if by_name {
-                    nodes.sort();
-                }
-                // "Greedily pop all of these nodes since no relationship has
-                // been ignored" (not in --tree mode, and, as measured with
-                // local_check, not while asap nodes are pending: with one
-                // asap node pending at ignore_priority None emerge pops a
-                // single node).
-                if index == 0 && asap_nodes.is_empty() && !tree_mode {
-                    return Some((nodes, None));
-                }
-                // "For optimal merge order: Only pop one node. Removing a
-                // root node (node without a parent) will not produce a leaf
-                // node, so avoid it": first a node with an asap parent
-                // (parent_nodes ignoring DepPrioritySatisfiedRange.ignore_soft,
-                // i.e. through an unsatisfied edge), then one with any
-                // parent (mygraph.parent_nodes(node)), else nodes[0].
-                // Measured with local_check: under drop_satisfied a level
-                // whose nodes all lack a parent selects nothing (emerge
-                // leaves an argument whose satisfied runtime dependency is
-                // in a build cycle for last), and the next level is tried.
-                let chosen = nodes
-                    .iter()
-                    .find(|cpv| {
-                        graph
-                            .remaining
-                            .iter()
-                            .any(|owner| asap_nodes.contains(owner) && graph.kept(owner, cpv, soft))
-                    })
-                    .or_else(|| nodes.iter().find(|cpv| graph.has_parent(cpv, None)))
-                    .or_else(|| (range == PriorityRange::Normal).then(|| &nodes[0]));
-                if let Some(chosen) = chosen {
-                    return Some((vec![chosen.clone()], range.level(index)));
-                }
-            }
-            None
-        };
+                None
+            };
 
         // DepPriorityNormalRange: the leaf levels come before the runtime
         // cycle search.
@@ -8959,7 +9045,11 @@ fn topological_order(
             let nodes = get_nodes(&graph, range.level(range.medium()));
             if !nodes.is_empty() {
                 let mergeable: BTreeSet<String> = nodes.iter().cloned().collect();
-                let starts = if asap_pending { asap_nodes.clone() } else { nodes };
+                let starts = if asap_pending {
+                    asap_nodes.clone()
+                } else {
+                    nodes
+                };
                 let gather = |start: &String, ignore: IgnoreLevel| {
                     let mut group = BTreeSet::new();
                     let mut stack = vec![start.clone()];
@@ -8976,7 +9066,10 @@ fn topological_order(
                     Some(group)
                 };
                 let mut smallest: Option<BTreeSet<String>> = None;
-                for index in [PriorityRange::Normal.medium_soft(), PriorityRange::Normal.medium()] {
+                for index in [
+                    PriorityRange::Normal.medium_soft(),
+                    PriorityRange::Normal.medium(),
+                ] {
                     let gather_ignore = PriorityRange::Normal.level(index);
                     ignore_priority = gather_ignore;
                     for start in &starts {
@@ -8984,7 +9077,9 @@ fn topological_order(
                             continue;
                         }
                         if let Some(group) = gather(start, gather_ignore)
-                            && smallest.as_ref().is_none_or(|best| group.len() < best.len())
+                            && smallest
+                                .as_ref()
+                                .is_none_or(|best| group.len() < best.len())
                         {
                             smallest = Some(group);
                         }
@@ -9022,7 +9117,8 @@ fn topological_order(
         // DepPrioritySatisfiedRange.ignore_medium_soft but kept by its
         // ignore_soft.
         if !selected.is_empty() && ignore_priority.is_some() {
-            let medium_soft = PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
+            let medium_soft =
+                PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
             for node in &selected {
                 for child in graph.children(node, None, &graph.remaining) {
                     if graph.kept(node, &child, soft)
@@ -9078,7 +9174,10 @@ fn order_runtime_cycle(
     }
     let levels: Vec<IgnoreLevel> = (0..=PriorityRange::Normal.medium())
         .map(|index| PriorityRange::Normal.level(index))
-        .chain((1..=PriorityRange::Satisfied.medium()).map(|index| PriorityRange::Satisfied.level(index)))
+        .chain(
+            (1..=PriorityRange::Satisfied.medium())
+                .map(|index| PriorityRange::Satisfied.level(index)),
+        )
         .collect();
     let mut pending = group;
     let mut ordered = Vec::new();
@@ -9273,14 +9372,32 @@ mod conditional_use_dep_tests {
     // parent has foo disabled, `foo?` means `foo` when it is enabled.
     #[test]
     fn conditional_use_deps_bind_like_portage() {
-        assert_eq!(bind("app-misc/child[flag?]", &["flag"]).as_deref(), Some("[flag]"));
+        assert_eq!(
+            bind("app-misc/child[flag?]", &["flag"]).as_deref(),
+            Some("[flag]")
+        );
         assert_eq!(bind("app-misc/child[flag?]", &[]), None);
-        assert_eq!(bind("app-misc/child[!flag?]", &[]).as_deref(), Some("[-flag]"));
+        assert_eq!(
+            bind("app-misc/child[!flag?]", &[]).as_deref(),
+            Some("[-flag]")
+        );
         assert_eq!(bind("app-misc/child[!flag?]", &["flag"]), None);
-        assert_eq!(bind("app-misc/child[!flag(+)?]", &[]).as_deref(), Some("[-flag(+)]"));
-        assert_eq!(bind("app-misc/child[flag=]", &[]).as_deref(), Some("[-flag]"));
-        assert_eq!(bind("app-misc/child[!flag=]", &[]).as_deref(), Some("[flag]"));
-        assert_eq!(bind("app-misc/child[!flag=]", &["flag"]).as_deref(), Some("[-flag]"));
+        assert_eq!(
+            bind("app-misc/child[!flag(+)?]", &[]).as_deref(),
+            Some("[-flag(+)]")
+        );
+        assert_eq!(
+            bind("app-misc/child[flag=]", &[]).as_deref(),
+            Some("[-flag]")
+        );
+        assert_eq!(
+            bind("app-misc/child[!flag=]", &[]).as_deref(),
+            Some("[flag]")
+        );
+        assert_eq!(
+            bind("app-misc/child[!flag=]", &["flag"]).as_deref(),
+            Some("[-flag]")
+        );
     }
 
     fn invalid(eapi: &str, iuse: &[&str], key: &str, deps: &str) -> bool {
@@ -9306,11 +9423,31 @@ mod conditional_use_dep_tests {
         assert!(invalid("4", &[], "PDEPEND", "app-misc/child[!flag(+)?]"));
         assert!(invalid("4", &[], "RDEPEND", "flag? ( app-misc/child )"));
         assert!(invalid("4", &[], "RDEPEND", "!flag? ( app-misc/child )"));
-        assert!(!invalid("4", &["flag"], "RDEPEND", "app-misc/child[flag?,!flag=]"));
-        assert!(!invalid("4", &["flag", "other"], "RDEPEND", "app-misc/child[flag?,!other=]"));
-        assert!(!invalid("4", &["flag"], "RDEPEND", "flag? ( app-misc/child[flag] )"));
+        assert!(!invalid(
+            "4",
+            &["flag"],
+            "RDEPEND",
+            "app-misc/child[flag?,!flag=]"
+        ));
+        assert!(!invalid(
+            "4",
+            &["flag", "other"],
+            "RDEPEND",
+            "app-misc/child[flag?,!other=]"
+        ));
+        assert!(!invalid(
+            "4",
+            &["flag"],
+            "RDEPEND",
+            "flag? ( app-misc/child[flag] )"
+        ));
         // Unconditional USE deps name the child's flags, not the parent's.
-        assert!(!invalid("4", &[], "RDEPEND", "app-misc/child[other,-flag(+)]"));
+        assert!(!invalid(
+            "4",
+            &[],
+            "RDEPEND",
+            "app-misc/child[other,-flag(+)]"
+        ));
         // config._get_implicit_iuse: ARCH is implicit before IUSE_EFFECTIVE.
         assert!(!invalid("4", &[], "RDEPEND", "x86? ( app-misc/child )"));
         assert!(invalid("5", &[], "RDEPEND", "x86? ( app-misc/child )"));
@@ -9338,9 +9475,18 @@ mod conditional_use_dep_tests {
     #[test]
     fn use_reduce_errors_invalidate_package_in_token_order() {
         let syntax = |message: &str| Some(format!("dependency.syntax: DEPEND: {message}"));
-        assert_eq!(invalid_reason(&[], "bogus"), syntax("Invalid atom (bogus), token 1"));
-        assert_eq!(invalid_reason(&[], "( app-misc/a"), syntax("Missing ')' at end of string"));
-        assert_eq!(invalid_reason(&[], "app-misc/a )"), syntax("no matching '(' for ')', token 2"));
+        assert_eq!(
+            invalid_reason(&[], "bogus"),
+            syntax("Invalid atom (bogus), token 1")
+        );
+        assert_eq!(
+            invalid_reason(&[], "( app-misc/a"),
+            syntax("Missing ')' at end of string")
+        );
+        assert_eq!(
+            invalid_reason(&[], "app-misc/a )"),
+            syntax("no matching '(' for ')', token 2")
+        );
         assert_eq!(
             invalid_reason(&["flag"], "flag? app-misc/a"),
             syntax("expected: '(', got: 'app-misc/a', token 2")
@@ -9349,7 +9495,10 @@ mod conditional_use_dep_tests {
             invalid_reason(&["flag"], "app-misc/a flag?"),
             syntax("Missing '(' at end of string")
         );
-        assert_eq!(invalid_reason(&[], "|| ||"), syntax("expected: '(', got: '||', token 2"));
+        assert_eq!(
+            invalid_reason(&[], "|| ||"),
+            syntax("expected: '(', got: '||', token 2")
+        );
         assert_eq!(
             invalid_reason(&[], "|| ( )"),
             syntax("expected: dependency string, got: ')', token 2")
@@ -9359,7 +9508,10 @@ mod conditional_use_dep_tests {
             syntax("SRC_URI arrow are only allowed in SRC_URI: token 2")
         );
         // The atom inside the group fails before the group's conditional.
-        assert_eq!(invalid_reason(&[], "flag? ( bogus )"), syntax("Invalid atom (bogus), token 3"));
+        assert_eq!(
+            invalid_reason(&[], "flag? ( bogus )"),
+            syntax("Invalid atom (bogus), token 3")
+        );
         assert_eq!(
             invalid_reason(&[], "flag? ( app-misc/a )"),
             Some(
@@ -9367,7 +9519,10 @@ mod conditional_use_dep_tests {
                     .to_string()
             )
         );
-        assert_eq!(invalid_reason(&["flag"], "|| ( app-misc/a flag? ( app-misc/b ) )"), None);
+        assert_eq!(
+            invalid_reason(&["flag"], "|| ( app-misc/a flag? ( app-misc/b ) )"),
+            None
+        );
         // Atom.__init__ -> _use_dep: an item failing _get_usedep_re raises
         // InvalidAtom("Invalid use dep: '<item>'"), which use_reduce wraps.
         assert_eq!(
@@ -9428,7 +9583,9 @@ mod conditional_use_dep_tests {
                 .first()
                 .map(|entry| format!("{}: {}", entry.category, entry.message))
                 .as_deref(),
-            Some("dependency.syntax: RDEPEND: Improper context for slot-operator \"built\" atom syntax: app-misc/c:0/1=")
+            Some(
+                "dependency.syntax: RDEPEND: Improper context for slot-operator \"built\" atom syntax: app-misc/c:0/1="
+            )
         );
     }
 
@@ -9486,7 +9643,11 @@ mod conditional_use_dep_tests {
             deps: BTreeMap::from([("RDEPEND".to_string(), "app-misc/child:0/1=".to_string())]),
             ..PackageMetadata::default()
         };
-        assert!(ResolveParams::default().invalid_metadata_for(&metadata, true).is_empty());
+        assert!(
+            ResolveParams::default()
+                .invalid_metadata_for(&metadata, true)
+                .is_empty()
+        );
         // Package._validate_deps loops `for atom in atoms: ... if
         // atom.slot_operator_built: self._metadata_exception(k, ...)` with no
         // break, so each built atom of each key adds its own message (blockers
@@ -9512,7 +9673,9 @@ mod conditional_use_dep_tests {
             .map(|entry| format!("{}: {}", entry.category, entry.message))
             .collect();
         let built = |key: &str, atom: &str| {
-            format!("dependency.syntax: {key}: Improper context for slot-operator \"built\" atom syntax: {atom}")
+            format!(
+                "dependency.syntax: {key}: Improper context for slot-operator \"built\" atom syntax: {atom}"
+            )
         };
         assert_eq!(
             reasons,
@@ -9533,7 +9696,17 @@ mod conditional_use_dep_tests {
         assert!(invalid("3", &["foo"], "REQUIRED_USE", "foo"));
         assert!(!invalid("4", &["foo"], "REQUIRED_USE", "foo"));
         assert!(invalid("4", &["foo"], "REQUIRED_USE", "|| ( foo bar )"));
-        assert!(invalid("4", &["foo", "bar"], "REQUIRED_USE", "?? ( foo bar )"));
-        assert!(!invalid("5", &["foo", "bar"], "REQUIRED_USE", "?? ( foo bar )"));
+        assert!(invalid(
+            "4",
+            &["foo", "bar"],
+            "REQUIRED_USE",
+            "?? ( foo bar )"
+        ));
+        assert!(!invalid(
+            "5",
+            &["foo", "bar"],
+            "REQUIRED_USE",
+            "?? ( foo bar )"
+        ));
     }
 }

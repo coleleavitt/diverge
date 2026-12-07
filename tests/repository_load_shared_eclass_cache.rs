@@ -38,7 +38,10 @@ fn shared_eclass_digest_still_validates_each_cache_entry() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     write(&root.join("profiles/repo_name"), "shared_repo\n");
-    write(&root.join("eclass/common.eclass"), "DEPEND=\"sys-apps/common\"\n");
+    write(
+        &root.join("eclass/common.eclass"),
+        "DEPEND=\"sys-apps/common\"\n",
+    );
     let count = 120;
     for index in 0..count {
         write(
@@ -55,7 +58,11 @@ fn shared_eclass_digest_still_validates_each_cache_entry() {
         let entry = root.join(format!("metadata/md5-cache/cat-{}/pkg{index}-1", index % 7));
         replace_line(&entry, "DEPEND", &format!("sys-apps/cached-{index}"));
         if index == 61 {
-            replace_line(&entry, "_eclasses_", "common\t00000000000000000000000000000000");
+            replace_line(
+                &entry,
+                "_eclasses_",
+                "common\t00000000000000000000000000000000",
+            );
         }
     }
 

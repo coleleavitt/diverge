@@ -177,12 +177,18 @@ fn dynamic_deps_keep_built_slot_operator_atoms() {
     let mut lib2 = metadata("gentoo", "0", &[]);
     lib2.sub_slot = Some("2".to_string());
     let available = db(&[
-        ("app-misc/parent-1", metadata("gentoo", "0", &[("RDEPEND", "app-misc/lib")])),
+        (
+            "app-misc/parent-1",
+            metadata("gentoo", "0", &[("RDEPEND", "app-misc/lib")]),
+        ),
         ("app-misc/lib-1", lib1.clone()),
         ("app-misc/lib-2", lib2),
     ]);
     let installed = db(&[
-        ("app-misc/parent-1", metadata("gentoo", "0", &[("RDEPEND", "app-misc/lib:0/1=")])),
+        (
+            "app-misc/parent-1",
+            metadata("gentoo", "0", &[("RDEPEND", "app-misc/lib:0/1=")]),
+        ),
         ("app-misc/lib-1", lib1),
     ]);
     let session = session(root.path(), available, installed);
@@ -190,7 +196,11 @@ fn dynamic_deps_keep_built_slot_operator_atoms() {
     let request = EmergeRequest::parse(["--update", "--deep", "app-misc/parent"]).unwrap();
     let outcome = session.resolve(&request);
     assert_eq!(outcome.error, None, "{outcome:?}");
-    assert_eq!(outcome.mergelist, ["app-misc/lib-2", "app-misc/parent-1"], "{outcome:?}");
+    assert_eq!(
+        outcome.mergelist,
+        ["app-misc/lib-2", "app-misc/parent-1"],
+        "{outcome:?}"
+    );
 }
 
 #[test]
@@ -354,12 +364,18 @@ fn write_world(root: &Path, atoms: &[&str]) {
 fn installed_build_deps_follow_the_bdeps_param() {
     let root = tempfile::tempdir().unwrap();
     let available = db(&[
-        ("dev-util/host-1", metadata("gentoo", "0", &[("BDEPEND", "dev-util/maker")])),
+        (
+            "dev-util/host-1",
+            metadata("gentoo", "0", &[("BDEPEND", "dev-util/maker")]),
+        ),
         ("dev-util/maker-1", metadata("gentoo", "0", &[])),
         ("dev-util/maker-2", metadata("gentoo", "0", &[])),
     ]);
     let installed = db(&[
-        ("dev-util/host-1", metadata("gentoo", "0", &[("BDEPEND", "dev-util/maker")])),
+        (
+            "dev-util/host-1",
+            metadata("gentoo", "0", &[("BDEPEND", "dev-util/maker")]),
+        ),
         ("dev-util/maker-1", metadata("gentoo", "0", &[])),
     ]);
     let session = session(root.path(), available, installed);
@@ -382,7 +398,11 @@ fn installed_build_deps_follow_the_bdeps_param() {
         assert_eq!(params.built_build_deps, traversed, "{extra:?}");
         let outcome = session.resolve(&request);
         assert_eq!(outcome.error, None, "{extra:?}: {outcome:?}");
-        let expected: &[&str] = if traversed { &["dev-util/maker-2"] } else { &[] };
+        let expected: &[&str] = if traversed {
+            &["dev-util/maker-2"]
+        } else {
+            &[]
+        };
         assert_eq!(outcome.mergelist, expected, "{extra:?}: {outcome:?}");
     }
 }
@@ -408,7 +428,12 @@ fn reinstall_atoms_do_not_imply_selective() {
     assert_eq!(outcome.error, None, "{outcome:?}");
     assert_eq!(outcome.mergelist, ["dev-util/host-1"], "{outcome:?}");
 
-    for option in ["--newrepo", "--changed-deps=y", "--changed-slot=y", "--noreplace"] {
+    for option in [
+        "--newrepo",
+        "--changed-deps=y",
+        "--changed-slot=y",
+        "--noreplace",
+    ] {
         let request = EmergeRequest::parse([option, "dev-util/host"]).unwrap();
         assert!(session.resolve_params(&request).selective, "{option}");
     }
@@ -438,7 +463,11 @@ fn popped_selective_reinstalls_an_installed_argument() {
         assert!(!params.selective, "{args:?}");
         let outcome = session.resolve(&request);
         assert_eq!(outcome.error, None, "{args:?}: {outcome:?}");
-        assert_eq!(outcome.mergelist, ["dev-util/kept-1"], "{args:?}: {outcome:?}");
+        assert_eq!(
+            outcome.mergelist,
+            ["dev-util/kept-1"],
+            "{args:?}: {outcome:?}"
+        );
     }
 
     // The control: --update alone keeps "selective" and merges nothing.

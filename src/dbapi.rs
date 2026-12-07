@@ -690,10 +690,7 @@ impl PackageDb {
     /// Rebuilds this db with `edit` applied to every candidate's metadata,
     /// in insertion order, as inserting each edited candidate into a new db
     /// would. Lazy entries stay lazy: `edit` runs when one is first loaded.
-    pub fn map_metadata(
-        &self,
-        edit: Arc<dyn Fn(&mut PackageMetadata) + Send + Sync>,
-    ) -> PackageDb {
+    pub fn map_metadata(&self, edit: Arc<dyn Fn(&mut PackageMetadata) + Send + Sync>) -> PackageDb {
         let mut mapped = PackageDb::new();
         for entry in &self.entries {
             match entry {
@@ -729,9 +726,11 @@ impl PackageDb {
     /// Returns true while some entry for `cpv` is a lazy candidate whose
     /// metadata has not been loaded yet.
     pub fn is_pending(&self, cpv: &str) -> bool {
-        self.by_cpv
-            .get(cpv)
-            .is_some_and(|indexes| indexes.iter().any(|index| self.entries[*index].is_pending()))
+        self.by_cpv.get(cpv).is_some_and(|indexes| {
+            indexes
+                .iter()
+                .any(|index| self.entries[*index].is_pending())
+        })
     }
 
     /// Returns true when no packages are stored.
@@ -948,7 +947,11 @@ impl PackageDb {
         self.by_cpv
             .get(cpv)?
             .iter()
-            .filter_map(|index| self.entries[*index].get().map(|candidate| (*index, candidate)))
+            .filter_map(|index| {
+                self.entries[*index]
+                    .get()
+                    .map(|candidate| (*index, candidate))
+            })
             .max_by(|(left, left_candidate), (right, right_candidate)| {
                 left_candidate
                     .repository_priority

@@ -30,7 +30,10 @@ fn base(root: &Path) {
         &root.join("etc/portage/make.conf"),
         "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
     );
-    write(&root.join("var/db/repos/gentoo/profiles/repo_name"), "gentoo\n");
+    write(
+        &root.join("var/db/repos/gentoo/profiles/repo_name"),
+        "gentoo\n",
+    );
     write(
         &root.join("etc/portage/repos.conf"),
         &format!(
@@ -131,7 +134,10 @@ fn an_unbuilt_slot_operator_dep_below_the_deep_limit_keeps_the_installed_child()
     // With --deep the child is within depth and is updated.
     let outcome = resolve(dir.path(), &["--update", "--deep", "net-misc/client"]);
     assert_eq!(outcome.error, None);
-    assert_eq!(outcome.mergelist, ["net-misc/server-2", "net-misc/client-2"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["net-misc/server-2", "net-misc/client-2"]
+    );
 }
 
 #[test]
@@ -140,7 +146,10 @@ fn a_missing_dependency_of_an_update_falls_back_to_the_installed_version() {
     base(dir.path());
     add_ebuild(dir.path(), "net-misc/client-2", "", "net-misc/absent");
     add_installed(dir.path(), "net-misc/client-1", "", "");
-    write(&dir.path().join("var/lib/portage/world"), "net-misc/client\n");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "net-misc/client\n",
+    );
 
     let outcome = resolve(dir.path(), &["--update", "@world"]);
     assert_eq!(outcome.error, None);
@@ -165,7 +174,12 @@ fn a_missing_dependency_of_an_update_falls_back_to_the_installed_version() {
 fn a_needed_use_change_keeps_the_relaxed_runs_merge_list() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "media-gfx/viewer-1", "", "media-gfx/codec[webp]");
+    add_ebuild(
+        dir.path(),
+        "media-gfx/viewer-1",
+        "",
+        "media-gfx/codec[webp]",
+    );
     add_ebuild(dir.path(), "media-gfx/codec-1", "webp", "");
 
     let session = Session::load(dir.path(), dir.path()).unwrap();
@@ -173,7 +187,10 @@ fn a_needed_use_change_keeps_the_relaxed_runs_merge_list() {
     let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
     assert!(outcome.error.is_some());
     assert!(has_mergelist);
-    assert_eq!(outcome.mergelist, ["media-gfx/codec-1", "media-gfx/viewer-1"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["media-gfx/codec-1", "media-gfx/viewer-1"]
+    );
     assert_eq!(session.resolve(&request).mergelist, outcome.mergelist);
 
     // --autounmask=n records no USE change, so nothing is serialized.

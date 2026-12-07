@@ -93,7 +93,10 @@ fn autounmask_keep_keywords_proposes_no_keyword_changes() {
     // stays unsatisfied: success=False with no merge list and no keyword
     // changes (`test_autounmask_keep_keywords.py`).
     let available = db(&[
-        ("app-misc/Z-1", pkg_kw(&["x86"], &[("DEPEND", "app-misc/Y")])),
+        (
+            "app-misc/Z-1",
+            pkg_kw(&["x86"], &[("DEPEND", "app-misc/Y")]),
+        ),
         ("app-misc/Y-1", pkg_kw(&["~x86"], &[])),
     ]);
     let installed = PackageDb::new();
@@ -126,11 +129,14 @@ fn autounmask_reports_keyword_change_when_resolution_still_fails() {
     let resolver = Resolver::new(&available, &installed, params);
     let outcome = resolver.resolve(&["app-misc/A"]);
     assert!(!outcome.is_success());
-    assert!(matches!(outcome.error, Some(ResolveFailure::Unsatisfied(_))), "{:?}", outcome);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::Unsatisfied(_))),
+        "{:?}",
+        outcome
+    );
     assert_eq!(outcome.unstable_keywords, vec!["app-misc/B-1"]);
     assert!(!outcome.needs_autounmask());
 }
-
 
 /// Portage's first run already has the allow_unstable_keywords autounmask
 /// level (_select_pkg_highest_available_imp tries it when nothing visible
@@ -235,12 +241,18 @@ fn keyword_change_does_not_stop_an_in_run_slot_conflict_solution() {
     let available = db(&[
         ("dev-libs/A-1", pkg_kw(&["x86"], &[])),
         ("dev-libs/A-2", pkg_kw(&["~x86"], &[])),
-        ("dev-libs/B-1", pkg_kw(&["x86"], &[("DEPEND", "dev-libs/A")])),
+        (
+            "dev-libs/B-1",
+            pkg_kw(&["x86"], &[("DEPEND", "dev-libs/A")]),
+        ),
         (
             "dev-libs/C-1",
             pkg_kw(&["x86"], &[("DEPEND", ">=dev-libs/A-2")]),
         ),
-        ("dev-libs/D-1", pkg_kw(&["x86"], &[("DEPEND", "dev-libs/A")])),
+        (
+            "dev-libs/D-1",
+            pkg_kw(&["x86"], &[("DEPEND", "dev-libs/A")]),
+        ),
     ]);
     let installed = PackageDb::new();
     let params = ResolveParams::default().with_autounmask(true);
@@ -254,6 +266,11 @@ fn keyword_change_does_not_stop_an_in_run_slot_conflict_solution() {
     assert_eq!(outcome.unstable_keywords, ["dev-libs/A-2"]);
     assert_eq!(
         outcome.mergelist,
-        ["dev-libs/A-2", "dev-libs/B-1", "dev-libs/C-1", "dev-libs/D-1"]
+        [
+            "dev-libs/A-2",
+            "dev-libs/B-1",
+            "dev-libs/C-1",
+            "dev-libs/D-1"
+        ]
     );
 }

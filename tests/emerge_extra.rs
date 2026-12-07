@@ -610,7 +610,10 @@ fn argparse_usage_lists_every_option() {
         "{text}"
     );
     assert_eq!(lines[0].len(), 69);
-    assert_eq!(lines[lines.len() - 2], "              [positional_args ...]");
+    assert_eq!(
+        lines[lines.len() - 2],
+        "              [positional_args ...]"
+    );
     assert!(
         lines[lines.len() - 1].ends_with(": error: unrecognized arguments: -Z"),
         "{text}"
@@ -634,8 +637,14 @@ fn argparse_usage_lists_every_option() {
 #[test]
 fn parse_opts_value_errors_use_portage_messages() {
     for (args, message) in [
-        (&["-p", "--jobs=abc", "x/y"][..], "Invalid --jobs parameter: 'abc'\n"),
-        (&["-p", "--load-average=-1", "x/y"], "Invalid --load-average parameter: '-1'\n"),
+        (
+            &["-p", "--jobs=abc", "x/y"][..],
+            "Invalid --jobs parameter: 'abc'\n",
+        ),
+        (
+            &["-p", "--load-average=-1", "x/y"],
+            "Invalid --load-average parameter: '-1'\n",
+        ),
         (
             &["-p", "--search-similarity=200", "x/y"],
             "Invalid --search-similarity parameter (not between 0 and 100): '200'\n",
@@ -652,11 +661,17 @@ fn parse_opts_value_errors_use_portage_messages() {
             &["-p", "--buildpkg-exclude=!a/b", "x/y"],
             "Invalid Atom(s) in --buildpkg-exclude parameter: '!a/b'\n",
         ),
-        (&["-p", "--update=x", "x/y"], "argument --update: ignored explicit argument 'x'"),
+        (
+            &["-p", "--update=x", "x/y"],
+            "argument --update: ignored explicit argument 'x'",
+        ),
     ] {
         let error = diverge::run(args.iter().copied()).expect_err("usage error");
         assert_eq!(error.exit_code(), 2, "{args:?}");
         let text = error.stderr_text();
-        assert!(text.ends_with(&format!(": error: {message}\n")), "{args:?}: {text}");
+        assert!(
+            text.ends_with(&format!(": error: {message}\n")),
+            "{args:?}: {text}"
+        );
     }
 }

@@ -270,12 +270,18 @@ fn or_choice_with_an_installed_cp_keeps_the_ebuild_order() {
         ("media-libs/codec-2", pkg(&[])),
         ("sys-apps/helper-1", pkg(&[])),
     ]);
-    let installed = db(&[("media-libs/codec-1", pkg(&[])), ("sys-apps/helper-1", pkg(&[]))]);
+    let installed = db(&[
+        ("media-libs/codec-1", pkg(&[])),
+        ("sys-apps/helper-1", pkg(&[])),
+    ]);
 
-    let outcome =
-        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-office/suite"]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-office/suite"]);
 
-    assert_eq!(outcome.mergelist, ["media-libs/codec-2", "app-office/suite-1"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["media-libs/codec-2", "app-office/suite-1"]
+    );
     assert_eq!(outcome.error, None);
 }
 
@@ -323,7 +329,11 @@ fn or_choice_under_update_skips_an_installed_package_with_a_masked_ebuild() {
         pkg(&[("RDEPEND", "|| ( <media-libs/codec-2 sys-apps/helper )")]),
     );
     let helper = ("sys-apps/helper-1", pkg(&[]));
-    let with_ebuild = db(&[suite.clone(), ("media-libs/codec-1", masked), helper.clone()]);
+    let with_ebuild = db(&[
+        suite.clone(),
+        ("media-libs/codec-1", masked),
+        helper.clone(),
+    ]);
     let without_ebuild = db(&[suite, helper]);
     let installed = db(&[("media-libs/codec-1", pkg(&[]))]);
     let resolve = |available: &PackageDb, params: ResolveParams| {
@@ -331,7 +341,10 @@ fn or_choice_under_update_skips_an_installed_package_with_a_masked_ebuild() {
     };
 
     let update = resolve(&with_ebuild, ResolveParams::default().with_update(true));
-    assert_eq!(update.mergelist, ["sys-apps/helper-1", "app-office/suite-1"]);
+    assert_eq!(
+        update.mergelist,
+        ["sys-apps/helper-1", "app-office/suite-1"]
+    );
     assert_eq!(update.error, None);
     let plain = resolve(&with_ebuild, ResolveParams::default());
     assert_eq!(plain.mergelist, ["app-office/suite-1"]);

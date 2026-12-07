@@ -26,7 +26,10 @@ fn tree(root: &Path) {
         &root.join("etc/portage/make.conf"),
         "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
     );
-    write(&root.join("var/db/repos/gentoo/profiles/repo_name"), "gentoo\n");
+    write(
+        &root.join("var/db/repos/gentoo/profiles/repo_name"),
+        "gentoo\n",
+    );
     write(
         &root.join("etc/portage/repos.conf"),
         &format!(
@@ -38,7 +41,10 @@ fn tree(root: &Path) {
         &root.join("var/db/repos/gentoo/app-misc/top/top-1.ebuild"),
         "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\n",
     );
-    write(&root.join("var/lib/portage/world"), "app-misc/top\napp-misc/gone\n");
+    write(
+        &root.join("var/lib/portage/world"),
+        "app-misc/top\napp-misc/gone\n",
+    );
 }
 
 fn streams(root: &Path, args: &[&str]) -> (String, String, Option<i32>) {
@@ -46,10 +52,8 @@ fn streams(root: &Path, args: &[&str]) -> (String, String, Option<i32>) {
     session.dispatch_streams_status(&EmergeRequest::parse(args.iter().copied()).unwrap())
 }
 
-const MISSING: &str =
-    "\n!!! Ebuilds for the following packages are either all\n!!! masked or don't exist:\napp-misc/gone\n";
-const WORLD_PROBLEMS: &str =
-    "\n!!! Problems have been detected with your world file\n!!! Please run emaint --check world\n\n";
+const MISSING: &str = "\n!!! Ebuilds for the following packages are either all\n!!! masked or don't exist:\napp-misc/gone\n";
+const WORLD_PROBLEMS: &str = "\n!!! Problems have been detected with your world file\n!!! Please run emaint --check world\n\n";
 
 #[test]
 fn missing_set_atoms_go_to_stderr_and_keep_exit_zero() {
@@ -81,7 +85,8 @@ fn a_failed_pretend_resolution_still_exits_one() {
     let dir = tempfile::tempdir().unwrap();
     tree(dir.path());
     write(
-        &dir.path().join("var/db/repos/gentoo/app-misc/top/top-1.ebuild"),
+        &dir.path()
+            .join("var/db/repos/gentoo/app-misc/top/top-1.ebuild"),
         "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"app-misc/absent\"\n",
     );
     let (_, stderr, status) = streams(dir.path(), &["-p", "app-misc/top"]);

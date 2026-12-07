@@ -89,7 +89,10 @@ fn newuse_compares_only_flags_inside_iuse() {
     av.insert("a/main-1", meta("0", &[("RDEPEND", "a/b")], &[], &[]));
     av.insert("a/b-1", meta("0", &[], &["foo"], &["foo"]));
     let mut installed = PackageDb::new();
-    installed.insert("a/main-1", meta("0", &[("RDEPEND", "a/b")], &[], &["x86", "foo"]));
+    installed.insert(
+        "a/main-1",
+        meta("0", &[("RDEPEND", "a/b")], &[], &["x86", "foo"]),
+    );
     installed.insert("a/b-1", meta("0", &[], &["foo"], &["foo", "x86"]));
     let params = ResolveParams::default().with_newuse(true).with_deep(true);
     let outcome = Resolver::new(&av, &installed, params).resolve(&["a/main"]);
@@ -109,10 +112,18 @@ fn changed_use_ignores_iuse_only_change() {
     installed.insert("a/b-1", meta("0", &[], &[], &[]));
     let newuse = ResolveParams::default().with_newuse(true).with_deep(true);
     let outcome = Resolver::new(&av, &installed, newuse.clone()).resolve(&["a/main"]);
-    assert!(outcome.mergelist.contains(&"a/b-1".to_string()), "{:?}", outcome.mergelist);
+    assert!(
+        outcome.mergelist.contains(&"a/b-1".to_string()),
+        "{:?}",
+        outcome.mergelist
+    );
     let changed_use = newuse.with_changed_use_only(true);
     let outcome = Resolver::new(&av, &installed, changed_use).resolve(&["a/main"]);
-    assert!(!outcome.mergelist.contains(&"a/b-1".to_string()), "{:?}", outcome.mergelist);
+    assert!(
+        !outcome.mergelist.contains(&"a/b-1".to_string()),
+        "{:?}",
+        outcome.mergelist
+    );
 }
 
 #[test]

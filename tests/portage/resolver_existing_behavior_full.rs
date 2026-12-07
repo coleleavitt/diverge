@@ -642,10 +642,10 @@ fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
         }
         // resolver/output.py prints the counters only at verbosity 3.
         if options.contains(&"--verbose") {
-        assert!(
-            report.contains("Total: 5 package(s)"),
-            "{options:?}: {report}"
-        );
+            assert!(
+                report.contains("Total: 5 package(s)"),
+                "{options:?}: {report}"
+            );
         } else {
             assert!(!report.contains("Total:"), "{options:?}: {report}");
         }
@@ -664,10 +664,10 @@ fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
                 "{options:?}: {report}"
             );
             if options.contains(&"--verbose") {
-            assert!(
-                report.contains("Total: 1 package(s)"),
-                "{options:?}: {report}"
-            );
+                assert!(
+                    report.contains("Total: 1 package(s)"),
+                    "{options:?}: {report}"
+                );
             } else {
                 assert!(!report.contains("Total:"), "{options:?}: {report}");
             }

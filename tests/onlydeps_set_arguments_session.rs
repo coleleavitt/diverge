@@ -76,7 +76,10 @@ fn resolve(
 #[test]
 fn onlydeps_world_members_are_not_merged() {
     let (outcome, has_mergelist) = resolve(
-        &[("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"), ("sys-apps/lib-1", "")],
+        &[
+            ("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"),
+            ("sys-apps/lib-1", ""),
+        ],
         "sys-apps/top\n",
         &[],
         &["--pretend", "--onlydeps", "@world"],
@@ -89,7 +92,10 @@ fn onlydeps_world_members_are_not_merged() {
 #[test]
 fn onlydeps_world_member_pulled_by_another_member_is_merged() {
     let (outcome, _) = resolve(
-        &[("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"), ("sys-apps/lib-1", "")],
+        &[
+            ("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"),
+            ("sys-apps/lib-1", ""),
+        ],
         "sys-apps/top\nsys-apps/lib\n",
         &[],
         &["--pretend", "--onlydeps", "@world"],
@@ -103,7 +109,10 @@ fn onlydeps_unselected_argument_version_pulls_in_nothing() {
     let (outcome, _) = resolve(
         &[
             ("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"),
-            ("sys-apps/top-2", "KEYWORDS=\"~amd64\"\nRDEPEND=\"sys-apps/extra\"\n"),
+            (
+                "sys-apps/top-2",
+                "KEYWORDS=\"~amd64\"\nRDEPEND=\"sys-apps/extra\"\n",
+            ),
             ("sys-apps/lib-1", ""),
             ("sys-apps/extra-1", ""),
         ],
@@ -118,10 +127,19 @@ fn onlydeps_unselected_argument_version_pulls_in_nothing() {
 #[test]
 fn onlydeps_installed_argument_pulls_in_nothing() {
     let (outcome, _) = resolve(
-        &[("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"), ("sys-apps/lib-1", "")],
+        &[
+            ("sys-apps/top-1", "RDEPEND=\"sys-apps/lib\"\n"),
+            ("sys-apps/lib-1", ""),
+        ],
         "",
         &[("sys-apps/top-1", "sys-apps/lib")],
-        &["--pretend", "--onlydeps", "--noreplace", "sys-apps/top", "sys-apps/lib"],
+        &[
+            "--pretend",
+            "--onlydeps",
+            "--noreplace",
+            "sys-apps/top",
+            "sys-apps/lib",
+        ],
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);

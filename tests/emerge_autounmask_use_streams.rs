@@ -216,7 +216,10 @@ fn a_use_change_before_a_missing_build_dependency_stops_backtracking() {
         dir.path(),
         "sys-apps/top-2",
         "",
-        &[("DEPEND", "sys-apps/gone"), ("RDEPEND", "sys-apps/lib[gtk]")],
+        &[
+            ("DEPEND", "sys-apps/gone"),
+            ("RDEPEND", "sys-apps/lib[gtk]"),
+        ],
     );
     add_ebuild_deps(dir.path(), "sys-apps/lib-1", "gtk", &[]);
 
@@ -248,7 +251,12 @@ fn a_use_change_stops_backtracking_on_a_sibling_missing_dependency() {
         &[("RDEPEND", "sys-apps/lib[gtk] sys-apps/mid")],
     );
     add_ebuild_deps(dir.path(), "sys-apps/lib-1", "gtk", &[]);
-    add_ebuild_deps(dir.path(), "sys-apps/mid-1", "", &[("RDEPEND", "sys-apps/gone")]);
+    add_ebuild_deps(
+        dir.path(),
+        "sys-apps/mid-1",
+        "",
+        &[("RDEPEND", "sys-apps/gone")],
+    );
 
     let report = stderr(dir.path(), &["-p", "sys-apps/top"]);
     assert!(report.contains(BACKTRACK_NOTE), "{report}");
@@ -284,7 +292,10 @@ fn missing_dependencies_are_reported_in_add_pkg_deps_order() {
         dir.path(),
         "sys-apps/top-1",
         "",
-        &[("BDEPEND", "sys-apps/gone-b"), ("DEPEND", "sys-apps/gone-d")],
+        &[
+            ("BDEPEND", "sys-apps/gone-b"),
+            ("DEPEND", "sys-apps/gone-d"),
+        ],
     );
     let report = stderr(dir.path(), &["-p", "sys-apps/top"]);
     assert!(report.contains("\"sys-apps/gone-d\""), "{report}");
@@ -303,8 +314,7 @@ fn a_missing_dependency_still_backtracks_to_a_version_needing_a_use_change() {
     add_ebuild_deps(dir.path(), "cat/lib-1", "gtk", &[]);
 
     let session = Session::load(dir.path(), dir.path()).unwrap();
-    let (out, err) =
-        session.pretend_streams(&EmergeRequest::parse(["-p", "cat/top"]).unwrap());
+    let (out, err) = session.pretend_streams(&EmergeRequest::parse(["-p", "cat/top"]).unwrap());
     assert!(out.contains("cat/top-1 "), "{out}");
     assert!(!out.contains("cat/top-2"), "{out}");
     assert!(
@@ -315,7 +325,10 @@ fn a_missing_dependency_still_backtracks_to_a_version_needing_a_use_change() {
         )),
         "{err}"
     );
-    assert!(!err.contains("cat/gone\".\n(dependency required by \"cat/top-1"), "{err}");
+    assert!(
+        !err.contains("cat/gone\".\n(dependency required by \"cat/top-1"),
+        "{err}"
+    );
 }
 
 /// `_have_autounmask_changes` sees only the changes the finished run put in
@@ -334,13 +347,22 @@ fn a_plain_atom_on_an_overridden_package_does_not_stop_backtracking() {
         "",
         &[("DEPEND", "cat/gone"), ("RDEPEND", "cat/lib")],
     );
-    add_ebuild_deps(dir.path(), "cat/top-1", "", &[("RDEPEND", "cat/lib cat/other")]);
-    add_ebuild_deps(dir.path(), "cat/other-1", "", &[("RDEPEND", "cat/lib[gtk]")]);
+    add_ebuild_deps(
+        dir.path(),
+        "cat/top-1",
+        "",
+        &[("RDEPEND", "cat/lib cat/other")],
+    );
+    add_ebuild_deps(
+        dir.path(),
+        "cat/other-1",
+        "",
+        &[("RDEPEND", "cat/lib[gtk]")],
+    );
     add_ebuild_deps(dir.path(), "cat/lib-1", "gtk", &[]);
 
     let session = Session::load(dir.path(), dir.path()).unwrap();
-    let (out, err) =
-        session.pretend_streams(&EmergeRequest::parse(["-p", "cat/top"]).unwrap());
+    let (out, err) = session.pretend_streams(&EmergeRequest::parse(["-p", "cat/top"]).unwrap());
     assert!(out.contains("cat/top-1 "), "{out}");
     assert!(!out.contains("cat/top-2"), "{out}");
     assert!(
@@ -385,7 +407,6 @@ fn a_use_change_overrides_the_users_package_use() {
         );
     }
 }
-
 
 fn add_installed_with_use(root: &Path, cat_pkg_ver: &str, iuse: &str, use_flags: &str) {
     let pkg = root.join("var/db/pkg").join(cat_pkg_ver);
@@ -496,7 +517,6 @@ fn a_refused_argument_lists_its_use_matching_ebuilds_as_masked_by_nothing() {
          \n"
     );
 }
-
 
 fn base_with_arch_implicit(root: &Path) {
     base(root);

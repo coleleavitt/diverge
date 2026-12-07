@@ -80,8 +80,10 @@ fn binary_argparse_error_exits_two() {
     let out = run(&["--definitely-not-an-option"], dir.path());
     assert!(!out.status.success());
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr)
-        .contains(": error: unrecognized arguments: --definitely-not-an-option"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(": error: unrecognized arguments: --definitely-not-an-option")
+    );
 }
 
 #[test]
@@ -103,7 +105,10 @@ fn default_opts_option_error_comes_before_the_target_check() {
         stderr.contains(": error: Invalid --jobs parameter: 'x'"),
         "stderr: {stderr}"
     );
-    assert!(!stderr.contains("is not a valid package atom"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("is not a valid package atom"),
+        "stderr: {stderr}"
+    );
 
     // Without the bad default, the same target gets run_action's report.
     fixture(dir.path());

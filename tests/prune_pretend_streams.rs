@@ -93,7 +93,10 @@ fn without_arguments_lower_versions_are_pruned_without_counts() {
     installed(dir.path(), "app-text/alpha-1", "1", "");
     installed(dir.path(), "app-text/alpha-2", "2", "");
     let (stdout, stderr, status) = run(dir.path(), &["--prune", "--pretend", "--quiet"]);
-    assert_eq!(stdout, "app-text/alpha: 1 none 2 \n\nAll selected packages: =app-text/alpha-1\n");
+    assert_eq!(
+        stdout,
+        "app-text/alpha: 1 none 2 \n\nAll selected packages: =app-text/alpha-1\n"
+    );
     assert_eq!(stderr, NO_SYSTEM);
     assert_eq!(status, Some(0));
 }
@@ -107,9 +110,11 @@ fn deselect_no_keeps_the_world_slot() {
     installed(dir.path(), "app-text/alpha-2", "2", "");
     let (stdout, _, status) = run(dir.path(), &["--prune", "--pretend", "--deselect=n"]);
     assert!(
-        stdout.ends_with(">>> No packages selected for removal by prune\n\
+        stdout.ends_with(
+            ">>> No packages selected for removal by prune\n\
              >>> To see reverse dependencies, use --verbose\n\
-             >>> To ignore dependencies, use --nodeps\n"),
+             >>> To ignore dependencies, use --nodeps\n"
+        ),
         "{stdout}"
     );
     assert_eq!(status, Some(0));
@@ -123,7 +128,10 @@ fn a_missing_dependency_report_ends_with_the_nodeps_hint() {
     installed(dir.path(), "app-text/beta-1", "0", "app-text/absent");
     let (stdout, stderr, status) = run(dir.path(), &["--prune", "--pretend"]);
     assert_eq!(stdout, CALCULATING);
-    assert!(stderr.contains(" *   app-text/absent pulled in by:\n"), "{stderr}");
+    assert!(
+        stderr.contains(" *   app-text/absent pulled in by:\n"),
+        "{stderr}"
+    );
     assert!(
         stderr.ends_with(
             " * be possible to satisfy their dependencies.\n * \n\
@@ -144,7 +152,10 @@ fn short_names_are_expanded_against_the_installed_packages() {
     installed(dir.path(), "app-text/alpha-2", "2", "");
     installed(dir.path(), "app-text/beta-1", "0", "");
     let (stdout, _, status) = run(dir.path(), &["--prune", "--pretend", "--quiet", "alpha"]);
-    assert_eq!(stdout, "app-text/alpha: 1 none 2 \n\nAll selected packages: =app-text/alpha-1\n");
+    assert_eq!(
+        stdout,
+        "app-text/alpha: 1 none 2 \n\nAll selected packages: =app-text/alpha-1\n"
+    );
     assert_eq!(status, Some(0));
 
     let (stdout, stderr, status) = run(dir.path(), &["--prune", "--pretend", "absent"]);

@@ -137,7 +137,11 @@ fn quiet_with_nothing_to_remove_prints_nothing() {
 #[test]
 fn verbose_shows_what_pulls_each_package_in() {
     let dir = tree(&["app-text/alpha"]);
-    installed(dir.path(), "app-text/alpha-1", "app-text/beta app-text/alpha");
+    installed(
+        dir.path(),
+        "app-text/alpha-1",
+        "app-text/beta app-text/alpha",
+    );
     installed(dir.path(), "app-text/beta-1", "");
     let (stdout, _, _) = run(dir.path(), &["--depclean", "--pretend", "--verbose"]);
     assert!(
@@ -156,8 +160,7 @@ fn verbose_shows_what_pulls_each_package_in() {
 fn an_argument_matching_nothing_selects_nothing() {
     let dir = tree(&["app-text/alpha"]);
     installed(dir.path(), "app-text/alpha-1", "");
-    let (stdout, stderr, status) =
-        run(dir.path(), &["--depclean", "--pretend", "app-text/omega"]);
+    let (stdout, stderr, status) = run(dir.path(), &["--depclean", "--pretend", "app-text/omega"]);
     assert_eq!(stdout, ">>> No packages selected for removal by depclean\n");
     assert_eq!(stderr, "--- Couldn't find 'app-text/omega' to depclean.\n");
     assert_eq!(status, Some(1));
@@ -168,7 +171,11 @@ fn an_argument_matching_nothing_selects_nothing() {
 #[test]
 fn an_any_of_choice_in_the_graph_keeps_the_other_choice_removable() {
     let dir = tree(&["app-text/alpha", "app-text/delta"]);
-    installed(dir.path(), "app-text/alpha-1", "|| ( app-text/beta app-text/gamma )");
+    installed(
+        dir.path(),
+        "app-text/alpha-1",
+        "|| ( app-text/beta app-text/gamma )",
+    );
     installed(dir.path(), "app-text/beta-1", "");
     installed(dir.path(), "app-text/gamma-1", "");
     installed(dir.path(), "app-text/delta-1", "app-text/gamma");

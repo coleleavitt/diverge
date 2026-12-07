@@ -151,7 +151,13 @@ fn add_installed(root: &Path, cat_pkg_ver: &str) {
 fn an_emptytree_any_of_reports_the_installed_masked_choice() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "dev-libs/A-1", "amd64", "", "|| ( dev-libs/X dev-libs/C )");
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "amd64",
+        "",
+        "|| ( dev-libs/X dev-libs/C )",
+    );
     add_ebuild(dir.path(), "dev-libs/C-1", "~amd64", "", "");
     add_installed(dir.path(), "dev-libs/C-1");
 
@@ -168,7 +174,6 @@ fn an_emptytree_any_of_reports_the_installed_masked_choice() {
         )
     );
 }
-
 
 fn add_raw_ebuild(root: &Path, cat_pkg_ver: &str, body: &str) {
     let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
@@ -190,7 +195,11 @@ fn add_raw_ebuild(root: &Path, cat_pkg_ver: &str, body: &str) {
 fn an_argument_with_invalid_metadata_is_reported_as_masked() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_raw_ebuild(dir.path(), "net-misc/qq-1", "RDEPEND=\"net-misc/rr[zz?]\"\n");
+    add_raw_ebuild(
+        dir.path(),
+        "net-misc/qq-1",
+        "RDEPEND=\"net-misc/rr[zz?]\"\n",
+    );
     add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz\"\n");
 
     assert_eq!(
@@ -329,7 +338,11 @@ fn a_malformed_atom_masks_its_ebuild() {
 fn a_flag_named_twice_in_use_deps_is_valid() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_raw_ebuild(dir.path(), "net-misc/qq-1", "IUSE=\"zz\"\nRDEPEND=\"net-misc/rr[zz?,!zz=]\"\n");
+    add_raw_ebuild(
+        dir.path(),
+        "net-misc/qq-1",
+        "IUSE=\"zz\"\nRDEPEND=\"net-misc/rr[zz?,!zz=]\"\n",
+    );
     add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz\"\n");
 
     let problems = stderr(dir.path(), &["-p", "net-misc/qq"]);
@@ -343,7 +356,11 @@ fn a_flag_named_twice_in_use_deps_is_valid() {
 fn conflicting_use_dep_defaults_mask_the_ebuild() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_raw_ebuild(dir.path(), "net-misc/qq-1", "RDEPEND=\"net-misc/rr[zz(+),zz(-)]\"\n");
+    add_raw_ebuild(
+        dir.path(),
+        "net-misc/qq-1",
+        "RDEPEND=\"net-misc/rr[zz(+),zz(-)]\"\n",
+    );
     add_raw_ebuild(dir.path(), "net-misc/rr-1", "");
 
     assert_eq!(
@@ -379,11 +396,24 @@ fn add_ebuild_text(root: &Path, cat_pkg_ver: &str, body: &str) {
 fn an_unsupported_eapi_ebuild_is_reported_as_eapi_masked() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "sys-apps/top-1", "amd64", "", ">=sys-apps/low-2");
+    add_ebuild(
+        dir.path(),
+        "sys-apps/top-1",
+        "amd64",
+        "",
+        ">=sys-apps/low-2",
+    );
     add_ebuild(dir.path(), "sys-apps/low-1", "amd64", "", "");
-    add_ebuild_text(dir.path(), "sys-apps/low-2", "EAPI=42\nSLOT=0\nKEYWORDS=\"~amd64\"\n");
+    add_ebuild_text(
+        dir.path(),
+        "sys-apps/low-2",
+        "EAPI=42\nSLOT=0\nKEYWORDS=\"~amd64\"\n",
+    );
     add_ebuild_text(dir.path(), "sys-apps/low-3", "# header\nEAPI=\"x-y\"\n");
-    write(&dir.path().join("etc/portage/package.mask"), "=sys-apps/low-2\n");
+    write(
+        &dir.path().join("etc/portage/package.mask"),
+        "=sys-apps/low-2\n",
+    );
 
     assert_eq!(
         stderr(dir.path(), &["-p", "sys-apps/top"]),
@@ -402,7 +432,6 @@ fn an_unsupported_eapi_ebuild_is_reported_as_eapi_masked() {
     );
     // The supported older version still resolves.
     let session = Session::load(dir.path(), dir.path()).unwrap();
-    let streams =
-        session.pretend_streams(&EmergeRequest::parse(["-p", "sys-apps/low"]).unwrap());
+    let streams = session.pretend_streams(&EmergeRequest::parse(["-p", "sys-apps/low"]).unwrap());
     assert!(streams.0.contains("sys-apps/low-1"), "{}", streams.0);
 }

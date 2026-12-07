@@ -255,7 +255,12 @@ fn unsolvable_blocker_in_satisfied_build_cycle_keeps_merge_list() {
     );
     assert_eq!(
         outcome.mergelist,
-        vec!["dev-libs/C-1", "dev-libs/B-1", "dev-libs/A-2", "!dev-libs/C"]
+        vec![
+            "dev-libs/C-1",
+            "dev-libs/B-1",
+            "dev-libs/A-2",
+            "!dev-libs/C"
+        ]
     );
 }
 
@@ -269,7 +274,10 @@ fn build_cycle_breaks_at_runtime_dependency_installed_package_satisfies() {
             "dev-libs/A-2",
             pkg(&[("DEPEND", "dev-libs/B"), ("RDEPEND", "dev-libs/C")]),
         ),
-        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A !dev-libs/C")])),
+        (
+            "dev-libs/B-1",
+            pkg(&[("RDEPEND", "dev-libs/A !dev-libs/C")]),
+        ),
         ("dev-libs/C-1", pkg(&[])),
     ]);
     let mut installed = PackageDb::new();
@@ -278,7 +286,12 @@ fn build_cycle_breaks_at_runtime_dependency_installed_package_satisfies() {
     let outcome = resolver.resolve(&["dev-libs/A"]);
     assert_eq!(
         outcome.mergelist,
-        vec!["dev-libs/C-1", "dev-libs/B-1", "dev-libs/A-2", "!dev-libs/C"]
+        vec![
+            "dev-libs/C-1",
+            "dev-libs/B-1",
+            "dev-libs/A-2",
+            "!dev-libs/C"
+        ]
     );
 }
 

@@ -27,7 +27,10 @@ fn base(root: &Path) {
         &root.join("etc/portage/make.conf"),
         "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
     );
-    write(&root.join("var/db/repos/gentoo/profiles/repo_name"), "gentoo\n");
+    write(
+        &root.join("var/db/repos/gentoo/profiles/repo_name"),
+        "gentoo\n",
+    );
     write(
         &root.join("etc/portage/repos.conf"),
         &format!(

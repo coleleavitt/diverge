@@ -60,12 +60,24 @@ fn duplicate_use_flag_only_conflicting_defaults_invalid() {
     // (InvalidAtom "Invalid use dep: '%s'").
     assert!(Atom::parse_with_options("dev-libs/A[foo,foo]", WILD).is_ok());
     assert!(Atom::parse_with_options("dev-libs/A[foo?,!foo=]", WILD).is_ok());
-    assert_eq!(err("dev-libs/A[foo(+),foo(-)]"), AtomError::InvalidUseDependency);
-    assert_eq!(err("dev-libs/A[foo(-)?,-foo(+)]"), AtomError::InvalidUseDependency);
+    assert_eq!(
+        err("dev-libs/A[foo(+),foo(-)]"),
+        AtomError::InvalidUseDependency
+    );
+    assert_eq!(
+        err("dev-libs/A[foo(-)?,-foo(+)]"),
+        AtomError::InvalidUseDependency
+    );
     // Checked against emerge: an item with no default conflicts with a
     // (+)/(-) one for the same flag too (no_default).
-    assert_eq!(err("dev-libs/A[foo(+),foo]"), AtomError::InvalidUseDependency);
-    assert_eq!(err("dev-libs/A[foo,foo(-)?]"), AtomError::InvalidUseDependency);
+    assert_eq!(
+        err("dev-libs/A[foo(+),foo]"),
+        AtomError::InvalidUseDependency
+    );
+    assert_eq!(
+        err("dev-libs/A[foo,foo(-)?]"),
+        AtomError::InvalidUseDependency
+    );
 }
 
 #[test]
@@ -75,8 +87,15 @@ fn use_dep_default_follows_the_conditional_suffix_invalid() {
     // the suffix (or two defaults) fails the regex and raises InvalidAtom.
     assert_eq!(err("dev-libs/A[foo=(+)]"), AtomError::InvalidUseDependency);
     assert_eq!(err("dev-libs/A[!foo?(-)]"), AtomError::InvalidUseDependency);
-    assert_eq!(err("dev-libs/A[foo(+)(-)]"), AtomError::InvalidUseDependency);
-    for input in ["dev-libs/A[foo(+)=]", "dev-libs/A[!foo(-)?]", "dev-libs/A[-foo(+)]"] {
+    assert_eq!(
+        err("dev-libs/A[foo(+)(-)]"),
+        AtomError::InvalidUseDependency
+    );
+    for input in [
+        "dev-libs/A[foo(+)=]",
+        "dev-libs/A[!foo(-)?]",
+        "dev-libs/A[-foo(+)]",
+    ] {
         assert!(Atom::parse_with_options(input, WILD).is_ok(), "{input}");
     }
 }

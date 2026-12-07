@@ -135,16 +135,33 @@ fn chain_line(cpv_flags: &str) -> String {
 fn the_start_node_matches_the_evaluated_atom_exactly() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "cat/a-1", "5", "0", "+foo", "foo? ( cat/d[foo=] )");
+    add_ebuild(
+        dir.path(),
+        "cat/a-1",
+        "5",
+        "0",
+        "+foo",
+        "foo? ( cat/d[foo=] )",
+    );
     let err = stderr(dir.path(), &["-p", "cat/a"]);
-    assert!(err.contains("there are no ebuilds to satisfy \"cat/d[foo=]\""), "{err}");
+    assert!(
+        err.contains("there are no ebuilds to satisfy \"cat/d[foo=]\""),
+        "{err}"
+    );
     assert!(err.contains(&chain_line("cat/a-1::gentoo")), "{err}");
 
     // An unconditional token equal to the atom: a different token with the
     // same package (cat/d[bar]) does not make its conditional affecting.
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "cat/a-1", "5", "0", "+foo", "cat/d foo? ( cat/d[bar] )");
+    add_ebuild(
+        dir.path(),
+        "cat/a-1",
+        "5",
+        "0",
+        "+foo",
+        "cat/d foo? ( cat/d[bar] )",
+    );
     let err = stderr(dir.path(), &["-p", "cat/a"]);
     assert!(err.contains(&chain_line("cat/a-1::gentoo")), "{err}");
 
@@ -163,7 +180,14 @@ fn the_start_node_matches_the_evaluated_atom_exactly() {
 fn outer_parents_match_the_unevaluated_atom_exactly() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "cat/top-1", "5", "0", "+foo bar", "foo? ( cat/a ) bar? ( cat/a[baz] )");
+    add_ebuild(
+        dir.path(),
+        "cat/top-1",
+        "5",
+        "0",
+        "+foo bar",
+        "foo? ( cat/a ) bar? ( cat/a[baz] )",
+    );
     add_ebuild(dir.path(), "cat/a-1", "5", "0", "baz", "cat/d");
     let err = stderr(dir.path(), &["-p", "cat/top"]);
     assert!(
@@ -177,8 +201,22 @@ fn outer_parents_match_the_unevaluated_atom_exactly() {
 
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "cat/top-1", "5", "0", "+foo", "foo? ( cat/a[foo?] )");
-    add_ebuild(dir.path(), "cat/a-1", "5", "0", "+foo", "foo? ( cat/d[foo?] )");
+    add_ebuild(
+        dir.path(),
+        "cat/top-1",
+        "5",
+        "0",
+        "+foo",
+        "foo? ( cat/a[foo?] )",
+    );
+    add_ebuild(
+        dir.path(),
+        "cat/a-1",
+        "5",
+        "0",
+        "+foo",
+        "foo? ( cat/d[foo?] )",
+    );
     let err = stderr(dir.path(), &["-p", "cat/top"]);
     assert!(
         err.contains(&format!(
@@ -196,7 +234,14 @@ fn outer_parents_match_the_unevaluated_atom_exactly() {
 fn autounmask_comments_match_the_unevaluated_atom_exactly() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
-    add_ebuild(dir.path(), "cat/top-1", "5", "0", "+foo bar", "foo? ( cat/b[x] ) bar? ( cat/b[y] )");
+    add_ebuild(
+        dir.path(),
+        "cat/top-1",
+        "5",
+        "0",
+        "+foo bar",
+        "foo? ( cat/b[x] ) bar? ( cat/b[y] )",
+    );
     add_ebuild(dir.path(), "cat/b-1", "5", "0", "x y", "");
     let err = stderr(dir.path(), &["-p", "cat/top"]);
     assert!(
@@ -216,7 +261,10 @@ fn an_invalid_ebuild_in_another_repo_is_not_listed() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     base(root);
-    write(&root.join("var/db/repos/other/profiles/repo_name"), "other\n");
+    write(
+        &root.join("var/db/repos/other/profiles/repo_name"),
+        "other\n",
+    );
     write(
         &root.join("etc/portage/repos.conf"),
         &format!(
@@ -237,5 +285,8 @@ fn an_invalid_ebuild_in_another_repo_is_not_listed() {
 
     // The same atom without the repo lists it (slot ignored).
     let err = stderr(root, &["-p", "cat/c:2"]);
-    assert!(err.contains("- cat/c-1::gentoo (masked by: invalid: "), "{err}");
+    assert!(
+        err.contains("- cat/c-1::gentoo (masked by: invalid: "),
+        "{err}"
+    );
 }

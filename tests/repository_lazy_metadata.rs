@@ -71,8 +71,8 @@ fn pretend_nodeps_reads_only_the_argument_package() {
     }
 
     // A dependency walk reads what it visits; whole-tree views read the rest.
-    let (stdout, _) = session
-        .pretend_streams(&EmergeRequest::parse(["--pretend", "sys-apps/alpha"]).unwrap());
+    let (stdout, _) =
+        session.pretend_streams(&EmergeRequest::parse(["--pretend", "sys-apps/alpha"]).unwrap());
     assert!(stdout.contains("sys-libs/beta-1"), "{stdout}");
     assert!(session.available.is_pending("sys-libs/gamma-3"));
     assert_eq!(session.available.len(), 5);
@@ -81,11 +81,17 @@ fn pretend_nodeps_reads_only_the_argument_package() {
 
 #[test]
 fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
+    use std::sync::Arc;
+
     use diverge::dbapi::{
-        DbKind, LazyCandidate, PackageCandidate, PackageDb, PackageIdentity, PackageMetadata,
+        DbKind,
+        LazyCandidate,
+        PackageCandidate,
+        PackageDb,
+        PackageIdentity,
+        PackageMetadata,
         RootRole,
     };
-    use std::sync::Arc;
 
     let identity = |cpv: &str| PackageIdentity::new(cpv, "main", RootRole::Running, DbKind::Ebuild);
     let mut db = PackageDb::new();
@@ -95,7 +101,9 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
             readable.then(|| {
                 let mut metadata = PackageMetadata::default();
                 metadata.slot = Some("0".to_string());
-                metadata.deps.insert("IDEPEND".to_string(), "x11-misc/psi".to_string());
+                metadata
+                    .deps
+                    .insert("IDEPEND".to_string(), "x11-misc/psi".to_string());
                 PackageCandidate::new(loaded.clone(), metadata, 0)
             })
         }));
@@ -104,8 +112,14 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
         metadata.deps.remove("IDEPEND");
     }));
     assert!(mapped.is_pending("x11-misc/omega-1"));
-    assert_eq!(mapped.match_str("x11-misc/omega").unwrap(), ["x11-misc/omega-1"]);
-    assert_eq!(mapped.metadata("x11-misc/omega-1").unwrap().raw("IDEPEND"), None);
+    assert_eq!(
+        mapped.match_str("x11-misc/omega").unwrap(),
+        ["x11-misc/omega-1"]
+    );
+    assert_eq!(
+        mapped.metadata("x11-misc/omega-1").unwrap().raw("IDEPEND"),
+        None
+    );
     assert_eq!(
         db.metadata("x11-misc/omega-1").unwrap().raw("IDEPEND"),
         Some("x11-misc/psi")
