@@ -231,3 +231,79 @@ fn depclean_and_prune_abort_on_empty_world_set() {
         );
     }
 }
+
+// actions.py run_action hands depclean and prune to action_uninstall, which
+// checks the arguments itself: an argument that is no valid package atom is
+// tried as `Atom(x, allow_repo=True, allow_wildcard=True)` and stands for
+// every installed package it matches (`vardb.cpv_all()` with
+// match_from_list); `files and not valid_atoms` returns 1 with no output.
+#[test]
+fn depclean_pretend_expands_wildcard_arguments_like_action_uninstall() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = Session::load(root, root).expect("session");
+
+    let request =
+        EmergeRequest::parse(["--depclean", "--pretend", "dev-libs/orph*"]).expect("request");
+    let (stdout, stderr, status) = session.dispatch_streams_status(&request);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(
+        stdout.contains(" dev-libs/orphan\n    selected: 1 \n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("All selected packages: =dev-libs/orphan-1\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("dev-libs/keep-1"), "{stdout}");
+    assert!(!stderr.contains("not a valid package atom"), "{stderr}");
+
+    let request = EmergeRequest::parse(["--depclean", "--pretend", "app-misc/*"]).expect("request");
+    assert_eq!(
+        session.dispatch_streams_status(&request),
+        (String::new(), String::new(), Some(1))
+    );
+}
+
+// action_uninstall's ignore_missing_eq is only for clean, rage-clean and
+// unmerge: depclean rejects a version without an operator with run_action's
+// "is not a valid package atom" text.
+#[test]
+fn depclean_pretend_rejects_versions_without_operator() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = Session::load(root, root).expect("session");
+
+    let request =
+        EmergeRequest::parse(["--depclean", "--pretend", "dev-libs/orphan-1"]).expect("request");
+    assert_eq!(
+        session.dispatch_streams_status(&request),
+        (
+            String::new(),
+            "!!! 'dev-libs/orphan-1' is not a valid package atom.\n\
+             !!! Please check ebuild(5) for full details.\n"
+                .to_string(),
+            Some(1)
+        )
+    );
+}
+
+// action_deselect also gets action_uninstall's valid_atoms: a wildcard stands
+// for the installed cps it matches, and a short name is dep_expanded against
+// the vardb before the world file is searched.
+#[test]
+fn deselect_pretend_takes_action_uninstall_arguments() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = Session::load(root, root).expect("session");
+
+    for target in ["dev-libs/k*", "keep"] {
+        let request = EmergeRequest::parse(["--deselect", "--pretend", target]).expect("request");
+        let (stdout, stderr, _) = session.dispatch_streams_status(&request);
+        assert_eq!(
+            stdout, ">>> Would remove dev-libs/keep from \"world\" favorites file...\n",
+            "{target}"
+        );
+        assert_eq!(stderr, "", "{target}");
+    }
+}

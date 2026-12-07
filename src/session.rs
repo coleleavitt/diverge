@@ -3365,6 +3365,13 @@ impl Session {
         let mut world = crate::sets::WorldFile::parse(
             &std::fs::read_to_string(&world_path).unwrap_or_default(),
         );
+        // action_deselect gets action_uninstall's valid_atoms after
+        // dep_expand; owner lookups (path arguments) are not ported and an
+        // abort was reported before (`dispatch_action_streams`).
+        let targets = match self.uninstall_arguments(&request.raw_targets, false) {
+            UninstallArguments::Atoms(arguments) => self.removal_argument_atoms(&arguments),
+            UninstallArguments::Abort(_) | UninstallArguments::Unported => Vec::new(),
+        };
         let mut output = String::new();
         let mut changed = false;
         for selected in world.atoms().to_vec() {
@@ -3377,7 +3384,7 @@ impl Session {
             ) else {
                 continue;
             };
-            let matches = request.targets.iter().any(|target| {
+            let matches = targets.iter().any(|target| {
                 target.intersects(&selected_atom)
                     && !(target.slot.is_some() && selected_atom.slot.is_none())
                     && !(target.repo.is_some() && selected_atom.repo.is_none())
@@ -4386,11 +4393,18 @@ impl Session {
                 || (request.action == EmergeAction::Depclean && !request.options.ask.is_yes()))
             && request.options.sync_submodule.is_empty()
         {
-            if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
-                return (String::new(), problem, Some(1));
+            // action_uninstall checks the arguments (ignore_missing_eq is
+            // False for depclean and prune) and passes valid_atoms on to
+            // action_depclean.
+            match self.uninstall_arguments(&request.raw_targets, false) {
+                UninstallArguments::Atoms(arguments) => {
+                    let (stdout, stderr, status) =
+                        self.depclean_pretend_streams(request, &arguments);
+                    return (stdout, stderr, Some(status));
+                }
+                UninstallArguments::Abort(problem) => return (String::new(), problem, Some(1)),
+                UninstallArguments::Unported => {}
             }
-            let (stdout, stderr, status) = self.depclean_pretend_streams(request);
-            return (stdout, stderr, Some(status));
         }
         // A real unmerge under --ask keeps the confirmation path below.
         if request.action == EmergeAction::Unmerge
@@ -4456,7 +4470,16 @@ impl Session {
             if checks_sets && let Some(problem) = self.removal_set_configuration_problem() {
                 return (String::new(), problem, None);
             }
-            if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
+            if request.action == EmergeAction::Deselect {
+                // action_uninstall's argument check runs before
+                // action_deselect (ambiguous names included).
+                if request.options.sync_submodule.is_empty()
+                    && let UninstallArguments::Abort(problem) =
+                        self.uninstall_arguments(&request.raw_targets, false)
+                {
+                    return (String::new(), problem, Some(1));
+                }
+            } else if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
                 return (String::new(), problem, None);
             }
         }
@@ -4588,47 +4611,14 @@ impl Session {
             return Some((stdout, stderr, true));
         }
 
-        // action_uninstall's argument check.
-        let mut valid_atoms: Vec<String> = Vec::new();
-        for argument in &files {
-            if let Some(expanded) = self.expand_installed_wildcard(argument) {
-                valid_atoms.extend(expanded);
-                continue;
-            }
-            let atom_text = if crate::atom::is_valid_package_atom(argument, true) {
-                argument.clone()
-            } else if crate::atom::is_valid_package_atom(&format!("={argument}"), true) {
-                format!("={argument}")
-            } else if argument.starts_with('/') || argument.starts_with("./") {
-                // Owner lookups (iter_owners) are not ported.
-                return None;
-            } else {
-                stderr.push_str(&format!(
-                    "!!! '{argument}' is not a valid package atom.\n\
-                     !!! Please check ebuild(5) for full details.\n"
-                ));
-                return Some((stdout, stderr, true));
-            };
-            // dep_expand(x, mydb=vardb) raises AmbiguousPackageName for any
-            // argument without a category, operator, slot or USE dep included.
-            if let Some((_, name, _)) = uncategorized_atom_name(&atom_text)
-                && let Some(problem) = self.ambiguous_installed_name(argument, &name)
-            {
+        let valid_atoms = match self.uninstall_arguments(&files, true) {
+            UninstallArguments::Atoms(atoms) => atoms,
+            UninstallArguments::Abort(problem) => {
                 stderr.push_str(&problem);
                 return Some((stdout, stderr, true));
             }
-            if atom_has_use_conditional(&atom_text) {
-                stderr.push_str(&format!(
-                    "\n\n!!! '{argument}' contains a conditional which is not allowed.\n\
-                     !!! Please check ebuild(5) for full details.\n"
-                ));
-                return Some((stdout, stderr, true));
-            }
-            valid_atoms.push(atom_text);
-        }
-        if !files.is_empty() && valid_atoms.is_empty() {
-            return Some((stdout, stderr, true));
-        }
+            UninstallArguments::Unported => return None,
+        };
 
         if !quiet {
             let warning = format!(
@@ -4737,6 +4727,65 @@ impl Session {
             }
         }
         out
+    }
+
+    /// `action_uninstall`'s argument check (_emerge/actions.py), which
+    /// run_action reaches for "clean", "depclean", "deselect", "prune",
+    /// "unmerge" and "rage-clean" ("Ensure atoms are valid before calling
+    /// unmerge()"). For each argument in order:
+    /// `is_valid_package_atom(x, allow_repo=True)`, or with
+    /// `ignore_missing_eq` (`action in ("clean", "rage-clean", "unmerge")`)
+    /// `is_valid_package_atom("=" + x)`; `dep_expand`'s
+    /// `AmbiguousPackageName` and a USE conditional abort. A path argument
+    /// (`os.sep` or `os.curdir + os.sep`) goes to the owner lookup, which is
+    /// not ported (`Unported`). Anything else is tried as a wildcard atom
+    /// (`Atom(x, allow_repo=True, allow_wildcard=True)`) standing for the
+    /// installed cps it matches; one that does not parse aborts with "'x' is
+    /// not a valid package atom.". Every abort returns 1, and so does
+    /// `files and not valid_atoms`, silently.
+    fn uninstall_arguments(&self, files: &[String], ignore_missing_eq: bool) -> UninstallArguments {
+        let mut valid_atoms: Vec<String> = Vec::new();
+        for argument in files {
+            // Tried first, though action_uninstall's else branch holds it: a
+            // wildcard atom is neither a valid plain atom nor a path.
+            if let Some(expanded) = self.expand_installed_wildcard(argument) {
+                valid_atoms.extend(expanded);
+                continue;
+            }
+            let atom_text = if crate::atom::is_valid_package_atom(argument, true) {
+                argument.clone()
+            } else if ignore_missing_eq
+                && crate::atom::is_valid_package_atom(&format!("={argument}"), true)
+            {
+                format!("={argument}")
+            } else if argument.starts_with('/') || argument.starts_with("./") {
+                // Owner lookups (iter_owners) are not ported.
+                return UninstallArguments::Unported;
+            } else {
+                return UninstallArguments::Abort(format!(
+                    "!!! '{argument}' is not a valid package atom.\n\
+                     !!! Please check ebuild(5) for full details.\n"
+                ));
+            };
+            // dep_expand(x, mydb=vardb) raises AmbiguousPackageName for any
+            // argument without a category, operator, slot or USE dep included.
+            if let Some((_, name, _)) = uncategorized_atom_name(&atom_text)
+                && let Some(problem) = self.ambiguous_installed_name(argument, &name)
+            {
+                return UninstallArguments::Abort(problem);
+            }
+            if atom_has_use_conditional(&atom_text) {
+                return UninstallArguments::Abort(format!(
+                    "\n\n!!! '{argument}' contains a conditional which is not allowed.\n\
+                     !!! Please check ebuild(5) for full details.\n"
+                ));
+            }
+            valid_atoms.push(atom_text);
+        }
+        if !files.is_empty() && valid_atoms.is_empty() {
+            return UninstallArguments::Abort(String::new());
+        }
+        UninstallArguments::Atoms(valid_atoms)
     }
 
     /// A `cat/pkg` wildcard argument (`Atom(x, allow_wildcard=True)`, no
@@ -7524,7 +7573,14 @@ impl Session {
     /// the graph (`depclean_graph`), the clean list built from the argument
     /// matches, the extra --nodeps hint when nothing is selected, and no
     /// package counts after the preview (`if action == "prune": return rval`).
-    fn depclean_pretend_streams(&self, request: &EmergeRequest) -> (String, String, i32) {
+    ///
+    /// `arguments` are action_uninstall's valid_atoms
+    /// ([`Self::uninstall_arguments`]).
+    fn depclean_pretend_streams(
+        &self,
+        request: &EmergeRequest,
+        arguments: &[String],
+    ) -> (String, String, i32) {
         let mut out = String::new();
         let mut err = String::new();
         let options = &request.options;
@@ -7546,7 +7602,7 @@ impl Session {
         let quiet = options.quiet.is_yes();
         let prune = request.action == EmergeAction::Prune;
         let action = if prune { "prune" } else { "depclean" };
-        let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
+        let has_args = !arguments.is_empty() || !request.sets.is_empty();
         if !quiet && !has_args && !prune {
             out.push('\n');
             let prog = crate::cli::program_name();
@@ -7561,8 +7617,8 @@ impl Session {
         // installed package matches is reported as
         // `x.replace("null/", "")`, and with no match at all nothing is
         // selected.
-        let arg_atoms = self.removal_argument_atoms(request);
-        if !request.raw_targets.is_empty() && request.sets.is_empty() {
+        let arg_atoms = self.removal_argument_atoms(arguments);
+        if !arguments.is_empty() && request.sets.is_empty() {
             let mut matched = false;
             let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
             for target in crate::pyset::str_set_order(&atom_strings) {
@@ -7613,7 +7669,7 @@ impl Session {
         }
         let params = self.resolve_params(request);
         let resolver = Resolver::new(&self.available, &self.installed, params);
-        let graph = self.depclean_graph(request, &resolver);
+        let graph = self.depclean_graph(request, &resolver, &arg_atoms);
         if !quiet {
             out.push_str("\u{8}\u{8}... done!\n");
         }
@@ -7824,10 +7880,15 @@ impl Session {
     /// dependencies nothing installed satisfies (`_initially_unsatisfied_deps`
     /// with a priority above `UnmergeDepPriority.SOFT`, i.e. not DEPEND or
     /// BDEPEND).
-    fn depclean_graph(&self, request: &EmergeRequest, resolver: &Resolver<'_>) -> DepcleanGraph {
+    fn depclean_graph(
+        &self,
+        request: &EmergeRequest,
+        resolver: &Resolver<'_>,
+        arg_atoms: &[Atom],
+    ) -> DepcleanGraph {
         // (atom, parent set name; None for the internal protected set).
         let mut roots: Vec<(String, Option<&str>)> = Vec::new();
-        let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
+        let has_args = !arg_atoms.is_empty() || !request.sets.is_empty();
         let deselect = request.options.deselect != crate::cli::YesNo::No;
         let prune = request.action == EmergeAction::Prune;
         let sorted = |mut atoms: Vec<String>| {
@@ -7857,7 +7918,6 @@ impl Session {
             );
         }
         let fake = self.depclean_fake_vardb();
-        let arg_atoms = self.removal_argument_atoms(request);
         // prune keeps the highest installed version of each cat/pn
         // (`vardb.match_pkgs(Atom(pkg.cp))[-1]`), whatever its slot.
         let mut highest: HashMap<String, String> = HashMap::new();
@@ -7992,38 +8052,26 @@ impl Session {
         graph
     }
 
-    /// The atoms of action_depclean's args_set: run_action expands each
-    /// target against the installed database (`dep_expand` with
-    /// mydb=vardb), so a name without a category takes the category of the
-    /// one installed cat/pn with that name (the non-virtual one of a
-    /// virtual/non-virtual pair, as `cpv_expand` does), else `null`.
-    /// Ambiguous names were rejected before (`ambiguous_installed_target`).
-    /// Duplicates are dropped, as adding to a set does.
-    fn removal_argument_atoms(&self, request: &EmergeRequest) -> Vec<Atom> {
+    /// The atoms of action_depclean's args_set: action_uninstall's
+    /// valid_atoms after `dep_expand(x, mydb=vardb)`, so a name without a
+    /// category takes the category of the one installed cat/pn with that
+    /// name (the non-virtual one of a virtual/non-virtual pair, as
+    /// `cpv_expand` does), else `null` (`insert_category_into_atom(x,
+    /// "null")`). Ambiguous names were rejected in
+    /// [`Self::uninstall_arguments`]. Duplicates are dropped, as adding to a
+    /// set does.
+    fn removal_argument_atoms(&self, arguments: &[String]) -> Vec<Atom> {
         let mut atoms: Vec<Atom> = Vec::new();
-        let mut qualified = request.targets.iter();
-        for target in &request.raw_targets {
-            let atom = if is_unqualified_package_target(target) {
-                let mut cps: Vec<String> = self
-                    .installed
-                    .cpv_all()
-                    .into_iter()
-                    .map(|cpv| crate::version::split_cpv(&cpv).0)
-                    .filter(|cp| cp.rsplit('/').next() == Some(target.as_str()))
-                    .collect();
-                cps.sort();
-                cps.dedup();
-                if cps.len() == 2 {
-                    cps.retain(|cp| !cp.starts_with("virtual/"));
-                }
-                let cp = match cps.as_slice() {
-                    [cp] => cp.clone(),
-                    _ => format!("null/{target}"),
-                };
-                Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+        for argument in arguments {
+            let expanded = self.expand_installed_short_name(argument);
+            let expanded = if crate::atom::names_category(&expanded) {
+                Some(expanded)
             } else {
-                qualified.next().cloned()
+                crate::atom::insert_category_into_atom(&expanded, "null")
             };
+            let atom = expanded.and_then(|text| {
+                Atom::parse_with_options(&text, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+            });
             if let Some(atom) = atom
                 && !atoms
                     .iter()
@@ -11797,6 +11845,15 @@ fn atom_has_use_conditional(atom_text: &str) -> bool {
 /// (version and `*` dropped when there is an operator) and the atom text after
 /// the operator. `None` when the part before any `:` holds a `/`
 /// (`is_valid_package_atom`'s category test).
+/// What `Session::uninstall_arguments` (action_uninstall's argument
+/// check) left: the valid atoms, an abort with its stderr text (status 1),
+/// or an owner lookup the port does not model.
+enum UninstallArguments {
+    Atoms(Vec<String>),
+    Abort(String),
+    Unported,
+}
+
 fn uncategorized_atom_name(target: &str) -> Option<(&str, String, &str)> {
     if crate::atom::names_category(target) {
         return None;

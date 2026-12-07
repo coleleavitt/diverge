@@ -1,0 +1,76 @@
+[
+  {
+    "thread": "T58",
+    "root_cause": "run_action hands depclean, prune and deselect to action_uninstall, which checks the arguments itself and expands cat/pkg wildcards (and dep_expands short names) against the vardb, while diverge rejected wildcard targets with the merge path's is_valid_package_atom check, so -pc 'cat/*' printed nothing on stdout and exited 1.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/b-1": {},
+        "a/c-1": {},
+        "z/w-1": {}
+      },
+      "installed": {
+        "a/b-1": {},
+        "a/c-1": {},
+        "z/w-1": {}
+      },
+      "world": [
+        "z/w"
+      ],
+      "args": [
+        "-pc",
+        "a/*"
+      ]
+    }
+  },
+  {
+    "thread": "T58",
+    "root_cause": "run_action hands depclean, prune and deselect to action_uninstall, which checks the arguments itself and expands cat/pkg wildcards (and dep_expands short names) against the vardb, while diverge rejected wildcard targets with the merge path's is_valid_package_atom check, so -pc 'cat/*' printed nothing on stdout and exited 1.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/b-1": {},
+        "a/c-1": {},
+        "z/w-1": {}
+      },
+      "installed": {
+        "a/b-1": {},
+        "a/c-1": {},
+        "z/w-1": {}
+      },
+      "world": [
+        "a/b",
+        "z/w"
+      ],
+      "args": [
+        "--deselect",
+        "-p",
+        "a/*"
+      ]
+    }
+  },
+  {
+    "thread": "T58",
+    "root_cause": "run_action hands depclean, prune and deselect to action_uninstall, which checks the arguments itself and expands cat/pkg wildcards (and dep_expands short names) against the vardb, while diverge rejected wildcard targets with the merge path's is_valid_package_atom check, so -pc 'cat/*' printed nothing on stdout and exited 1.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/b-1": {},
+        "a/c-1": {},
+        "z/w-1": {}
+      },
+      "installed": {
+        "a/b-1": {},
+        "a/c-1": {},
+        "z/w-1": {}
+      },
+      "world": [
+        "z/w"
+      ],
+      "args": [
+        "-pc",
+        "q/*"
+      ]
+    }
+  }
+]
