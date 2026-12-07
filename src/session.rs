@@ -514,6 +514,10 @@ impl Session {
             .with_complete_graph(request.options.complete_graph)
             .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
             .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
+            .with_autounmask_use_changes(
+                request.options.autounmask != crate::cli::YesNo::No
+                    && request.options.autounmask_use != crate::cli::YesNo::No,
+            )
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -2146,6 +2150,14 @@ impl Session {
             };
             let params = self.resolve_params(request).with_use_overrides(&overrides);
             let resolver = Resolver::new(&available, &installed, params);
+            // An argument whose installed match Portage selects at every
+            // autounmask level and then refuses stays unsatisfied: the USE
+            // change is never applied (see refused_installed_argument_change).
+            if resolved.missing_chain.parents.is_empty()
+                && resolver.refused_installed_argument_change(&parsed).is_some()
+            {
+                break;
+            }
             let Some((cpv, changes)) = resolver.use_change_candidate(&parsed) else {
                 break;
             };
@@ -8912,12 +8924,34 @@ fn render_unsatisfied_target(
     unsatisfied: Option<&UnsatisfiedParents>,
 ) {
     let parent = unsatisfied.and_then(|chain| chain.packages.first().map(String::as_str));
+    // `_show_unsatisfied_dep` judges each package by `_pkg_use_enabled`,
+    // which includes the USE changes the run recorded: for an argument whose
+    // installed match was refused, the change computed for the best ebuild.
+    let report_params = {
+        let params = session.resolve_params(request);
+        let available = session.resolver_available(request);
+        let installed = session.resolver_installed(request);
+        let recorded = parent
+            .is_none()
+            .then(|| Atom::parse_with_options(target, SESSION_DEPENDENCY_ATOM_OPTIONS).ok())
+            .flatten()
+            .and_then(|atom| {
+                Resolver::new(&available, &installed, params.clone())
+                    .refused_installed_argument_change(&atom)
+            });
+        match recorded {
+            Some((cpv, changes)) => {
+                params.with_use_overrides(&crate::depgraph::UseChanges::from([(cpv, changes)]))
+            }
+            None => params,
+        }
+    };
     // `_show_unsatisfied_dep`'s `show_missing_use` branch lists the packages
     // a USE change or IUSE would let satisfy the atom.
     let missing_use = unsatisfied.and_then(|_| {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, session.resolve_params(request))
+        Resolver::new(&available, &installed, report_params.clone())
             .missing_use_report(target, parent)
     });
     let requested = target;
@@ -8949,7 +8983,7 @@ fn render_unsatisfied_target(
     let masked = {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, session.resolve_params(request))
+        Resolver::new(&available, &installed, report_params)
             .masked_report(requested)
     };
     if let Some(candidates) = masked {

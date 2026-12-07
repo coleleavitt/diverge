@@ -1,0 +1,104 @@
+[
+  {
+    "thread": "T142",
+    "root_cause": "With --update and no autounmask USE level, the port kept an installed dependency beyond the update depth that a higher USE-rejected ebuild hides (Portage's higher_version_rejected skips it); and for a non-selective argument without --update whose ebuilds don't match its USE deps, the port applied an autounmask USE change, while Portage's avoid_update returns the installed match at every level and _want_installed_pkg refuses it, so the argument is unsatisfied.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "zz"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "5",
+          "IUSE": "zz"
+        },
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "RDEPEND": "net-misc/qq[zz]"
+        }
+      },
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "zz",
+          "USE": "zz",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pu",
+        "--autounmask=n",
+        "app-misc/top"
+      ]
+    }
+  },
+  {
+    "thread": "T142",
+    "root_cause": "With --update and no autounmask USE level, the port kept an installed dependency beyond the update depth that a higher USE-rejected ebuild hides (Portage's higher_version_rejected skips it); and for a non-selective argument without --update whose ebuilds don't match its USE deps, the port applied an autounmask USE change, while Portage's avoid_update returns the installed match at every level and _want_installed_pkg refuses it, so the argument is unsatisfied.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "zz"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "5",
+          "IUSE": "zz"
+        },
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "RDEPEND": "net-misc/qq[zz]"
+        }
+      },
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "zz",
+          "USE": "zz",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq[zz]"
+      ]
+    }
+  },
+  {
+    "thread": "T142",
+    "root_cause": "With --update and no autounmask USE level, the port kept an installed dependency beyond the update depth that a higher USE-rejected ebuild hides (Portage's higher_version_rejected skips it); and for a non-selective argument without --update whose ebuilds don't match its USE deps, the port applied an autounmask USE change, while Portage's avoid_update returns the installed match at every level and _want_installed_pkg refuses it, so the argument is unsatisfied.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "+zz"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "5",
+          "IUSE": "zz"
+        }
+      },
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "zz",
+          "USE": "zz",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq[zz]"
+      ]
+    }
+  }
+]

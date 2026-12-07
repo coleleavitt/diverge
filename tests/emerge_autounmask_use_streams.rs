@@ -385,3 +385,166 @@ fn a_use_change_overrides_the_users_package_use() {
         );
     }
 }
+
+
+fn add_installed_with_use(root: &Path, cat_pkg_ver: &str, iuse: &str, use_flags: &str) {
+    let pkg = root.join("var/db/pkg").join(cat_pkg_ver);
+    write(&pkg.join("SLOT"), "0\n");
+    write(&pkg.join("EAPI"), "7\n");
+    write(&pkg.join("KEYWORDS"), "amd64\n");
+    write(&pkg.join("IUSE"), &format!("{iuse}\n"));
+    write(&pkg.join("USE"), &format!("{use_flags}\n"));
+    write(&pkg.join("repository"), "gentoo\n");
+}
+
+/// Portage `_wrapped_select_pkg_highest_available_imp`: below an ebuild
+/// rejected only for its USE (packages_with_invalid_use_config), every
+/// candidate is skipped (higher_version_rejected), the installed one too
+/// with --update (dont_miss_updates), whatever the dependency's depth.
+/// Beyond the update depth the autounmask level matches the ebuild with
+/// the USE change, nothing is rejected and the installed package is kept;
+/// with --autounmask=n (or --autounmask-use=n) no level can change USE, so
+/// the dependency is unsatisfied.
+#[test]
+fn an_update_skips_the_installed_match_below_a_use_rejected_ebuild_without_autounmask() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/App-1", "", "dev-libs/Lib[ssl]");
+    add_ebuild(dir.path(), "dev-libs/Lib-1", "ssl", "");
+    add_ebuild(dir.path(), "dev-libs/Lib-2", "ssl", "");
+    add_installed_with_use(dir.path(), "dev-libs/Lib-1", "ssl", "ssl");
+
+    let unsatisfied = "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/Lib[ssl]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - dev-libs/Lib-2::gentoo (Change USE: +ssl)\n\
+         (dependency required by \"dev-libs/App-1::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-libs/App\" [argument])\n";
+    assert_eq!(
+        stderr(dir.path(), &["-pu", "--autounmask=n", "dev-libs/App"]),
+        unsatisfied
+    );
+    assert_eq!(
+        stderr(dir.path(), &["-pu", "--autounmask-use=n", "dev-libs/App"]),
+        unsatisfied
+    );
+    // The autounmask level keeps the installed package beyond the depth.
+    assert_eq!(stderr(dir.path(), &["-pu", "dev-libs/App"]), "");
+    // Without --update, avoid_update returns the installed match.
+    assert_eq!(
+        stderr(dir.path(), &["-p", "--autounmask=n", "dev-libs/App"]),
+        ""
+    );
+}
+
+/// Portage `_wrapped_select_pkg_highest_available_imp` without --update
+/// returns the installed match (`avoid_update`): no ebuild matches the
+/// argument's USE deps, so `found_available_arg` stays false and the
+/// installed package is not skipped. `_want_installed_pkg` refuses it for
+/// an argument outside selective mode at every autounmask level, so the
+/// argument is unsatisfied. `_show_unsatisfied_dep` judges each ebuild by
+/// `_pkg_use_enabled`, which includes the change recorded for the best one,
+/// so only the lower version needs a USE change.
+#[test]
+fn a_non_selective_argument_refuses_its_installed_match_without_a_use_change() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/Lib-1", "ssl", "");
+    add_ebuild(dir.path(), "dev-libs/Lib-2", "ssl", "");
+    add_installed_with_use(dir.path(), "dev-libs/Lib-1", "ssl", "ssl");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/Lib[ssl]"]),
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/Lib[ssl]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - dev-libs/Lib-1::gentoo (Change USE: +ssl)\n"
+    );
+    // With --update the installed match is not returned first: the
+    // autounmask level selects the best ebuild with the USE change.
+    assert!(
+        stderr(dir.path(), &["-pu", "dev-libs/Lib[ssl]"]).starts_with(&format!(
+            "{USE_HEADER}# required by dev-libs/Lib[ssl] (argument)\n>=dev-libs/Lib-2 ssl\n"
+        ))
+    );
+    // Selective mode (_want_installed_pkg) keeps the installed match.
+    assert_eq!(
+        stderr(dir.path(), &["-p", "--noreplace", "dev-libs/Lib[ssl]"]),
+        ""
+    );
+}
+
+/// Portage `_show_unsatisfied_dep`: an ebuild matching the atom with its
+/// `_pkg_use_enabled` USE (here the configured default, or the recorded
+/// autounmask change) and masked by nothing goes to masked_packages with no
+/// reasons, so the masked report lists it as "(masked by: )".
+#[test]
+fn a_refused_argument_lists_its_use_matching_ebuilds_as_masked_by_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/Lib-1", "+ssl", "");
+    add_ebuild(dir.path(), "dev-libs/Lib-2", "ssl", "");
+    add_installed_with_use(dir.path(), "dev-libs/Lib-1", "ssl", "ssl");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/Lib[ssl]"]),
+        "\n!!! All ebuilds that could satisfy \"dev-libs/Lib[ssl]\" have been masked.\n\
+         !!! One of the following masked packages is required to complete your request:\n\
+         - dev-libs/Lib-2::gentoo (masked by: )\n\
+         - dev-libs/Lib-1::gentoo (masked by: )\n\
+         \n\
+         For more information, see the MASKED PACKAGES section in the emerge\n\
+         man page or refer to the Gentoo Handbook.\n\
+         \n"
+    );
+}
+
+
+fn base_with_arch_implicit(root: &Path) {
+    base(root);
+    write(
+        &root.join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nUSE=\"amd64\"\n\
+         USE_EXPAND_IMPLICIT=\"ARCH\"\nUSE_EXPAND_UNPREFIXED=\"ARCH\"\n\
+         USE_EXPAND_VALUES_ARCH=\"amd64 x86\"\n",
+    );
+}
+
+/// Portage `_show_unsatisfied_dep` sorts each ebuild by
+/// `pkg.iuse.is_valid_flag(atom.unevaluated_atom.use.required)`: from EAPI 5
+/// on (iuse_effective) Package._iuse.is_valid_flag accepts the implicit ARCH
+/// flag, so an ebuild matched through it, with the recorded autounmask
+/// change for the best one, goes to masked_packages ("(masked by: )"),
+/// not missing_use. A default-less required flag the ebuild lacks in IUSE
+/// (and implicit IUSE) makes it a missing_use package ("Missing IUSE").
+#[test]
+fn the_unsatisfied_report_judges_required_flags_by_effective_iuse() {
+    let dir = tempfile::tempdir().unwrap();
+    base_with_arch_implicit(dir.path());
+    add_ebuild(dir.path(), "dev-libs/Lib-1", "+ssl", "");
+    add_ebuild(dir.path(), "dev-libs/Lib-2", "ssl", "");
+    add_installed_with_use(dir.path(), "dev-libs/Lib-1", "ssl", "ssl amd64");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/Lib[ssl,amd64]"]),
+        "\n!!! All ebuilds that could satisfy \"dev-libs/Lib[ssl,amd64]\" have been masked.\n\
+         !!! One of the following masked packages is required to complete your request:\n\
+         - dev-libs/Lib-2::gentoo (masked by: )\n\
+         - dev-libs/Lib-1::gentoo (masked by: )\n\
+         \n\
+         For more information, see the MASKED PACKAGES section in the emerge\n\
+         man page or refer to the Gentoo Handbook.\n\
+         \n"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    base_with_arch_implicit(dir.path());
+    add_ebuild(dir.path(), "dev-libs/Lib-1", "+ssl", "");
+    add_ebuild(dir.path(), "dev-libs/Lib-2", "ssl gtk", "");
+    add_installed_with_use(dir.path(), "dev-libs/Lib-1", "ssl gtk", "ssl gtk");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/Lib[ssl,gtk]"]),
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/Lib[ssl,gtk]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - dev-libs/Lib-1::gentoo (Missing IUSE: gtk)\n"
+    );
+}

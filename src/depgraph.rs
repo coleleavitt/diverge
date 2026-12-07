@@ -422,6 +422,10 @@ pub struct ResolveParams {
     /// autounmask change, backtracking stops unless --autounmask-backtrack=y.
     /// Set on the reruns that apply the needed USE changes.
     pub autounmask_halts_backtrack: bool,
+    /// Whether Portage's autounmask levels may change USE
+    /// (`_autounmask_levels` with allow_use_changes): off for
+    /// --autounmask=n or --autounmask-use=n.
+    pub autounmask_use_changes: bool,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -482,6 +486,7 @@ impl Default for ResolveParams {
             onlydeps: false,
             argument_cps: BTreeSet::new(),
             autounmask_halts_backtrack: false,
+            autounmask_use_changes: true,
             use_overrides: BTreeMap::new(),
         }
     }
@@ -527,6 +532,11 @@ impl ResolveParams {
 
     pub fn with_autounmask_keep_keywords(mut self, keep: bool) -> Self {
         self.autounmask_keep_keywords = keep;
+        self
+    }
+
+    pub fn with_autounmask_use_changes(mut self, enabled: bool) -> Self {
+        self.autounmask_use_changes = enabled;
         self
     }
 
@@ -869,6 +879,31 @@ impl ResolveParams {
         self
     }
 
+    /// The flags Portage's `Package._iuse.is_valid_flag` accepts for an
+    /// ebuild: its IUSE plus the implicit IUSE. From EAPI 5 on
+    /// (iuse_effective) that is IUSE_IMPLICIT and the USE_EXPAND_IMPLICIT /
+    /// USE_EXPAND_UNPREFIXED values; before it, config._get_implicit_iuse:
+    /// ARCH, USE_EXPAND_HIDDEN flags, masked and forced flags, plus build,
+    /// bootstrap and test.
+    pub(crate) fn valid_iuse_flags<'a>(
+        &'a self,
+        metadata: &'a crate::dbapi::PackageMetadata,
+    ) -> BTreeSet<&'a str> {
+        let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
+        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+            declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
+        } else {
+            declared.insert(self.arch.as_str());
+            declared.extend(["build", "bootstrap", "test"]);
+            declared.extend(self.profile_policy.use_expand.hidden.iter().map(String::as_str));
+            declared.extend(self.use_mask.iter().map(String::as_str));
+            declared.extend(self.use_force.iter().map(String::as_str));
+            declared.extend(self.profile_policy.use_mask.iter().map(String::as_str));
+            declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
+        }
+        declared
+    }
+
     /// Portage `Package._validate_deps`, as `get_masking_status` reports it
     /// (`for msg_type, msgs in pkg.invalid.items(): for msg in msgs:
     /// "invalid: %s" % msg`): every `Package._invalid_metadata` entry, grouped
@@ -896,20 +931,7 @@ impl ResolveParams {
         metadata: &crate::dbapi::PackageMetadata,
         built: bool,
     ) -> Vec<InvalidMetadata> {
-        let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
-        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
-            declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
-        } else {
-            // Portage config._get_implicit_iuse: ARCH, USE_EXPAND_HIDDEN
-            // flags, masked and forced flags, plus build, bootstrap and test.
-            declared.insert(self.arch.as_str());
-            declared.extend(["build", "bootstrap", "test"]);
-            declared.extend(self.profile_policy.use_expand.hidden.iter().map(String::as_str));
-            declared.extend(self.use_mask.iter().map(String::as_str));
-            declared.extend(self.use_force.iter().map(String::as_str));
-            declared.extend(self.profile_policy.use_mask.iter().map(String::as_str));
-            declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
-        }
+        let declared = self.valid_iuse_flags(metadata);
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         // Portage versions._pkg_str: a SLOT that fails _get_slot_re for the
         // EAPI (no sub-slot before EAPI 5, no leading '+', '.' or '-') sets
@@ -2009,6 +2031,20 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether available `cpv` matches `atom` with `use_enabled`, its USE
+    /// deps judged by Package._iuse.is_valid_flag: an ebuild's implicit IUSE
+    /// (valid_iuse_flags) counts as IUSE. A built package keeps its own IUSE.
+    fn matches_with_use(&self, cpv: &str, atom: &Atom, use_enabled: &BTreeSet<String>) -> bool {
+        let implicit = self
+            .available
+            .metadata(cpv)
+            .filter(|metadata| !is_binary_metadata(metadata))
+            .map(|metadata| self.params.valid_iuse_flags(metadata))
+            .unwrap_or_default();
+        self.available
+            .matches_atom_with_use_and_iuse(cpv, atom, use_enabled, implicit)
+    }
+
     /// The visible available packages matching `atom`, lowest version first.
     pub fn visible_matches(&self, atom: &Atom) -> Vec<String> {
         self.matching_visible(atom)
@@ -2034,9 +2070,15 @@ impl<'a> Resolver<'a> {
             let current = self.params.effective_use_for(&cpv, metadata);
             let mut changes = BTreeMap::new();
             let mut possible = true;
+            let valid_iuse = self.params.valid_iuse_flags(metadata);
             for token in &tokens {
                 if !metadata.iuse.contains(&token.name) {
-                    possible &= token.default.is_some();
+                    // Package._iuse.is_valid_flag accepts an implicit flag
+                    // (it is not missing IUSE), but autounmask only changes
+                    // flags in IUSE: the implicit one must already hold.
+                    possible &= token.default.is_some()
+                        || (valid_iuse.contains(token.name.as_str())
+                            && current.contains(&token.name) != token.negated);
                     continue;
                 }
                 let wanted = !token.negated;
@@ -2054,11 +2096,43 @@ impl<'a> Resolver<'a> {
                 .or_default()
                 .extend(changes.clone());
             let changed = params.effective_use_for(&cpv, metadata);
-            if self.available.matches_atom_with_use(&cpv, atom, &changed) {
+            if self.matches_with_use(&cpv, atom, &changed) {
                 return Some((cpv, changes));
             }
         }
         None
+    }
+
+    /// The autounmask USE change Portage records for an argument it then
+    /// refuses to select, or `None` when that does not happen.
+    ///
+    /// Outside --update, `_wrapped_select_pkg_highest_available_imp` returns
+    /// an installed match first (`avoid_update`). An installed package is
+    /// skipped for an argument outside selective mode only when an available
+    /// package matches the argument (`found_available_arg`, set from
+    /// `_iter_atoms_for_pkg`, which matches the ebuild's configured USE).
+    /// When no ebuild matches the argument's USE deps, the installed match
+    /// is returned at the default level and at every autounmask level, and
+    /// `_wrapped_select_pkg_highest_available` drops it each time because
+    /// `_want_installed_pkg` refuses an argument outside selective mode. The
+    /// argument is unsatisfied, while the USE change the autounmask level
+    /// computed for the best ebuild (`_pkg_use_enabled(pkg, target_use)`) stays
+    /// in `_needed_use_config_changes`, where `_show_unsatisfied_dep` sees it.
+    pub fn refused_installed_argument_change(
+        &self,
+        atom: &Atom,
+    ) -> Option<(String, BTreeMap<String, bool>)> {
+        if self.selective_target()
+            || self.params.update
+            || !self.params.autounmask_use_changes
+            || !self.installed_satisfies_for(atom, &BTreeSet::new())
+            || self
+                .select_available_search(atom, &BTreeMap::new(), &BTreeMap::new())
+                .is_some()
+        {
+            return None;
+        }
+        self.use_change_candidate(atom)
     }
 
     /// Whether `atom`'s USE deps hold for `cpv` only because of an
@@ -2080,8 +2154,8 @@ impl<'a> Resolver<'a> {
         configured.use_overrides.remove(cpv);
         let without = configured.effective_use_for(cpv, metadata);
         let with = self.params.effective_use_for(cpv, metadata);
-        !self.available.matches_atom_with_use(cpv, atom, &without)
-            && self.available.matches_atom_with_use(cpv, atom, &with)
+        !self.matches_with_use(cpv, atom, &without)
+            && self.matches_with_use(cpv, atom, &with)
     }
 
     /// Returns the effective USE set for one available package.
@@ -2106,15 +2180,19 @@ impl<'a> Resolver<'a> {
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
                 self.available.metadata(cpv).is_some_and(|metadata| {
-                    metadata_has_required_iuse(metadata, required_iuse, is_binary_metadata(metadata))
+                    if is_binary_metadata(metadata) {
+                        metadata_has_required_iuse(metadata, required_iuse, true)
+                    } else {
+                        let valid = self.params.valid_iuse_flags(metadata);
+                        required_iuse.iter().all(|flag| valid.contains(flag.as_str()))
+                    }
                 })
             });
         }
         if atom.use_deps.is_some() {
             matches.retain(|cpv| {
                 self.selected_use(cpv).is_some_and(|use_enabled| {
-                    self.available
-                        .matches_atom_with_use(cpv, atom, &use_enabled)
+                    self.matches_with_use(cpv, atom, &use_enabled)
                 })
             });
         }
@@ -2261,9 +2339,10 @@ impl<'a> Resolver<'a> {
                     // A flag outside IUSE cannot be adjusted: without a
                     // default the package is skipped (missing IUSE), and a
                     // default contradicting the dep sets can_adjust_use=False.
+                    let valid_iuse = self.params.valid_iuse_flags(metadata);
                     !is_binary_metadata(metadata)
                         && use_deps.tokens.iter().all(|token| {
-                            metadata.iuse.contains(&token.name)
+                            valid_iuse.contains(token.name.as_str())
                                 || match token.default {
                                     Some(crate::matching::UseDefault::Enabled) => !token.negated,
                                     Some(crate::matching::UseDefault::Disabled) => token.negated,
@@ -2386,13 +2465,24 @@ impl<'a> Resolver<'a> {
             let masked = !self.params.keyword_visible(&cpv, metadata)
                 || self.policy_rejection(&cpv).is_some()
                 || self.is_masked(&cpv);
+            // show_missing_use: `pkg.iuse.get_missing_iuse(...)`, judged by
+            // Package._iuse.is_valid_flag (IUSE plus implicit IUSE).
+            let valid_iuse = self.params.valid_iuse_flags(metadata);
             let missing_iuse: Vec<&str> = tokens
                 .iter()
                 .map(|token| token.name.as_str())
-                .filter(|flag| !metadata.iuse.iter().any(|iuse| iuse == flag))
+                .filter(|flag| !valid_iuse.contains(flag))
                 .collect();
             if masked {
-                masked_with_iuse |= missing_iuse.is_empty();
+                // An invalid package is appended to masked_packages and
+                // skipped (`if pkg.invalid: ... continue`) before it can
+                // join masked_pkg_instances, so it never sets
+                // masked_with_iuse.
+                let invalid = matches!(
+                    self.policy_rejection(&cpv),
+                    Some(PolicyRejection::InvalidMetadata(_))
+                );
+                masked_with_iuse |= !invalid && missing_iuse.is_empty();
                 continue;
             }
             let candidate = |reason: String| MissingUseCandidate {
@@ -2506,14 +2596,31 @@ impl<'a> Resolver<'a> {
             if reasons.is_empty() {
                 // An unmasked match that fails the USE deps is a
                 // `missing_use` package, not a masked one.
+                // (`not pkg.iuse.is_valid_flag(atom.unevaluated_atom.use.required)
+                // or atom.violated_conditionals(...)`): a flag without a
+                // default that Package._iuse.is_valid_flag rejects (neither
+                // IUSE nor implicit IUSE) counts too.
+                let valid_iuse = self.params.valid_iuse_flags(metadata);
+                let missing_required_iuse = atom.parsed_use_deps().is_some_and(|deps| {
+                    deps.tokens.iter().any(|token| {
+                        token.default.is_none() && !valid_iuse.contains(token.name.as_str())
+                    })
+                });
                 let fails_use = atom.use_deps.is_some()
-                    && self.selected_use(&cpv).is_some_and(|use_enabled| {
-                        !self.available.matches_atom_with_use(&cpv, &atom, &use_enabled)
-                    });
+                    && (missing_required_iuse
+                        || self.selected_use(&cpv).is_some_and(|use_enabled| {
+                            !self.matches_with_use(&cpv, &atom, &use_enabled)
+                        }));
                 if fails_use {
                     continue;
                 }
-                return None;
+                // `_show_unsatisfied_dep` appends a matching package that
+                // nothing masks to masked_packages with no reasons, so it is
+                // listed as "(masked by: )". A built one would carry "use flag
+                // configuration mismatch" instead; that branch is not ported.
+                if is_binary_metadata(metadata) {
+                    return None;
+                }
             }
             candidates.push(MaskedCandidate {
                 cpv: cpv.clone(),
@@ -3042,13 +3149,6 @@ impl<'a> Resolver<'a> {
             || follows_slot)
         {
             return false;
-        }
-        // Without --update Portage's `avoid_update` keeps the installed
-        // match; with it, a higher ebuild needing a USE change wins.
-        if self.params.update
-            && self.use_change_preferred(atom, required_iuse, pins, rejected_versions)
-        {
-            return true;
         }
         let Some(available_cpv) =
             self.select_available_search_for(atom, required_iuse, pins, rejected_versions)
@@ -4763,11 +4863,34 @@ impl GraphBuilder<'_> {
         {
             return Ok(());
         }
+        // _wrapped_select_pkg_highest_available_imp skips every candidate
+        // below an ebuild rejected only for its USE (the
+        // packages_with_invalid_use_config / higher_version_rejected check);
+        // with --update (dont_miss_updates) that includes the installed
+        // packages, whatever the dependency's depth. Without --update,
+        // `avoid_update` returns the installed match instead.
+        // - Within the update depth, the autounmask level then selects the
+        //   ebuild with a USE change (or, without one, nothing).
+        // - Beyond it (_too_deep), the autounmask level matches the ebuild
+        //   with the USE change, so nothing is rejected and the installed
+        //   match is kept as for any too-deep dependency. Only when the
+        //   autounmask levels cannot change USE does the run end on the
+        //   rejected installed match: the dependency is unsatisfied.
+        let installed_rejected = self.resolver.params.update
+            && (!self.resolver.params.autounmask_use_changes
+                || self.resolver.reconsider_at_depth(atom, is_target, depth))
+            && self.resolver.use_change_preferred(
+                atom,
+                required_iuse,
+                &self.pins,
+                &self.rejected_versions,
+            );
         // A transitive dependency already satisfied by an installed package is
         // normally not re-merged. With --deep/--update/--newuse we look deeper:
         // recurse to consider an upgrade or a USE-driven reinstall.
         if self.resolver.installed_satisfies_for(atom, required_iuse)
             && (!is_target || self.resolver.selective_target())
+            && !installed_rejected
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
                 || !self.resolver.wants_reinstall(
                     atom,

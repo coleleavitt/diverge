@@ -908,11 +908,27 @@ impl PackageDb {
         atom: &Atom,
         use_enabled: &std::collections::BTreeSet<String>,
     ) -> bool {
+        self.matches_atom_with_use_and_iuse(cpv, atom, use_enabled, std::iter::empty::<&str>())
+    }
+
+    /// Like `matches_atom_with_use`, with `implicit_iuse` also accepted by
+    /// the candidate's `is_valid_flag` (Package._iuse.is_valid_flag counts
+    /// implicit IUSE as valid).
+    pub fn matches_atom_with_use_and_iuse<'a>(
+        &self,
+        cpv: &str,
+        atom: &Atom,
+        use_enabled: &std::collections::BTreeSet<String>,
+        implicit_iuse: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
         let Some(entry) = self.selected_candidate(cpv) else {
             return false;
         };
         let mut candidate = entry.as_candidate().clone();
         candidate.use_enabled.clone_from(use_enabled);
+        candidate
+            .iuse
+            .extend(implicit_iuse.into_iter().map(str::to_string));
         !match_from_list(atom, &[candidate]).is_empty()
     }
 
