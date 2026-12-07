@@ -85,11 +85,18 @@ fn provider_upgrade_reports_the_masked_reverse_rebuild_for_autounmask() {
     assert_eq!(ignored.unstable_keywords, Vec::<String>::new());
     assert_eq!(ignored.mergelist, ["dev-libs/icu-49"]);
 
+    // The upstream @world case passes no --autounmask, so
+    // create_depgraph_params never adds the allow_unstable_keywords
+    // autounmask level (the session's autounmask_keep_keywords). With that
+    // level on, the first run would select the ~x86 libxml2 rebuild, record
+    // it in _needed_unstable_keywords and stop backtracking
+    // (need_config_change) instead of skipping the icu update.
     let world_update = Resolver::new(
         &available,
         &installed,
         soname_params()
             .with_autounmask(true)
+            .with_autounmask_keep_keywords(true)
             .with_update(true)
             .with_deep(true),
     )

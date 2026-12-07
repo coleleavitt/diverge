@@ -1,0 +1,118 @@
+[
+  {
+    "thread": "T143",
+    "root_cause": "With --autounmask=y the port backtracked without ~arch before trying keyword changes (so it fell back to an older parent where Portage's first run selects the ~arch package, records it in _needed_unstable_keywords and need_config_change stops backtracking), and it rebuilt the relaxed run's merge list from bare cpvs, dropping the [uninstall] tasks and unsolved blockers that run serialized.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5"
+        },
+        "app-misc/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/B"
+        },
+        "app-misc/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "args": [
+        "--autounmask=y",
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T143",
+    "root_cause": "With --autounmask=y the port backtracked without ~arch before trying keyword changes (so it fell back to an older parent where Portage's first run selects the ~arch package, records it in _needed_unstable_keywords and need_config_change stops backtracking), and it rebuilt the relaxed run's merge list from bare cpvs, dropping the [uninstall] tasks and unsolved blockers that run serialized.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5"
+        },
+        "app-misc/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/B"
+        },
+        "app-misc/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "app-misc/D"
+        }
+      },
+      "installed": {},
+      "args": [
+        "--autounmask=y",
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T143",
+    "root_cause": "With --autounmask=y the port backtracked without ~arch before trying keyword changes (so it fell back to an older parent where Portage's first run selects the ~arch package, records it in _needed_unstable_keywords and need_config_change stops backtracking), and it rebuilt the relaxed run's merge list from bare cpvs, dropping the [uninstall] tasks and unsolved blockers that run serialized.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/B"
+        },
+        "app-misc/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "!app-misc/C"
+        },
+        "app-misc/C-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/C-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "args": [
+        "--autounmask=y",
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T143",
+    "root_cause": "With --autounmask=y the port backtracked without ~arch before trying keyword changes (so it fell back to an older parent where Portage's first run selects the ~arch package, records it in _needed_unstable_keywords and need_config_change stops backtracking), and it rebuilt the relaxed run's merge list from bare cpvs, dropping the [uninstall] tasks and unsolved blockers that run serialized.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/B"
+        },
+        "app-misc/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "!!app-misc/C"
+        },
+        "app-misc/C-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/C-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/C"
+      ],
+      "args": [
+        "--autounmask=y",
+        "app-misc/A"
+      ]
+    }
+  }
+]

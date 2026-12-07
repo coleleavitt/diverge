@@ -1,0 +1,82 @@
+[
+  {
+    "thread": "T26",
+    "root_cause": "diverge's --depclean --pretend printed a stub 'These are the packages that would be unmerged ... Total: N package(s)' list, while emerge's action_depclean prints the warning banner, runs _calc_depclean's set check (aborting with exit 1 when @world is empty), the spinner, the unresolved-dependency report, and unmerge's per-cat/pn preview with the package counts.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-pc"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "diverge's --depclean --pretend printed a stub 'These are the packages that would be unmerged ... Total: N package(s)' list, while emerge's action_depclean prints the warning banner, runs _calc_depclean's set check (aborting with exit 1 when @world is empty), the spinner, the unresolved-dependency report, and unmerge's per-cat/pn preview with the package counts.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      },
+      "world": [],
+      "args": [
+        "-pc"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "diverge's --depclean --pretend printed a stub 'These are the packages that would be unmerged ... Total: N package(s)' list, while emerge's action_depclean prints the warning banner, runs _calc_depclean's set check (aborting with exit 1 when @world is empty), the spinner, the unresolved-dependency report, and unmerge's per-cat/pn preview with the package counts.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/Z"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/Z"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "-pc"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "diverge's --depclean --pretend printed a stub 'These are the packages that would be unmerged ... Total: N package(s)' list, while emerge's action_depclean prints the warning banner, runs _calc_depclean's set check (aborting with exit 1 when @world is empty), the spinner, the unresolved-dependency report, and unmerge's per-cat/pn preview with the package counts.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/B-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {},
+        "dev-libs/C-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--depclean",
+        "--pretend"
+      ]
+    }
+  }
+]

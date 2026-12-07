@@ -112,8 +112,16 @@ fn session_depclean_and_install_error() {
         "ARCH=\"amd64\"\n",
     );
     let s = Session::load(dir.path(), dir.path()).unwrap();
-    // dispatch a depclean (line 271) with an empty system -> empty cleanlist.
+    // dispatch a depclean with an empty system and world: action_depclean's
+    // banner, then _calc_depclean's set check aborts (_emerge/actions.py).
     let req = EmergeRequest::parse(["--depclean", "--pretend"]).unwrap();
+    let report = s.dispatch(&req);
+    assert!(
+        report.contains("!!! Aborting due to set configuration errors displayed above."),
+        "report: {report}"
+    );
+    // the removal preview of an unmerge that selects nothing.
+    let req = EmergeRequest::parse(["--unmerge", "--pretend"]).unwrap();
     let report = s.dispatch(&req);
     assert!(report.contains("Total: 0 package"), "report: {report}");
     // install_image of a missing image -> error (session install error arm).
