@@ -596,6 +596,32 @@ impl MtimeDb {
         db
     }
 
+    /// The mtime `_global_updates` recorded for a profiles/updates file
+    /// (`mtimedb["updates"][path]`), if any.
+    pub fn update_mtime(&self, file: &str) -> Option<i64> {
+        self.document
+            .get("updates")?
+            .as_object()?
+            .get(file)?
+            .as_i64()
+    }
+
+    /// Records processed profiles/updates files (`prev_mtimes.update`).
+    pub fn record_update_mtimes(&mut self, entries: impl IntoIterator<Item = (String, i64)>) {
+        let updates = self
+            .document
+            .entry("updates")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !updates.is_object() {
+            *updates = Value::Object(Map::new());
+        }
+        if let Value::Object(map) = updates {
+            for (file, mtime) in entries {
+                map.insert(file, Value::from(mtime));
+            }
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

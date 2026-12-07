@@ -240,6 +240,13 @@ impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
     }
 }
 
+/// Update commands from changed profiles/updates files (with their repository)
+/// and the mtimes to record in mtimedb["updates"] once they are applied.
+type PendingGlobalUpdates = (
+    Vec<(String, crate::update::UpdateCommand)>,
+    Vec<(String, i64)>,
+);
+
 fn apply_package_phase_environment(
     environment: &mut BTreeMap<String, String>,
     package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
@@ -4492,12 +4499,18 @@ impl Session {
             match self.apply_global_updates() {
                 Ok(0) => {}
                 Ok(count) => {
-                    let mut out = format!(">>> Applied {count} global update command(s).\n");
-                    match self.refreshed_installed() {
-                        Ok(session) => out.push_str(&session.dispatch_action(request)),
-                        Err(error) => out.push_str(&format!("!!! Global update error: {error}\n")),
-                    }
-                    return (out, String::new(), None);
+                    let out = format!(">>> Applied {count} global update command(s).\n");
+                    return match self.refreshed_installed() {
+                        Ok(session) => {
+                            let (stdout, stderr, code) = session.dispatch_action_streams(request);
+                            (out + &stdout, stderr, code)
+                        }
+                        Err(error) => (
+                            out + &format!("!!! Global update error: {error}\n"),
+                            String::new(),
+                            None,
+                        ),
+                    };
                 }
                 Err(error) => {
                     return (
@@ -4544,7 +4557,11 @@ impl Session {
                 return (String::new(), problem, None);
             }
         }
-        if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
+        if request.action == EmergeAction::Search && request.options.sync_submodule.is_empty() {
+            let (stdout, stderr) = self.search_streams(request);
+            (stdout, stderr, None)
+        } else if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty()
+        {
             self.merge_action_streams(request)
         } else {
             (self.dispatch_action(request), String::new(), None)
@@ -5061,7 +5078,10 @@ impl Session {
                 let (stdout, stderr, _) = self.merge_action_streams(request);
                 stdout + &stderr
             }
-            EmergeAction::Search => self.search(&request.raw_targets),
+            EmergeAction::Search => {
+                let (stdout, stderr) = self.search_streams(request);
+                stdout + &stderr
+            }
             EmergeAction::Depclean if request.options.pretend => self.depclean_report(request),
             EmergeAction::Depclean => render_removal(self.depclean_action(request), "removed"),
             EmergeAction::Deselect => self.deselect_action(request),
@@ -5610,8 +5630,9 @@ impl Session {
     fn apply_global_updates(&self) -> Result<usize, SessionError> {
         use crate::update::UpdateCommand;
 
-        let commands = self.global_update_commands()?;
+        let (commands, timestamps) = self.global_update_commands()?;
         if commands.is_empty() {
+            self.record_global_update_mtimes(timestamps)?;
             return Ok(0);
         }
         if !self.mutation_allowed() {
@@ -5661,12 +5682,34 @@ impl Session {
         let installed =
             crate::vardb::load(&vdb).map_err(|error| SessionError::Vardb(error.to_string()))?;
         self.apply_global_world_updates(&commands, &installed)?;
+        self.record_global_update_mtimes(timestamps)?;
         Ok(commands.len())
     }
 
-    fn global_update_commands(
+    /// Commits the processed update files' mtimes to mtimedb["updates"], so
+    /// the next run applies only files that changed since.
+    fn record_global_update_mtimes(
         &self,
-    ) -> Result<Vec<(String, crate::update::UpdateCommand)>, SessionError> {
+        timestamps: Vec<(String, i64)>,
+    ) -> Result<(), SessionError> {
+        if timestamps.is_empty() || !self.mutation_allowed() {
+            return Ok(());
+        }
+        let mut mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot)
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+        mtimedb.record_update_mtimes(timestamps);
+        mtimedb
+            .commit()
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+        Ok(())
+    }
+
+    /// `grab_updates(updpath, prev_mtimes)`: the update commands of the
+    /// profiles/updates files whose mtime differs from the one recorded in
+    /// mtimedb["updates"], with the mtimes to record once they are applied.
+    fn global_update_commands(&self) -> Result<PendingGlobalUpdates, SessionError> {
+        let mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot).ok();
+        let mut timestamps = Vec::new();
         let mut commands = Vec::new();
         for repo in &self.repos {
             let updates = repo.location.join("profiles/updates");
@@ -5693,6 +5736,19 @@ impl Session {
             }
             files.sort();
             for path in files {
+                use std::os::unix::fs::MetadataExt as _;
+                let key = path.to_string_lossy().into_owned();
+                let mtime = std::fs::metadata(&path)
+                    .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?
+                    .mtime();
+                if mtimedb
+                    .as_ref()
+                    .and_then(|db| db.update_mtime(&key))
+                    .is_some_and(|recorded| recorded == mtime)
+                {
+                    continue;
+                }
+                timestamps.push((key, mtime));
                 let text = std::fs::read_to_string(&path)
                     .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
                 let parsed = crate::update::parse_updates(&text).map_err(|error| {
@@ -5705,7 +5761,7 @@ impl Session {
                 );
             }
         }
-        Ok(commands)
+        Ok((commands, timestamps))
     }
 
     fn apply_binary_dependency_updates(
@@ -7567,41 +7623,6 @@ impl Session {
                     ));
                 }
             }
-        }
-        out
-    }
-
-    /// Port of `emerge --search`/`-s`: lists available packages whose name
-    /// contains any search term (case-insensitive substring on the cp).
-    pub fn search(&self, terms: &[String]) -> String {
-        let mut seen_cps: BTreeSet<String> = BTreeSet::new();
-        let mut out = String::new();
-        for (cpv, _meta) in self.available.iter() {
-            let cp = crate::version::split_cpv(cpv).0;
-            if !seen_cps.insert(cp.clone()) {
-                continue;
-            }
-            let matches = terms.is_empty()
-                || terms
-                    .iter()
-                    .any(|t| cp.to_lowercase().contains(&t.to_lowercase()));
-            if matches {
-                let installed = !self.installed.match_str(&cp).unwrap_or_default().is_empty();
-                let latest = self
-                    .available
-                    .match_str(&cp)
-                    .ok()
-                    .and_then(|v| v.last().cloned())
-                    .unwrap_or_else(|| cp.clone());
-                out.push_str(&format!(
-                    "*  {cp}\n      Latest version available: {}\n      Installed: {}\n",
-                    crate::version::split_cpv(&latest).1.unwrap_or_default(),
-                    if installed { "yes" } else { "no" }
-                ));
-            }
-        }
-        if out.is_empty() {
-            out.push_str("No packages found.\n");
         }
         out
     }
@@ -10597,6 +10618,15 @@ fn profile_paths(config_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
     Ok(Vec::new())
 }
 
+impl Session {
+    /// The profile Portage names in the descriptions of the @system and
+    /// @profile sets: the last profile of the stack, /etc/portage/profile
+    /// left out (`PackagesSystemSet`'s `desc_profile`).
+    pub(crate) fn profile_location(&self) -> Option<PathBuf> {
+        profile_paths(&self.config_root).ok()?.last().cloned()
+    }
+}
+
 fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
     ["etc/portage/make.profile", "etc/make.profile"]
         .into_iter()
@@ -12059,7 +12089,7 @@ fn close_matches<'a>(word: &str, possibilities: impl Iterator<Item = &'a str>) -
 /// The total size of `SequenceMatcher(None, a, b).get_matching_blocks()`
 /// (no junk; autojunk only applies to sequences of 200+ items, which
 /// package names never reach).
-fn matching_characters(a: &[char], b: &[char]) -> usize {
+pub(crate) fn matching_characters(a: &[char], b: &[char]) -> usize {
     let mut b2j: HashMap<char, Vec<usize>> = HashMap::new();
     for (j, ch) in b.iter().enumerate() {
         b2j.entry(*ch).or_default().push(j);

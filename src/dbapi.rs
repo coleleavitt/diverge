@@ -798,6 +798,17 @@ impl PackageDb {
             .count()
     }
 
+    /// Every category/package with at least one stored entry, without
+    /// loading lazy metadata (`portdbapi.cp_all` lists the tree's
+    /// directories the same way).
+    pub fn cp_all(&self) -> Vec<String> {
+        self.by_cp
+            .iter()
+            .filter(|(_, cpvs)| !cpvs.is_empty())
+            .map(|(cp, _)| cp.clone())
+            .collect()
+    }
+
     /// All stored cpvs, sorted by category/package then version.
     pub fn cpv_all(&self) -> Vec<String> {
         self.load_all();
