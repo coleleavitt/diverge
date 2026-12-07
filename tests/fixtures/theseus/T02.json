@@ -323,5 +323,52 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an any-of group whose choices share a package at different versions (e.g. || ( B:1 B:2 )), Portage's dep_zapdeps promotes the choice that upgrades the shared package, so it pulls B:2 and fails on a blocker against it, while the port took the first listed choice B:1 and resolved successfully.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": "dev-libs/D || ( dev-libs/B:1 dev-libs/B:2 )"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": ""
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": ""
+        },
+        "dev-libs/D-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": "!dev-libs/B:2"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
   }
 ]

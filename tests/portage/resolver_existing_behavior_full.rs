@@ -640,10 +640,15 @@ fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
         ] {
             assert!(report.contains(cpv), "{options:?}: missing {cpv}: {report}");
         }
+        // resolver/output.py prints the counters only at verbosity 3.
+        if options.contains(&"--verbose") {
         assert!(
             report.contains("Total: 5 package(s)"),
             "{options:?}: {report}"
         );
+        } else {
+            assert!(!report.contains("Total:"), "{options:?}: {report}");
+        }
 
         for cp in ["Z", "Y", "X", "W"] {
             let mut args = options.to_vec();
@@ -658,10 +663,14 @@ fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
                 report.contains(&format!("dev-libs/{cp}-1")),
                 "{options:?}: {report}"
             );
+            if options.contains(&"--verbose") {
             assert!(
                 report.contains("Total: 1 package(s)"),
                 "{options:?}: {report}"
             );
+            } else {
+                assert!(!report.contains("Total:"), "{options:?}: {report}");
+            }
         }
     }
 }

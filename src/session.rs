@@ -441,7 +441,10 @@ impl Session {
             .map(|profile| profile.use_mask.clone())
             .unwrap_or_default();
         let mut accept_keywords = self.accept_keywords();
-        if request.options.autounmask_continue.is_yes() && autounmask_enabled(&request.options) {
+        if request.options.autounmask_continue.is_yes()
+            && autounmask_enabled(&request.options)
+            && !request.options.autounmask_keep_keywords.is_yes()
+        {
             accept_keywords.push(format!("~{}", self.arch()));
         }
         let mut use_tokens = self.configured_token_operations("USE");
@@ -476,12 +479,15 @@ impl Session {
                     && (request.options.changed_use || reinstall_changed_use(&request.options)),
             )
             .with_changed_deps(request.options.changed_deps.is_yes())
-            .with_dynamic_deps(request.options.dynamic_deps.is_yes() && !request.options.nodeps)
+            .with_dynamic_deps(
+                request.options.dynamic_deps != crate::cli::YesNo::No && !request.options.nodeps,
+            )
             .with_emptytree(request.options.emptytree)
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
             .with_complete_graph(request.options.complete_graph)
             .with_autounmask(autounmask_enabled(&request.options))
+            .with_autounmask_keep_keywords(request.options.autounmask_keep_keywords.is_yes())
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -1962,6 +1968,17 @@ impl Session {
     /// the dependency-calculation preamble, on stdout and the resolution
     /// problems (`display_problems`) on stderr.
     pub fn pretend_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let (stdout, stderr) = self.pretend_streams_resolved(request);
+        // actions.py `action_build`: --tree is dropped under --nodeps.
+        if request.options.tree && request.options.nodeps {
+            let name = |flag| crate::cli::short_to_long(flag).unwrap_or_default();
+            let warning = format!(" * {} is broken with {}. Disabling...\n", name('t'), name('O'));
+            return (stdout, format!("{warning}{stderr}"));
+        }
+        (stdout, stderr)
+    }
+
+    fn pretend_streams_resolved(&self, request: &EmergeRequest) -> (String, String) {
         let started = std::time::Instant::now();
         let mut resolved = self.resolve_with_target_context(request);
         let (use_changes, use_overrides) = self.autounmask_use_changes(request, &mut resolved);
@@ -2006,6 +2023,7 @@ impl Session {
             Some(&resolved.plan),
             stats,
             unsatisfied,
+            None,
         );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr)
@@ -7545,10 +7563,6 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
         ),
         ("--autounmask-use", options.autounmask_use.is_yes()),
         (
-            "--autounmask-keep-keywords",
-            options.autounmask_keep_keywords.is_yes(),
-        ),
-        (
             "--autounmask-keep-masks",
             options.autounmask_keep_masks.is_yes(),
         ),
@@ -8187,6 +8201,7 @@ fn render_plan_with_missing_targets(
         plan,
         ResolutionStats::default(),
         None,
+        None,
     );
     stdout + &stderr
 }
@@ -8216,7 +8231,7 @@ fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> Strin
         } else {
             "merged"
         };
-        let order = if options.tree && action != "fetched" {
+        let order = if options.tree && !options.nodeps && action != "fetched" {
             if options.unordered_display {
                 ""
             } else {
@@ -8250,6 +8265,7 @@ fn render_plan_streams(
     plan: Option<&[ResolverPlanItem]>,
     stats: ResolutionStats,
     unsatisfied: Option<&UnsatisfiedParents>,
+    display_params: Option<&ResolveParams>,
 ) -> (String, String) {
     let mut out = String::new();
 
@@ -8278,16 +8294,26 @@ fn render_plan_streams(
         return (resolution_preamble(request, stats), problems);
     }
 
-    out.push_str("\nThese are the packages that would be merged, in order:\n\n");
-    let verbose_params = request
-        .options
-        .verbose
-        .then(|| session.resolve_params(request));
+    out.push_str(&resolution_preamble(request, stats));
+    let options = &request.options;
+    // `Display`'s verbosity: 1 with --quiet, 3 with --verbose, else 2.
+    let full_verbosity = options.verbose && !options.quiet.is_yes();
+    let params = display_params
+        .cloned()
+        .unwrap_or_else(|| session.resolve_params(request));
+    let verbose_params = full_verbosity.then_some(&params);
+    let render_line = |out: &mut String, cpv: &str| {
+        if full_verbosity {
+            render_merge_plan_line(out, cpv, session, verbose_params);
+        } else {
+            render_merge_list_line(out, cpv, session, &params, options);
+        }
+    };
     let total = if let Some(plan) = plan {
         for item in plan {
             match item {
                 ResolverPlanItem::Merge(item) => {
-                    render_merge_plan_line(&mut out, &item.cpv, session, verbose_params.as_ref());
+                    render_line(&mut out, &item.cpv);
                 }
                 ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
                     out.push_str(&format!("[uninstall     ] {cpv}\n"));
@@ -8299,11 +8325,14 @@ fn render_plan_streams(
         plan.len()
     } else {
         for cpv in &outcome.mergelist {
-            render_merge_plan_line(&mut out, cpv, session, verbose_params.as_ref());
+            render_line(&mut out, cpv);
         }
         outcome.mergelist.len()
     };
-    out.push_str(&format!("\nTotal: {} package(s)\n", total));
+    // `Display.__call__` prints the counters only at verbosity 3.
+    if full_verbosity {
+        out.push_str(&format!("\nTotal: {} package(s)\n", total));
+    }
 
     if outcome.needs_autounmask() {
         out.push_str("\nThe following keyword changes are necessary to proceed:\n");
@@ -8438,6 +8467,7 @@ fn render_use_change_streams(
                 Some(&resolved.plan),
                 stats,
                 None,
+                Some(params),
             );
             (stdout, problems)
         }
@@ -8560,6 +8590,183 @@ fn render_merge_plan_line(
     out.push('\n');
 }
 
+/// One merge-list line of `resolver/output.py` `Display` at verbosity 1
+/// (--quiet) or 2: `[ebuild <attrs>] cpv [old versions]`, then the
+/// `_create_use_string` USE flags.
+fn render_merge_list_line(
+    out: &mut String,
+    cpv: &str,
+    session: &Session,
+    params: &ResolveParams,
+    options: &crate::cli::EmergeOptions,
+) {
+    let quiet = options.quiet.is_yes();
+    let metadata = session.available.metadata(cpv);
+    let slot_of = |metadata: Option<&crate::dbapi::PackageMetadata>| {
+        metadata
+            .and_then(|metadata| metadata.slot.as_deref())
+            .map_or("0", |slot| slot.split('/').next().unwrap_or(slot))
+            .to_string()
+    };
+    let (cp, version) = crate::version::split_cpv(cpv);
+    let version = version.unwrap_or_default();
+    let mut installed = session.installed.match_str(&cp).unwrap_or_default();
+    installed.sort_by(|a, b| {
+        crate::version::vercmp(
+            &crate::version::split_cpv(a).1.unwrap_or_default(),
+            &crate::version::split_cpv(b).1.unwrap_or_default(),
+        )
+    });
+    let slot = slot_of(metadata);
+    let in_slot: Vec<&String> = installed
+        .iter()
+        .filter(|other| slot_of(session.installed.metadata(other)) == slot)
+        .collect();
+
+    // `_get_installed_best`.
+    let replace = installed.iter().any(|other| other == cpv);
+    let (mut new, mut new_slot, mut new_version, mut downgrade) = (false, false, false, false);
+    let mut old_best: Vec<&String> = Vec::new();
+    if replace {
+        // A reinstall lists no old versions.
+    } else if installed.is_empty() {
+        new = true;
+    } else if let Some(best) = in_slot.last() {
+        new_version = true;
+        let best_version = crate::version::split_cpv(best).1.unwrap_or_default();
+        downgrade = crate::version::vercmp(&version, &best_version).is_lt();
+        old_best = in_slot.clone();
+    } else {
+        new = true;
+        new_slot = true;
+        old_best = installed.iter().collect();
+    }
+    let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
+    let mut attrs = String::from(" ");
+    attrs.push(flag(new, 'N'));
+    attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
+    attrs.push(' ');
+    attrs.push(flag(new_version, 'U'));
+    attrs.push(flag(downgrade, 'D'));
+    if !quiet {
+        attrs.push(
+            metadata
+                .and_then(|metadata| params.keyword_mask_display(metadata))
+                .unwrap_or(' '),
+        );
+    }
+    let old_versions: Vec<String> = old_best
+        .iter()
+        .map(|other| {
+            let version = crate::version::split_cpv(other).1.unwrap_or_default();
+            version.strip_suffix("-r0").unwrap_or(&version).to_string()
+        })
+        .collect();
+    let old_best = if old_versions.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", old_versions.join(", "))
+    };
+    out.push_str(&format!("[ebuild {attrs}] {cpv} {old_best}"));
+
+    // `print_use_string`: not at verbosity 1 unless --verbose.
+    if let Some(metadata) = metadata
+        && (!quiet || options.verbose)
+    {
+        let previous = in_slot
+            .last()
+            .copied()
+            .or_else(|| installed.last())
+            .and_then(|other| session.installed.metadata(other));
+        let use_string = create_use_string(
+            &metadata.iuse.iter().cloned().collect(),
+            &params.forced_flags_for(cpv, metadata),
+            &params.effective_use_for(cpv, metadata),
+            previous.map(|previous| {
+                (
+                    previous.iuse.iter().cloned().collect::<BTreeSet<String>>(),
+                    previous.use_enabled.iter().cloned().collect::<BTreeSet<String>>(),
+                )
+            }),
+            quiet,
+        );
+        if !use_string.is_empty() {
+            out.push(' ');
+            out.push_str(&use_string);
+        }
+    }
+    out.push('\n');
+}
+
+/// `resolver/output_helpers.py` `_create_use_string` for `USE` (not
+/// alphabetical): the enabled flags, then the disabled, then the removed
+/// ones, each marked against the previous installed version (`*` changed,
+/// `%` new or removed from IUSE, parentheses for forced flags).
+/// `previous` is that version's (IUSE, USE); `all_flags` shows unchanged
+/// flags of a reinstall or upgrade too.
+fn create_use_string(
+    cur_iuse: &BTreeSet<String>,
+    iuse_forced: &BTreeSet<String>,
+    cur_use: &BTreeSet<String>,
+    previous: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    all_flags: bool,
+) -> String {
+    let is_new = previous.is_none();
+    let (old_iuse, old_use) = previous.unwrap_or_default();
+    let old_use: BTreeSet<&String> = old_use.iter().filter(|flag| old_iuse.contains(*flag)).collect();
+    let mut enabled = Vec::new();
+    let mut disabled = Vec::new();
+    let mut removed = Vec::new();
+    for flag in cur_iuse.union(&old_iuse) {
+        let mut flag_str = None;
+        let is_enabled = cur_iuse.contains(flag) && cur_use.contains(flag);
+        if is_enabled {
+            if is_new || (old_use.contains(flag) && all_flags) {
+                flag_str = Some(flag.clone());
+            } else if !old_iuse.contains(flag) {
+                flag_str = Some(format!("{flag}%*"));
+            } else if !old_use.contains(flag) {
+                flag_str = Some(format!("{flag}*"));
+            }
+        } else if !cur_iuse.contains(flag) {
+            if all_flags {
+                let mut text = format!("-{flag}%");
+                if old_use.contains(flag) {
+                    text.push('*');
+                }
+                removed.push(format!("({text})"));
+            }
+            continue;
+        } else if is_new || (old_iuse.contains(flag) && !old_use.contains(flag) && all_flags) {
+            flag_str = Some(format!("-{flag}"));
+        } else if !old_iuse.contains(flag) {
+            let mut text = format!("-{flag}");
+            if !iuse_forced.contains(flag) {
+                text.push('%');
+            }
+            flag_str = Some(text);
+        } else if old_use.contains(flag) {
+            flag_str = Some(format!("-{flag}*"));
+        }
+        if let Some(mut text) = flag_str {
+            if iuse_forced.contains(flag) {
+                text = format!("({text})");
+            }
+            if is_enabled {
+                enabled.push(text);
+            } else {
+                disabled.push(text);
+            }
+        }
+    }
+    let flags: Vec<String> = enabled.into_iter().chain(disabled).chain(removed).collect();
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!("USE=\"{}\" ", flags.join(" "))
+    }
+}
+
 fn render_missing_set_targets(
     out: &mut String,
     request: &EmergeRequest,
@@ -8631,6 +8838,26 @@ fn render_unsatisfied_target(
         render_unsatisfied_parents(out, session, params, unsatisfied);
         return;
     }
+    // The `masked_packages` branch: every match is masked.
+    let masked = {
+        let available = session.resolver_available(request);
+        let installed = session.resolver_installed(request);
+        Resolver::new(&available, &installed, session.resolve_params(request))
+            .masked_report(requested)
+    };
+    if let Some(candidates) = masked {
+        out.truncate(message_start);
+        out.push_str(&format!(
+            "\n!!! All ebuilds that could satisfy \"{target}\" have been masked.\n"
+        ));
+        out.push_str("!!! One of the following masked packages is required to complete your request:\n");
+        render_masked_packages(out, session, &candidates);
+        out.push('\n');
+        render_unsatisfied_parents(out, session, params, unsatisfied);
+        out.push_str(MASK_DOCS);
+        out.push('\n');
+        return;
+    }
     render_unsatisfied_parents(out, session, params, unsatisfied);
 
     if let Some(matches) = misspell_suggestions(request, session, requested) {
@@ -8644,6 +8871,96 @@ fn render_unsatisfied_target(
             )),
         }
     }
+}
+
+/// Portage `show_mask_docs` (`_emerge/depgraph.py`).
+const MASK_DOCS: &str = "For more information, see the MASKED PACKAGES section in the emerge\n\
+                         man page or refer to the Gentoo Handbook.\n";
+
+/// Portage `show_masked_packages`: one `- cpv::repo (masked by: ...)` line
+/// per package, and under a `package.mask`ed one the comment above its mask
+/// atom (`getmaskingreason`), each comment once.
+fn render_masked_packages(
+    out: &mut String,
+    session: &Session,
+    candidates: &[crate::depgraph::MaskedCandidate],
+) {
+    let mut shown_cpvs = HashSet::new();
+    let mut shown_comments = HashSet::new();
+    for candidate in candidates {
+        let output_cpv = if candidate.repo.is_empty() {
+            candidate.cpv.clone()
+        } else {
+            format!("{}::{}", candidate.cpv, candidate.repo)
+        };
+        if !shown_cpvs.insert(output_cpv.clone()) {
+            continue;
+        }
+        out.push_str(&format!(
+            "- {output_cpv} (masked by: {})\n",
+            candidate.reasons.join(", ")
+        ));
+        if let Some((comment, location)) = candidate
+            .mask_atom
+            .as_deref()
+            .and_then(|atom| package_mask_comment(session, atom))
+            && !comment.is_empty()
+            && shown_comments.insert(comment.clone())
+        {
+            out.push_str(&format!("{location}:\n{comment}\n"));
+        }
+    }
+}
+
+/// Portage `getmaskingreason(..., return_location=True)` over the user
+/// package.mask: the `#` lines directly above `mask_atom` (a comment stays
+/// attached across consecutive mask lines until a blank line), and the file.
+fn package_mask_comment(session: &Session, mask_atom: &str) -> Option<(String, String)> {
+    let base = session.config_root.join("etc/portage/package.mask");
+    let mut files = Vec::new();
+    if base.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && !path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with('.') || name.ends_with('~'))
+            })
+            .collect();
+        entries.sort();
+        files.extend(entries);
+    } else {
+        files.push(base);
+    }
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut comment = String::new();
+        let mut comment_valid: Option<usize> = None;
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                comment.clear();
+                comment_valid = None;
+            } else if line.starts_with('#') {
+                comment.push_str(line);
+                comment.push('\n');
+                comment_valid = Some(index + 1);
+            } else if line == mask_atom {
+                if comment_valid != Some(index) {
+                    comment.clear();
+                }
+                return Some((comment, path.display().to_string()));
+            } else if let Some(valid) = comment_valid.as_mut() {
+                *valid += 1;
+            }
+        }
+    }
+    None
 }
 
 /// The "(dependency required by ...)" lines `_show_unsatisfied_dep` prints
@@ -8944,6 +9261,40 @@ fn matching_characters(a: &[char], b: &[char]) -> usize {
     total
 }
 
+
+#[cfg(test)]
+mod use_string_tests {
+    use super::create_use_string;
+    use std::collections::BTreeSet;
+
+    fn set(flags: &[&str]) -> BTreeSet<String> {
+        flags.iter().map(|flag| flag.to_string()).collect()
+    }
+
+    // resolver/output_helpers.py `_create_use_string`, as `emerge -p` shows
+    // it for a new package and for an upgrade over an installed version.
+    #[test]
+    fn marks_flags_against_the_previous_version() {
+        assert_eq!(
+            create_use_string(&set(&["foo", "bar"]), &set(&[]), &set(&["bar"]), None, false),
+            "USE=\"bar -foo\" "
+        );
+        let previous = Some((set(&["foo", "bar", "qux"]), set(&["foo", "qux"])));
+        let current = set(&["foo", "bar", "baz"]);
+        assert_eq!(
+            create_use_string(&current, &set(&[]), &set(&["bar"]), previous.clone(), false),
+            "USE=\"bar* -baz% -foo*\" "
+        );
+        // --quiet --verbose (or verbosity 3) lists unchanged and removed flags.
+        assert_eq!(
+            create_use_string(&current, &set(&[]), &set(&["bar"]), previous, true),
+            "USE=\"bar* -baz% -foo* (-qux%*)\" "
+        );
+        // An unchanged reinstall shows nothing at verbosity 2.
+        let same = Some((set(&["foo"]), set(&["foo"])));
+        assert_eq!(create_use_string(&set(&["foo"]), &set(&[]), &set(&["foo"]), same, false), "");
+    }
+}
 
 #[cfg(test)]
 mod misspell_tests {
