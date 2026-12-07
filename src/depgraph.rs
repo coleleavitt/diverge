@@ -3680,18 +3680,19 @@ impl<'a> Resolver<'a> {
         // when the later runs fail too it reruns with the backtracker's best
         // parameters, which display the first run's problems.
         let mut first_missing_failure: Option<ResolvePlanOutcome> = None;
-        // Backtracker.get_best_run reruns the deepest terminal attempt, or the
-        // root run when there is none. _feedback_missing_dep steps are
-        // non-terminal; slot conflict feedback (_feedback_slot_conflict) is
-        // terminal. Which one a port retry stands for depends on the failure
-        // it answers, not on the retry helper: after an unsatisfied atom
-        // (PassResult::Failed) the parent-version and || ( ) retries stand for
-        // the "missing dependency" runtime_pkg_mask of the package that pulled
-        // the atom, so they stay non-terminal; every retry taken for a
-        // PassResult::Conflict (the slot pin, and the || ( ) or parent-version
-        // retry when no shared version exists) answers a slot conflict, so it
-        // is a terminal _feedback_slot_conflict step.
-        let mut terminal_step = false;
+        // Backtracker.get_best_run reruns the deepest terminal node, or the
+        // root run when there is none ("as many config changes as possible
+        // but no masks"). Both mask feedbacks create non-terminal nodes:
+        // _feedback_missing_dep (runtime_pkg_mask "missing dependency") and
+        // _feedback_slot_conflict (runtime_pkg_mask "slot conflict"), so every
+        // retry this loop takes, for an unsatisfied atom (PassResult::Failed:
+        // the parent-version and || ( ) retries) or for a slot conflict
+        // (PassResult::Conflict: the slot pin, the || ( ) and parent-version
+        // retries, mask_slot_operator_conflict_child), is a mask step and
+        // never a node get_best_run picks. Only _feedback_config nodes
+        // (config changes with no mask) stay terminal; this loop takes none,
+        // so when backtracking runs out the root run's problems are shown
+        // (first_missing_failure), on every exhaustion path below.
         // The parent versions retried for a missing dependency, with the atom.
         let mut missing_dep_masks: Vec<(String, String)> = Vec::new();
         // Portage's `_backtrack_depgraph` checks `need_config_change()` after
@@ -3788,8 +3789,7 @@ impl<'a> Resolver<'a> {
                     if matches!(&failure, ResolveFailure::Blocked { .. }) {
                         // A blocker met only after backtracking on a missing
                         // dependency: the first run's problems are shown.
-                        if !terminal_step
-                            && !recorded_autounmask_change(&trace)
+                        if !recorded_autounmask_change(&trace)
                             && let Some(first) = first_missing_failure
                         {
                             return first;
@@ -3815,8 +3815,7 @@ impl<'a> Resolver<'a> {
                             &mut rejected_choices,
                         )
                     {
-                        // _feedback_slot_conflict: a terminal step.
-                        terminal_step = true;
+                        // _feedback_slot_conflict: a non-terminal mask step.
                         continue;
                     }
                     // Portage's _add_dep does not record "missing dependency"
@@ -3852,8 +3851,7 @@ impl<'a> Resolver<'a> {
                     // its failure is the one displayed. A run that stopped
                     // because need_config_change() holds is returned by
                     // _backtrack_depgraph as it is, without get_best_run.
-                    if !terminal_step
-                        && !recorded_autounmask_change(&trace)
+                    if !recorded_autounmask_change(&trace)
                         && let Some(first) = first_missing_failure
                     {
                         return first;
@@ -3887,8 +3885,8 @@ impl<'a> Resolver<'a> {
                                 && pins.get(&slot_key) != Some(&cpv) =>
                         {
                             // _feedback_slot_conflict: mask the conflicting
-                            // packages so the shared version is chosen.
-                            terminal_step = true;
+                            // packages so the shared version is chosen (a
+                            // non-terminal mask step).
                             pins.insert(slot_key, cpv);
                         }
                         _ => {
@@ -3897,7 +3895,6 @@ impl<'a> Resolver<'a> {
                             {
                                 // _feedback_slot_conflict: the conflict, not a
                                 // missing atom, rejects this || ( ) choice.
-                                terminal_step = true;
                                 pins.clear();
                                 continue;
                             }
@@ -3912,8 +3909,15 @@ impl<'a> Resolver<'a> {
                             {
                                 // _feedback_slot_conflict: the conflict, not a
                                 // missing atom, masks this parent version.
-                                terminal_step = true;
                                 continue;
+                            }
+                            // Backtracking ran out on a slot conflict:
+                            // get_best_run reruns the root run, whose
+                            // missing dependency is what gets displayed.
+                            if !recorded_autounmask_change(&trace)
+                                && let Some(first) = first_missing_failure
+                            {
+                                return first;
                             }
                             return ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
                                 format!("{}:{}", slot_key.0, slot_key.1),
@@ -3923,9 +3927,12 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
-            "backtrack limit exceeded".to_string(),
-        ))
+        // Every attempt allowed was a mask step: get_best_run's root run.
+        first_missing_failure.unwrap_or_else(|| {
+            ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
+                "backtrack limit exceeded".to_string(),
+            ))
+        })
     }
 
     /// Whether a pass of the keyword-relaxed resolver recorded a keyword

@@ -1,0 +1,98 @@
+[
+  {
+    "thread": "T170",
+    "root_cause": "When backtracking ran out after a slot-conflict step (a shared-version pin, a conflict-driven || or parent retry, or a slot-operator child mask) the port reported the last run's failure, a 'have been masked' slot report or a blocker, while Portage's Backtracker._feedback_slot_conflict creates non-terminal nodes like _feedback_missing_dep, so get_best_run reruns the root run and shows its missing dependency.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qa-2": {
+          "EAPI": "5",
+          "RDEPEND": "net-misc/qd"
+        },
+        "net-misc/qa-1": {
+          "EAPI": "5",
+          "RDEPEND": "=net-misc/qc-2 net-misc/qb"
+        },
+        "net-misc/qb-1": {
+          "EAPI": "5",
+          "RDEPEND": "<net-misc/qc-2"
+        },
+        "net-misc/qc-1": {
+          "EAPI": "5"
+        },
+        "net-misc/qc-2": {
+          "EAPI": "5"
+        }
+      },
+      "args": [
+        "-p",
+        "--backtrack=2",
+        "net-misc/qa"
+      ]
+    }
+  },
+  {
+    "thread": "T170",
+    "root_cause": "When backtracking ran out after a slot-conflict step (a shared-version pin, a conflict-driven || or parent retry, or a slot-operator child mask) the port reported the last run's failure, a 'have been masked' slot report or a blocker, while Portage's Backtracker._feedback_slot_conflict creates non-terminal nodes like _feedback_missing_dep, so get_best_run reruns the root run and shows its missing dependency.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qa-2": {
+          "EAPI": "5",
+          "RDEPEND": "net-misc/qd"
+        },
+        "net-misc/qa-1": {
+          "EAPI": "5",
+          "RDEPEND": "net-misc/qb net-misc/qc"
+        },
+        "net-misc/qb-1": {
+          "EAPI": "5",
+          "RDEPEND": "<net-misc/qc-2"
+        },
+        "net-misc/qc-1": {
+          "EAPI": "5",
+          "RDEPEND": "!!net-misc/qb"
+        },
+        "net-misc/qc-2": {
+          "EAPI": "5"
+        }
+      },
+      "args": [
+        "-p",
+        "net-misc/qa"
+      ]
+    }
+  },
+  {
+    "thread": "T170",
+    "root_cause": "When backtracking ran out after a slot-conflict step (a shared-version pin, a conflict-driven || or parent retry, or a slot-operator child mask) the port reported the last run's failure, a 'have been masked' slot report or a blocker, while Portage's Backtracker._feedback_slot_conflict creates non-terminal nodes like _feedback_missing_dep, so get_best_run reruns the root run and shows its missing dependency.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qa-2": {
+          "EAPI": "5",
+          "RDEPEND": "net-misc/qd"
+        },
+        "net-misc/qa-1": {
+          "EAPI": "5",
+          "RDEPEND": "=net-misc/qc-2 net-misc/qb"
+        },
+        "net-misc/qb-1": {
+          "EAPI": "5",
+          "RDEPEND": "<net-misc/qc-2"
+        },
+        "net-misc/qc-1": {
+          "EAPI": "5"
+        },
+        "net-misc/qc-2": {
+          "EAPI": "5"
+        }
+      },
+      "args": [
+        "-p",
+        "--backtrack=1",
+        "net-misc/qa"
+      ]
+    }
+  }
+]

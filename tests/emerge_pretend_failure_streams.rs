@@ -301,11 +301,12 @@ fn a_missing_dependency_after_a_slot_conflict_reports_the_slot_conflict_run() {
     add_ebuild(dir.path(), "app-misc/core-2", "");
 
     // The root run pulls core-2 for wide and meets pin's =core-1: a slot
-    // conflict, so _feedback_slot_conflict masks core-2 in a terminal node.
-    // That run fails on core-1's missing dependency (_feedback_missing_dep, a
-    // non-terminal node), and so does the next. Backtracker.get_best_run
-    // reruns the deepest terminal node, the slot-conflict run, so its problem
-    // is shown, not the root run's slot conflict.
+    // conflict that core-1 alone satisfies, so the core-1 run's missing
+    // dependency is what Portage shows (measured with local_check), not a
+    // slot conflict report. The root run records no missing dependency of
+    // its own here, so the port has no root failure to fall back to and
+    // shows the core-1 run. (_feedback_slot_conflict nodes are non-terminal
+    // for Backtracker.get_best_run; see the tests below.)
     let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/root"]);
     assert!(stdout.starts_with(HEADER), "{stdout}");
     let (_, report) = stderr.split_once(": there are no ebuilds").unwrap();
@@ -378,5 +379,69 @@ fn an_older_parent_run_needing_a_use_change_is_shown_as_it_is() {
              >=dev-libs/engine-1 foo\n"
         ),
         "{stderr}"
+    );
+}
+
+/// Backtracker._feedback_slot_conflict creates non-terminal nodes, like
+/// _feedback_missing_dep, so when backtracking runs out on a slot conflict
+/// get_best_run reruns the root run and its missing dependency is shown,
+/// not the conflict (_emerge/resolver/backtracking.py get_best_run: "as many
+/// config changes as possible but no masks").
+#[test]
+fn a_slot_conflict_after_a_missing_dependency_reports_the_root_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-office/suite-2", "app-office/gone-dep");
+    add_ebuild(
+        dir.path(),
+        "app-office/suite-1",
+        "=dev-libs/engine-2 dev-libs/shim",
+    );
+    add_ebuild(dir.path(), "dev-libs/shim-1", "<dev-libs/engine-2");
+    add_ebuild(dir.path(), "dev-libs/engine-1", "");
+    add_ebuild(dir.path(), "dev-libs/engine-2", "");
+
+    // Run 1 masks suite-2 (missing dependency); run 2 meets the engine slot
+    // conflict no version solves, and backtracking stops there.
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--backtrack=2", "app-office/suite"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies  ... done!\n\
+             Dependency resolution took ? s (backtrack: 2/2).\n\n"
+        )
+    );
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"app-office/gone-dep\".\n\
+         (dependency required by \"app-office/suite-2::gentoo\" [ebuild])\n\
+         (dependency required by \"app-office/suite\" [argument])\n"
+    );
+}
+
+/// The same get_best_run rule on the blocker path: the slot conflict is
+/// solved by masking the newer engine (a non-terminal mask step), the next
+/// run meets an unsolvable blocker, and the root run's missing dependency is
+/// what Portage displays, not the blocker.
+#[test]
+fn a_blocker_after_slot_conflict_steps_reports_the_root_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-office/suite-2", "app-office/gone-dep");
+    add_ebuild(
+        dir.path(),
+        "app-office/suite-1",
+        "dev-libs/shim dev-libs/engine",
+    );
+    add_ebuild(dir.path(), "dev-libs/shim-1", "<dev-libs/engine-2");
+    add_ebuild(dir.path(), "dev-libs/engine-1", "!!dev-libs/shim");
+    add_ebuild(dir.path(), "dev-libs/engine-2", "");
+
+    let (_, stderr) = streams(dir.path(), &["-p", "app-office/suite"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"app-office/gone-dep\".\n\
+         (dependency required by \"app-office/suite-2::gentoo\" [ebuild])\n\
+         (dependency required by \"app-office/suite\" [argument])\n"
     );
 }
