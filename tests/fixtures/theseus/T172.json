@@ -1,0 +1,68 @@
+[
+  {
+    "thread": "T172",
+    "root_cause": "When a missing-dependency mask led to a rerun that recorded an autounmask USE or keyword change, the port's session backtracker ignored need_config_change for that rerun and fell back to the root run's missing dependency (and the USE-change display dropped the run's backtrack count and skipped update), while Portage's _backtrack_depgraph breaks on `success or need_config_change()` and shows that rerun as it is.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B[foo]",
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": "",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "-pquD",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T172",
+    "root_cause": "When a missing-dependency mask led to a rerun that recorded an autounmask USE or keyword change, the port's session backtracker ignored need_config_change for that rerun and fell back to the root run's missing dependency (and the USE-change display dropped the run's backtrack count and skipped update), while Portage's _backtrack_depgraph breaks on `success or need_config_change()` and shows that rerun as it is.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "--deep",
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

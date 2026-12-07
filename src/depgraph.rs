@@ -1401,6 +1401,11 @@ pub struct ResolvePlanOutcome {
     /// of Portage's backtracker (a counted backtrack, and a missed update
     /// `_show_missed_update_unsatisfied_dep` may report).
     pub missing_dep_masks: Vec<(String, String)>,
+    /// Whether the run this outcome comes from recorded an autounmask change
+    /// (`depgraph.need_config_change` -> `_have_autounmask_changes`), so
+    /// `_backtrack_depgraph` stops after it unless --autounmask-backtrack=y
+    /// and returns this run as it is, without `Backtracker.get_best_run`.
+    pub autounmask_change_recorded: bool,
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -1503,6 +1508,7 @@ impl ResolvePlanOutcome {
             selected_before_failure: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
+            autounmask_change_recorded: false,
         }
     }
 
@@ -1520,7 +1526,17 @@ impl ResolvePlanOutcome {
             selected_before_failure: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
+            autounmask_change_recorded: false,
         }
+    }
+
+    /// Marks the outcome of a run that stopped on need_config_change: the
+    /// mask steps it took first (`missing_dep_masks`, each one counted
+    /// backtrack) stay with it, since `_backtrack_depgraph` returns this run.
+    fn halted_on_config_change(mut self, missing_dep_masks: &[(String, String)]) -> Self {
+        self.autounmask_change_recorded = true;
+        self.missing_dep_masks = missing_dep_masks.to_vec();
+        self
     }
 
     fn with_missing_parent(mut self, parent: Option<String>) -> Self {
@@ -3912,6 +3928,9 @@ impl<'a> Resolver<'a> {
                         let mut outcome = ResolvePlanOutcome::failure(failure)
                             .with_missing_parent(missing_parent)
                             .with_unsatisfied_chain(&trace);
+                        if recorded_autounmask_change(&trace) {
+                            outcome = outcome.halted_on_config_change(&missing_dep_masks);
+                        }
                         outcome.outcome.mergelist =
                             trace.blocked_mergelist.clone().unwrap_or_default();
                         outcome.use_changes_recorded = carried_use_changes;
@@ -3978,6 +3997,9 @@ impl<'a> Resolver<'a> {
                         .with_missing_chain(chain)
                         .with_unsatisfied_chain(&trace);
                     outcome.use_changes_recorded = carried_use_changes;
+                    if recorded_autounmask_change(&trace) {
+                        return outcome.halted_on_config_change(&missing_dep_masks);
+                    }
                     return outcome;
                 }
                 PassResult::Conflict {
@@ -4050,11 +4072,11 @@ impl<'a> Resolver<'a> {
                             // conflict masks are non-terminal), whose
                             // parameters are empty: only the root run's own
                             // changes.
-                            outcome.use_changes_recorded = if recorded_autounmask_change(&trace) {
-                                carried_use_changes
-                            } else {
-                                root_use_changes
-                            };
+                            if recorded_autounmask_change(&trace) {
+                                outcome.use_changes_recorded = carried_use_changes;
+                                return outcome.halted_on_config_change(&missing_dep_masks);
+                            }
+                            outcome.use_changes_recorded = root_use_changes;
                             return outcome;
                         }
                     }

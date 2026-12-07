@@ -368,12 +368,45 @@ fn an_older_parent_run_needing_a_use_change_is_shown_as_it_is() {
     // (_feedback_missing_dep). The next run selects suite-1 and records the
     // USE change engine[foo] needs, so need_config_change() stops
     // _backtrack_depgraph and that run is displayed as it is, without
-    // Backtracker.get_best_run going back to the root run.
-    let (stdout, stderr) = streams(dir.path(), &["-p", "app-office/suite"]);
+    // Backtracker.get_best_run going back to the root run. Under --quiet
+    // display_problems leaves out _show_missed_update, so the root run's
+    // missing dependency is not shown at all.
+    let (stdout, stderr) = streams(dir.path(), &["-pq", "app-office/suite"]);
     assert!(stdout.contains("app-office/suite-1"), "{stdout}");
     assert!(!stderr.contains("app-office/gone-dep"), "{stderr}");
     assert!(
         stderr.contains(
+            "# required by app-office/suite-1::gentoo\n\
+             # required by app-office/suite (argument)\n\
+             >=dev-libs/engine-1 foo\n"
+        ),
+        "{stderr}"
+    );
+    // Without --quiet, the missing dependency appears only in the report of
+    // the update the mask skipped (_show_missed_update), before the USE
+    // change, and the run keeps its one backtrack; the root run's failure
+    // (its chain down to the argument) is still not shown.
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-office/suite"]);
+    assert!(stdout.contains("(backtrack: 1/20)"), "{stdout}");
+    assert!(
+        !stderr.contains("(dependency required by \"app-office/suite\" [argument])"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.starts_with(
+            "\n!!! The following update has been skipped due to unsatisfied dependencies:\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "  skipped: (app-office/suite-2:0/0::gentoo, ebuild scheduled for merge) \
+             (see unsatisfied dependency below)\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with(
             "# required by app-office/suite-1::gentoo\n\
              # required by app-office/suite (argument)\n\
              >=dev-libs/engine-1 foo\n"
