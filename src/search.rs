@@ -31,7 +31,10 @@ const DEFAULT_SETS: &[(&str, Option<&str>)] = &[
         "selected-packages",
         Some("Set of packages that were directly installed by the user"),
     ),
-    ("selected-sets", Some("Set of sets that were directly installed by the user")),
+    (
+        "selected-sets",
+        Some("Set of sets that were directly installed by the user"),
+    ),
     ("system", None),
     (
         "security",
@@ -116,7 +119,13 @@ fn fuzzy_part_matches(key: &[char], text: &str, cutoff: f64) -> bool {
     let text: Vec<char> = text.to_lowercase().chars().collect();
     let total = text.len() + key.len();
     // SequenceMatcher._calculate_ratio: 1.0 for two empty sequences.
-    let ratio = |matches: usize| if total == 0 { 1.0 } else { 2.0 * matches as f64 / total as f64 };
+    let ratio = |matches: usize| {
+        if total == 0 {
+            1.0
+        } else {
+            2.0 * matches as f64 / total as f64
+        }
+    };
     if ratio(text.len().min(key.len())) < cutoff {
         return false;
     }
@@ -161,7 +170,12 @@ fn release_version(cpv: &str) -> String {
 
 /// `portdbapi._parse_uri_map`: SRC_URI reduced with the package's USE,
 /// each URI's distfile in order (an arrow's target, else the basename).
-fn uri_map_distfiles(cpv: &str, src_uri: &str, eapi: &str, use_flags: &BTreeSet<String>) -> Result<Vec<String>, String> {
+fn uri_map_distfiles(
+    cpv: &str,
+    src_uri: &str,
+    eapi: &str,
+    use_flags: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
     let uselist: Vec<&str> = use_flags.iter().map(String::as_str).collect();
     let options = UseReduceOptions {
         uselist: &uselist,
@@ -183,7 +197,9 @@ fn uri_map_distfiles(cpv: &str, src_uri: &str, eapi: &str, use_flags: &BTreeSet<
         } else {
             let name = uri.rsplit('/').next().unwrap_or_default().to_string();
             if name.is_empty() {
-                return Err(format!("getFetchMap(): '{cpv}' SRC_URI has no file name: '{uri}'"));
+                return Err(format!(
+                    "getFetchMap(): '{cpv}' SRC_URI has no file name: '{uri}'"
+                ));
             }
             name
         };
@@ -221,15 +237,9 @@ struct Search<'s> {
 impl<'s> Search<'s> {
     /// `_cp_all`: every category/package of the databases, sorted.
     fn cp_all(&self) -> BTreeSet<String> {
-        let mut cps: BTreeSet<String> = self
-            .session
-            .installed
-            .cpv_all()
-            .iter()
-            .map(|cpv| split_cpv(cpv).0)
-            .collect();
+        let mut cps: BTreeSet<String> = self.session.installed.cp_all().into_iter().collect();
         if self.use_portdb {
-            cps.extend(self.session.available.cpv_all().iter().map(|cpv| split_cpv(cpv).0));
+            cps.extend(self.session.available.cp_all());
         }
         cps
     }
@@ -261,7 +271,9 @@ impl<'s> Search<'s> {
 
     /// `_xmatch("match-all", cp)`, highest last.
     fn match_all(&self, cp: &str) -> Vec<String> {
-        let mut all: BTreeSet<String> = Self::matches(&self.session.installed, cp).into_iter().collect();
+        let mut all: BTreeSet<String> = Self::matches(&self.session.installed, cp)
+            .into_iter()
+            .collect();
         if self.use_portdb {
             all.extend(Self::matches(&self.session.available, cp));
         }
@@ -275,7 +287,10 @@ impl<'s> Search<'s> {
     fn bestmatch_visible(&self, cp: &str) -> Option<String> {
         let mut best: Option<String> = None;
         let mut consider = |cpv: String| {
-            if best.as_deref().is_none_or(|current| cpv_cmp(&cpv, current).is_ge()) {
+            if best
+                .as_deref()
+                .is_none_or(|current| cpv_cmp(&cpv, current).is_ge())
+            {
                 best = Some(cpv);
             }
         };
@@ -287,12 +302,16 @@ impl<'s> Search<'s> {
         {
             consider(cpv);
         }
-        if let Some(cpv) = Self::matches(&self.session.installed, cp).into_iter().rev().find(|cpv| {
-            self.session
-                .installed
-                .metadata(cpv)
-                .is_some_and(|metadata| self.resolver.installed_visible(cpv, metadata))
-        }) {
+        if let Some(cpv) = Self::matches(&self.session.installed, cp)
+            .into_iter()
+            .rev()
+            .find(|cpv| {
+                self.session
+                    .installed
+                    .metadata(cpv)
+                    .is_some_and(|metadata| self.resolver.installed_visible(cpv, metadata))
+            })
+        {
             consider(cpv);
         }
         best
@@ -365,7 +384,9 @@ impl<'s> Search<'s> {
                 let Some(full_package) = self.first_cp(&package) else {
                     continue;
                 };
-                let description = self.aux_get(&full_package, "DESCRIPTION").unwrap_or_default();
+                let description = self
+                    .aux_get(&full_package, "DESCRIPTION")
+                    .unwrap_or_default();
                 if matcher.is_match(&description) {
                     found.push(("desc", package));
                 }
@@ -377,7 +398,8 @@ impl<'s> Search<'s> {
             } else {
                 name.rsplit('/').next().unwrap_or_default()
             };
-            if matcher.is_match(match_string) || (self.searchdesc && matcher.is_match(description)) {
+            if matcher.is_match(match_string) || (self.searchdesc && matcher.is_match(description))
+            {
                 found.push(("set", (*name).to_string()));
             }
         }
@@ -457,7 +479,12 @@ impl<'s> Search<'s> {
     fn files_size(&self, cpv: &str, metadata: &crate::dbapi::PackageMetadata) -> String {
         let use_flags = self.params.effective_use_for(cpv, metadata);
         let eapi = metadata.eapi.as_deref().unwrap_or("0");
-        let distfiles = match uri_map_distfiles(cpv, metadata.raw("SRC_URI").unwrap_or_default(), eapi, &use_flags) {
+        let distfiles = match uri_map_distfiles(
+            cpv,
+            metadata.raw("SRC_URI").unwrap_or_default(),
+            eapi,
+            &use_flags,
+        ) {
             Ok(distfiles) => distfiles,
             Err(message) => return format!("Unknown ({message})"),
         };
@@ -480,10 +507,20 @@ impl<'s> Search<'s> {
         localized_size(total)
     }
 
-    fn package_manifest(&self, cpv: &str, metadata: &crate::dbapi::PackageMetadata) -> Option<crate::manifest::Manifest> {
+    fn package_manifest(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Option<crate::manifest::Manifest> {
         let repository = metadata.repo.as_deref()?;
-        let location = &self.session.repos.iter().find(|repo| repo.name == repository)?.location;
-        let text = std::fs::read_to_string(location.join(split_cpv(cpv).0).join("Manifest")).ok()?;
+        let location = &self
+            .session
+            .repos
+            .iter()
+            .find(|repo| repo.name == repository)?
+            .location;
+        let text =
+            std::fs::read_to_string(location.join(split_cpv(cpv).0).join("Manifest")).ok()?;
         crate::manifest::Manifest::parse(&text).ok()
     }
 
@@ -500,7 +537,10 @@ impl Session {
     /// Searches for `terms` as `--search` does with default options and
     /// returns what it prints (stdout, then stderr).
     pub fn search(&self, terms: &[String]) -> String {
-        let args = ["--search", "--"].into_iter().map(str::to_string).chain(terms.iter().cloned());
+        let args = ["--search", "--"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(terms.iter().cloned());
         match EmergeRequest::parse(args) {
             Ok(request) => {
                 let (stdout, stderr) = self.search_streams(&request);
@@ -557,8 +597,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{fuzzy_part_matches, looks_like_regex, release_version, uri_map_distfiles};
     use std::collections::BTreeSet;
+
+    use super::{fuzzy_part_matches, looks_like_regex, release_version, uri_map_distfiles};
 
     // difflib: SequenceMatcher(None, "qqtol", "qqtool").ratio() == 10/11.
     #[test]
@@ -588,7 +629,12 @@ mod tests {
     fn distfiles_follow_the_uri_map() {
         let use_flags: BTreeSet<String> = ["on".to_string()].into();
         assert_eq!(
-            uri_map_distfiles("c/p-1", "on? ( http://h/x.tgz ) off? ( http://h/y.tgz ) http://h/z -> w.tgz x.tgz", "8", &use_flags),
+            uri_map_distfiles(
+                "c/p-1",
+                "on? ( http://h/x.tgz ) off? ( http://h/y.tgz ) http://h/z -> w.tgz x.tgz",
+                "8",
+                &use_flags
+            ),
             Ok(vec!["x.tgz".to_string(), "w.tgz".to_string()])
         );
         assert_eq!(

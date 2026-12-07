@@ -240,6 +240,13 @@ impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
     }
 }
 
+/// Update commands from changed profiles/updates files (with their repository)
+/// and the mtimes to record in mtimedb["updates"] once they are applied.
+type PendingGlobalUpdates = (
+    Vec<(String, crate::update::UpdateCommand)>,
+    Vec<(String, i64)>,
+);
+
 fn apply_package_phase_environment(
     environment: &mut BTreeMap<String, String>,
     package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
@@ -4317,8 +4324,10 @@ impl Session {
             }
         }
         if request.action == EmergeAction::Search && request.options.sync_submodule.is_empty() {
-            self.search_streams(request)
-        } else if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
+            let (stdout, stderr) = self.search_streams(request);
+            (stdout, stderr, None)
+        } else if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty()
+        {
             self.merge_action_streams(request)
         } else {
             (self.dispatch_action(request), String::new(), None)
@@ -5419,7 +5428,10 @@ impl Session {
 
     /// Commits the processed update files' mtimes to mtimedb["updates"], so
     /// the next run applies only files that changed since.
-    fn record_global_update_mtimes(&self, timestamps: Vec<(String, i64)>) -> Result<(), SessionError> {
+    fn record_global_update_mtimes(
+        &self,
+        timestamps: Vec<(String, i64)>,
+    ) -> Result<(), SessionError> {
         if timestamps.is_empty() || !self.mutation_allowed() {
             return Ok(());
         }
@@ -5435,10 +5447,7 @@ impl Session {
     /// `grab_updates(updpath, prev_mtimes)`: the update commands of the
     /// profiles/updates files whose mtime differs from the one recorded in
     /// mtimedb["updates"], with the mtimes to record once they are applied.
-    fn global_update_commands(
-        &self,
-    ) -> Result<(Vec<(String, crate::update::UpdateCommand)>, Vec<(String, i64)>), SessionError>
-    {
+    fn global_update_commands(&self) -> Result<PendingGlobalUpdates, SessionError> {
         let mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot).ok();
         let mut timestamps = Vec::new();
         let mut commands = Vec::new();

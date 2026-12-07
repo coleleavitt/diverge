@@ -167,13 +167,23 @@ impl Parser<'_> {
                         self.pos += 1;
                     }
                 }
-                if self.peek() != Some('}') || (lo.is_empty() && hi.is_empty() && self.chars[start + 1] != ',') {
+                if self.peek() != Some('}')
+                    || (lo.is_empty() && hi.is_empty() && self.chars[start + 1] != ',')
+                {
                     self.pos = start;
                     return Ok(None);
                 }
                 self.pos += 1;
-                let min = if lo.is_empty() { 0 } else { lo.parse().unwrap_or(MAXREPEAT) };
-                let max = if hi.is_empty() { None } else { Some(hi.parse().unwrap_or(MAXREPEAT)) };
+                let min = if lo.is_empty() {
+                    0
+                } else {
+                    lo.parse().unwrap_or(MAXREPEAT)
+                };
+                let max = if hi.is_empty() {
+                    None
+                } else {
+                    Some(hi.parse().unwrap_or(MAXREPEAT))
+                };
                 if min >= MAXREPEAT || max.is_some_and(|max| max >= MAXREPEAT) {
                     return self.error("the repetition number is too large", start + 1);
                 }
@@ -212,7 +222,10 @@ impl Parser<'_> {
                     if self.peek() != Some('>') {
                         return self.error("missing >, unterminated name", name_start);
                     }
-                    let valid = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                    let valid = name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_')
                         && name.chars().all(|c| c.is_alphanumeric() || c == '_');
                     if !valid {
                         return if name.is_empty() {
@@ -278,7 +291,9 @@ impl Parser<'_> {
             '0' => {
                 let mut value = 0u32;
                 let mut digits = 0;
-                while digits < 2 && let Some(d) = self.peek().and_then(|d| d.to_digit(8)) {
+                while digits < 2
+                    && let Some(d) = self.peek().and_then(|d| d.to_digit(8))
+                {
                     value = value * 8 + d;
                     self.pos += 1;
                     digits += 1;
@@ -292,11 +307,15 @@ impl Parser<'_> {
                     _ => 8,
                 };
                 let digits: String = self.chars[self.pos..].iter().take(width).collect();
-                if digits.chars().count() != width || !digits.chars().all(|d| d.is_ascii_hexdigit()) {
+                if digits.chars().count() != width || !digits.chars().all(|d| d.is_ascii_hexdigit())
+                {
                     return self.error(&format!("incomplete escape \\{c}{digits}"), start);
                 }
                 self.pos += width;
-                match u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+                match u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
                     Some(value) => value,
                     None => return self.error(&format!("bad escape \\{c}{digits}"), start),
                 }
@@ -352,7 +371,9 @@ impl Parser<'_> {
             };
             let low = match low {
                 Err(item) => {
-                    if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|c| *c != ']') {
+                    if self.peek() == Some('-')
+                        && self.chars.get(self.pos + 1).is_some_and(|c| *c != ']')
+                    {
                         return self.error("bad character range", item_start);
                     }
                     items.push(item);
@@ -373,7 +394,11 @@ impl Parser<'_> {
                     if matches!(e, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
                         return self.error("bad character range", item_start);
                     }
-                    if e == 'b' { '\x08' } else { self.escaped_char(e, high_start)? }
+                    if e == 'b' {
+                        '\x08'
+                    } else {
+                        self.escaped_char(e, high_start)?
+                    }
                 } else {
                     h
                 };
@@ -420,7 +445,10 @@ impl PyRegex {
     /// `re.compile(pattern, re.I)`.
     pub fn compile(pattern: &str) -> Result<Self, PyRegexError> {
         let chars: Vec<char> = pattern.chars().collect();
-        let mut parser = Parser { chars: &chars, pos: 0 };
+        let mut parser = Parser {
+            chars: &chars,
+            pos: 0,
+        };
         let alternatives = parser.alternation(0)?;
         if parser.pos < chars.len() {
             return parser.error("unbalanced parenthesis", parser.pos);
@@ -431,7 +459,8 @@ impl PyRegex {
     /// `pattern.search(text) is not None`.
     pub fn is_match(&self, text: &str) -> bool {
         let text: Vec<char> = text.chars().collect();
-        (0..=text.len()).any(|start| self.alternatives_match(&self.alternatives, &text, start, &|_| true))
+        (0..=text.len())
+            .any(|start| self.alternatives_match(&self.alternatives, &text, start, &|_| true))
     }
 
     fn alternatives_match(
@@ -446,17 +475,30 @@ impl PyRegex {
             .any(|sequence| self.sequence_match(sequence, text, at, next))
     }
 
-    fn sequence_match(&self, nodes: &[Node], text: &[char], at: usize, next: &dyn Fn(usize) -> bool) -> bool {
+    fn sequence_match(
+        &self,
+        nodes: &[Node],
+        text: &[char],
+        at: usize,
+        next: &dyn Fn(usize) -> bool,
+    ) -> bool {
         match nodes.split_first() {
             None => next(at),
-            Some((node, rest)) => {
-                self.node_match(node, text, at, &|after| self.sequence_match(rest, text, after, next))
-            }
+            Some((node, rest)) => self.node_match(node, text, at, &|after| {
+                self.sequence_match(rest, text, after, next)
+            }),
         }
     }
 
-    fn node_match(&self, node: &Node, text: &[char], at: usize, next: &dyn Fn(usize) -> bool) -> bool {
-        let single = |test: &dyn Fn(char) -> bool| text.get(at).is_some_and(|c| test(*c)) && next(at + 1);
+    fn node_match(
+        &self,
+        node: &Node,
+        text: &[char],
+        at: usize,
+        next: &dyn Fn(usize) -> bool,
+    ) -> bool {
+        let single =
+            |test: &dyn Fn(char) -> bool| text.get(at).is_some_and(|c| test(*c)) && next(at + 1);
         match node {
             Node::Char(expected) => single(&|c| fold(c) == fold(*expected)),
             Node::Any => single(&|c| c != '\n'),
@@ -503,6 +545,9 @@ impl PyRegex {
                         && this.repeat_match(inner, min, max, greedy, count + 1, text, after, next)
                 })
         };
+        // The matcher answers only whether a match exists, so greedy and
+        // lazy order give the same result; the order is kept as re's.
+        #[expect(clippy::if_same_then_else, reason = "re's greedy/lazy try order")]
         if greedy {
             more(self) || (count >= min && next(at))
         } else {
@@ -542,11 +587,17 @@ mod tests {
             Err(PyRegexError::Syntax(message)) => message,
             other => panic!("{p}: {other:?}"),
         };
-        assert_eq!(syntax("(q"), "missing ), unterminated subpattern at position 0");
+        assert_eq!(
+            syntax("(q"),
+            "missing ), unterminated subpattern at position 0"
+        );
         assert_eq!(syntax("*q"), "nothing to repeat at position 0");
         assert_eq!(syntax("q**"), "multiple repeat at position 2");
         assert_eq!(syntax("[q"), "unterminated character set at position 0");
         assert_eq!(syntax("q)"), "unbalanced parenthesis at position 1");
-        assert!(matches!(PyRegex::compile(r"(a)\1"), Err(PyRegexError::Unsupported(_))));
+        assert!(matches!(
+            PyRegex::compile(r"(a)\1"),
+            Err(PyRegexError::Unsupported(_))
+        ));
     }
 }

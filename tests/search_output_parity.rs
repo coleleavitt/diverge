@@ -24,7 +24,10 @@ fn tree() -> tempfile::TempDir {
         &root.join("etc/portage/repos.conf"),
         &format!("[gentoo]\nlocation = {}\n", repo.display()),
     );
-    write(&root.join("etc/portage/make.conf"), "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n");
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
     write(
         &repo.join("sci-misc/zeta/zeta-1-r1.ebuild"),
         "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nDESCRIPTION=\"Zeta tool\"\nHOMEPAGE=\"https://zeta.invalid\"\nSRC_URI=\"https://zeta.invalid/zeta-1.tar.gz\"\n",
@@ -77,7 +80,10 @@ fn verbose_entries_follow_search_output() {
 #[test]
 fn category_regex_and_set_keys() {
     let dir = tree();
-    let (stdout, _) = search(dir.path(), &["--search", "--quiet", "@sci-misc/zetaold", "%^SEL.*S$"]);
+    let (stdout, _) = search(
+        dir.path(),
+        &["--search", "--quiet", "@sci-misc/zetaold", "%^SEL.*S$"],
+    );
     assert_eq!(
         stdout,
         "\x08\x08  \n[ Results for search key : @sci-misc/zetaold ]\nSearching...\n\n*  sci-misc/zetaold\n[ Applications found : 1 ]\n\n\
@@ -95,6 +101,9 @@ fn fuzzy_search_finds_near_misses() {
     let dir = tree();
     let (fuzzy, _) = search(dir.path(), &["--search", "--quiet", "zetaa"]);
     assert!(fuzzy.contains("*  sci-misc/zeta\n"), "{fuzzy}");
-    let (exact, _) = search(dir.path(), &["--search", "--quiet", "--fuzzy-search=n", "zetaa"]);
+    let (exact, _) = search(
+        dir.path(),
+        &["--search", "--quiet", "--fuzzy-search=n", "zetaa"],
+    );
     assert!(exact.contains("[ Applications found : 0 ]"), "{exact}");
 }

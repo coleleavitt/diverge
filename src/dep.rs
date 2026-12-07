@@ -690,7 +690,10 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
     // Set after a SRC_URI arrow: the next token must be a simple file name.
     let mut need_simple_token = false;
     let file_name_expected = |token: &str, pos: usize| {
-        InvalidDependString::plain(format!("expected: file name, got: '{token}', token {}", pos + 1))
+        InvalidDependString::plain(format!(
+            "expected: file name, got: '{token}', token {}",
+            pos + 1
+        ))
     };
 
     for (pos, &token) in mysplit.iter().enumerate() {
@@ -850,7 +853,9 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
         ));
     }
     if need_simple_token {
-        return Err(InvalidDependString::plain("Missing file name at end of string".to_string()));
+        return Err(InvalidDependString::plain(
+            "Missing file name at end of string".to_string(),
+        ));
     }
 
     Ok(stack.pop().expect("base level present"))
