@@ -168,3 +168,192 @@ fn an_emptytree_any_of_reports_the_installed_masked_choice() {
         )
     );
 }
+
+
+fn add_raw_ebuild(root: &Path, cat_pkg_ver: &str, body: &str) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!("EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\n{body}"),
+    );
+}
+
+/// Portage `Package._validate_deps` masks an ebuild whose conditional USE
+/// dependency names a flag outside IUSE (Atom.__init__ with is_valid_flag);
+/// `_show_unsatisfied_dep` then lists it with its `invalid:` reason, as for
+/// any other masked package, instead of failing the resolution outright.
+#[test]
+fn an_argument_with_invalid_metadata_is_reported_as_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(dir.path(), "net-misc/qq-1", "RDEPEND=\"net-misc/rr[zz?]\"\n");
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz\"\n");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "net-misc/qq"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"net-misc/qq\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - net-misc/qq-1::gentoo (masked by: invalid: RDEPEND: USE flag 'zz' referenced in \
+             conditional 'zz?' in atom 'net-misc/rr[zz?]' is not in IUSE)\n\
+             \n{MASK_DOCS}"
+        )
+    );
+}
+
+/// `_validate_deps` reduces each dependency key on its own and records one
+/// `invalid:` reason per key (BDEPEND, DEPEND, IDEPEND, PDEPEND, RDEPEND).
+/// Within a key, use_reduce checks a `flag? ( ... )` group's flag
+/// (is_active) at its closing paren, after the atoms inside the group, and
+/// the atom's conditional is worded by _use_dep.conditional_strings.
+#[test]
+fn every_invalid_dependency_key_is_listed_in_validation_order() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(dir.path(), "net-misc/top-1", "RDEPEND=\"<net-misc/qq-2\"\n");
+    add_raw_ebuild(
+        dir.path(),
+        "net-misc/qq-1",
+        "RDEPEND=\"yy? ( net-misc/rr[!zz=] )\"\nDEPEND=\"yy? ( net-misc/rr ) net-misc/rr[zz(-)?]\"\n",
+    );
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz yy\"\n");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "net-misc/top"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"<net-misc/qq-2\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - net-misc/qq-1::gentoo (masked by: invalid: DEPEND: USE flag 'yy' referenced in \
+             conditional 'yy?' is not in IUSE, invalid: RDEPEND: USE flag 'zz' referenced in \
+             conditional '!zz=' in atom 'net-misc/rr[!zz=]' is not in IUSE)\n\
+             \n\
+             (dependency required by \"net-misc/top-1::gentoo\" [ebuild])\n\
+             (dependency required by \"net-misc/top\" [argument])\n\
+             {MASK_DOCS}"
+        )
+    );
+}
+
+/// `Package._metadata_exception` files a categorized error (use_reduce's
+/// is_active and Atom.__init__ raise `category="IUSE.missing"`) under its
+/// category and an uncategorized one under `dependency.syntax`;
+/// `Package.invalid` keeps one list per category in first-insertion order,
+/// and `_get_masking_status` walks `pkg.invalid.items()`. So a syntax error in
+/// PDEPEND is listed after both IUSE.missing errors, though RDEPEND follows
+/// PDEPEND in `_dep_keys`.
+#[test]
+fn invalid_reasons_are_grouped_by_category_in_first_insertion_order() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(
+        dir.path(),
+        "net-misc/qq-1",
+        "DEPEND=\"zz? ( net-misc/rr )\"\nPDEPEND=\"( net-misc/rr\"\nRDEPEND=\"net-misc/rr[yy?]\"\n",
+    );
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz yy\"\n");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "net-misc/qq"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"net-misc/qq\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - net-misc/qq-1::gentoo (masked by: invalid: DEPEND: USE flag 'zz' referenced in \
+             conditional 'zz?' is not in IUSE, invalid: RDEPEND: USE flag 'yy' referenced in \
+             conditional 'yy?' in atom 'net-misc/rr[yy?]' is not in IUSE, invalid: PDEPEND: \
+             Missing ')' at end of string)\n\
+             \n{MASK_DOCS}"
+        )
+    );
+}
+
+/// use_reduce re-raises a token_class InvalidAtom as "Invalid atom (%s), token
+/// %s"; when the InvalidAtom has no category (a repository dep, a slot
+/// operator before EAPI 5) that wrapped message is the reason, while an
+/// `EAPI.incompatible` one (USE deps before EAPI 2) keeps Atom.__init__'s own.
+#[test]
+fn uncategorized_atom_errors_keep_use_reduce_wording() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz\"\n");
+    let qq = dir
+        .path()
+        .join("var/db/repos/gentoo/net-misc/qq/qq-1.ebuild");
+    write(
+        &qq,
+        "EAPI=\"1\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\n\
+         DEPEND=\"net-misc/rr[zz]\"\nRDEPEND=\"net-misc/rr net-misc/rr:0/1\"\n",
+    );
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "net-misc/qq"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"net-misc/qq\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - net-misc/qq-1::gentoo (masked by: invalid: DEPEND: Use deps are not allowed in \
+             EAPI 1: 'net-misc/rr[zz]', invalid: RDEPEND: Invalid atom (net-misc/rr:0/1), token 2)\n\
+             \n{MASK_DOCS}"
+        )
+    );
+}
+
+/// use_reduce wraps the bare `InvalidAtom(self)` Atom.__init__ raises for a
+/// token its regex rejects as "Invalid atom (%s), token %s"; with no category,
+/// `_metadata_exception` files it under `dependency.syntax`.
+#[test]
+fn a_malformed_atom_masks_its_ebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(dir.path(), "net-misc/qq-1", "RDEPEND=\"net-misc/rr[\"\n");
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "net-misc/qq"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"net-misc/qq\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - net-misc/qq-1::gentoo (masked by: invalid: RDEPEND: Invalid atom (net-misc/rr[), \
+             token 1)\n\
+             \n{MASK_DOCS}"
+        )
+    );
+}
+
+/// Portage's _use_dep.__init__ accepts a flag named twice (only conflicting
+/// `(+)`/`(-)` defaults raise "Invalid use dep"), so `[zz?,!zz=]` with zz in
+/// IUSE leaves the ebuild valid.
+#[test]
+fn a_flag_named_twice_in_use_deps_is_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(dir.path(), "net-misc/qq-1", "IUSE=\"zz\"\nRDEPEND=\"net-misc/rr[zz?,!zz=]\"\n");
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "IUSE=\"zz\"\n");
+
+    let problems = stderr(dir.path(), &["-p", "net-misc/qq"]);
+    assert!(!problems.contains("have been masked"), "{problems}");
+    assert!(!problems.contains("invalid:"), "{problems}");
+}
+
+/// _use_dep.__init__: a `(-)` default on a flag an earlier item gave `(+)`
+/// raises InvalidAtom("Invalid use dep: '%s'"), which use_reduce wraps.
+#[test]
+fn conflicting_use_dep_defaults_mask_the_ebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_raw_ebuild(dir.path(), "net-misc/qq-1", "RDEPEND=\"net-misc/rr[zz(+),zz(-)]\"\n");
+    add_raw_ebuild(dir.path(), "net-misc/rr-1", "");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "net-misc/qq"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"net-misc/qq\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - net-misc/qq-1::gentoo (masked by: invalid: RDEPEND: Invalid atom (Invalid use \
+             dep: 'zz(-)'), token 1)\n\
+             \n{MASK_DOCS}"
+        )
+    );
+}

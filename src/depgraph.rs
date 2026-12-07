@@ -29,7 +29,7 @@ use crate::dep::{
     UseReduceOptions,
     parse_soname_deps,
     parse_soname_provided_entry,
-    use_reduce,
+    use_reduce, use_reduce_checked, InvalidAtomError,
 };
 use crate::profile::{PackageRule, ProfilePolicy, RepositoryPolicySet, UsePolicyLayer};
 
@@ -261,6 +261,27 @@ impl RebuildPolicy {
     fn enabled(&self) -> bool {
         self.if_unbuilt || self.if_new_revision || self.if_new_version || self.if_new_slot
     }
+}
+
+/// One `Package._invalid_metadata(msg_type, msg)` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvalidMetadata {
+    /// The msg_type `Package.invalid` groups by (`IUSE.missing`,
+    /// `EAPI.incompatible`, `dependency.syntax`, `IUSE.invalid`).
+    pub category: &'static str,
+    /// The message, `KEY: error` for a dependency key.
+    pub message: String,
+}
+
+/// Why a package's metadata makes it unusable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PolicyRejection {
+    /// `Package._validate_deps` found invalid metadata: the package is only
+    /// masked (`get_masking_status` lists each entry as `invalid: ...`).
+    InvalidMetadata(Vec<InvalidMetadata>),
+    /// Any other policy rejection (EAPI support, CHOST, PROPERTIES, RESTRICT,
+    /// license).
+    Other(String),
 }
 
 /// Parameters controlling a resolution, derived from CLI options.
@@ -837,16 +858,22 @@ impl ResolveParams {
         self
     }
 
-    /// Portage `Package._validate_deps`: every dependency key is reduced with
-    /// `is_valid_flag=self.iuse.is_valid_flag`, so a `flag? ( ... )` group or
-    /// a conditional USE dependency (`[flag?]`, `[!flag?]`, `[flag=]`,
-    /// `[!flag=]`) naming a flag outside the package's IUSE (explicit or
-    /// implicit) raises InvalidDependString / InvalidAtom and masks the
-    /// package as invalid (`<KEY>.syntax`).
-    pub(crate) fn invalid_dependency_metadata(
+    /// Portage `Package._validate_deps`, as `get_masking_status` reports it
+    /// (`for msg_type, msgs in pkg.invalid.items(): for msg in msgs:
+    /// "invalid: %s" % msg`): every `Package._invalid_metadata` entry, grouped
+    /// by category in first-insertion order.
+    ///
+    /// Each dependency key (`_dep_keys`: BDEPEND, DEPEND, IDEPEND, PDEPEND,
+    /// RDEPEND) is reduced on its own with `use_reduce(v, eapi=..., matchall=True,
+    /// is_valid_flag=self.iuse.is_valid_flag, token_class=Atom)`; the first
+    /// error of a key goes through `_metadata_exception`, which files each
+    /// categorized error of the InvalidDependString as
+    /// `_invalid_metadata(error.category, "KEY: error")` and an uncategorized
+    /// one as `_invalid_metadata("dependency.syntax", "KEY: e")`.
+    pub(crate) fn invalid_metadata(
         &self,
         metadata: &crate::dbapi::PackageMetadata,
-    ) -> Option<String> {
+    ) -> Vec<InvalidMetadata> {
         let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
         if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
             declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
@@ -863,47 +890,60 @@ impl ResolveParams {
         }
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         // Portage eapi.py: iuse_defaults is false only for EAPI 0, so a
-        // `+flag`/`-flag` IUSE token there makes the ebuild invalid.
+        // `+flag`/`-flag` IUSE token there makes the ebuild invalid. Checked
+        // with emerge: such an ebuild is reported with this reason alone.
         if eapi == "0"
             && metadata.raw("IUSE").is_some_and(|iuse| {
                 iuse.split_whitespace()
                     .any(|token| token.starts_with(['+', '-']))
             })
         {
-            return Some(
-                "IUSE.invalid: IUSE contains defaults, but EAPI doesn't allow them".to_string(),
-            );
+            return vec![InvalidMetadata {
+                category: "IUSE.invalid",
+                message: "IUSE contains defaults, but EAPI doesn't allow them".to_string(),
+            }];
         }
+        let is_valid_flag = |flag: &str| declared.contains(flag);
+        let token_class = |token: &str| portage_atom_check(eapi, token, &is_valid_flag);
+        let options = UseReduceOptions {
+            matchall: true,
+            is_valid_flag: Some(&is_valid_flag),
+            token_class: Some(&token_class),
+            ..UseReduceOptions::default()
+        };
+        let mut recorded: Vec<InvalidMetadata> = Vec::new();
         for key in VALIDATED_DEP_KEYS {
             let Some(expression) = metadata.raw(key) else {
                 continue;
             };
-            for raw in expression.split_whitespace() {
-                if let Some(flag) = raw.strip_suffix('?')
-                    && !raw.contains('/')
-                {
-                    let flag = flag.strip_prefix('!').unwrap_or(flag);
-                    if !declared.contains(flag) {
-                        return Some(format!(
-                            "{key}.syntax: USE flag '{flag}' referenced in conditional '{raw}' is not in IUSE"
-                        ));
-                    }
-                    continue;
-                }
-                if let Some(reason) = eapi_atom_violation(eapi, raw) {
-                    return Some(format!("{key}.syntax: {reason}"));
-                }
-                if let Some(flag) = conditional_use_dep_flags(raw)
-                    .into_iter()
-                    .find(|flag| !declared.contains(flag))
-                {
-                    return Some(format!(
-                        "{key}.syntax: Conditional '{flag}' in atom '{raw}' is not in IUSE"
-                    ));
-                }
+            let Err(error) = use_reduce_checked(expression, &options) else {
+                continue;
+            };
+            if error.errors.is_empty() {
+                recorded.push(InvalidMetadata {
+                    category: "dependency.syntax",
+                    message: format!("{key}: {}", error.message),
+                });
+            } else {
+                recorded.extend(error.errors.into_iter().map(|error| InvalidMetadata {
+                    category: error.category,
+                    message: format!("{key}: {}", error.message),
+                }));
             }
         }
-        None
+        // Package.invalid is a dict of lists: one entry per category, in the
+        // order each category was first recorded.
+        let mut grouped: Vec<InvalidMetadata> = Vec::with_capacity(recorded.len());
+        let mut categories: Vec<&'static str> = Vec::new();
+        for entry in &recorded {
+            if !categories.contains(&entry.category) {
+                categories.push(entry.category);
+            }
+        }
+        for category in categories {
+            grouped.extend(recorded.iter().filter(|entry| entry.category == category).cloned());
+        }
+        grouped
     }
 
     /// Returns effective USE when only metadata is available. Package-specific
@@ -1459,7 +1499,7 @@ pub struct Resolver<'a> {
     available: &'a PackageDb,
     installed: &'a PackageDb,
     params: ResolveParams,
-    policy_rejections: RefCell<BTreeMap<String, Option<String>>>,
+    policy_rejections: RefCell<BTreeMap<String, Option<PolicyRejection>>>,
 }
 
 struct PreparedCandidateResolution {
@@ -2276,12 +2316,18 @@ impl<'a> Resolver<'a> {
             if !self.params.keyword_visible(&cpv, metadata) {
                 reasons.push(self.params.keyword_mask_reason(metadata));
             }
-            if self.policy_rejection(&cpv).is_some() {
+            match self.policy_rejection(&cpv) {
+                // get_masking_status: `for msg_type, msgs in pkg.invalid.items():
+                // for msg in msgs: mreasons.append("invalid: %s" % msg)`.
+                Some(PolicyRejection::InvalidMetadata(invalid)) => reasons.extend(
+                    invalid
+                        .iter()
+                        .map(|entry| format!("invalid: {}", entry.message)),
+                ),
                 // Only invalid metadata has a reason rendered here; any other
                 // policy mask keeps the plain report.
-                reasons.push(invalid_mask_reason(
-                    &self.params.invalid_dependency_metadata(metadata)?,
-                ));
+                Some(PolicyRejection::Other(_)) => return None,
+                None => {}
             }
             if reasons.is_empty() {
                 // An unmasked match that fails the USE deps is a
@@ -2378,7 +2424,7 @@ impl<'a> Resolver<'a> {
             .is_some_and(|atom| metadata.matches_atom(cpv, &atom))
     }
 
-    fn policy_rejection(&self, cpv: &str) -> Option<String> {
+    fn policy_rejection(&self, cpv: &str) -> Option<PolicyRejection> {
         if let Some(cached) = self.policy_rejections.borrow().get(cpv).cloned() {
             return cached;
         }
@@ -2390,7 +2436,11 @@ impl<'a> Resolver<'a> {
         rejection
     }
 
-    fn metadata_policy_rejection(&self, cpv: &str, metadata: &PackageMetadata) -> Option<String> {
+    fn metadata_policy_rejection(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+    ) -> Option<PolicyRejection> {
         let use_flags = if is_binary_metadata(metadata) {
             metadata.use_enabled.iter().cloned().collect()
         } else {
@@ -2403,7 +2453,7 @@ impl<'a> Resolver<'a> {
         &self,
         cpv: &str,
         metadata: &PackageMetadata,
-    ) -> Option<String> {
+    ) -> Option<PolicyRejection> {
         let use_flags = metadata.use_enabled.iter().cloned().collect();
         self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags)
     }
@@ -2413,7 +2463,8 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         metadata: &PackageMetadata,
         use_flags: &BTreeSet<String>,
-    ) -> Option<String> {
+    ) -> Option<PolicyRejection> {
+        let other = |reason: String| Some(PolicyRejection::Other(reason));
         let accept_properties = package_acceptance(
             self.params.accept_properties.as_deref(),
             &self.params.profile_policy.package_properties,
@@ -2439,31 +2490,33 @@ impl<'a> Resolver<'a> {
                 .unwrap_or(tokens)
         });
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
+        let invalid = self.params.invalid_metadata(metadata);
         if !SUPPORTED_EAPIS.contains(&eapi) {
-            Some(format!("unsupported EAPI {eapi}"))
+            other(format!("unsupported EAPI {eapi}"))
         } else if DEPRECATED_EAPIS.contains(&eapi) {
-            Some(format!("deprecated EAPI {eapi}"))
-        } else if let Some(reason) = self.params.invalid_dependency_metadata(metadata) {
-            Some(reason)
+            other(format!("deprecated EAPI {eapi}"))
+        } else if !invalid.is_empty() {
+            Some(PolicyRejection::InvalidMetadata(invalid))
         } else if let (Some(expected), Some(actual)) =
             (self.params.chost.as_deref(), metadata.raw("CHOST"))
             && !actual.is_empty()
             && actual != expected
         {
-            Some(format!("CHOST {actual} is incompatible with {expected}"))
+            other(format!("CHOST {actual} is incompatible with {expected}"))
         } else if let Some(reason) = token_policy_rejection(
             metadata,
             "PROPERTIES",
             accept_properties.as_deref(),
             use_flags,
         ) {
-            Some(reason)
+            other(reason)
         } else if let Some(reason) =
             token_policy_rejection(metadata, "RESTRICT", accept_restrict.as_deref(), use_flags)
         {
-            Some(reason)
+            other(reason)
         } else {
             license_policy_rejection(metadata, accept_license.as_deref(), use_flags)
+                .map(PolicyRejection::Other)
         }
     }
 
@@ -2485,10 +2538,14 @@ impl<'a> Resolver<'a> {
             let key = package_slot_key(self.available, cpv);
             pins.get(&key).is_none_or(|pinned| cpv == pinned)
         });
-        matches
-            .into_iter()
-            .rev()
-            .find_map(|cpv| self.policy_rejection(&cpv).map(|reason| (cpv, reason)))
+        // An ebuild whose metadata Package._validate_deps finds invalid is
+        // only masked (get_masking_status: `invalid: ...`): with nothing else
+        // selectable the atom is unsatisfied and _show_unsatisfied_dep prints
+        // the masked-packages report, so it is not a policy failure here.
+        matches.into_iter().rev().find_map(|cpv| match self.policy_rejection(&cpv)? {
+            PolicyRejection::InvalidMetadata(_) => None,
+            PolicyRejection::Other(reason) => Some((cpv, reason)),
+        })
     }
 
     fn validate_policy(&self) -> Result<(), String> {
@@ -4035,19 +4092,6 @@ fn package_acceptance(
         tokens.extend(rule.values.iter().cloned());
     }
     Some(tokens)
-}
-
-/// Portage `_get_masking_status`: an invalid package's reason is
-/// `invalid: <msg>`, where `Package._validate_deps` words a dependency syntax
-/// error as `<KEY>: <error>`.
-fn invalid_mask_reason(reason: &str) -> String {
-    match reason.split_once(": ") {
-        Some((category, message)) => match category.split_once('.') {
-            Some((key, "syntax")) => format!("invalid: {key}: {message}"),
-            _ => format!("invalid: {message}"),
-        },
-        None => format!("invalid: {reason}"),
-    }
 }
 
 fn keyword_tokens_visible(keywords: &[String], accepted: &BTreeSet<String>) -> bool {
@@ -6869,69 +6913,128 @@ fn collect_blocker_atoms(nodes: &[Dep], out: &mut Vec<Atom>) {
 /// Dependency keys Portage's `Package._dep_keys` validates.
 const VALIDATED_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
 
-/// Flags used by the conditional (`?` / `=`) tokens of an atom's USE
-/// dependency group, as Portage's `_use_dep.conditional` collects them.
-fn conditional_use_dep_flags(token: &str) -> Vec<&str> {
-    if !token.contains('/') {
-        return Vec::new();
-    }
-    let Some(start) = token.find('[') else {
-        return Vec::new();
+/// Portage `Atom.__init__(token, eapi=eapi, is_valid_flag=is_valid_flag)`
+/// as `use_reduce`'s `token_class` in `Package._validate_deps`.
+///
+/// A token the EAPI's atom regex rejects (malformed, a repository dep in
+/// any EAPI, a sub-slot or slot operator before EAPI 5) raises a bare
+/// `InvalidAtom(self)`, which use_reduce words as `Invalid atom (...)`;
+/// `_use_dep.__init__` then refuses a conflicting default with a bare
+/// `InvalidAtom("Invalid use dep: '...'")`. The EAPI feature checks raise
+/// `category="EAPI.incompatible"`, in this order: slot deps need EAPI 1, USE
+/// deps EAPI 2, USE dep defaults EAPI 4, strong blocks EAPI 2. Last,
+/// a conditional USE dep flag outside IUSE raises
+/// `category="IUSE.missing"`; the flags are visited by
+/// `_use_dep._conditionals_class.items()`, which walks its `__slots__`
+/// (enabled, disabled, equal, not_equal) and formats the conditional with
+/// `_use_dep._conditional_strings` (`%s?`, `!%s?`, `%s=`, `!%s=`). That
+/// order was checked against emerge (`[!a=,b?,!c?,d=]` reports `b?`,
+/// `[d=,!c?]` reports `!c?`).
+fn portage_atom_check(
+    eapi: &str,
+    token: &str,
+    is_valid_flag: &dyn Fn(&str) -> bool,
+) -> Result<(), InvalidAtomError> {
+    let malformed = || InvalidAtomError {
+        message: token.to_string(),
+        category: None,
     };
-    let Some(end) = token[start..].find(']') else {
-        return Vec::new();
+    let Ok(atom) = Atom::parse_syntax(token, DEPENDENCY_ATOM_OPTIONS) else {
+        return Err(malformed());
     };
-    token[start + 1..start + end]
-        .split(',')
-        .filter_map(|item| {
-            let item = item.strip_prefix('!').unwrap_or(item);
-            let item = item.strip_suffix(['?', '='])?;
-            let item = item
-                .strip_suffix("(+)")
-                .or_else(|| item.strip_suffix("(-)"))
-                .unwrap_or(item);
-            (!item.is_empty()).then_some(item)
-        })
-        .collect()
-}
-
-/// Portage `Atom.__init__(..., eapi=...)`, as `Package._validate_deps`
-/// calls it through `use_reduce(token_class=Atom, eapi=...)`: an atom using
-/// syntax its EAPI lacks raises InvalidAtom, which masks the package.
-/// Slot deps need EAPI 1, strong blockers and USE deps EAPI 2, USE dep
-/// defaults (`(+)`/`(-)`) EAPI 4, sub-slots and slot operators EAPI 5;
-/// repository deps are allowed in no EAPI.
-fn eapi_atom_violation(eapi: &str, token: &str) -> Option<String> {
-    if !token.contains('/') || token.ends_with('?') {
-        return None;
+    // _use_dep.__init__, run once the regex matched: a default conflicting
+    // with an earlier one for the same flag.
+    if let Some(item) = atom.conflicting_use_default() {
+        return Err(InvalidAtomError {
+            message: format!("Invalid use dep: '{item}'"),
+            category: None,
+        });
     }
-    let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()?;
     let pre = |names: &[&str]| names.contains(&eapi);
     let slot_deps = !pre(&["0"]);
     let strong_blocks_and_use_deps = !pre(&["0", "1"]);
     let use_dep_defaults = !pre(&["0", "1", "2", "3", "3_pre1", "3_pre2"]);
     let slot_operator = !pre(&["0", "1", "2", "3", "4", "3_pre1", "3_pre2", "4_pre1"]);
-    if atom.repo.is_some() {
-        return Some(format!("Repository dependency not allowed in EAPI {eapi}: '{token}'"));
+    if atom.repo.is_some()
+        || ((atom.sub_slot().is_some() || atom.slot_operator().is_some()) && !slot_operator)
+    {
+        return Err(malformed());
     }
+    let incompatible = |message: String| InvalidAtomError {
+        message,
+        category: Some("EAPI.incompatible"),
+    };
     if atom.slot.is_some() && !slot_deps {
-        return Some(format!("Slot dependency not allowed in EAPI {eapi}: '{token}'"));
+        return Err(incompatible(format!(
+            "Slot deps are not allowed in EAPI {eapi}: '{token}'"
+        )));
     }
-    if atom.blocker == Some(crate::atom::Blocker::Strong) && !strong_blocks_and_use_deps {
-        return Some(format!("Strong blocks are not allowed in EAPI {eapi}: '{token}'"));
-    }
-    if (atom.sub_slot().is_some() || atom.slot_operator().is_some()) && !slot_operator {
-        return Some(format!("Slot operator dependency not allowed in EAPI {eapi}: '{token}'"));
-    }
-    if let Some(use_deps) = atom.use_deps.as_deref() {
+    if let Some(use_deps) = atom.parsed_use_deps() {
         if !strong_blocks_and_use_deps {
-            return Some(format!("USE dependency not allowed in EAPI {eapi}: '{token}'"));
+            return Err(incompatible(format!(
+                "Use deps are not allowed in EAPI {eapi}: '{token}'"
+            )));
         }
-        if !use_dep_defaults && (use_deps.contains("(+)") || use_deps.contains("(-)")) {
-            return Some(format!("USE dependency defaults not allowed in EAPI {eapi}: '{token}'"));
+        if !use_dep_defaults && use_deps.tokens.iter().any(|token| token.default.is_some()) {
+            return Err(incompatible(format!(
+                "Use dep defaults are not allowed in EAPI {eapi}: '{token}'"
+            )));
         }
     }
-    None
+    // Checked after the slot and USE dep checks (emerge reports
+    // `!!cat/pkg:1` in EAPI 0 as a slot dep, `!!cat/pkg[x]` in EAPI 1 as a
+    // USE dep).
+    if atom.blocker == Some(crate::atom::Blocker::Strong) && !strong_blocks_and_use_deps {
+        return Err(incompatible(format!(
+            "Strong blocks are not allowed in EAPI {eapi}: '{token}'"
+        )));
+    }
+    if atom.use_deps.is_none() {
+        return Ok(());
+    }
+    let body = atom.use_deps.as_deref().unwrap_or_default();
+    let body = body
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(body);
+    let mut typed: [Vec<(String, String)>; 4] = Default::default();
+    for item in body.split(',') {
+        let (negated, item) = match item.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, item),
+        };
+        let (equal, item) = if let Some(rest) = item.strip_suffix('?') {
+            (false, rest)
+        } else if let Some(rest) = item.strip_suffix('=') {
+            (true, rest)
+        } else {
+            continue;
+        };
+        let flag = item
+            .strip_suffix("(+)")
+            .or_else(|| item.strip_suffix("(-)"))
+            .unwrap_or(item);
+        let (index, conditional) = match (negated, equal) {
+            (false, false) => (0, format!("{flag}?")),
+            (true, false) => (1, format!("!{flag}?")),
+            (false, true) => (2, format!("{flag}=")),
+            (true, true) => (3, format!("!{flag}=")),
+        };
+        typed[index].push((flag.to_string(), conditional));
+    }
+    if let Some((flag, conditional)) = typed
+        .into_iter()
+        .flatten()
+        .find(|(flag, _)| !is_valid_flag(flag))
+    {
+        return Err(InvalidAtomError {
+            message: format!(
+                "USE flag '{flag}' referenced in conditional '{conditional}' in atom '{token}' is not in IUSE"
+            ),
+            category: Some("IUSE.missing"),
+        });
+    }
+    Ok(())
 }
 
 fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
@@ -8052,9 +8155,9 @@ mod conditional_use_dep_tests {
             deps: BTreeMap::from([(key.to_string(), deps.to_string())]),
             ..PackageMetadata::default()
         };
-        ResolveParams::default()
-            .invalid_dependency_metadata(&metadata)
-            .is_some()
+        !ResolveParams::default()
+            .invalid_metadata(&metadata)
+            .is_empty()
     }
 
     // Portage Package._validate_deps reduces every dependency key with

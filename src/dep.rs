@@ -48,6 +48,57 @@ impl fmt::Display for DepError {
 
 impl std::error::Error for DepError {}
 
+/// An error Portage raises with a `category` (InvalidData / InvalidAtom
+/// `category=`), e.g. `IUSE.missing` or `EAPI.incompatible`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategorizedError {
+    pub category: &'static str,
+    pub message: String,
+}
+
+/// Portage's `InvalidDependString`: its message plus the categorized errors
+/// it carries in `errors`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidDependString {
+    pub message: String,
+    pub errors: Vec<CategorizedError>,
+}
+
+impl InvalidDependString {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            errors: Vec::new(),
+        }
+    }
+}
+
+impl From<DepError> for InvalidDependString {
+    fn from(error: DepError) -> Self {
+        Self::plain(error.0)
+    }
+}
+
+impl From<InvalidDependString> for DepError {
+    fn from(error: InvalidDependString) -> Self {
+        DepError(error.message)
+    }
+}
+
+impl fmt::Display for InvalidDependString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Portage's `InvalidAtom` as a `token_class` raises it: `str(e)` (the atom
+/// itself for a malformed atom) and its `category`, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidAtomError {
+    pub message: String,
+    pub category: Option<&'static str>,
+}
+
 /// A binary-package SONAME dependency, keyed by multilib category and name.
 ///
 /// This mirrors Portage's `SonameAtom`; unlike package atoms, it matches the
@@ -448,8 +499,9 @@ pub fn paren_enclose(mylist: &[Dep]) -> String {
 /// `use_reduce`: it supports `uselist`, `masklist`, `matchall`, `matchnone`,
 /// `excludeall`, `subset`, `is_valid_flag`, and EAPI empty-group handling.
 ///
-/// The `opconvert`, `flat`, `is_src_uri`, and `token_class` modes are not yet
-/// ported; constructing this struct keeps the supported surface explicit.
+/// `token_class` is a validation hook (the token itself is kept as a
+/// string); the `opconvert`, `flat` and `is_src_uri` modes are not yet
+/// ported. Constructing this struct keeps the supported surface explicit.
 pub struct UseReduceOptions<'a> {
     pub uselist: &'a [&'a str],
     pub masklist: &'a [&'a str],
@@ -458,6 +510,10 @@ pub struct UseReduceOptions<'a> {
     pub excludeall: &'a [&'a str],
     pub subset: Option<&'a [&'a str]>,
     pub is_valid_flag: Option<&'a dyn Fn(&str) -> bool>,
+    /// Portage's `token_class` (Atom with `eapi` and `is_valid_flag`):
+    /// called on every plain token as it is read, before the enclosing
+    /// conditional's flag is checked at its closing paren.
+    pub token_class: Option<&'a dyn Fn(&str) -> Result<(), InvalidAtomError>>,
     pub empty_groups_always_true: bool,
 }
 
@@ -473,6 +529,7 @@ impl Default for UseReduceOptions<'_> {
             excludeall: &[],
             subset: None,
             is_valid_flag: None,
+            token_class: None,
             empty_groups_always_true: false,
         }
     }
@@ -486,6 +543,7 @@ struct UseReduceCtx<'a> {
     matchall: bool,
     matchnone: bool,
     is_valid_flag: Option<&'a dyn Fn(&str) -> bool>,
+    token_class: Option<&'a dyn Fn(&str) -> Result<(), InvalidAtomError>>,
     empty_groups_always_true: bool,
 }
 
@@ -500,7 +558,7 @@ fn valid_use_flag(flag: &str) -> bool {
 }
 
 impl UseReduceCtx<'_> {
-    fn is_active(&self, conditional: &str) -> Result<bool, DepError> {
+    fn is_active(&self, conditional: &str) -> Result<bool, InvalidDependString> {
         let (flag, is_negated) = match conditional.strip_prefix('!') {
             Some(rest) => (rest.strip_suffix('?').unwrap_or(rest), true),
             None => (conditional.strip_suffix('?').unwrap_or(conditional), false),
@@ -509,14 +567,23 @@ impl UseReduceCtx<'_> {
         match self.is_valid_flag {
             Some(check) => {
                 if !check(flag) {
-                    return Err(DepError(format!(
+                    // is_active: `e = InvalidData(msg, category="IUSE.missing")`,
+                    // `raise InvalidDependString(msg, errors=(e,))`.
+                    let message = format!(
                         "USE flag '{flag}' referenced in conditional '{conditional}' is not in IUSE"
-                    )));
+                    );
+                    return Err(InvalidDependString {
+                        message: message.clone(),
+                        errors: vec![CategorizedError {
+                            category: "IUSE.missing",
+                            message,
+                        }],
+                    });
                 }
             }
             None => {
                 if !valid_use_flag(flag) {
-                    return Err(DepError(format!(
+                    return Err(InvalidDependString::plain(format!(
                         "invalid use flag '{flag}' in conditional '{conditional}'"
                     )));
                 }
@@ -543,8 +610,17 @@ impl UseReduceCtx<'_> {
 /// Port of `portage.dep.use_reduce` (core subset): reduces a dependency
 /// string by evaluating USE conditionals against the enabled flags.
 pub fn use_reduce(depstr: &str, options: &UseReduceOptions<'_>) -> Result<Vec<Dep>, DepError> {
+    Ok(use_reduce_checked(depstr, options)?)
+}
+
+/// `use_reduce` keeping Portage's InvalidDependString with its `errors`, for
+/// callers that file the errors by category (`Package._metadata_exception`).
+pub fn use_reduce_checked(
+    depstr: &str,
+    options: &UseReduceOptions<'_>,
+) -> Result<Vec<Dep>, InvalidDependString> {
     if options.matchall && options.matchnone {
-        return Err(DepError(
+        return Err(InvalidDependString::plain(
             "use_reduce: 'matchall' and 'matchnone' are mutually exclusive".to_string(),
         ));
     }
@@ -559,6 +635,7 @@ pub fn use_reduce(depstr: &str, options: &UseReduceOptions<'_>) -> Result<Vec<De
         matchall: options.matchall,
         matchnone: options.matchnone,
         is_valid_flag: options.is_valid_flag,
+        token_class: options.token_class,
         empty_groups_always_true: options.empty_groups_always_true,
     };
 
@@ -584,7 +661,7 @@ pub fn use_reduce_opconvert(
     opconvert_sequence(&reduced, 0)
 }
 
-fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, DepError> {
+fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, InvalidDependString> {
     let mysplit: Vec<&str> = depstr.split_whitespace().collect();
     let mut stack: Vec<Vec<Dep>> = vec![Vec::new()];
     let mut level = 0usize;
@@ -593,7 +670,7 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, DepEr
     for (pos, &token) in mysplit.iter().enumerate() {
         if token == "(" {
             if mysplit.get(pos + 1) == Some(&")") {
-                return Err(DepError(format!(
+                return Err(InvalidDependString::plain(format!(
                     "expected: dependency string, got: ')', token {}",
                     pos + 1
                 )));
@@ -603,13 +680,13 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, DepEr
             level += 1;
         } else if token == ")" {
             if need_bracket {
-                return Err(DepError(format!(
+                return Err(InvalidDependString::plain(format!(
                     "expected: '(', got: ')', token {}",
                     pos + 1
                 )));
             }
             if level == 0 {
-                return Err(DepError(format!(
+                return Err(InvalidDependString::plain(format!(
                     "no matching '(' for ')', token {}",
                     pos + 1
                 )));
@@ -659,7 +736,7 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, DepEr
             }
         } else if token == "||" {
             if need_bracket {
-                return Err(DepError(format!(
+                return Err(InvalidDependString::plain(format!(
                     "expected: '(', got: '||', token {}",
                     pos + 1
                 )));
@@ -669,29 +746,43 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, DepEr
         } else if token == "->" {
             // SRC_URI arrow handling is intentionally out of scope for the
             // dependency-string reducer; reject it as a malformed token.
-            return Err(DepError(format!(
+            return Err(InvalidDependString::plain(format!(
                 "SRC_URI arrow is invalid in dependency strings: token {}",
                 pos + 1
             )));
         } else {
             if need_bracket {
-                return Err(DepError(format!(
+                return Err(InvalidDependString::plain(format!(
                     "expected: '(', got: '{token}', token {}",
                     pos + 1
                 )));
             }
             if token.ends_with('?') {
                 need_bracket = true;
+            } else if let Some(token_class) = ctx.token_class {
+                // use_reduce: `token = token_class(token, eapi=eapi,
+                // is_valid_flag=is_valid_flag)`; an InvalidAtom is re-raised as
+                // InvalidDependString("Invalid atom (%s), token %s" % (e, pos + 1),
+                // errors=(e,)).
+                if let Err(error) = token_class(token) {
+                    return Err(InvalidDependString {
+                        message: format!("Invalid atom ({}), token {}", error.message, pos + 1),
+                        errors: error.category.map(|category| CategorizedError {
+                            category,
+                            message: error.message,
+                        }).into_iter().collect(),
+                    });
+                }
             }
             stack[level].push(Dep::token(token));
         }
     }
 
     if level != 0 {
-        return Err(DepError("Missing ')' at end of string".to_string()));
+        return Err(InvalidDependString::plain("Missing ')' at end of string".to_string()));
     }
     if need_bracket {
-        return Err(DepError("Missing '(' at end of string".to_string()));
+        return Err(InvalidDependString::plain("Missing '(' at end of string".to_string()));
     }
 
     Ok(stack.pop().expect("base level present"))

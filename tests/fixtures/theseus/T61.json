@@ -94,5 +94,269 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When the only ebuilds matching an argument or dependency had invalid dependency metadata (a USE conditional or conditional USE dep outside IUSE, atom syntax the EAPI lacks, a malformed atom or dependency string), the port failed with a hard '!!! Dependency resolution failed' error, while Portage's Package._validate_deps only masks them and _show_unsatisfied_dep prints the 'have been masked' report with get_masking_status's 'invalid: ...' reasons.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/aa-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "gtk? ( >=sys-apps/ee-2:1 ) dev-libs/bb",
+          "DEPEND": ""
+        },
+        "dev-libs/aa-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/bb-1": {
+          "EAPI": "6",
+          "SLOT": "0/1",
+          "KEYWORDS": "~x86",
+          "IUSE": "doc",
+          "PDEPEND": "app-misc/cc"
+        },
+        "dev-libs/bb-2": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "RDEPEND": "",
+          "DEPEND": ""
+        },
+        "app-misc/cc-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "RDEPEND": "gtk? ( app-misc/dd )",
+          "DEPEND": "|| ( <app-misc/dd-2 <app-misc/dd-2:= )"
+        },
+        "app-misc/cc-2": {
+          "EAPI": "6",
+          "SLOT": "0/1",
+          "IUSE": "ssl doc",
+          "RDEPEND": "dev-libs/bb:0= >=dev-libs/aa-2:0",
+          "DEPEND": "!!sys-apps/ee"
+        },
+        "app-misc/dd-1": {
+          "EAPI": "6",
+          "SLOT": "0",
+          "RDEPEND": "app-misc/cc <app-misc/cc-2:1",
+          "DEPEND": "sys-apps/ee[ssl?]"
+        },
+        "sys-apps/ee-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "dev-libs/bb[ssl=]"
+        }
+      },
+      "installed": {
+        "dev-libs/aa-2": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "USE": "ssl",
+          "IUSE": "ssl gtk doc"
+        },
+        "dev-libs/bb-2": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "USE": "gtk",
+          "RDEPEND": "sys-apps/ee[gtk(-)] || ( app-misc/cc[ssl] >=dev-libs/aa-2 )",
+          "IUSE": "ssl gtk doc"
+        },
+        "sys-apps/ee-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "USE": "",
+          "IUSE": "ssl gtk doc"
+        }
+      },
+      "world": [
+        "sys-apps/ee"
+      ],
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/bb-1"
+        ]
+      },
+      "args": [
+        "-p",
+        "app-misc/dd",
+        "app-misc/cc"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When the only ebuilds matching an argument or dependency had invalid dependency metadata (a USE conditional or conditional USE dep outside IUSE, atom syntax the EAPI lacks, a malformed atom or dependency string), the port failed with a hard '!!! Dependency resolution failed' error, while Portage's Package._validate_deps only masks them and _show_unsatisfied_dep prints the 'have been masked' report with get_masking_status's 'invalid: ...' reasons.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/aa-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "RDEPEND": "!sys-apps/ee"
+        },
+        "dev-libs/bb-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "ssl? ( sys-apps/ee[gtk] )"
+        },
+        "app-misc/cc-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "RDEPEND": ""
+        },
+        "app-misc/cc-2": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "KEYWORDS": "~x86",
+          "RDEPEND": ""
+        },
+        "app-misc/dd-1": {
+          "EAPI": "6",
+          "SLOT": "0",
+          "KEYWORDS": "~x86",
+          "IUSE": "",
+          "RDEPEND": "sys-apps/ee[doc?] app-misc/cc:0[doc]",
+          "DEPEND": "|| ( >=dev-libs/aa-1:1 dev-libs/bb[gtk] )"
+        },
+        "sys-apps/ee-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "RDEPEND": ">=app-misc/cc-2",
+          "PDEPEND": ""
+        }
+      },
+      "installed": {
+        "dev-libs/aa-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "USE": "ssl doc",
+          "IUSE": "ssl gtk doc"
+        },
+        "app-misc/cc-2": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "USE": "doc",
+          "IUSE": "ssl gtk doc"
+        }
+      },
+      "world": [
+        "dev-libs/aa"
+      ],
+      "user_config": {},
+      "args": [
+        "-p",
+        "-N",
+        "dev-libs/aa",
+        "dev-libs/bb"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When the only ebuilds matching an argument or dependency had invalid dependency metadata (a USE conditional or conditional USE dep outside IUSE, atom syntax the EAPI lacks, a malformed atom or dependency string), the port failed with a hard '!!! Dependency resolution failed' error, while Portage's Package._validate_deps only masks them and _show_unsatisfied_dep prints the 'have been masked' report with get_masking_status's 'invalid: ...' reasons.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/aa-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "RDEPEND": "",
+          "DEPEND": ""
+        },
+        "dev-libs/bb-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "DEPEND": "<app-misc/cc-2 app-misc/dd"
+        },
+        "app-misc/cc-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "|| ( sys-apps/ee:0[ssl?] app-misc/dd:= )",
+          "DEPEND": "gtk? ( <dev-libs/aa-2:1[ssl?] ) !dev-libs/aa"
+        },
+        "app-misc/dd-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "",
+          "DEPEND": "dev-libs/aa >=dev-libs/aa-2"
+        },
+        "sys-apps/ee-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "IUSE": "gtk",
+          "RDEPEND": "dev-libs/bb[doc(-)]",
+          "DEPEND": ""
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--oneshot",
+        "dev-libs/bb"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When the only ebuilds matching an argument or dependency had invalid dependency metadata (a USE conditional or conditional USE dep outside IUSE, atom syntax the EAPI lacks, a malformed atom or dependency string), the port failed with a hard '!!! Dependency resolution failed' error, while Portage's Package._validate_deps only masks them and _show_unsatisfied_dep prints the 'have been masked' report with get_masking_status's 'invalid: ...' reasons.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "xx",
+          "RDEPEND": "net-misc/rr["
+        },
+        "net-misc/rr-1": {
+          "EAPI": "5",
+          "IUSE": "xx",
+          "SLOT": "1"
+        },
+        "net-misc/ss-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When the only ebuilds matching an argument or dependency had invalid dependency metadata (a USE conditional or conditional USE dep outside IUSE, atom syntax the EAPI lacks, a malformed atom or dependency string), the port failed with a hard '!!! Dependency resolution failed' error, while Portage's Package._validate_deps only masks them and _show_unsatisfied_dep prints the 'have been masked' report with get_masking_status's 'invalid: ...' reasons.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "1",
+          "IUSE": "xx",
+          "RDEPEND": "!!net-misc/rr[xx]"
+        },
+        "net-misc/rr-1": {
+          "EAPI": "5",
+          "IUSE": "xx",
+          "SLOT": "1"
+        },
+        "net-misc/ss-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
   }
 ]

@@ -231,6 +231,51 @@ impl Atom {
     }
 
     pub fn parse_with_options(input: &str, options: AtomParseOptions) -> Result<Self, AtomError> {
+        let atom = Self::parse_syntax(input, options)?;
+        if atom.conflicting_use_default().is_some() {
+            return Err(AtomError::InvalidUseDependency);
+        }
+        Ok(atom)
+    }
+
+    /// The USE dependency item Portage's `_use_dep.__init__` refuses, which
+    /// it checks once the atom regex has matched: a `(+)` default on a flag
+    /// already in `missing_disabled` or a `(-)` default on one already in
+    /// `missing_enabled` raises `InvalidAtom(_("Invalid use dep: '%s'") % (x,))`.
+    /// Repeating a flag is otherwise allowed.
+    pub fn conflicting_use_default(&self) -> Option<&str> {
+        let body = self.use_deps.as_deref()?;
+        let body = body.strip_prefix('[')?.strip_suffix(']')?;
+        let mut missing_enabled: Vec<&str> = Vec::new();
+        let mut missing_disabled: Vec<&str> = Vec::new();
+        for item in body.split(',') {
+            let bare = item.trim_end_matches(['?', '=']);
+            let (flag, enabled_default) = if let Some(flag) = bare.strip_suffix("(+)") {
+                (flag, true)
+            } else if let Some(flag) = bare.strip_suffix("(-)") {
+                (flag, false)
+            } else {
+                continue;
+            };
+            let flag = flag.trim_start_matches(['!', '-']);
+            if enabled_default {
+                if missing_disabled.contains(&flag) {
+                    return Some(item);
+                }
+                missing_enabled.push(flag);
+            } else {
+                if missing_enabled.contains(&flag) {
+                    return Some(item);
+                }
+                missing_disabled.push(flag);
+            }
+        }
+        None
+    }
+
+    /// Parses the atom's syntax (Portage's atom regex and its component
+    /// checks) without `_use_dep`'s conflicting-default rule.
+    pub fn parse_syntax(input: &str, options: AtomParseOptions) -> Result<Self, AtomError> {
         if input.is_empty() {
             return Err(AtomError::Empty);
         }
@@ -475,7 +520,6 @@ fn validate_use_deps(body: &str) -> Result<(), AtomError> {
         return Err(AtomError::InvalidUseDependency);
     }
 
-    let mut seen = Vec::new();
     for token in body.split(',') {
         if token.is_empty() {
             return Err(AtomError::InvalidUseDependency);
@@ -513,10 +557,6 @@ fn validate_use_deps(body: &str) -> Result<(), AtomError> {
         if flag.is_empty() || !is_valid_flag(flag) {
             return Err(AtomError::InvalidUseDependency);
         }
-        if seen.contains(&flag) {
-            return Err(AtomError::InvalidUseDependency);
-        }
-        seen.push(flag);
     }
     Ok(())
 }
