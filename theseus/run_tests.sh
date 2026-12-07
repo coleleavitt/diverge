@@ -12,9 +12,12 @@ set -u
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
+# A change must not add clippy warnings (theseus/clippy_ratchet.sh).
+lint() { bash "$(dirname "$0")/clippy_ratchet.sh"; }
 if cargo test --quiet --color never --all-targets --no-fail-fast >"$log" 2>&1; then
     tail -n 5 "$log"
-    exit 0
+    lint
+    exit $?
 fi
 # cargo names each failed target as `--lib`, `--test NAME`, `--bin NAME`...
 mapfile -t failed < <(grep -oE '`--(lib|bins|test [A-Za-z0-9_-]+|bin [A-Za-z0-9_-]+|example [A-Za-z0-9_-]+)`' "$log" | tr -d '`' | sort -u)
@@ -40,4 +43,7 @@ for target in "${failed[@]}"; do
         status=1
     fi
 done
+if [ $status -eq 0 ]; then
+    lint || status=1
+fi
 exit $status

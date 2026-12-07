@@ -1,0 +1,23 @@
+src/dbapi.rs: warning: large size difference between variants: the entire enum is at least 408 bytes
+src/depgraph.rs: warning: method `invalid_metadata` is never used
+src/depgraph.rs: warning: this `if` statement can be collapsed
+src/depgraph.rs: warning: this `if` statement can be collapsed
+src/depgraph.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/depgraph.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/dep.rs: warning: enclosing `Ok` and `?` operator are unneeded
+src/dep.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/dep.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/pyset.rs: warning: using `chunks_exact` with a constant chunk size
+src/quickpkg.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/repository_metadata.rs: warning: this function has too many arguments (8/7)
+src/repository_metadata.rs: warning: this function has too many arguments (8/7)
+src/session_fetch.rs: warning: this function has too many arguments (10/7)
+src/session_fetch.rs: warning: this function has too many arguments (9/7)
+src/session.rs: warning: this function has too many arguments (8/7)
+src/session.rs: warning: this `if` statement can be collapsed
+src/session.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/session.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+src/tbz2.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+tests/emerge_autounmask_use_streams.rs: warning: for loop over a single element
+tests/portage/blocker_uninstall_parity.rs: warning: very complex type used. Consider factoring parts into `type` definitions
+tests/repository_lazy_metadata.rs: warning: field assignment outside of initializer for an instance created with Default::default()

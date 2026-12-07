@@ -58,7 +58,11 @@ export default commandTarget({
       env: cargoEnv,
     },
   },
+  // theseus/run_tests.sh also fails a change that adds clippy warnings
+  // (theseus/clippy_ratchet.sh against theseus/clippy-baseline.txt).
   test: { command: ["bash", "theseus/run_tests.sh"], env: cargoEnv },
+  // Workers edit without a shell; the harness formats every change it commits.
+  format: { command: ["cargo", "fmt", "--all"] },
   cases: { command: ["python3", "theseus/scenario/cases.py"] },
   // The scale check: diverge on this machine's real repositories and installed
   // packages, read-only (--pretend), a full dependency resolution within about
