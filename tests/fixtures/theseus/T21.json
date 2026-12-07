@@ -69,5 +69,97 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "emerge's run_action rejects --resume with arguments, --tree with --columns, --emptytree with --noreplace, and --pretend with config/metadata/regen/sync (exit 1) before running any action, while diverge ran the action anyway and exited 0 (and printed the --resume error on stdout).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "IUSE": "ssl",
+          "RDEPEND": "|| ( dev-libs/b dev-libs/c )"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/c-1": {}
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-p",
+        "--config"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "emerge's run_action rejects --resume with arguments, --tree with --columns, --emptytree with --noreplace, and --pretend with config/metadata/regen/sync (exit 1) before running any action, while diverge ran the action anyway and exited 0 (and printed the --resume error on stdout).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "IUSE": "ssl",
+          "RDEPEND": "|| ( dev-libs/b dev-libs/c )"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/c-1": {}
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pe",
+        "-n",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "emerge's run_action rejects --resume with arguments, --tree with --columns, --emptytree with --noreplace, and --pretend with config/metadata/regen/sync (exit 1) before running any action, while diverge ran the action anyway and exited 0 (and printed the --resume error on stdout).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "IUSE": "ssl",
+          "RDEPEND": "|| ( dev-libs/b dev-libs/c )"
+        },
+        "dev-libs/b-1": {
+          "SLOT": "1",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/c-1": {}
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "--resume",
+        "-pe",
+        "dev-libs/a"
+      ]
+    }
   }
 ]

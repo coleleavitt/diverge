@@ -3946,6 +3946,9 @@ impl Session {
         &self,
         request: &EmergeRequest,
     ) -> (String, String, Option<i32>) {
+        if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
+            return (stdout, stderr, Some(status));
+        }
         // run_action sends --prune to action_depclean like --depclean, unless
         // --nodeps is given (then action_uninstall handles it).
         let prune = request.action == EmergeAction::Prune && !request.options.nodeps;
@@ -4287,8 +4290,6 @@ impl Session {
                     unsupported.join(", ")
                 )
             }
-        } else if is_resume_with_arguments(request) {
-            resume_unexpected_arguments(request)
         } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
             nothing_to_resume()
         } else if let Some(report) = self.resume_fetch_report(request) {
@@ -8835,6 +8836,94 @@ fn is_resume_with_arguments(request: &EmergeRequest) -> bool {
 fn resume_unexpected_arguments(request: &EmergeRequest) -> String {
     let args = request.raw_args.join(" ");
     format!("emerge: unexpected argument(s) for --resume: {args}\n")
+}
+
+/// The checks `_emerge.actions.run_action` makes before it hands the request
+/// to an action, in its order, as (stdout, stderr, exit status); `None` when
+/// they all pass. After the `version`, `list-sets` and `check-news` returns
+/// (and `help`/`moo`, which emerge_main handles before run_action) and
+/// `ensure_required_sets`, run_action does:
+///
+/// ```python
+/// if emerge_config.action is None and "--resume" in emerge_config.opts \
+///     and emerge_config.args:
+///     writemsg("emerge: unexpected argument(s) for --resume: %s\n" % ...)
+///     return 1
+/// # only expand sets for actions taking package arguments
+/// if emerge_config.action in ("clean", "config", "depclean", "info",
+///     "prune", "unmerge", "rage-clean", None):
+///     newargs, retval = expand_set_arguments(...)
+///     ...
+/// if "--tree" in emerge_config.opts and "--columns" in emerge_config.opts:
+///     print('emerge: can\'t specify both of "--tree" and "--columns".')
+///     return 1
+/// if "--emptytree" in emerge_config.opts and "--noreplace" in emerge_config.opts:
+///     writemsg_level('emerge: can\'t specify both of "--emptytree" and "--noreplace".\n', ...)
+///     return 1
+/// ...
+/// if emerge_config.action in ("config", "metadata", "regen", "sync"):
+///     if "--pretend" in emerge_config.opts:
+///         sys.stderr.write("emerge: The '%s' action does not support '--pretend'.\n" % ...)
+///         return 1
+/// ```
+///
+/// The checks between the --emptytree one and the --pretend one (--quiet,
+/// --fetch-all-uri, --skipfirst, and the --ask terminal check, which --pretend
+/// disables by popping --ask) cannot fail a --pretend run.
+///
+/// Known gap: `expand_set_arguments` (its "There are no sets to satisfy"
+/// error and "no targets left after set expansion") is not ported here; the
+/// port's set configuration does not yet list Portage's configured sets, so
+/// unknown or empty sets are still reported later by the action itself.
+fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)> {
+    if matches!(
+        request.action,
+        EmergeAction::Version
+            | EmergeAction::ListSets
+            | EmergeAction::CheckNews
+            | EmergeAction::Help
+            | EmergeAction::Moo
+    ) {
+        return None;
+    }
+    let options = &request.options;
+    let program = crate::cli::program_name();
+    if request.action == EmergeAction::Merge && is_resume_with_arguments(request) {
+        return Some((String::new(), resume_unexpected_arguments(request), 1));
+    }
+    if options.tree && options.columns {
+        return Some((
+            format!("{program}: can't specify both of \"--tree\" and \"--columns\".\n"),
+            String::new(),
+            1,
+        ));
+    }
+    if options.emptytree && options.noreplace {
+        return Some((
+            String::new(),
+            format!("{program}: can't specify both of \"--emptytree\" and \"--noreplace\".\n"),
+            1,
+        ));
+    }
+    if options.pretend
+        && matches!(
+            request.action,
+            EmergeAction::Config
+                | EmergeAction::Metadata
+                | EmergeAction::Regen
+                | EmergeAction::Sync
+        )
+    {
+        return Some((
+            String::new(),
+            format!(
+                "{program}: The '{}' action does not support '--pretend'.\n",
+                request.action.option_name()
+            ),
+            1,
+        ));
+    }
+    None
 }
 
 fn nothing_to_resume() -> String {
