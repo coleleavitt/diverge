@@ -2030,6 +2030,14 @@ impl<'a> Resolver<'a> {
         Ok(matches.pop())
     }
 
+    /// True when an installed package matches `atom` without its USE deps,
+    /// whatever --emptytree says (dep_zapdeps' vardb lookups).
+    fn installed_matches_ignoring_use(&self, atom: &Atom) -> bool {
+        let mut atom = atom.clone();
+        atom.use_deps = None;
+        !self.installed.match_atom(&atom).is_empty()
+    }
+
     fn installed_satisfies_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
         self.package_provided_satisfies(atom)
             || (!self.params.emptytree
@@ -5119,6 +5127,23 @@ impl GraphBuilder<'_> {
             .iter()
             .next()
             .and_then(|selected| branches.get(*selected).map(|branch| (*selected, branch)))
+            .or_else(|| {
+                // 7. With nothing selectable (only reachable under
+                // --emptytree, where installed packages cannot satisfy a
+                // dependency), dep_zapdeps still prefers the choice whose
+                // packages are installed, so the failure names its masked or
+                // missing ebuild rather than the first choice's.
+                branches.iter().enumerate().find(|(branch, atoms)| {
+                    self.rejected_choices
+                        .get(key)
+                        .is_none_or(|rejected| !rejected.contains(branch))
+                        && atoms.iter().any(|dependency| dependency.blocker.is_none())
+                        && atoms.iter().all(|dependency| {
+                            dependency.blocker.is_some()
+                                || self.resolver.installed_matches_ignoring_use(&dependency.atom)
+                        })
+                })
+            })
             .or_else(|| {
                 branches.iter().enumerate().find(|(branch, _)| {
                     self.rejected_choices

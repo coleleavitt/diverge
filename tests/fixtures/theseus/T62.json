@@ -198,5 +198,88 @@
         "dev-libs/B"
       ]
     }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "Under --emptytree, when no choice of an || ( ) group had a selectable package, the port fell back to the first choice and reported 'no ebuilds to satisfy' it, while Portage's dep_zapdeps prefers the choice whose packages are installed, so it reports that choice's masked ebuild (the 'have been masked' report) or its missing ebuild.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/X dev-libs/C )"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pe",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "Under --emptytree, when no choice of an || ( ) group had a selectable package, the port fell back to the first choice and reported 'no ebuilds to satisfy' it, while Portage's dep_zapdeps prefers the choice whose packages are installed, so it reports that choice's masked ebuild (the 'have been masked' report) or its missing ebuild.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/X dev-libs/C )"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pe",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "Under --emptytree, when no choice of an || ( ) group had a selectable package, the port fell back to the first choice and reported 'no ebuilds to satisfy' it, while Portage's dep_zapdeps prefers the choice whose packages are installed, so it reports that choice's masked ebuild (the 'have been masked' report) or its missing ebuild.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/X dev-libs/C )"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "dev-libs/C"
+        ]
+      },
+      "args": [
+        "-pe",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

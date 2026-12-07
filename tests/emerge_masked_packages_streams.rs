@@ -135,3 +135,36 @@ fn a_masked_use_dependency_shows_the_masked_report_and_its_chain() {
         )
     );
 }
+
+fn add_installed(root: &Path, cat_pkg_ver: &str) {
+    let pkg = root.join("var/db/pkg").join(cat_pkg_ver);
+    write(&pkg.join("SLOT"), "0\n");
+    write(&pkg.join("EAPI"), "7\n");
+    write(&pkg.join("KEYWORDS"), "amd64\n");
+}
+
+/// Portage `dep_zapdeps` under --emptytree: when no choice of an any-of
+/// group has a selectable package, it still prefers the choice that is
+/// installed, so the report names that choice's masked ebuild, not the
+/// first choice's missing one.
+#[test]
+fn an_emptytree_any_of_reports_the_installed_masked_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/A-1", "amd64", "", "|| ( dev-libs/X dev-libs/C )");
+    add_ebuild(dir.path(), "dev-libs/C-1", "~amd64", "", "");
+    add_installed(dir.path(), "dev-libs/C-1");
+
+    assert_eq!(
+        stderr(dir.path(), &["-pe", "dev-libs/A"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"dev-libs/C\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - dev-libs/C-1::gentoo (masked by: ~amd64 keyword)\n\
+             \n\
+             (dependency required by \"dev-libs/A-1::gentoo\" [ebuild])\n\
+             (dependency required by \"dev-libs/A\" [argument])\n\
+             {MASK_DOCS}"
+        )
+    );
+}
