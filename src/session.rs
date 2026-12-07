@@ -672,7 +672,6 @@ impl Session {
             available.remove(cpv);
         }
         let installed = self.resolver_installed(request);
-        let resolver = Resolver::new(&available, &installed, params.clone());
         let mut targets = match self.resolution_targets(request, &available) {
             Ok(targets) => targets,
             Err(error) => {
@@ -690,6 +689,22 @@ impl Session {
                 };
             }
         };
+        params = params.with_argument_cps(
+            targets
+                .targets
+                .iter()
+                .filter(|target| {
+                    target
+                        .origins
+                        .contains(&crate::session_targets::TargetOrigin::Argument)
+                })
+                .filter_map(|target| {
+                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                        .ok()
+                        .map(|atom| atom.cp())
+                }),
+        );
+        let resolver = Resolver::new(&available, &installed, params.clone());
         let mut resolved = loop {
             let target_refs: Vec<&str> = targets
                 .targets

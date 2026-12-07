@@ -1,0 +1,124 @@
+[
+  {
+    "thread": "T45",
+    "root_cause": "When an argument atom matched only an installed package (its ebuild missing or masked), the port's expand_atom accepted the installed package and printed the rest of the merge list, while Portage reinstalls arguments outside selective mode and fails with 'no ebuilds to satisfy' or the masked-packages report, leaving only the header on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/D-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "dev-libs/E-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--nodeps",
+        "dev-libs/D",
+        "dev-libs/E"
+      ]
+    }
+  },
+  {
+    "thread": "T45",
+    "root_cause": "When an argument atom matched only an installed package (its ebuild missing or masked), the port's expand_atom accepted the installed package and printed the rest of the merge list, while Portage reinstalls arguments outside selective mode and fails with 'no ebuilds to satisfy' or the masked-packages report, leaving only the header on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/E-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/E-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--nodeps",
+        "dev-libs/D",
+        "dev-libs/E"
+      ]
+    }
+  },
+  {
+    "thread": "T45",
+    "root_cause": "When an argument atom matched only an installed package (its ebuild missing or masked), the port's expand_atom accepted the installed package and printed the rest of the merge list, while Portage reinstalls arguments outside selective mode and fails with 'no ebuilds to satisfy' or the masked-packages report, leaving only the header on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "IUSE": "",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "dev-libs/D[bar] dev-libs/C[-foo]",
+          "DEPEND": "dev-libs/A"
+        },
+        "dev-libs/C-2": {
+          "EAPI": "7",
+          "IUSE": "+foo",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "!dev-libs/E !dev-libs/E",
+          "DEPEND": "dev-libs/E"
+        },
+        "dev-libs/D-1": {
+          "EAPI": "7",
+          "IUSE": "",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "dev-libs/A",
+          "DEPEND": ""
+        },
+        "dev-libs/D-2": {
+          "EAPI": "6",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "dev-libs/C[bar]",
+          "DEPEND": ""
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7",
+          "IUSE": "",
+          "KEYWORDS": "x86",
+          "RDEPEND": "!dev-libs/D",
+          "DEPEND": ""
+        },
+        "dev-libs/E-2": {
+          "EAPI": "7",
+          "IUSE": "+bar foo",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "",
+          "DEPEND": ""
+        }
+      },
+      "installed": {
+        "dev-libs/D-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": "foo",
+          "KEYWORDS": "x86",
+          "RDEPEND": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--nodeps",
+        "-v",
+        "dev-libs/E",
+        "dev-libs/D"
+      ]
+    }
+  }
+]

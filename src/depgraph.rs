@@ -371,6 +371,10 @@ pub struct ResolveParams {
     /// `--onlydeps`: the argument packages are not merged, so their blockers
     /// do not apply.
     pub onlydeps: bool,
+    /// Packages named by command-line arguments (not set members). Outside
+    /// selective mode Portage reinstalls such an argument, so it never falls
+    /// back to an installed package without a visible ebuild.
+    pub argument_cps: BTreeSet<String>,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -425,6 +429,7 @@ impl Default for ResolveParams {
             ],
             protected_atoms: Vec::new(),
             onlydeps: false,
+            argument_cps: BTreeSet::new(),
             use_overrides: BTreeMap::new(),
         }
     }
@@ -645,6 +650,16 @@ impl ResolveParams {
     /// dependencies are merged and their blockers are ignored.
     pub fn with_onlydeps(mut self, enabled: bool) -> Self {
         self.onlydeps = enabled;
+        self
+    }
+
+    /// Records the packages named by command-line arguments.
+    pub fn with_argument_cps<I, S>(mut self, cps: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.argument_cps = cps.into_iter().map(Into::into).collect();
         self
     }
 
@@ -4157,8 +4172,14 @@ impl GraphBuilder<'_> {
         ) else {
             // If an installed package satisfies it, accept that silently,
             // unless Portage's autounmask pass would select a higher ebuild
-            // with a USE change instead.
-            if self.resolver.installed_satisfies_for(atom, required_iuse)
+            // with a USE change instead. An argument outside selective mode
+            // never falls back to an installed package: Portage reinstalls
+            // arguments, so with no visible ebuild it reports the atom as
+            // missing (or masked) instead.
+            if (!is_target
+                || self.resolver.selective_target()
+                || !self.resolver.params.argument_cps.contains(&atom.cp()))
+                && self.resolver.installed_satisfies_for(atom, required_iuse)
                 && !self.resolver.use_change_preferred(
                     atom,
                     required_iuse,
