@@ -841,7 +841,11 @@ impl Session {
             }
         }
         let (available, installed) = self.masked_dbs(request, runtime_masks);
-        let mut targets = match self.resolution_targets(request, &available) {
+        let mut targets = match self.resolution_targets(
+            request,
+            &Resolver::new(&available, &installed, params.clone()),
+            &available,
+        ) {
             Ok(targets) => targets,
             Err(error) => {
                 return SessionResolveOutcome {
@@ -2053,9 +2057,34 @@ impl Session {
         Ok(targets)
     }
 
+    /// The targets depgraph._resolve selects packages for, and the atoms of
+    /// the "selected"/"world" sets it puts in `_missing_args` instead
+    /// (`if not pkg: ... if isinstance(arg, SetArg) and arg.name in
+    /// ("selected", "world"): self._dynamic_config._missing_args.append(...)`),
+    /// which display_problems reports as "Ebuilds for the following packages
+    /// are either all masked or don't exist".
+    ///
+    /// For those set atoms an installed package is no substitute for an
+    /// ebuild: when no visible ebuild matches (none exists, or every match is
+    /// keyword-masked, package.masked or has invalid metadata), emerge lists
+    /// the atom as missing even with --update/--noreplace (selective) or
+    /// --autounmask=y, where a plain argument atom keeps its installed
+    /// package. Only the visibility of this run counts (`visible_matches`).
+    ///
+    /// The installed package of such an atom still enters emerge's graph
+    /// (its dependencies are traversed and can cause blockers, slot
+    /// conflicts and backtracking), so an atom whose matching ebuilds all
+    /// exist but are masked stays a target as well, as it did before this
+    /// report was added. Known gap: emerge keeps the installed package in
+    /// the graph also when no ebuild exists at all, but this port drops such
+    /// a target, because keeping it would turn a built `:slot/sub=` dep the
+    /// port cannot satisfy into a failure where emerge skips the rebuild
+    /// with its "updates/rebuilds have been skipped due to a dependency
+    /// conflict" warning, which the port does not model yet.
     fn resolution_targets(
         &self,
         request: &EmergeRequest,
+        resolver: &Resolver<'_>,
         available: &PackageDb,
     ) -> Result<crate::session_targets::ResolutionTargets, ResolveFailure> {
         let mut resolution = crate::session_targets::ResolutionTargets::default();
@@ -2064,13 +2093,18 @@ impl Session {
                 if self.target_is_explicitly_excluded(&target.atom, &request.options.exclude) {
                     continue;
                 }
-                let has_available = available
-                    .match_str(&target.atom)
-                    .is_ok_and(|matches| !matches.is_empty());
-                if !has_available {
+                let has_visible =
+                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                        .is_ok_and(|atom| !resolver.visible_matches(&atom).is_empty());
+                if !has_visible {
                     let world_file_entry = self.is_world_file_target(request, &target);
                     resolution.push_missing(&target, world_file_entry);
-                    continue;
+                    let has_ebuild = available
+                        .match_str(&target.atom)
+                        .is_ok_and(|matches| !matches.is_empty());
+                    if !has_ebuild {
+                        continue;
+                    }
                 }
             }
             resolution.targets.push(target);
@@ -10391,13 +10425,15 @@ fn render_missing_set_targets(
     }
     out.push_str("\n!!! Ebuilds for the following packages are either all\n");
     out.push_str("!!! masked or don't exist:\n");
-    out.push_str(
-        &missing_targets
-            .iter()
-            .map(|missing| missing.atom.as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    // depgraph._resolve walks each set's atoms in `sorted(arg.pset.getAtoms())`
+    // order (Atom is a str), and only the "selected"/"world" sets add to
+    // `_missing_args`, so display_problems lists them in string order.
+    let mut atoms: Vec<&str> = missing_targets
+        .iter()
+        .map(|missing| missing.atom.as_str())
+        .collect();
+    atoms.sort_unstable();
+    out.push_str(&atoms.join(" "));
     out.push('\n');
 }
 

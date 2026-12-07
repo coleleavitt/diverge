@@ -1,0 +1,68 @@
+[
+  {
+    "thread": "T84",
+    "root_cause": "For a @world/@selected atom whose package is installed but whose matching ebuilds are all keyword-masked, package.masked or invalid, emerge lists it in _missing_args ('Ebuilds for the following packages are either all masked or don't exist', on stderr), while the port only checked that some ebuild existed and printed nothing; it also listed the missing atoms in world-file order instead of the sorted set order.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-puDN",
+        "@world"
+      ],
+      "world": [
+        "dev-libs/A"
+      ],
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      }
+    }
+  },
+  {
+    "thread": "T84",
+    "root_cause": "For a @world/@selected atom whose package is installed but whose matching ebuilds are all keyword-masked, package.masked or invalid, emerge lists it in _missing_args ('Ebuilds for the following packages are either all masked or don't exist', on stderr), while the port only checked that some ebuild existed and printed nothing; it also listed the missing atoms in world-file order instead of the sorted set order.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-puDN",
+        "@world"
+      ],
+      "world": [
+        "dev-libs/A"
+      ],
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      }
+    }
+  },
+  {
+    "thread": "T84",
+    "root_cause": "For a @world/@selected atom whose package is installed but whose matching ebuilds are all keyword-masked, package.masked or invalid, emerge lists it in _missing_args ('Ebuilds for the following packages are either all masked or don't exist', on stderr), while the port only checked that some ebuild existed and printed nothing; it also listed the missing atoms in world-file order instead of the sorted set order.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/B-1": {}
+      },
+      "installed": {},
+      "world": [
+        "dev-libs/Z",
+        "dev-libs/A"
+      ],
+      "args": [
+        "-pu",
+        "@world"
+      ]
+    }
+  }
+]
