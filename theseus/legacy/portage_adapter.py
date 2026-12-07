@@ -248,6 +248,7 @@ def run_emerge(case):
             {"step": "stderr", "pieces": [piece("stderr", normalize(err, eprefix))]},
         ]
     finally:
+        stop_gpg()
         shutil.rmtree(eprefix, ignore_errors=True)
 
 
@@ -294,7 +295,24 @@ def main():
             out.write(json.dumps(answer) + "\n")
             out.flush()
     finally:
+        stop_gpg()
         shutil.rmtree(GPG_HOME, ignore_errors=True)
+
+
+def stop_gpg():
+    """Stop the gpg-agent (and its scdaemon) Portage started in GPG_HOME.
+
+    The playground's make.conf turns on binpkg signing, so emerge starts an
+    agent there. The agent outlives this process and the directory: tens of
+    thousands of them had piled up after a day of checks.
+    """
+    subprocess.run(
+        ["gpgconf", "--homedir", GPG_HOME, "--kill", "all"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
 
 
 if __name__ == "__main__":
