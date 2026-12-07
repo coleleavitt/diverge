@@ -1032,6 +1032,9 @@ pub struct ResolvePlanOutcome {
     /// chain Portage's `_show_unsatisfied_dep` prints as "(dependency
     /// required by ...)" lines.
     pub unsatisfied_chain: Option<UnsatisfiedChain>,
+    /// For a failure: the packages the final pass had selected before it
+    /// failed, in selection order.
+    pub selected_before_failure: Vec<String>,
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -1104,6 +1107,7 @@ impl ResolvePlanOutcome {
             missing_parent: None,
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
+            selected_before_failure: Vec::new(),
         }
     }
 
@@ -1118,6 +1122,7 @@ impl ResolvePlanOutcome {
             missing_parent: None,
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
+            selected_before_failure: Vec::new(),
         }
     }
 
@@ -1132,6 +1137,7 @@ impl ResolvePlanOutcome {
     }
 
     fn with_unsatisfied_chain(mut self, trace: &SearchTrace) -> Self {
+        self.selected_before_failure.clone_from(&trace.selected);
         self.unsatisfied_chain = match (&trace.missing_argument, trace.missing_chain_broken) {
             (Some(argument), false) => Some(UnsatisfiedChain {
                 parents: trace.missing_chain.clone(),
@@ -1161,6 +1167,7 @@ impl ResolvePlanOutcome {
             missing_parent: None,
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
+            selected_before_failure: Vec::new(),
         }
     }
 }
@@ -1220,6 +1227,7 @@ impl ResolveOutcome {
     /// True when the resolution requires user-approved autounmask changes.
     pub fn needs_autounmask(&self) -> bool {
         !self.unstable_keywords.is_empty()
+            && matches!(self.error, None | Some(ResolveFailure::AutounmaskRequired))
     }
 }
 
@@ -1437,6 +1445,9 @@ struct SearchTrace {
     /// For a pass that failed on unsolvable blockers: the merge list Portage
     /// still serializes (the merges, then every unsolvable blocker).
     blocked_mergelist: Option<Vec<String>>,
+    /// Every package this pass selected, in selection order (the packages
+    /// Portage's depgraph had already added when it gave up).
+    selected: Vec<String>,
 }
 
 impl SearchTrace {
@@ -2964,26 +2975,31 @@ impl<'a> Resolver<'a> {
 
         let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();
         let target_refs: Vec<&str> = target_strings.iter().map(String::as_str).collect();
-        match relaxed.resolve_core(&target_refs).outcome {
+        let relaxed_outcome = relaxed.resolve_core(&target_refs);
+        // Flag the cpvs that are only visible because of the unstable arch.
+        let unstable_only = |cpvs: &[String]| -> Vec<String> {
+            let mut seen = BTreeSet::new();
+            cpvs.iter()
+                .filter(|cpv| {
+                    self.available
+                        .metadata(cpv)
+                        .map(|m| {
+                            !self.params.keyword_visible(cpv, m)
+                                && self.params.keyword_visible_with_unstable(cpv, m)
+                        })
+                        .unwrap_or(false)
+                })
+                .filter(|cpv| seen.insert((*cpv).clone()))
+                .cloned()
+                .collect()
+        };
+        match relaxed_outcome.outcome {
             ResolveOutcome {
                 mergelist,
                 error: None,
                 ..
             } => {
-                // Flag the cpvs that are only visible because of the unstable arch.
-                let unstable_keywords: Vec<String> = mergelist
-                    .iter()
-                    .filter(|cpv| {
-                        self.available
-                            .metadata(cpv)
-                            .map(|m| {
-                                !self.params.keyword_visible(cpv, m)
-                                    && self.params.keyword_visible_with_unstable(cpv, m)
-                            })
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect();
+                let unstable_keywords = unstable_only(&mergelist);
                 if unstable_keywords.is_empty() {
                     return None;
                 }
@@ -2993,7 +3009,27 @@ impl<'a> Resolver<'a> {
                     unstable_keywords,
                 })
             }
-            _ => None,
+            ResolveOutcome {
+                mergelist,
+                error: Some(error),
+                ..
+            } => {
+                // Portage records a keyword change in _needed_unstable_keywords
+                // as soon as autounmask selects the package, so the change is
+                // still reported when the resolution then fails on something
+                // else (a missing dependency, say): keep that failure and
+                // list the keyword changes the final pass had made.
+                let unstable_keywords =
+                    unstable_only(&relaxed_outcome.selected_before_failure);
+                if unstable_keywords.is_empty() {
+                    return None;
+                }
+                Some(ResolveOutcome {
+                    mergelist,
+                    error: Some(error),
+                    unstable_keywords,
+                })
+            }
         }
     }
 
@@ -3871,7 +3907,9 @@ impl GraphBuilder<'_> {
         }
         self.expanded_selected.insert(cpv.to_string(), depth);
 
-        self.selected.insert(cpv.to_string());
+        if self.selected.insert(cpv.to_string()) {
+            self.trace.selected.push(cpv.to_string());
+        }
         self.edges.entry(cpv.to_string()).or_default();
 
         let dep_atoms = self.dependencies_of(cpv, is_target)?;

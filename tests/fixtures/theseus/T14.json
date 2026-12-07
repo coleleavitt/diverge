@@ -1,0 +1,52 @@
+[
+  {
+    "thread": "T14",
+    "root_cause": "When the keyword-relaxed autounmask resolution still failed (e.g. a ~x86 dependency selected, then a missing dependency), the port's try_autounmask discarded it and reported no unstable_keywords, while Portage records each keyword-unmasked package in _needed_unstable_keywords as soon as it is selected.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/B dev-libs/Z"
+        },
+        "dev-libs/B-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T14",
+    "root_cause": "When the keyword-relaxed autounmask resolution still failed (e.g. a ~x86 dependency selected, then a missing dependency), the port's try_autounmask discarded it and reported no unstable_keywords, while Portage records each keyword-unmasked package in _needed_unstable_keywords as soon as it is selected.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "dev-libs/C:1 dev-libs/C:1"
+        },
+        "dev-libs/C-1": {
+          "SLOT": "2"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
