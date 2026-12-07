@@ -55,6 +55,35 @@ impl std::fmt::Display for RunError {
     }
 }
 
+impl RunError {
+    /// The process exit status for this error: `2` for argparse usage errors
+    /// (`ArgumentParser.error` calls `sys.exit(2)`), `1` otherwise.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Cli(e) if e.is_usage_error() => 2,
+            _ => 1,
+        }
+    }
+
+    /// The text written to stderr for this error. Argparse usage errors use
+    /// argparse's `usage: ...` / `<prog>: error: <message>` shape.
+    // The usage line lists emerge's options in argparse registration order;
+    // the action options come from a frozenset, whose order is fixed by the
+    // PYTHONHASHSEED=0 the harness sets.
+    pub fn stderr_text(&self) -> String {
+        match self {
+            Self::Cli(e) if e.is_usage_error() => {
+                // argparse's print_usage, then "<prog>: error: <message>".
+                let prog = cli::program_name();
+                let indent = "usage: ".len() + prog.len() + 1;
+                let parts = cli::usage_parts(indent);
+                format!("usage: {prog} {parts}\n{prog}: error: {e}\n")
+            }
+            _ => format!("diverge: {self}\n"),
+        }
+    }
+}
+
 /// Parses an emerge-style argument list into a request (no execution).
 pub fn parse<I, S>(args: I) -> Result<cli::EmergeRequest, cli::CliError>
 where

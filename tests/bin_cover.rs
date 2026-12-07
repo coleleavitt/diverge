@@ -64,9 +64,22 @@ fn binary_version_and_search() {
 fn binary_cli_error_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
     fixture(dir.path());
-    // An unknown option makes parse fail -> main prints to stderr and exits 1.
-    let out = run(&["--definitely-not-an-option"], dir.path());
+    // Errors raised after argparse (here two actions) exit 1.
+    let out = run(&["--info", "--version"], dir.path());
     assert!(!out.status.success());
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("diverge:"));
+}
+
+#[test]
+fn binary_argparse_error_exits_two() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    // An unknown option is an argparse error upstream (`_emerge/main.py`
+    // `parse_opts`): usage plus `emerge: error: ...` on stderr, exit 2.
+    let out = run(&["--definitely-not-an-option"], dir.path());
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains(": error: unrecognized arguments: --definitely-not-an-option"));
 }

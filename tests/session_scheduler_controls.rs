@@ -262,7 +262,6 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
             "--autounmask-unrestricted-atoms",
         ),
         ("--autounmask-use=y", "--autounmask-use"),
-        ("--autounmask-keep-keywords=y", "--autounmask-keep-keywords"),
         ("--autounmask-keep-masks=y", "--autounmask-keep-masks"),
     ];
 
@@ -299,6 +298,7 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
         "--reinstall-atoms=app-misc/a",
         "--useoldpkg-atoms=app-misc/a",
         "--rebuild-if-new-slot=n",
+        "--autounmask-keep-keywords=y",
     ];
     for option in wired {
         let output =

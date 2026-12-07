@@ -994,6 +994,23 @@ fn world_set_warning_obeys_ebuild_reachability_and_explicit_excludes() {
     ])
     .unwrap();
     let output = session.pretend(&excluded);
+    // An empty merge list; without --verbose emerge prints no counters.
+    assert!(!output.contains("[ebuild"), "{output}");
+    assert!(!output.contains("Total:"), "{output}");
+    assert!(!output.contains("Problems have been detected"), "{output}");
+    assert!(!output.contains("masked or don't exist"), "{output}");
+
+    let excluded = diverge::parse([
+        "--pretend",
+        "--verbose",
+        "--update",
+        "--deep",
+        "--exclude",
+        "app-misc/i-do-exist",
+        "@world",
+    ])
+    .unwrap();
+    let output = session.pretend(&excluded);
     assert!(output.contains("Total: 0 package(s)"), "{output}");
     assert!(!output.contains("Problems have been detected"), "{output}");
     assert!(!output.contains("masked or don't exist"), "{output}");

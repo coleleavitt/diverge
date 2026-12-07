@@ -1,0 +1,73 @@
+[
+  {
+    "thread": "T21",
+    "root_cause": "For argparse errors (an unknown short option like -Z, a bad choice, a value Portage's parse_opts rejects) diverge exited 1, then printed a stub usage line and its own message, while emerge exits 2 and prints argparse's full wrapped usage with argparse's or Portage's own error text.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pZ",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "For argparse errors (an unknown short option like -Z, a bad choice, a value Portage's parse_opts rejects) diverge exited 1, then printed a stub usage line and its own message, while emerge exits 2 and prints argparse's full wrapped usage with argparse's or Portage's own error text.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--color=x",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "For argparse errors (an unknown short option like -Z, a bad choice, a value Portage's parse_opts rejects) diverge exited 1, then printed a stub usage line and its own message, while emerge exits 2 and prints argparse's full wrapped usage with argparse's or Portage's own error text.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--jobs=abc",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "For argparse errors (an unknown short option like -Z, a bad choice, a value Portage's parse_opts rejects) diverge exited 1, then printed a stub usage line and its own message, while emerge exits 2 and prints argparse's full wrapped usage with argparse's or Portage's own error text.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--exclude=>=a/b-1 =c/d-1 e/f",
+        "dev-libs/a"
+      ]
+    }
+  }
+]
