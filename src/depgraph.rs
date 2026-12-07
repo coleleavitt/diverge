@@ -301,6 +301,10 @@ pub struct ResolveParams {
     use_disabled: BTreeSet<String>,
     /// Whether a `-*` operation clears all IUSE defaults.
     use_defaults_cleared: bool,
+    /// Prefixes a `-prefix_*` operation removed (config.regenerate's
+    /// `x[-2:] == "_*"` branch), so the IUSE defaults below the global
+    /// layers lose their flags with that prefix too.
+    use_disabled_prefixes: BTreeSet<String>,
     /// USE flags generated from configured `USE_EXPAND` variables.
     pub use_expand_flags: BTreeSet<String>,
     /// Profile-forced USE flags.
@@ -443,6 +447,7 @@ impl Default for ResolveParams {
             use_flags: BTreeSet::new(),
             use_disabled: BTreeSet::new(),
             use_defaults_cleared: false,
+            use_disabled_prefixes: BTreeSet::new(),
             use_expand_flags: BTreeSet::new(),
             use_force: BTreeSet::new(),
             use_mask: BTreeSet::new(),
@@ -825,6 +830,7 @@ impl ResolveParams {
         self.use_flags = flags.into_iter().map(Into::into).collect();
         self.use_disabled.clear();
         self.use_defaults_cleared = false;
+        self.use_disabled_prefixes.clear();
         self
     }
 
@@ -838,13 +844,20 @@ impl ResolveParams {
         self.use_flags.clear();
         self.use_disabled.clear();
         self.use_defaults_cleared = false;
+        self.use_disabled_prefixes.clear();
         for token in tokens {
             let token = token.as_ref();
             if token == "-*" {
                 self.use_flags.clear();
                 self.use_disabled.clear();
+                self.use_disabled_prefixes.clear();
                 self.use_defaults_cleared = true;
             } else if let Some(flag) = token.strip_prefix('-') {
+                if let Some(prefix) = use_wildcard_prefix(flag) {
+                    self.use_flags
+                        .retain(|enabled| !enabled.starts_with(prefix));
+                    self.use_disabled_prefixes.insert(prefix.to_string());
+                }
                 self.use_flags.remove(flag);
                 self.use_disabled.insert(flag.to_string());
             } else if !token.is_empty() {
@@ -871,6 +884,15 @@ impl ResolveParams {
                 self.use_expand_flags.insert(format!("{prefix}{value}"));
             }
         }
+        self
+    }
+
+    /// Drops the per-variable USE_EXPAND flags (including the profile's,
+    /// which [`Self::with_profile_policy`] adds) for a caller that already
+    /// stacked the USE_EXPAND variables into its USE operations layer by
+    /// layer, as `config.regenerate` does (`Session::resolve_params`).
+    pub fn without_separate_use_expand(mut self) -> Self {
+        self.use_expand_flags.clear();
         self
     }
 
@@ -1105,7 +1127,13 @@ impl ResolveParams {
         } else {
             metadata.use_enabled.iter().cloned().collect()
         };
-        flags.retain(|flag| !self.use_disabled.contains(flag));
+        flags.retain(|flag| {
+            !self.use_disabled.contains(flag)
+                && !self
+                    .use_disabled_prefixes
+                    .iter()
+                    .any(|prefix| flag.starts_with(prefix.as_str()))
+        });
         let mut declared: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
         if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
             declared.extend(self.profile_policy.use_expand.implicit.iter().cloned());
@@ -4645,6 +4673,28 @@ fn apply_incremental_tokens<'a>(
     }
 }
 
+/// The prefix of a `prefix_*` USE token (the part before the `*`, ending in
+/// `_`), as config.regenerate's `x[-2:] == "_*"` test reads it.
+fn use_wildcard_prefix(flag: &str) -> Option<&str> {
+    flag.strip_suffix('*')
+        .filter(|prefix| prefix.ends_with('_'))
+}
+
+/// USE tokens stacked the way config.regenerate stacks each USE layer
+/// (package.use included): `-*` clears, `-prefix_*` removes every flag
+/// with that prefix as well as the literal token, `-flag` removes, and
+/// anything else enables.
+fn apply_use_tokens<'a>(flags: &mut BTreeSet<String>, tokens: impl IntoIterator<Item = &'a str>) {
+    for token in tokens {
+        if let Some(flag) = token.strip_prefix('-')
+            && let Some(prefix) = use_wildcard_prefix(flag)
+        {
+            flags.retain(|enabled| !enabled.starts_with(prefix));
+        }
+        apply_incremental_tokens(flags, [token]);
+    }
+}
+
 fn apply_matching_rules(
     values: &mut BTreeSet<String>,
     rules: &[PackageRule],
@@ -4666,12 +4716,16 @@ fn apply_use_policy_layer(
     stable: bool,
 ) {
     if stable {
-        apply_incremental_tokens(flags, layer.use_stable.iter().map(String::as_str));
+        apply_use_tokens(flags, layer.use_stable.iter().map(String::as_str));
     }
     if !cpv.is_empty() {
-        apply_matching_rules(flags, &layer.package_use, cpv, metadata);
-        if stable {
-            apply_matching_rules(flags, &layer.package_use_stable, cpv, metadata);
+        for rules in [&layer.package_use]
+            .into_iter()
+            .chain(stable.then_some(&layer.package_use_stable))
+        {
+            for rule in matching_rules(rules, cpv, metadata) {
+                apply_use_tokens(flags, rule.values.iter().map(String::as_str));
+            }
         }
     }
 

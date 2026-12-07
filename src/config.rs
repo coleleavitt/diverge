@@ -1389,6 +1389,10 @@ fn validate_shell_free(path: &Path, content: &str) -> Result<(), ConfigLoadError
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VariableConfig {
     pub values: BTreeMap<String, String>,
+    /// The `make.conf` files alone: Portage's "conf" configdict, the layer
+    /// `config.regenerate` stacks USE and the USE_EXPAND variables in after
+    /// the profile's "defaults" layer.
+    pub conf_values: BTreeMap<String, String>,
     incrementals: BTreeSet<String>,
 }
 
@@ -1469,6 +1473,7 @@ impl VariableConfig {
         if let Some(profile_env) = profile_env {
             layers.insert(0, profile_env);
         }
+        let conf_start = layers.len();
         for relative in ["etc/make.conf", "etc/portage/make.conf"] {
             for (path, content) in reader.read_recursive(reader.root().join(relative))? {
                 push_variable_layer(
@@ -1494,21 +1499,29 @@ impl VariableConfig {
                 .collect::<Vec<Vec<String>>>();
             incrementals.extend(stack_lists(&values, true));
         }
-        let mut values = BTreeMap::new();
-        for layer in layers {
-            for (key, value) in layer {
-                if incrementals.contains(&key) && values.contains_key(&key) {
-                    values.entry(key).and_modify(|current: &mut String| {
-                        current.push(' ');
-                        current.push_str(&value);
-                    });
-                } else {
-                    values.insert(key, value);
+        let merge = |layers: &[BTreeMap<String, String>]| {
+            let mut values = BTreeMap::new();
+            for layer in layers {
+                for (key, value) in layer {
+                    if incrementals.contains(key) && values.contains_key(key) {
+                        values
+                            .entry(key.clone())
+                            .and_modify(|current: &mut String| {
+                                current.push(' ');
+                                current.push_str(value);
+                            });
+                    } else {
+                        values.insert(key.clone(), value.clone());
+                    }
                 }
             }
-        }
+            values
+        };
+        let values = merge(&layers);
+        let conf_values = merge(&layers[conf_start..]);
         Ok(Self {
             values,
+            conf_values,
             incrementals,
         })
     }

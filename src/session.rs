@@ -411,7 +411,11 @@ impl Session {
                 )
             })
             .transpose()
-            .map_err(|error| SessionError::Config(format!("profile: {error}")))?;
+            .map_err(|error| SessionError::Config(format!("profile: {error}")))?
+            .map(|mut profile| {
+                profile.conf_layer = Some(config.variables.conf_values.clone());
+                profile
+            });
         let root_role = if target_root_paths_differ(&config_root, &eroot) {
             RootRole::Target
         } else {
@@ -481,14 +485,86 @@ impl Session {
         tokens
     }
 
-    fn configured_token_operations(&self, name: &str) -> Vec<String> {
-        self.profile
+    /// The global USE operations in the order Portage's `config.regenerate`
+    /// stacks its layers (USE_ORDER, lowest first): the profile's "defaults"
+    /// layer, then the "conf" layer (make.conf's USE, followed by the
+    /// `*/*` package.use tokens `extract_global_USE_changes` appends to it).
+    /// Inside each layer regenerate applies the USE tokens and then the
+    /// layer's USE_EXPAND variables; those are not in `myincrementals`, so a
+    /// variable a layer sets first removes every flag with its prefix
+    /// (`is_not_incremental`) and then adds its values, skipping `-value`
+    /// tokens. That is written here as a `-prefix_*` operation, which
+    /// regenerate's `x[-2:] == "_*"` branch also accepts in USE itself. A
+    /// make.conf PYTHON_TARGETS therefore replaces the profile's instead of
+    /// adding to it.
+    fn global_use_operations(&self) -> Vec<String> {
+        let use_expand = self.configured_tokens("USE_EXPAND");
+        let mut operations = Vec::new();
+        let mut push_layer =
+            |use_value: Option<&str>,
+             extra: &[String],
+             expand_value: &dyn Fn(&str) -> Option<Vec<String>>| {
+                operations.extend(
+                    use_value
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .map(str::to_string),
+                );
+                operations.extend(extra.iter().cloned());
+                for name in &use_expand {
+                    let Some(values) = expand_value(name) else {
+                        continue;
+                    };
+                    let prefix = format!("{}_", name.to_ascii_lowercase());
+                    operations.push(format!("-{prefix}*"));
+                    operations.extend(
+                        values
+                            .iter()
+                            .filter(|value| !value.starts_with('-'))
+                            .map(|value| format!("{prefix}{value}")),
+                    );
+                }
+            };
+        if let Some(profile) = &self.profile {
+            push_layer(
+                profile.variables.get("USE").map(String::as_str),
+                &[],
+                &|name| {
+                    profile
+                        .variables
+                        .contains_key(name)
+                        .then(|| profile.incremental_tokens(name))
+                },
+            );
+        }
+        let global_use = self
+            .profile
             .as_ref()
-            .and_then(|profile| profile.variables.get(name))
-            .into_iter()
-            .chain(self.variables.get(name))
-            .flat_map(|value| value.split_whitespace().map(str::to_string))
-            .collect()
+            .map(|profile| profile.user_global_use.as_slice())
+            .unwrap_or_default();
+        // A session loaded from disk keeps make.conf apart from the merged
+        // variables; one built in memory carries make.conf in `variables`.
+        if let Some(conf) = self
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.conf_layer.as_ref())
+        {
+            push_layer(conf.get("USE").map(String::as_str), global_use, &|name| {
+                conf.get(name)
+                    .map(|value| value.split_whitespace().map(str::to_string).collect())
+            });
+        } else {
+            push_layer(
+                self.variables.get("USE").map(String::as_str),
+                global_use,
+                &|name| {
+                    self.variables
+                        .get(name)
+                        .map(|value| value.split_whitespace().map(str::to_string).collect())
+                },
+            );
+        }
+        operations
     }
 
     fn has_configured_value(&self, name: &str) -> bool {
@@ -534,7 +610,7 @@ impl Session {
         if request.options.autounmask_continue_applied {
             accept_keywords.push(format!("~{}", self.arch()));
         }
-        let mut use_tokens = self.configured_token_operations("USE");
+        let mut use_tokens = self.global_use_operations();
         if self
             .configured_tokens("FEATURES")
             .iter()
@@ -660,9 +736,9 @@ impl Session {
         } else if self.has_configured_value("ACCEPT_RESTRICT") {
             params = params.with_accept_restrict(self.configured_tokens("ACCEPT_RESTRICT"));
         }
-        for name in self.configured_tokens("USE_EXPAND") {
-            params = params.with_use_expand(&name, self.configured_tokens(&name));
-        }
+        // global_use_operations already stacked the USE_EXPAND variables into
+        // the USE operations, layer by layer.
+        params = params.without_separate_use_expand();
         if request.options.nodeps {
             params.dep_keys.clear();
         } else {
