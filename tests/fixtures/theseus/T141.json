@@ -1,0 +1,93 @@
+[
+  {
+    "thread": "T141",
+    "root_cause": "The port resolved each package's || ( ) groups inline while expanding it and preferred an installed choice over one already in the graph, while Portage queues the groups (_queue_disjunctive_deps), pops them only after every argument and plain dependency is in the graph (_pop_disjunction), and dep_zapdeps ranks preferred_in_graph before preferred_installed, so the port pulled (or with -uD upgraded) the first/installed choice instead of the package another dependency or argument already brings in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "RDEPEND": "|| ( cat/b cat/c )"
+        },
+        "cat/b-1": {},
+        "cat/b-2": {},
+        "cat/c-1": {}
+      },
+      "installed": {
+        "cat/b-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-uD",
+        "cat/c",
+        "cat/a"
+      ]
+    }
+  },
+  {
+    "thread": "T141",
+    "root_cause": "The port resolved each package's || ( ) groups inline while expanding it and preferred an installed choice over one already in the graph, while Portage queues the groups (_queue_disjunctive_deps), pops them only after every argument and plain dependency is in the graph (_pop_disjunction), and dep_zapdeps ranks preferred_in_graph before preferred_installed, so the port pulled (or with -uD upgraded) the first/installed choice instead of the package another dependency or argument already brings in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "RDEPEND": "|| ( cat/b cat/c ) cat/c"
+        },
+        "cat/b-1": {},
+        "cat/c-1": {},
+        "cat/d-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "cat/a"
+      ]
+    }
+  },
+  {
+    "thread": "T141",
+    "root_cause": "The port resolved each package's || ( ) groups inline while expanding it and preferred an installed choice over one already in the graph, while Portage queues the groups (_queue_disjunctive_deps), pops them only after every argument and plain dependency is in the graph (_pop_disjunction), and dep_zapdeps ranks preferred_in_graph before preferred_installed, so the port pulled (or with -uD upgraded) the first/installed choice instead of the package another dependency or argument already brings in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "RDEPEND": "|| ( cat/b cat/c ) cat/d"
+        },
+        "cat/b-1": {},
+        "cat/c-1": {},
+        "cat/d-1": {
+          "RDEPEND": "cat/c"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "cat/a"
+      ]
+    }
+  },
+  {
+    "thread": "T141",
+    "root_cause": "The port resolved each package's || ( ) groups inline while expanding it and preferred an installed choice over one already in the graph, while Portage queues the groups (_queue_disjunctive_deps), pops them only after every argument and plain dependency is in the graph (_pop_disjunction), and dep_zapdeps ranks preferred_in_graph before preferred_installed, so the port pulled (or with -uD upgraded) the first/installed choice instead of the package another dependency or argument already brings in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "RDEPEND": "|| ( cat/b cat/c )"
+        },
+        "cat/b-1": {},
+        "cat/c-1": {},
+        "cat/d-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "cat/a",
+        "cat/c"
+      ]
+    }
+  }
+]

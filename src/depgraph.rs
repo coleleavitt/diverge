@@ -1581,6 +1581,16 @@ enum ProviderConstraint {
     Soname(SonameAtom),
 }
 
+/// One package's `|| ( ... )` groups queued by `_queue_disjunctive_deps`.
+struct PendingDisjunction {
+    owner: String,
+    choices: Vec<Vec<Vec<DependencyAtom>>>,
+    is_target: bool,
+    depth: usize,
+    path: Vec<(String, Atom)>,
+    target: Option<Atom>,
+}
+
 #[derive(Debug, Clone)]
 struct ChoicePoint {
     key: ChoiceKey,
@@ -1701,6 +1711,16 @@ struct GraphBuilder<'a> {
     /// Initial selected packages that can invalidate installed build-time
     /// consumers. Rebuilds added by this pass do not recursively become roots.
     rebuild_triggers: Option<BTreeSet<String>>,
+    /// Portage `_queue_disjunctive_deps`: the `|| ( ... )` groups of each
+    /// expanded package wait here until the plain dependencies are in the
+    /// graph; `_create_graph` pops them (last in, first out) only once its
+    /// `_dep_stack` is empty.
+    disjunctions: Vec<PendingDisjunction>,
+    /// The (parent, dependency atom) frames of the expansion in progress, so
+    /// a deferred group's failure still names its whole dependency chain.
+    expansion_path: Vec<(String, Atom)>,
+    /// The argument atom being expanded, if any.
+    current_target: Option<Atom>,
     /// Installed slots intentionally replaced by a selected package in a
     /// different slot (for example llvm:0 -> llvm:4).
     slot_replacements: BTreeSet<SlotKey>,
@@ -2152,14 +2172,6 @@ impl<'a> Resolver<'a> {
                     .is_none_or(|versions| !versions.contains(cpv))
         });
         Ok(matches.pop())
-    }
-
-    /// True when an installed package matches `atom` without its USE deps,
-    /// whatever --emptytree says (dep_zapdeps' vardb lookups).
-    fn installed_matches_ignoring_use(&self, atom: &Atom) -> bool {
-        let mut atom = atom.clone();
-        atom.use_deps = None;
-        !self.installed.match_atom(&atom).is_empty()
     }
 
     fn installed_satisfies_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
@@ -3567,6 +3579,9 @@ impl<'a> Resolver<'a> {
             rebuild_triggers: None,
             slot_replacements: BTreeSet::new(),
             slot_operator_conflicts: BTreeSet::new(),
+            disjunctions: Vec::new(),
+            expansion_path: Vec::new(),
+            current_target: None,
             trace: SearchTrace::default(),
         };
 
@@ -3574,6 +3589,7 @@ impl<'a> Resolver<'a> {
             if self.params.update_if_installed && self.installed.match_atom(atom).is_empty() {
                 continue;
             }
+            builder.current_target = Some(atom.clone());
             if let Err(failure) = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0) {
                 if matches!(failure, ResolveFailure::Unsatisfied(_)) {
                     builder.trace.chain_entry(&failure).target = Some(atom_to_request(atom));
@@ -3615,37 +3631,63 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        builder.current_target = None;
+        // _resolve adds every argument before _create_graph walks any
+        // dependency, and _create_graph pops a queued disjunction only once
+        // the _dep_stack is empty.
+        if let Err(failure) = builder.drain_disjunctions() {
+            return PassResult::Failed {
+                failure,
+                trace: builder.trace,
+            };
+        }
+
         // SONAME providers and slot-operator rebuilds can pull in each other.
         // Close both queues together within the resolver's backtrack bound so
         // failures retain the same trace as ordinary dependency expansion.
         let mut closure_complete = false;
         for _ in 0..MAX_BACKTRACK {
             let selected_before = builder.selected.len();
-            if let Err(failure) = builder.apply_slot_operator_update_probes() {
+            if let Err(failure) = builder
+                .apply_slot_operator_update_probes()
+                .and_then(|()| builder.drain_disjunctions())
+            {
                 return PassResult::Failed {
                     failure,
                     trace: builder.trace,
                 };
             }
-            if let Err(failure) = builder.resolve_soname_requirements() {
+            if let Err(failure) = builder
+                .resolve_soname_requirements()
+                .and_then(|()| builder.drain_disjunctions())
+            {
                 return PassResult::Failed {
                     failure,
                     trace: builder.trace,
                 };
             }
-            if let Err(failure) = builder.apply_slot_operator_rebuilds() {
+            if let Err(failure) = builder
+                .apply_slot_operator_rebuilds()
+                .and_then(|()| builder.drain_disjunctions())
+            {
                 return PassResult::Failed {
                     failure,
                     trace: builder.trace,
                 };
             }
-            if let Err(failure) = builder.apply_soname_reverse_rebuilds() {
+            if let Err(failure) = builder
+                .apply_soname_reverse_rebuilds()
+                .and_then(|()| builder.drain_disjunctions())
+            {
                 return PassResult::Failed {
                     failure,
                     trace: builder.trace,
                 };
             }
-            if let Err(failure) = builder.apply_build_dependency_rebuilds() {
+            if let Err(failure) = builder
+                .apply_build_dependency_rebuilds()
+                .and_then(|()| builder.drain_disjunctions())
+            {
                 return PassResult::Failed {
                     failure,
                     trace: builder.trace,
@@ -4540,7 +4582,92 @@ impl GraphBuilder<'_> {
         }
         self.edges.entry(cpv.to_string()).or_default();
 
-        let dep_atoms = self.dependencies_of(cpv, is_target)?;
+        let (dep_atoms, choices) = match self.resolver.available.metadata(cpv).cloned() {
+            Some(metadata) => self.dependency_parts(cpv, &metadata, is_target)?,
+            None => (Vec::new(), Vec::new()),
+        };
+        if !choices.is_empty() {
+            self.disjunctions.push(PendingDisjunction {
+                owner: cpv.to_string(),
+                choices,
+                is_target,
+                depth,
+                path: self.expansion_path.clone(),
+                target: self.current_target.clone(),
+            });
+        }
+        self.expand_dependency_atoms(cpv, dep_atoms, is_target, depth)?;
+
+        if self.resolver.params.soname_deps
+            && let Some(requires) = self
+                .resolver
+                .available
+                .metadata(cpv)
+                .and_then(|metadata| metadata.raw("REQUIRES"))
+        {
+            let requirements = parse_soname_deps(requires).map_err(|error| {
+                ResolveFailure::InvalidDependency(format!("{cpv} REQUIRES: {error}"))
+            })?;
+            self.soname_requirements
+                .extend(requirements.into_iter().map(|atom| (cpv.to_string(), atom)));
+        }
+
+        Ok(())
+    }
+
+    /// Portage `_pop_disjunction`: resolves the queued `|| ( ... )` groups,
+    /// last queued first, each once every dependency added before it (and
+    /// what those pulled in) is in the graph, so dep_zapdeps'
+    /// preferred_in_graph sees them. The chosen atoms are expanded like the
+    /// owner's other dependencies; a failure names the owner's dependency
+    /// chain as recorded when the group was queued.
+    fn drain_disjunctions(&mut self) -> Result<(), ResolveFailure> {
+        while let Some(pending) = self.disjunctions.pop() {
+            let saved_path = std::mem::replace(&mut self.expansion_path, pending.path.clone());
+            let saved_target =
+                std::mem::replace(&mut self.current_target, pending.target.clone());
+            let mut atoms = Vec::new();
+            self.resolve_or_choices(&pending.owner, &pending.choices, &mut atoms);
+            let result =
+                self.expand_dependency_atoms(&pending.owner, atoms, pending.is_target, pending.depth);
+            self.expansion_path = saved_path;
+            self.current_target = saved_target;
+            if let Err(failure) = result {
+                for (parent, atom) in pending.path.iter().rev() {
+                    if matches!(
+                        failure,
+                        ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
+                    ) {
+                        self.trace.missing_chain.push(parent.clone());
+                    }
+                    if matches!(failure, ResolveFailure::Unsatisfied(_)) {
+                        self.trace
+                            .chain_entry(&failure)
+                            .parents
+                            .push((parent.clone(), atom_to_request(atom)));
+                    }
+                }
+                if let Some(target) = &pending.target {
+                    if matches!(failure, ResolveFailure::Unsatisfied(_)) {
+                        self.trace.chain_entry(&failure).target = Some(atom_to_request(target));
+                    }
+                    self.trace.missing_argument = Some(atom_to_request(target));
+                }
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects and expands a package's dependency atoms (its plain ones, or
+    /// the atoms an `|| ( ... )` choice picked), recording each edge.
+    fn expand_dependency_atoms(
+        &mut self,
+        cpv: &str,
+        dep_atoms: Vec<DependencyAtom>,
+        is_target: bool,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
         let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
         for (probed_cpv, use_change) in probed {
             if use_change && !self.trace.use_changes_recorded.contains(&probed_cpv) {
@@ -4591,13 +4718,17 @@ impl GraphBuilder<'_> {
                     );
                 }
             }
-            if let Err(failure) = self.expand_atom(
+            self.expansion_path
+                .push((cpv.to_string(), dependency.atom.clone()));
+            let expanded = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
                 false,
                 None,
                 child_depth,
-            ) {
+            );
+            self.expansion_path.pop();
+            if let Err(failure) = expanded {
                 if matches!(
                     failure,
                     ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
@@ -4628,21 +4759,6 @@ impl GraphBuilder<'_> {
                     .insert((cpv.to_string(), dependency.kind, child));
             }
         }
-
-        if self.resolver.params.soname_deps
-            && let Some(requires) = self
-                .resolver
-                .available
-                .metadata(cpv)
-                .and_then(|metadata| metadata.raw("REQUIRES"))
-        {
-            let requirements = parse_soname_deps(requires).map_err(|error| {
-                ResolveFailure::InvalidDependency(format!("{cpv} REQUIRES: {error}"))
-            })?;
-            self.soname_requirements
-                .extend(requirements.into_iter().map(|atom| (cpv.to_string(), atom)));
-        }
-
         Ok(())
     }
 
@@ -4671,23 +4787,11 @@ impl GraphBuilder<'_> {
         // has a missing atom, so a USE change an RDEPEND atom needs is
         // recorded before a missing DEPEND atom ends the run.
         //
-        // That order is visible only in a run that fails: it decides which
-        // string's missing atom ends the run and which changes the strings
-        // before it recorded. When every atom selects a package, every string
-        // is added in full, so the recorded changes and the graph's packages
-        // do not depend on it (the merge order comes from the topological
-        // sort). The one order-sensitive part left is the || ( ) choices, and
-        // Portage does not take those in string order either:
-        // `_add_pkg_dep_string` queues them (`_queue_disjunctive_deps`) and
-        // `_pop_disjunction` resolves them after the plain atoms, so a DEPEND
-        // atom's package can satisfy an RDEPEND choice. The port's own key
-        // order (build-time strings first, ResolveParams::dep_keys) stands in
-        // for that deferral, so it is kept when nothing is missing.
-        if dep_atoms.iter().any(|dependency| {
-            dependency.blocker.is_none() && !self.dependency_selectable(dependency)
-        }) {
-            kinds.sort_by_key(|kind| kind.portage_add_order());
-        }
+        // The || ( ) choices are not part of this order: `_add_pkg_dep_string`
+        // queues them (`_queue_disjunctive_deps`, see drain_disjunctions) and
+        // `_pop_disjunction` resolves them once the plain atoms are in the
+        // graph, so a DEPEND atom's package can satisfy an RDEPEND choice.
+        kinds.sort_by_key(|kind| kind.portage_add_order());
         let mut ordered = Vec::with_capacity(dep_atoms.len());
         let mut probed = Vec::new();
         let mut failing_group_seen = false;
@@ -5189,23 +5293,30 @@ impl GraphBuilder<'_> {
     /// Collects the dependency atoms of `cpv` by reducing its dependency
     /// strings with the active USE flags, resolving `|| ( ... )` choices with
     /// cross-choice overlap minimization (bug 632026).
-    fn dependencies_of(
-        &mut self,
-        cpv: &str,
-        include_argument_test_deps: bool,
-    ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
-        let Some(metadata) = self.resolver.available.metadata(cpv).cloned() else {
-            return Ok(Vec::new());
-        };
-        self.dependencies_from_metadata(cpv, &metadata, include_argument_test_deps)
-    }
-
     fn dependencies_from_metadata(
         &mut self,
         cpv: &str,
         metadata: &PackageMetadata,
         include_argument_test_deps: bool,
     ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
+        let (mut atoms, or_choices) =
+            self.dependency_parts(cpv, metadata, include_argument_test_deps)?;
+        // Resolve the package's || ( ... ) choices together so overlapping
+        // alternatives like "|| ( A B ) || ( B C )" share a provider (B).
+        self.resolve_or_choices(cpv, &or_choices, &mut atoms);
+        Ok(atoms)
+    }
+
+    /// A package's plain dependency atoms and, separately, the branches of
+    /// each of its `|| ( ... )` groups (what `_queue_disjunctive_deps` yields
+    /// and what it queues).
+    #[allow(clippy::type_complexity)]
+    fn dependency_parts(
+        &mut self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        include_argument_test_deps: bool,
+    ) -> Result<(Vec<DependencyAtom>, Vec<Vec<Vec<DependencyAtom>>>), ResolveFailure> {
         let selected_use = if is_binary_metadata(metadata) {
             metadata.use_enabled.iter().cloned().collect()
         } else {
@@ -5295,10 +5406,7 @@ impl GraphBuilder<'_> {
                 or_choices.push(bound_branches);
             }
         }
-        // Resolve the package's || ( ... ) choices together so overlapping
-        // alternatives like "|| ( A B ) || ( B C )" share a provider (B).
-        self.resolve_or_choices(cpv, &or_choices, &mut atoms);
-        Ok(atoms)
+        Ok((atoms, or_choices))
     }
 
     /// Walks a reduced dependency structure, pushing plain atoms into `out` and
@@ -5350,10 +5458,6 @@ impl GraphBuilder<'_> {
         Ok(branches)
     }
 
-    /// Resolves every collected `|| ( ... )` choice, preferring (in order):
-    /// an installed-satisfied branch, a branch already chosen by an earlier
-    /// choice, a branch overlapping another unresolved choice (minimize the
-    /// number of providers), then the first available branch.
     /// The packages the arguments select in this pass (see
     /// `argument_packages`); pins and rejections are fixed for a pass, so
     /// the selection is computed once.
@@ -5381,6 +5485,15 @@ impl GraphBuilder<'_> {
         packages
     }
 
+    /// Resolves every collected `|| ( ... )` choice, preferring (in order):
+    /// 1. a branch already in the graph (dep_zapdeps' preferred_in_graph);
+    /// 2. a branch installed packages satisfy (preferred_installed);
+    /// 3. a branch already chosen by, or overlapping, another choice;
+    /// 4. the first available branch (after upgrade promotion), avoiding
+    ///    downgrades;
+    /// 5. with nothing available, the first branch of the first non-empty
+    ///    dep_zapdeps bin: other_installed, other_installed_some,
+    ///    other_installed_any_slot, other.
     fn resolve_or_choices(
         &mut self,
         owner: &str,
@@ -5449,24 +5562,32 @@ impl GraphBuilder<'_> {
         {
             return (selected, branch.clone());
         }
-        // 1. A branch already satisfied by installed packages.
+        // 1. A branch whose providers are already in the graph. Portage's
+        // dep_zapdeps puts a choice in preferred_in_graph when every atom
+        // has a match in the graph (`any(pkg in graph for pkg in
+        // graph_db.match_pkgs(atom))`), and that bin comes before
+        // preferred_installed, so a choice pulled in elsewhere wins over an
+        // earlier choice that is only installed.
+        if let Some((selected, branch)) = candidates().find(|(_, b)| {
+            b.iter().all(|dependency| {
+                dependency.blocker.is_some()
+                    || self
+                        .resolver
+                        .matching_available_for(&dependency.atom, &dependency.required_iuse)
+                        .iter()
+                        .any(|cpv| committed.contains(cpv))
+            })
+        }) {
+            return (selected, branch.clone());
+        }
+        // 2. A branch already satisfied by installed packages
+        // (dep_zapdeps' preferred_installed).
         if let Some((selected, branch)) = candidates().find(|(_, b)| {
             b.iter().all(|dependency| {
                 dependency.blocker.is_some()
                     || self
                         .resolver
                         .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
-            })
-        }) {
-            return (selected, branch.clone());
-        }
-        // 2. A branch whose providers are already committed by an earlier choice.
-        if let Some((selected, branch)) = candidates().find(|(_, b)| {
-            b.iter().all(|dependency| {
-                dependency.blocker.is_some()
-                    || self
-                        .select_dependency(dependency)
-                        .is_some_and(|cpv| committed.contains(&cpv))
             })
         }) {
             return (selected, branch.clone());
@@ -5505,31 +5626,69 @@ impl GraphBuilder<'_> {
             .next()
             .and_then(|selected| branches.get(*selected).map(|branch| (*selected, branch)))
             .or_else(|| {
-                // 7. With nothing selectable (only reachable under
-                // --emptytree, where installed packages cannot satisfy a
-                // dependency), dep_zapdeps still prefers the choice whose
-                // packages are installed, so the failure names its masked or
-                // missing ebuild rather than the first choice's.
-                branches.iter().enumerate().find(|(branch, atoms)| {
-                    self.rejected_choices
-                        .get(key)
-                        .is_none_or(|rejected| !rejected.contains(branch))
-                        && atoms.iter().any(|dependency| dependency.blocker.is_none())
-                        && atoms.iter().all(|dependency| {
-                            dependency.blocker.is_some()
-                                || self.resolver.installed_matches_ignoring_use(&dependency.atom)
-                        })
-                })
-            })
-            .or_else(|| {
-                branches.iter().enumerate().find(|(branch, _)| {
-                    self.rejected_choices
-                        .get(key)
-                        .is_none_or(|rejected| !rejected.contains(branch))
-                })
+                // 7. With nothing selectable (a masked or missing version
+                // range, or --emptytree), dep_zapdeps sorts the unavailable
+                // choices into other_installed (every atom matches an
+                // installed package), other_installed_some (some atom does),
+                // other_installed_any_slot (some atom's cp is installed) and
+                // other, and its allow_masked pass returns the first choice of
+                // the first non-empty bin. The failure then names that
+                // choice's masked or missing ebuild, not the first choice's.
+                branches
+                    .iter()
+                    .enumerate()
+                    .filter(|(branch, _)| {
+                        self.rejected_choices
+                            .get(key)
+                            .is_none_or(|rejected| !rejected.contains(branch))
+                    })
+                    .min_by_key(|(_, atoms)| self.unavailable_choice_bin(atoms))
             })
             .map(|(selected, branch)| (selected, branch.clone()))
             .unwrap_or_default()
+    }
+
+    /// The dep_zapdeps bin of a choice that is not all_available:
+    /// 0 other_installed, 1 other_installed_some, 2 other_installed_any_slot,
+    /// 3 other. Like Portage, it asks the real vardb (vardb.match(atom), USE
+    /// deps included, then vardb.match(Atom(atom.cp))), whatever --emptytree
+    /// says.
+    fn unavailable_choice_bin(&self, atoms: &[DependencyAtom]) -> u8 {
+        let installed = self.resolver.installed;
+        let mut all_installed = true;
+        let mut some_installed = false;
+        for dependency in atoms.iter().filter(|dependency| dependency.blocker.is_none()) {
+            if installed.match_atom(&dependency.atom).is_empty() {
+                all_installed = false;
+            } else {
+                some_installed = true;
+            }
+        }
+        if all_installed {
+            0
+        } else if some_installed {
+            1
+        } else if atoms
+            .iter()
+            .filter(|dependency| dependency.blocker.is_none())
+            .any(|dependency| {
+                let cp = Atom {
+                    blocker: None,
+                    operator: None,
+                    category: dependency.atom.category.clone(),
+                    package: dependency.atom.package.clone(),
+                    version: None,
+                    slot: None,
+                    use_deps: None,
+                    repo: None,
+                };
+                !installed.match_atom(&cp).is_empty()
+            })
+        {
+            2
+        } else {
+            3
+        }
     }
 
     /// Portage `dep_zapdeps`: within a bin of satisfiable choices, each

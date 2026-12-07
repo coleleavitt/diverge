@@ -266,6 +266,147 @@ fn any_of_prefers_upgraded_slot_even_when_it_is_blocked() {
     assert_eq!(outcome.mergelist, ["dev-libs/B-2", "app-misc/A-1"]);
 }
 
+/// Portage `dep_zapdeps` sorts a choice whose atoms all match a package
+/// already in the graph (`preferred_in_graph`) before one that is only
+/// installed (`preferred_installed`), so `|| ( B C )` with B installed and C
+/// pulled in by an earlier argument uses C, and --update --deep does not
+/// upgrade B.
+#[test]
+fn any_of_prefers_a_choice_in_the_graph_over_an_installed_one() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "|| ( dev-libs/B dev-libs/C )")])),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/B-2", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg(&[]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["dev-libs/C", "app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/C-1", "app-misc/A-1"]);
+
+    let mut params = ResolveParams::default();
+    params.update = true;
+    params.deep = true;
+    params.selective = true;
+    let outcome =
+        Resolver::new(&available, &installed, params).resolve(&["dev-libs/C", "app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/C-1", "app-misc/A-1"]);
+}
+
+/// Portage `dep_zapdeps`: when no choice of an `|| ( ... )` group is
+/// all_available (here --emptytree with no ebuilds, or a version range no
+/// ebuild meets), its allow_masked pass returns the first choice of the first
+/// non-empty bin among other_installed (every atom matches the vardb),
+/// other_installed_some (some atom does), other_installed_any_slot (only
+/// `Atom(atom.cp)` matches) and other. `vardb.match(atom)` keeps the USE
+/// deps, so an installed package that misses a USE dep only counts for
+/// other_installed_any_slot. The failure names the chosen atom.
+#[test]
+fn unavailable_any_of_choices_prefer_installed_packages() {
+    fn unsatisfied(
+        rdepend: &str,
+        installed: &[(&str, diverge::dbapi::PackageMetadata)],
+        emptytree: bool,
+    ) -> Option<ResolveFailure> {
+        let available = db(&[("app-misc/A-1", pkg(&[("RDEPEND", rdepend)]))]);
+        let installed = db(installed);
+        let mut params = ResolveParams::default();
+        params.emptytree = emptytree;
+        Resolver::new(&available, &installed, params)
+            .resolve(&["app-misc/A"])
+            .error
+    }
+    let missing = |atom: &str| Some(ResolveFailure::Unsatisfied(atom.to_string()));
+
+    // (a) other_installed: the later choice is installed, the first is not.
+    assert_eq!(
+        unsatisfied("|| ( dev-libs/M dev-libs/N )", &[("dev-libs/N-1", pkg(&[]))], true),
+        missing("dev-libs/N")
+    );
+    // (b) other_installed_some: one atom of the later choice is installed.
+    assert_eq!(
+        unsatisfied(
+            "|| ( ( dev-libs/M dev-libs/P ) ( dev-libs/N dev-libs/Q ) )",
+            &[("dev-libs/N-1", pkg(&[]))],
+            true,
+        ),
+        missing("dev-libs/N")
+    );
+    // (c) other_installed_any_slot: only another version of N is installed.
+    assert_eq!(
+        unsatisfied("|| ( dev-libs/M >=dev-libs/N-2 )", &[("dev-libs/N-1", pkg(&[]))], false),
+        missing(">=dev-libs/N-2")
+    );
+    // (d) N is installed without the USE flag the atom needs, so that choice
+    // is only other_installed_any_slot and the installed P wins.
+    let mut n = pkg(&[]);
+    n.iuse = vec!["foo".to_string()];
+    assert_eq!(
+        unsatisfied(
+            "|| ( dev-libs/N[foo] dev-libs/P )",
+            &[("dev-libs/N-1", n), ("dev-libs/P-1", pkg(&[]))],
+            true,
+        ),
+        missing("dev-libs/P")
+    );
+}
+
+/// Portage `_queue_disjunctive_deps` queues every `|| ( ... )` group and
+/// `_create_graph` pops it (`_pop_disjunction`, last queued first) only
+/// once its `_dep_stack` is empty, after `_resolve` added every argument.
+/// So the choice sees, as dep_zapdeps' preferred_in_graph, a package pulled
+/// in by the owner's plain atoms, by a sibling's dependencies, or by a later
+/// argument, and does not pull the first choice in as well.
+#[test]
+fn any_of_choices_are_resolved_after_the_plain_dependencies() {
+    let cases: [(&str, &[(&str, &str)], &[&str], &[&str]); 4] = [
+        (
+            "|| ( dev-libs/B dev-libs/C ) dev-libs/C",
+            &[],
+            &["app-misc/A"],
+            &["dev-libs/C-1", "app-misc/A-1"],
+        ),
+        (
+            "|| ( dev-libs/B dev-libs/C ) dev-libs/D",
+            &[("dev-libs/D-1", "dev-libs/C")],
+            &["app-misc/A"],
+            &["dev-libs/C-1", "dev-libs/D-1", "app-misc/A-1"],
+        ),
+        (
+            "|| ( dev-libs/B dev-libs/C ) dev-libs/D",
+            &[("dev-libs/D-1", "|| ( dev-libs/C dev-libs/B )")],
+            &["app-misc/A"],
+            &["dev-libs/C-1", "dev-libs/D-1", "app-misc/A-1"],
+        ),
+        (
+            "|| ( dev-libs/B dev-libs/C )",
+            &[],
+            &["app-misc/A", "dev-libs/C"],
+            &["dev-libs/C-1", "app-misc/A-1"],
+        ),
+    ];
+    for (rdepend, extra, targets, expected) in cases {
+        let mut packages = vec![
+            ("app-misc/A-1", pkg(&[("RDEPEND", rdepend)])),
+            ("dev-libs/B-1", pkg(&[])),
+            ("dev-libs/C-1", pkg(&[])),
+            ("dev-libs/D-1", pkg(&[])),
+        ];
+        for (cpv, deps) in extra {
+            packages.retain(|(existing, _)| existing != cpv);
+            packages.push((cpv, pkg(&[("RDEPEND", deps)])));
+        }
+        let available = db(&packages);
+        let installed = db(&[]);
+        let outcome =
+            Resolver::new(&available, &installed, ResolveParams::default()).resolve(targets);
+        assert_eq!(outcome.error, None, "{rdepend} {targets:?}");
+        assert_eq!(outcome.mergelist, expected, "{rdepend} {targets:?}");
+    }
+}
+
 /// `_validate_blockers` reads the blockers of every installed package (not
 /// only those the graph traversed) from its runtime keys
 /// (`Package._runtime_keys`). A weak blocker of an installed package nothing
