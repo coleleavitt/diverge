@@ -5137,7 +5137,7 @@ impl GraphBuilder<'_> {
             let saved_target =
                 std::mem::replace(&mut self.current_target, pending.target.clone());
             let mut atoms = Vec::new();
-            self.resolve_or_choices(&pending.owner, &pending.choices, &mut atoms);
+            self.resolve_or_choices(&pending.owner, &pending.choices, &mut atoms, pending.depth);
             let result =
                 self.expand_dependency_atoms(&pending.owner, atoms, pending.is_target, pending.depth);
             self.expansion_path = saved_path;
@@ -5417,7 +5417,7 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         let child_depth = dependency_depth(&installed_cpv, depth);
-        for dependency in self.dependencies_from_metadata(&installed_cpv, &metadata, false)? {
+        for dependency in self.dependencies_from_metadata(&installed_cpv, &metadata, false, depth)? {
             if dependency.blocker.is_some() {
                 // The blockers of every installed package are collected in
                 // `collect_installed_blockers`, traversed or not.
@@ -5902,12 +5902,13 @@ impl GraphBuilder<'_> {
         cpv: &str,
         metadata: &PackageMetadata,
         include_argument_test_deps: bool,
+        depth: usize,
     ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
         let (mut atoms, or_choices) =
             self.dependency_parts(cpv, metadata, include_argument_test_deps)?;
         // Resolve the package's || ( ... ) choices together so overlapping
         // alternatives like "|| ( A B ) || ( B C )" share a provider (B).
-        self.resolve_or_choices(cpv, &or_choices, &mut atoms);
+        self.resolve_or_choices(cpv, &or_choices, &mut atoms, depth);
         Ok(atoms)
     }
 
@@ -6103,6 +6104,7 @@ impl GraphBuilder<'_> {
         owner: &str,
         or_choices: &[Vec<Vec<DependencyAtom>>],
         out: &mut Vec<DependencyAtom>,
+        depth: usize,
     ) {
         let mut committed: BTreeSet<String> = self
             .selected
@@ -6119,7 +6121,7 @@ impl GraphBuilder<'_> {
             let key = (owner.to_string(), index);
             let viable = self.viable_branch_indices(branches);
             let (selected, chosen) =
-                self.pick_branch(&key, branches, &viable, &committed, or_choices, index);
+                self.pick_branch(&key, owner, depth, branches, &viable, &committed, or_choices, index);
             self.trace.choices.push(ChoicePoint {
                 key,
                 selected,
@@ -6138,9 +6140,12 @@ impl GraphBuilder<'_> {
 
     /// Picks the best branch of one `|| ( ... )` choice given the providers
     /// already committed by earlier choices and the remaining choices.
+    #[allow(clippy::too_many_arguments)]
     fn pick_branch(
         &self,
         key: &ChoiceKey,
+        owner: &str,
+        depth: usize,
         branches: &[Vec<DependencyAtom>],
         viable: &BTreeSet<usize>,
         committed: &BTreeSet<String>,
@@ -6166,35 +6171,28 @@ impl GraphBuilder<'_> {
         {
             return (selected, branch.clone());
         }
-        // 1. A branch whose providers are already in the graph. Portage's
-        // dep_zapdeps puts a choice in preferred_in_graph when every atom
-        // has a match in the graph (`any(pkg in graph for pkg in
-        // graph_db.match_pkgs(atom))`), and that bin comes before
-        // preferred_installed, so a choice pulled in elsewhere wins over an
-        // earlier choice that is only installed.
-        if let Some((selected, branch)) = candidates().find(|(_, b)| {
-            b.iter().all(|dependency| {
-                dependency.blocker.is_some()
-                    || self
-                        .resolver
-                        .matching_available_for(&dependency.atom, &dependency.required_iuse)
-                        .iter()
-                        .any(|cpv| committed.contains(cpv))
+        // 1. dep_zapdeps' first bin. In portage/dep/dep_check.py,
+        // `preferred_installed = preferred_in_graph` and
+        // `preferred_any_slot = preferred_in_graph` alias one list, so a
+        // choice whose atoms all have a match in the graph and a choice whose
+        // atoms' cps are all installed (`vardb.match(Atom(atom.cp))`, not
+        // version specific) share one bin in the order the ebuild lists
+        // them. The promotion loop over the bin then decides which comes
+        // first (see `promote_preferred`).
+        // A choice that pulls in a version lower than the installed or
+        // graph package of its slot (installed_downgrade) goes to
+        // dep_zapdeps' `other` bin instead.
+        let preferred: Vec<(usize, &Vec<DependencyAtom>)> = candidates()
+            .filter(|(_, b)| {
+                (self.choice_in_graph(b, committed) || self.choice_all_installed(b))
+                    && !self.branch_downgrades_unmasked(b)
             })
-        }) {
-            return (selected, branch.clone());
-        }
-        // 2. A branch already satisfied by installed packages
-        // (dep_zapdeps' preferred_installed).
-        if let Some((selected, branch)) = candidates().find(|(_, b)| {
-            b.iter().all(|dependency| {
-                dependency.blocker.is_some()
-                    || self
-                        .resolver
-                        .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
-            })
-        }) {
-            return (selected, branch.clone());
+            .collect();
+        if let Some((selected, branch)) = self
+            .promote_preferred(preferred, committed, owner, depth)
+            .first()
+        {
+            return (*selected, (*branch).clone());
         }
         // 3. A branch whose provider also satisfies a later, not-yet-resolved
         //    choice (so one package covers both) — minimize children.
@@ -6275,19 +6273,7 @@ impl GraphBuilder<'_> {
         } else if atoms
             .iter()
             .filter(|dependency| dependency.blocker.is_none())
-            .any(|dependency| {
-                let cp = Atom {
-                    blocker: None,
-                    operator: None,
-                    category: dependency.atom.category.clone(),
-                    package: dependency.atom.package.clone(),
-                    version: None,
-                    slot: None,
-                    use_deps: None,
-                    repo: None,
-                };
-                !installed.match_atom(&cp).is_empty()
-            })
+            .any(|dependency| !installed.match_atom(&cp_only_atom(&dependency.atom)).is_empty())
         {
             2
         } else {
@@ -6348,6 +6334,222 @@ impl GraphBuilder<'_> {
         choices
     }
 
+    /// Installed packages `_dep_check_composite_db.match_pkgs` can return for
+    /// an `|| ( ... )` atom. None under --emptytree. Under --update, an
+    /// installed package whose ebuild still exists but is not visible
+    /// (_equiv_ebuild_visible fails) is passed over by
+    /// _select_pkg_highest_available_imp, so the choice is not available
+    /// through it; one whose ebuild is gone is still returned when no visible
+    /// ebuild matches.
+    fn choice_installed_matches(&self, dependency: &DependencyAtom) -> Vec<String> {
+        if self.resolver.params.emptytree {
+            return Vec::new();
+        }
+        self.resolver
+            .installed
+            .match_atom(&dependency.atom)
+            .into_iter()
+            .filter(|cpv| {
+                self.resolver.installed.metadata(cpv).is_some_and(|metadata| {
+                    metadata_has_required_iuse(metadata, &dependency.required_iuse, true)
+                })
+            })
+            .filter(|cpv| {
+                !self.resolver.params.update
+                    || self.resolver.equiv_ebuild_visible(cpv)
+                    || self
+                        .resolver
+                        .available
+                        .candidates_for_cpv(cpv)
+                        .iter()
+                        .all(|candidate| is_binary_metadata(&candidate.metadata))
+            })
+            .collect()
+    }
+
+    /// dep_zapdeps' `all_in_graph`: every atom of the choice has a match
+    /// already in the graph (blockers skipped). dep_zapdeps also skips
+    /// new-style virtuals here, but it sees them expanded into their own
+    /// dependencies (_expand_new_virtuals), which this port does not do, so
+    /// a virtual atom is judged like any other package.
+    fn choice_in_graph(&self, branch: &[DependencyAtom], committed: &BTreeSet<String>) -> bool {
+        branch.iter().all(|dependency| {
+            dependency.blocker.is_some()
+                || self
+                    .resolver
+                    .matching_available_for(&dependency.atom, &dependency.required_iuse)
+                    .iter()
+                    .any(|cpv| committed.contains(cpv))
+        })
+    }
+
+    /// dep_zapdeps' `all_installed`: "The 'all installed' criterion is not
+    /// version or slot specific": every atom's cp has an installed package
+    /// in the real vardb (`vardb.match(Atom(atom.cp))`, whatever
+    /// --emptytree says). Virtual atoms are judged like any other package
+    /// (see `choice_in_graph`).
+    fn choice_all_installed(&self, branch: &[DependencyAtom]) -> bool {
+        branch.iter().all(|dependency| {
+            dependency.blocker.is_some()
+                || !self
+                    .resolver
+                    .installed
+                    .match_atom(&cp_only_atom(&dependency.atom))
+                    .is_empty()
+        })
+    }
+
+    /// The package dep_zapdeps' `mydbapi_match_pkgs(atom)` returns for one
+    /// atom of a satisfiable choice (its avail_pkg), and whether it is the
+    /// installed instance. Without --update, _select_pkg_highest_available
+    /// avoids updates and returns the installed match; otherwise the best
+    /// visible ebuild, falling back to the installed match.
+    fn choice_package(&self, dependency: &DependencyAtom) -> Option<(String, bool)> {
+        let installed = self
+            .choice_installed_matches(dependency)
+            .into_iter()
+            .max_by(|left, right| crate::version::cpv_cmp(left, right));
+        if !self.resolver.params.update
+            && let Some(cpv) = &installed
+        {
+            return Some((cpv.clone(), true));
+        }
+        self.select_dependency(dependency)
+            .filter(|cpv| {
+                self.selected.contains(cpv) || self.resolver.visible_without_autounmask(cpv)
+            })
+            .map(|cpv| (cpv, false))
+            .or_else(|| installed.map(|cpv| (cpv, true)))
+    }
+
+    /// Portage `depgraph._want_update_pkg(parent, pkg)`: an argument package
+    /// (its depth reset to 0) or, with --update, a dependency not too deep
+    /// (`_too_deep(parent.depth + 1)`).
+    fn want_update_pkg(&self, owner: &str, depth: usize, cpv: &str, installed: bool) -> bool {
+        let db = if installed {
+            self.resolver.installed
+        } else {
+            self.resolver.available
+        };
+        let argument = self
+            .argument_atoms
+            .iter()
+            .any(|atom| db.match_atom(atom).iter().any(|matched| matched == cpv));
+        argument
+            || (self.resolver.params.update
+                && self.resolver.within_depth(dependency_depth(owner, depth)))
+    }
+
+    /// Portage `dep_zapdeps`' promotion loop over its first bin
+    /// (preferred_in_graph, aliased by preferred_installed and
+    /// preferred_any_slot). For each later choice_1, in the bin's original
+    /// order, and each earlier choice_2, choice_1 moves in front of choice_2
+    /// when:
+    /// - choice_1.all_installed_slots and not choice_2.all_installed_slots
+    ///   and not choice_2.want_update (bug 706278: upgrade to a new slot);
+    /// - its versions of the packages they share only upgrade; or
+    /// - choice_1.all_in_graph and not choice_2.all_in_graph, unless that
+    ///   only downgrades a shared package.
+    fn promote_preferred<'b>(
+        &self,
+        mut choices: Vec<(usize, &'b Vec<DependencyAtom>)>,
+        committed: &BTreeSet<String>,
+        owner: &str,
+        depth: usize,
+    ) -> Vec<(usize, &'b Vec<DependencyAtom>)> {
+        struct Facts {
+            cp_map: BTreeMap<String, String>,
+            all_installed_slots: bool,
+            all_in_graph: bool,
+            want_update: bool,
+        }
+        let facts = |branch: &[DependencyAtom]| -> Facts {
+            let mut cp_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut slots: Vec<(String, String)> = Vec::new();
+            let mut want_update = false;
+            for dependency in branch.iter().filter(|dependency| dependency.blocker.is_none()) {
+                let Some((cpv, installed)) = self.choice_package(dependency) else {
+                    continue;
+                };
+                let db = if installed {
+                    self.resolver.installed
+                } else {
+                    self.resolver.available
+                };
+                slots.push(package_slot_key(db, &cpv));
+                if self.want_update_pkg(owner, depth, &cpv, installed) {
+                    want_update = true;
+                }
+                let cp = dependency.atom.cp();
+                let higher = cp_map.get(&cp).is_none_or(|current| {
+                    crate::version::cpv_cmp(&cpv, current) == std::cmp::Ordering::Greater
+                });
+                if higher {
+                    cp_map.insert(cp, cpv);
+                }
+            }
+            let installed_slots: BTreeSet<(String, String)> = self
+                .resolver
+                .installed
+                .cpv_all()
+                .iter()
+                .map(|cpv| package_slot_key(self.resolver.installed, cpv))
+                .collect();
+            let all_installed_slots = self.choice_all_installed(branch)
+                && slots
+                    .iter()
+                    .all(|slot| installed_slots.contains(slot));
+            Facts {
+                cp_map,
+                all_installed_slots,
+                all_in_graph: self.choice_in_graph(branch, committed),
+                want_update,
+            }
+        };
+        let originals: Vec<usize> = choices.iter().skip(1).map(|(index, _)| *index).collect();
+        for choice_1 in originals {
+            let position_1 = choices
+                .iter()
+                .position(|(index, _)| *index == choice_1)
+                .expect("choice present");
+            let facts_1 = facts(choices[position_1].1);
+            for position_2 in 0..choices.len() {
+                if choices[position_2].0 == choice_1 {
+                    break;
+                }
+                let facts_2 = facts(choices[position_2].1);
+                let promote = if facts_1.all_installed_slots
+                    && !facts_2.all_installed_slots
+                    && !facts_2.want_update
+                {
+                    true
+                } else {
+                    let mut has_upgrade = false;
+                    let mut has_downgrade = false;
+                    for (cp, version_1) in &facts_1.cp_map {
+                        if let Some(version_2) = facts_2.cp_map.get(cp) {
+                            match crate::version::cpv_cmp(version_1, version_2) {
+                                std::cmp::Ordering::Greater => has_upgrade = true,
+                                std::cmp::Ordering::Less => has_downgrade = true,
+                                std::cmp::Ordering::Equal => {}
+                            }
+                        }
+                    }
+                    (has_upgrade && !has_downgrade)
+                        || (facts_1.all_in_graph
+                            && !facts_2.all_in_graph
+                            && !(has_downgrade && !has_upgrade))
+                };
+                if promote {
+                    let moved = choices.remove(position_1);
+                    choices.insert(position_2, moved);
+                    break;
+                }
+            }
+        }
+        choices
+    }
+
     fn viable_branch_indices(&self, branches: &[Vec<DependencyAtom>]) -> BTreeSet<usize> {
         branches
             .iter()
@@ -6355,9 +6557,8 @@ impl GraphBuilder<'_> {
             .filter(|(_, branch)| {
                 branch.iter().all(|dependency| {
                     dependency.blocker.is_some()
-                        || self
-                            .resolver
-                            .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
+                        || self.resolver.package_provided_satisfies(&dependency.atom)
+                        || !self.choice_installed_matches(dependency).is_empty()
                         || self.select_dependency(dependency).is_some_and(|cpv| {
                             // dep_zapdeps (portage/dep/dep_check.py) counts a
                             // choice all_available only when
@@ -8277,6 +8478,20 @@ fn version_without_revision(version: &str) -> &str {
         .rsplit_once("-r")
         .filter(|(_, revision)| revision.chars().all(|character| character.is_ascii_digit()))
         .map_or(version, |(base, _)| base)
+}
+
+/// `Atom(atom.cp)`: the atom's category and package with nothing else.
+fn cp_only_atom(atom: &Atom) -> Atom {
+    Atom {
+        blocker: None,
+        operator: None,
+        category: atom.category.clone(),
+        package: atom.package.clone(),
+        version: None,
+        slot: None,
+        use_deps: None,
+        repo: None,
+    }
 }
 
 fn package_slot_key(db: &PackageDb, cpv: &str) -> SlotKey {

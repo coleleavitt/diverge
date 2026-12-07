@@ -253,3 +253,88 @@ fn non_slot_operator_conflict_keeps_the_world_parent_update() {
     assert_eq!(outcome.mergelist, ["app-misc/A-2", "app-misc/B-0"]);
     assert_eq!(outcome.error, None);
 }
+
+// portage/dep/dep_check.py dep_zapdeps: `preferred_installed` and
+// `preferred_any_slot` alias `preferred_in_graph`, and "The 'all installed'
+// criterion is not version or slot specific" (vardb.match(Atom(atom.cp))).
+// A choice whose cp is installed shares the first bin with one already
+// satisfied by an installed package, and the ebuild's order decides.
+#[test]
+fn or_choice_with_an_installed_cp_keeps_the_ebuild_order() {
+    let available = db(&[
+        (
+            "app-office/suite-1",
+            pkg(&[("RDEPEND", "|| ( >=media-libs/codec-2 sys-apps/helper )")]),
+        ),
+        ("media-libs/codec-1", pkg(&[])),
+        ("media-libs/codec-2", pkg(&[])),
+        ("sys-apps/helper-1", pkg(&[])),
+    ]);
+    let installed = db(&[("media-libs/codec-1", pkg(&[])), ("sys-apps/helper-1", pkg(&[]))]);
+
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-office/suite"]);
+
+    assert_eq!(outcome.mergelist, ["media-libs/codec-2", "app-office/suite-1"]);
+    assert_eq!(outcome.error, None);
+}
+
+// dep_zapdeps' promotion loop: a choice whose slots are all installed moves in
+// front of an earlier one only when the earlier choice does not want an
+// update (_want_update_pkg: --update and not _too_deep). So -u without --deep
+// keeps the installed slot of a dependency, and -uD pulls the new slot
+// (bug 706278).
+#[test]
+fn or_choice_prefers_an_installed_slot_unless_the_other_slot_wants_an_update() {
+    let available = db(&[
+        (
+            "app-office/suite-1",
+            pkg(&[("RDEPEND", "|| ( media-libs/codec:2 media-libs/codec:1 )")]),
+        ),
+        ("media-libs/codec-1", pkg_slot("1", &[])),
+        ("media-libs/codec-2", pkg_slot("2", &[])),
+    ]);
+    let installed = db(&[("media-libs/codec-1", pkg_slot("1", &[]))]);
+    let resolve = |params: ResolveParams| {
+        Resolver::new(&available, &installed, params).resolve(&["app-office/suite"])
+    };
+
+    let plain = resolve(ResolveParams::default());
+    assert_eq!(plain.mergelist, ["app-office/suite-1"]);
+    let update = resolve(ResolveParams::default().with_update(true));
+    assert_eq!(update.mergelist, ["app-office/suite-1"]);
+    let deep = resolve(ResolveParams::default().with_update(true).with_deep(true));
+    assert_eq!(deep.mergelist, ["media-libs/codec-2", "app-office/suite-1"]);
+    assert_eq!(deep.error, None);
+}
+
+// dep_zapdeps asks _dep_check_composite_db.match_pkgs, which selects through
+// _select_pkg_highest_available. Under --update that passes over an installed
+// package whose ebuild exists but is not visible (_equiv_ebuild_visible), so
+// the choice it would satisfy is not available and the next choice is
+// taken. Without --update, or when the ebuild is gone, the installed package
+// still satisfies the choice.
+#[test]
+fn or_choice_under_update_skips_an_installed_package_with_a_masked_ebuild() {
+    let mut masked = pkg(&[]);
+    masked.keywords = vec!["~x86".to_string()];
+    let suite = (
+        "app-office/suite-1",
+        pkg(&[("RDEPEND", "|| ( <media-libs/codec-2 sys-apps/helper )")]),
+    );
+    let helper = ("sys-apps/helper-1", pkg(&[]));
+    let with_ebuild = db(&[suite.clone(), ("media-libs/codec-1", masked), helper.clone()]);
+    let without_ebuild = db(&[suite, helper]);
+    let installed = db(&[("media-libs/codec-1", pkg(&[]))]);
+    let resolve = |available: &PackageDb, params: ResolveParams| {
+        Resolver::new(available, &installed, params).resolve(&["app-office/suite"])
+    };
+
+    let update = resolve(&with_ebuild, ResolveParams::default().with_update(true));
+    assert_eq!(update.mergelist, ["sys-apps/helper-1", "app-office/suite-1"]);
+    assert_eq!(update.error, None);
+    let plain = resolve(&with_ebuild, ResolveParams::default());
+    assert_eq!(plain.mergelist, ["app-office/suite-1"]);
+    let gone = resolve(&without_ebuild, ResolveParams::default().with_update(true));
+    assert_eq!(gone.mergelist, ["app-office/suite-1"]);
+}

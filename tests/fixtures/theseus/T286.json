@@ -1,0 +1,104 @@
+[
+  {
+    "thread": "T286",
+    "root_cause": "For an || ( ) group the port preferred a choice only when installed packages already satisfied its exact atoms, while dep_zapdeps puts in-graph choices and choices whose cps are installed (not version or slot specific) in one shared bin in ebuild order, then promotes all-installed-slot choices only when the earlier one does not want an update; and under --update the port counted an installed package whose ebuild exists but is masked as satisfying a choice, which _select_pkg_highest_available passes over.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/x-1": {
+          "EAPI": "6",
+          "RDEPEND": "|| ( >=dev-libs/c-2 dev-libs/d )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "6"
+        },
+        "dev-libs/c-2": {
+          "EAPI": "6"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "6"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "6",
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "6",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "dev-libs/x"
+      ]
+    }
+  },
+  {
+    "thread": "T286",
+    "root_cause": "For an || ( ) group the port preferred a choice only when installed packages already satisfied its exact atoms, while dep_zapdeps puts in-graph choices and choices whose cps are installed (not version or slot specific) in one shared bin in ebuild order, then promotes all-installed-slot choices only when the earlier one does not want an update; and under --update the port counted an installed package whose ebuild exists but is masked as satisfying a choice, which _select_pkg_highest_available passes over.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/x-1": {
+          "EAPI": "6",
+          "RDEPEND": "|| ( <dev-libs/c-2 dev-libs/d )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "6",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "6"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "6",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "dev-libs/x"
+      ]
+    }
+  },
+  {
+    "thread": "T286",
+    "root_cause": "For an || ( ) group the port preferred a choice only when installed packages already satisfied its exact atoms, while dep_zapdeps puts in-graph choices and choices whose cps are installed (not version or slot specific) in one shared bin in ebuild order, then promotes all-installed-slot choices only when the earlier one does not want an update; and under --update the port counted an installed package whose ebuild exists but is masked as satisfying a choice, which _select_pkg_highest_available passes over.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/x-1": {
+          "EAPI": "6",
+          "RDEPEND": "|| ( dev-libs/c:2 dev-libs/c:1 )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "6",
+          "SLOT": "1"
+        },
+        "dev-libs/c-2": {
+          "EAPI": "6",
+          "SLOT": "2"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "6",
+          "SLOT": "1",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "--deep",
+        "dev-libs/x"
+      ]
+    }
+  }
+]
