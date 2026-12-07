@@ -1386,6 +1386,15 @@ pub struct ResolvePlanOutcome {
     /// For a failure: the packages the final pass had selected before it
     /// failed, in selection order.
     pub selected_before_failure: Vec<String>,
+    /// The autounmask USE changes (`_needed_use_config_changes`), per cpv,
+    /// of the run this outcome reports: the ones it recorded itself plus the
+    /// ones of every run backtracking went through to reach it.
+    /// `_pkg_use_enabled` adds each change to `_backtrack_infos["config"]`
+    /// and `Backtracker._feedback_config` copies it into the parameters of
+    /// the node the next run starts from, so a later run (even one that never
+    /// selects the package) still holds it. get_best_run's root run is the
+    /// root node rerun, so it holds only its own.
+    pub use_changes_recorded: UseChanges,
     /// For a success: the ebuilds this resolver's passes rejected for a
     /// missing dependency before it succeeded, each with the dependency it
     /// failed on. Each is one "missing dependency" `runtime_pkg_mask` step
@@ -1492,6 +1501,7 @@ impl ResolvePlanOutcome {
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
             selected_before_failure: Vec::new(),
+            use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
         }
     }
@@ -1508,6 +1518,7 @@ impl ResolvePlanOutcome {
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
             selected_before_failure: Vec::new(),
+            use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
         }
     }
@@ -1524,6 +1535,7 @@ impl ResolvePlanOutcome {
 
     fn with_unsatisfied_chain(mut self, trace: &SearchTrace) -> Self {
         self.selected_before_failure.clone_from(&trace.selected);
+        self.use_changes_recorded = trace.all_use_changes();
         self.unsatisfied_chain = match (&trace.missing_argument, trace.missing_chain_broken) {
             (Some(argument), false) => Some(UnsatisfiedChain {
                 parents: trace.missing_chain.clone(),
@@ -1538,6 +1550,30 @@ impl ResolvePlanOutcome {
 }
 
 pub type UseChanges = BTreeMap<String, BTreeMap<String, bool>>;
+
+/// The USE change a sibling atom ahead of a missing one was selected with
+/// (GraphBuilder::unselectable_first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbedUseChange {
+    /// Its configured USE satisfies the atom.
+    None,
+    /// The atom holds only with an autounmask change this resolver already
+    /// applies (`use_overrides`): a change of this run.
+    Override(BTreeMap<String, bool>),
+    /// Only a USE change not yet applied makes the package satisfy the atom
+    /// (the autounmask USE level selects it with the change).
+    Sibling(BTreeMap<String, bool>),
+}
+
+/// Adds `from`'s changes to `into`, a package's flags accumulating the way
+/// `_needed_use_config_changes` entries do.
+pub fn merge_use_changes(into: &mut UseChanges, from: &UseChanges) {
+    for (cpv, flags) in from {
+        into.entry(cpv.clone())
+            .or_default()
+            .extend(flags.iter().map(|(flag, on)| (flag.clone(), *on)));
+    }
+}
 
 /// A resolver result plus configuration changes discovered by autounmask.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1834,12 +1870,27 @@ struct SearchTrace {
     /// Portage's depgraph had already added when it gave up).
     selected: Vec<String>,
     /// The packages this pass selected for a dependency atom whose USE deps
-    /// hold only with an autounmask USE override: the changes this run put in
-    /// `_needed_use_config_changes` (`_have_autounmask_changes`).
-    use_changes_recorded: Vec<String>,
+    /// hold only with an autounmask USE change, each with the flags changed:
+    /// the changes this run put in `_needed_use_config_changes`
+    /// (`_have_autounmask_changes`).
+    use_changes_recorded: UseChanges,
+    /// The USE changes of the packages selected for the sibling atoms ahead
+    /// of a missing atom in the same dependency string
+    /// (unselectable_first). They are in `_needed_use_config_changes` and
+    /// carried on like the others, but they do not end backtracking: legacy
+    /// emerge backtracks past such a run (`backtrack: 1/20`, the older
+    /// parent is resolved), so they stay out of the need_config_change gate.
+    sibling_use_changes: UseChanges,
 }
 
 impl SearchTrace {
+    /// Every USE change this pass recorded (`_needed_use_config_changes`).
+    fn all_use_changes(&self) -> UseChanges {
+        let mut all = self.use_changes_recorded.clone();
+        merge_use_changes(&mut all, &self.sibling_use_changes);
+        all
+    }
+
     /// The recorded dependency path when it belongs to `failure`.
     fn chain_for(&self, failure: &ResolveFailure) -> MissingChain {
         if self.use_chain_failure.as_ref() == Some(failure) {
@@ -2187,6 +2238,17 @@ impl<'a> Resolver<'a> {
             return None;
         }
         self.use_change_candidate(atom)
+    }
+
+    /// The autounmask USE changes this resolver applies to `cpv` (its
+    /// `use_overrides` entry): the `changes` of the package's
+    /// `_needed_use_config_changes` entry.
+    fn use_override_changes(&self, cpv: &str) -> BTreeMap<String, bool> {
+        self.params
+            .use_overrides
+            .get(cpv)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Whether `atom`'s USE deps hold for `cpv` only because of an
@@ -3754,6 +3816,13 @@ impl<'a> Resolver<'a> {
         let may_backtrack = |attempt: usize, trace: &SearchTrace| {
             !recorded_autounmask_change(trace) && attempt < self.params.backtrack_limit
         };
+        // The USE changes of every run so far (ResolvePlanOutcome::
+        // use_changes_recorded): each later run starts from them
+        // (Backtracker._feedback_config copies them into the next node).
+        let mut carried_use_changes = UseChanges::new();
+        // The root run's own changes: the root node's parameters are empty,
+        // so get_best_run's rerun of it holds only what attempt 0 records.
+        let mut root_use_changes = UseChanges::new();
         for attempt in 0..=self.params.backtrack_limit {
             let result = self.resolve_pass(
                 &parsed,
@@ -3779,10 +3848,18 @@ impl<'a> Resolver<'a> {
             {
                 return outcome;
             }
+            if let PassResult::Failed { trace, .. } | PassResult::Conflict { trace, .. } = &result {
+                let recorded = trace.all_use_changes();
+                if attempt == 0 {
+                    root_use_changes.clone_from(&recorded);
+                }
+                merge_use_changes(&mut carried_use_changes, &recorded);
+            }
             match result {
                 PassResult::Resolved(plan) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
                     outcome.missing_dep_masks = missing_dep_masks;
+                    outcome.use_changes_recorded = carried_use_changes;
                     return outcome;
                 }
                 PassResult::Failed { failure, trace } => {
@@ -3817,7 +3894,9 @@ impl<'a> Resolver<'a> {
                     if trace.forced_rebuild_required_use
                         && matches!(&failure, ResolveFailure::RequiredUseUnsatisfied { .. })
                     {
-                        return ResolvePlanOutcome::failure(failure);
+                        let mut outcome = ResolvePlanOutcome::failure(failure);
+                        outcome.use_changes_recorded = carried_use_changes;
+                        return outcome;
                     }
                     // Portage's _validate_blockers reports an unresolvable
                     // blocker as a conflict; it never backtracks to an older
@@ -3835,6 +3914,7 @@ impl<'a> Resolver<'a> {
                             .with_unsatisfied_chain(&trace);
                         outcome.outcome.mergelist =
                             trace.blocked_mergelist.clone().unwrap_or_default();
+                        outcome.use_changes_recorded = carried_use_changes;
                         return outcome;
                     }
                     if may_backtrack(attempt, &trace)
@@ -3893,10 +3973,12 @@ impl<'a> Resolver<'a> {
                         return first;
                     }
                     let chain = trace.chain_for(&failure);
-                    return ResolvePlanOutcome::failure(failure)
+                    let mut outcome = ResolvePlanOutcome::failure(failure)
                         .with_missing_parent(missing_parent)
                         .with_missing_chain(chain)
                         .with_unsatisfied_chain(&trace);
+                    outcome.use_changes_recorded = carried_use_changes;
+                    return outcome;
                 }
                 PassResult::Conflict {
                     slot_key,
@@ -3955,19 +4037,38 @@ impl<'a> Resolver<'a> {
                             {
                                 return first;
                             }
-                            return ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
-                                format!("{}:{}", slot_key.0, slot_key.1),
-                            ));
+                            let mut outcome =
+                                ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(format!(
+                                    "{}:{}",
+                                    slot_key.0, slot_key.1
+                                )));
+                            // A run that recorded an autounmask change ends
+                            // _backtrack_depgraph through need_config_change
+                            // and is returned as it is, holding the changes
+                            // carried into it. Otherwise backtracking ran out
+                            // and get_best_run reruns the root node (slot
+                            // conflict masks are non-terminal), whose
+                            // parameters are empty: only the root run's own
+                            // changes.
+                            outcome.use_changes_recorded = if recorded_autounmask_change(&trace) {
+                                carried_use_changes
+                            } else {
+                                root_use_changes
+                            };
+                            return outcome;
                         }
                     }
                 }
             }
         }
-        // Every attempt allowed was a mask step: get_best_run's root run.
+        // Every attempt allowed was a mask step: get_best_run's root run
+        // (the root node rerun holds only its own USE changes).
         first_missing_failure.unwrap_or_else(|| {
-            ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
+            let mut outcome = ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
                 "backtrack limit exceeded".to_string(),
-            ))
+            ));
+            outcome.use_changes_recorded = root_use_changes;
+            outcome
         })
     }
 
@@ -4961,6 +5062,22 @@ impl GraphBuilder<'_> {
             .select_available_search(atom, &self.pins, &self.rejected_versions)
     }
 
+    /// Records that this pass selected `cpv` only with the USE `changes`;
+    /// like `_needed_use_config_changes`, a package's changes accumulate.
+    /// Only the autounmask levels with allow_use_changes record anything
+    /// (`_autounmask_levels`), so --autounmask=n / --autounmask-use=n
+    /// record nothing.
+    fn record_use_change(&mut self, cpv: String, changes: BTreeMap<String, bool>) {
+        if !self.resolver.params.autounmask_use_changes {
+            return;
+        }
+        self.trace
+            .use_changes_recorded
+            .entry(cpv)
+            .or_default()
+            .extend(changes);
+    }
+
     fn select_dependency(&self, dependency: &DependencyAtom) -> Option<String> {
         self.resolver.select_available_search_for(
             &dependency.atom,
@@ -5191,18 +5308,15 @@ impl GraphBuilder<'_> {
             // pass stops here instead (the session reruns with the change as
             // an override), but the change counts as recorded by this run for
             // need_config_change.
-            if let Some((cpv, _)) = self.resolver.use_change_candidate(atom)
-                && !self.trace.use_changes_recorded.contains(&cpv)
-            {
-                self.trace.use_changes_recorded.push(cpv);
+            if let Some((cpv, changes)) = self.resolver.use_change_candidate(atom) {
+                self.record_use_change(cpv, changes);
             }
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };
 
-        if self.resolver.use_dep_met_only_by_override(&cpv, atom)
-            && !self.trace.use_changes_recorded.contains(&cpv)
-        {
-            self.trace.use_changes_recorded.push(cpv.clone());
+        if self.resolver.use_dep_met_only_by_override(&cpv, atom) {
+            let changes = self.resolver.use_override_changes(&cpv);
+            self.record_use_change(cpv.clone(), changes);
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
         self.trace.versions.push(VersionChoice {
@@ -5337,8 +5451,19 @@ impl GraphBuilder<'_> {
     ) -> Result<(), ResolveFailure> {
         let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
         for (probed_cpv, use_change) in probed {
-            if use_change && !self.trace.use_changes_recorded.contains(&probed_cpv) {
-                self.trace.use_changes_recorded.push(probed_cpv.clone());
+            match use_change {
+                ProbedUseChange::None => {}
+                ProbedUseChange::Override(changes) => {
+                    self.record_use_change(probed_cpv.clone(), changes);
+                }
+                ProbedUseChange::Sibling(changes) => {
+                    if self.resolver.params.autounmask_use_changes {
+                        merge_use_changes(
+                            &mut self.trace.sibling_use_changes,
+                            &UseChanges::from([(probed_cpv.clone(), changes)]),
+                        );
+                    }
+                }
             }
             if !self.trace.selected.contains(&probed_cpv) {
                 self.trace.selected.push(probed_cpv);
@@ -5443,11 +5568,14 @@ impl GraphBuilder<'_> {
     ///
     /// The generator still calls `_select_package` on the atoms before the
     /// first missing one (in the dependency string that fails), which records
-    /// their keyword changes; those packages are returned second.
+    /// their keyword changes and their USE changes
+    /// (`_select_pkg_highest_available_imp` puts a package selected only
+    /// with a USE change in `_needed_use_config_changes`); those packages
+    /// are returned second, each with the USE change it was selected with.
     fn unselectable_first(
         &self,
         dep_atoms: Vec<DependencyAtom>,
-    ) -> (Vec<DependencyAtom>, Vec<(String, bool)>) {
+    ) -> (Vec<DependencyAtom>, Vec<(String, ProbedUseChange)>) {
         let mut kinds: Vec<DependencyKind> = Vec::new();
         for dependency in &dep_atoms {
             if !kinds.contains(&dependency.kind) {
@@ -5482,11 +5610,27 @@ impl GraphBuilder<'_> {
                     missing_seen = true;
                     first.push(dependency.clone());
                 } else {
-                    if !missing_seen && let Some(cpv) = self.select_dependency(dependency) {
-                        let use_change = self
+                    if !missing_seen {
+                        if let Some(cpv) = self.select_dependency(dependency) {
+                            let use_change = if self
+                                .resolver
+                                .use_dep_met_only_by_override(&cpv, &dependency.atom)
+                            {
+                                ProbedUseChange::Override(self.resolver.use_override_changes(&cpv))
+                            } else {
+                                ProbedUseChange::None
+                            };
+                            group_probed.push((cpv, use_change));
+                        } else if !self
                             .resolver
-                            .use_dep_met_only_by_override(&cpv, &dependency.atom);
-                        group_probed.push((cpv, use_change));
+                            .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
+                            && let Some((cpv, changes)) =
+                                self.resolver.use_change_candidate(&dependency.atom)
+                        {
+                            // dependency_selectable's autounmask USE level:
+                            // the package is selected with the USE change.
+                            group_probed.push((cpv, ProbedUseChange::Sibling(changes)));
+                        }
                     }
                     rest.push(dependency.clone());
                 }

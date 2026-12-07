@@ -271,7 +271,8 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
     )];
 
     let session = Session::load(root, root).map_err(|e| format!("Session::load: {e}"))?;
-    let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
+    let state = session.resolve_with_autounmask_state(&request);
+    let (outcome, has_mergelist) = (&state.outcome, state.has_mergelist);
     let success = outcome.error.is_none();
     steps.push(step(
         "resolve",
@@ -290,11 +291,32 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
         "autounmask",
         vec![
             piece("unstable_keywords", lines(&unstable)),
-            piece("use_changes", ""),
+            piece("use_changes", use_change_lines(&state.use_changes)),
             piece("p_mask_changes", ""),
         ],
     ));
     Ok(steps)
+}
+
+/// The `use_changes` piece as theseus/legacy/portage_adapter.py writes it:
+/// one line per cpv in sorted order, the cpv then each flag in sorted order,
+/// prefixed with `-` when autounmask disables it.
+fn use_change_lines(changes: &diverge::depgraph::UseChanges) -> String {
+    changes
+        .iter()
+        .map(|(cpv, flags)| {
+            let mut line = cpv.clone();
+            for (flag, on) in flags {
+                line.push(' ');
+                if !on {
+                    line.push('-');
+                }
+                line.push_str(flag);
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Writes `took <seconds> s` as `took ? s`, as the legacy adapter does:

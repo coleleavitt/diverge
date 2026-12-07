@@ -280,6 +280,18 @@ struct ResumeOptionState {
     oneshot: bool,
 }
 
+/// A resolution as Portage's `backtrack_depgraph` hands it back: the
+/// outcome, whether there is a merge list (`_mergelist_str` versus None) and
+/// the autounmask USE changes recorded on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutounmaskState {
+    pub outcome: ResolveOutcome,
+    pub has_mergelist: bool,
+    /// `_needed_use_config_changes`: per cpv, each changed flag and whether
+    /// autounmask enables it.
+    pub use_changes: crate::depgraph::UseChanges,
+}
+
 struct SessionResolveOutcome {
     outcome: ResolveOutcome,
     plan: Vec<ResolverPlanItem>,
@@ -307,6 +319,10 @@ struct SessionResolveOutcome {
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
+    /// The autounmask USE changes this run holds, its own and those carried
+    /// over from the runs backtracking went through
+    /// (`ResolvePlanOutcome::use_changes_recorded`).
+    use_changes_recorded: crate::depgraph::UseChanges,
 }
 
 /// A package `runtime_pkg_mask` masked for a "missing dependency" that the
@@ -794,9 +810,36 @@ impl Session {
     /// failed resolution keeps its (possibly empty) list when it selected
     /// packages, e.g. an `--onlydeps` argument stopped by an autounmask change.
     pub fn resolve_with_mergelist_state(&self, request: &EmergeRequest) -> (ResolveOutcome, bool) {
-        let (resolved, _, _) = self.resolve_with_autounmask_use(request);
-        let has_mergelist = resolved.has_mergelist;
-        (resolved.outcome, has_mergelist)
+        let state = self.resolve_with_autounmask_state(request);
+        (state.outcome, state.has_mergelist)
+    }
+
+    /// Resolves like [`Session::resolve_with_mergelist_state`] and also
+    /// returns the autounmask USE changes the depgraph recorded: Portage's
+    /// `depgraph._dynamic_config._needed_use_config_changes`, which maps each
+    /// package to `(new_use, changes)` where `changes` holds only the flags
+    /// autounmask turned on (`True`) or off (`False`); ResolverPlayground
+    /// reports `changes` per cpv as `use_changes`. These are the same
+    /// changes the pretend display prints in its USE change block
+    /// (`_display_autounmask`), taken from the one resolution both use.
+    pub fn resolve_with_autounmask_state(&self, request: &EmergeRequest) -> AutounmaskState {
+        let (resolved, needed, _) = self.resolve_with_autounmask_use(request);
+        // The run also holds the changes it recorded for packages it selected
+        // before a failure (siblings ahead of a missing atom in the same
+        // dependency string, see unselectable_first) and those carried over
+        // from the runs backtracking went through.
+        let mut use_changes = resolved.use_changes_recorded.clone();
+        for change in needed {
+            use_changes
+                .entry(change.cpv)
+                .or_default()
+                .extend(change.changes);
+        }
+        AutounmaskState {
+            has_mergelist: resolved.has_mergelist,
+            outcome: resolved.outcome,
+            use_changes,
+        }
     }
 
     /// Resolves the plan while retaining repository/source/root identity.
@@ -869,6 +912,7 @@ impl Session {
                 request,
                 resolved.outcome.error.as_ref(),
                 first_parent.as_ref(),
+                &resolved.use_changes_recorded,
             );
             if let Some(mut rerun) = rerun {
                 rerun.backtracked = backtracked;
@@ -955,6 +999,7 @@ impl Session {
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    use_changes_recorded: crate::depgraph::UseChanges::new(),
                 };
             }
         }
@@ -982,6 +1027,7 @@ impl Session {
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    use_changes_recorded: crate::depgraph::UseChanges::new(),
                 };
             }
         };
@@ -1046,6 +1092,7 @@ impl Session {
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
         let missing_dep_masks = resolved.missing_dep_masks.clone();
+        let use_changes_recorded = resolved.use_changes_recorded.clone();
         let missing_parent_installed = resolved
             .missing_parent
             .as_ref()
@@ -1134,6 +1181,7 @@ impl Session {
             missing_parent_installed,
             missed_updates: Vec::new(),
             missing_dep_masks,
+            use_changes_recorded,
             missing_chain,
             unsatisfied_chain,
             has_mergelist,
@@ -1156,6 +1204,7 @@ impl Session {
         request: &EmergeRequest,
         first_failure: Option<&ResolveFailure>,
         first_missing_parent: Option<&RuntimeMask>,
+        first_use_changes: &crate::depgraph::UseChanges,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
             .options
@@ -1172,6 +1221,9 @@ impl Session {
         }
         let mut backtracked = 0;
         let mut failure = first_failure.cloned();
+        // Backtracker._feedback_config: each run's USE changes go into the
+        // parameters of the node the next run starts from.
+        let mut carried_use_changes = first_use_changes.clone();
         // Each mask with the dependency it failed on (its parent_atoms).
         let mut mask_atoms: Vec<(RuntimeMask, Option<String>)> = Vec::new();
         while let Some(mask) = parent {
@@ -1192,8 +1244,13 @@ impl Session {
             mask_atoms.push((mask.clone(), atom));
             runtime_masks.push(mask);
             let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
+            crate::depgraph::merge_use_changes(
+                &mut carried_use_changes,
+                &rerun.use_changes_recorded,
+            );
             if rerun.outcome.error.is_none() {
                 rerun.missed_updates = self.missed_updates(request, &rerun, &mask_atoms);
+                rerun.use_changes_recorded = carried_use_changes;
                 return (backtracked, Some(rerun));
             }
             failure.clone_from(&rerun.outcome.error);
