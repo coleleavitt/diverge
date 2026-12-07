@@ -797,7 +797,7 @@ impl Session {
                 break resolved;
             };
             let target = targets.targets.remove(index);
-            let world_file_entry = self.is_world_file_target(&target);
+            let world_file_entry = self.is_world_file_target(request, &target);
             targets.push_missing(&target, world_file_entry);
         };
         if resolved.error.is_none()
@@ -1827,7 +1827,7 @@ impl Session {
                     .match_str(&target.atom)
                     .is_ok_and(|matches| !matches.is_empty());
                 if !has_available {
-                    let world_file_entry = self.is_world_file_target(&target);
+                    let world_file_entry = self.is_world_file_target(request, &target);
                     resolution.push_missing(&target, world_file_entry);
                     continue;
                 }
@@ -1857,7 +1857,17 @@ impl Session {
             })
     }
 
-    fn is_world_file_target(&self, target: &crate::session_targets::ExpandedTarget) -> bool {
+    /// depgraph.display_problems' world_problems: only when the "world" set was
+    /// requested (`"world" in self._dynamic_config.sets[root].sets`), for a
+    /// missing atom of the selected/world set that is in the world file.
+    fn is_world_file_target(
+        &self,
+        request: &EmergeRequest,
+        target: &crate::session_targets::ExpandedTarget,
+    ) -> bool {
+        if !request.sets.iter().any(|set| set == "world") {
+            return false;
+        }
         target.comes_from_set("selected")
             || (target.comes_from_set("world")
                 && self.world_atoms().iter().any(|atom| atom == &target.atom))
@@ -2070,17 +2080,28 @@ impl Session {
     /// the dependency-calculation preamble, on stdout and the resolution
     /// problems (`display_problems`) on stderr.
     pub fn pretend_streams(&self, request: &EmergeRequest) -> (String, String) {
-        let (stdout, stderr) = self.pretend_streams_resolved(request);
+        let (stdout, stderr, _) = self.pretend_streams_status(request);
+        (stdout, stderr)
+    }
+
+    /// `pretend_streams` plus the exit status `action_build` returns: 1 when
+    /// the depgraph was not a success (a failed resolution or a needed
+    /// autounmask change), else `os.EX_OK`. What `display_problems` writes to
+    /// stderr (e.g. the world file's missing atoms) does not change it.
+    fn pretend_streams_status(&self, request: &EmergeRequest) -> (String, String, i32) {
+        let (stdout, stderr, failed) = self.pretend_streams_resolved(request);
+        let status = i32::from(failed);
         // actions.py `action_build`: --tree is dropped under --nodeps.
         if request.options.tree && request.options.nodeps {
             let name = |flag| crate::cli::short_to_long(flag).unwrap_or_default();
             let warning = format!(" * {} is broken with {}. Disabling...\n", name('t'), name('O'));
-            return (stdout, format!("{warning}{stderr}"));
+            return (stdout, format!("{warning}{stderr}"), status);
         }
-        (stdout, stderr)
+        (stdout, stderr, status)
     }
 
-    fn pretend_streams_resolved(&self, request: &EmergeRequest) -> (String, String) {
+    /// The pretend report's streams and whether the resolution failed.
+    fn pretend_streams_resolved(&self, request: &EmergeRequest) -> (String, String, bool) {
         let started = std::time::Instant::now();
         let mut resolved = self.resolve_with_target_context(request);
         let (use_changes, use_overrides) = self.autounmask_use_changes(request, &mut resolved);
@@ -2090,7 +2111,7 @@ impl Session {
                 backtracked: 0,
             };
             let params = self.resolve_params(request).with_use_overrides(&use_overrides);
-            return render_use_change_streams(
+            let (stdout, stderr) = render_use_change_streams(
                 request,
                 &resolved,
                 self,
@@ -2098,6 +2119,7 @@ impl Session {
                 &use_changes,
                 stats,
             );
+            return (stdout, stderr, resolved.outcome.error.is_some());
         }
         let stats = ResolutionStats {
             elapsed: started.elapsed(),
@@ -2114,9 +2136,10 @@ impl Session {
             && options.pretend
             && (options.fetchonly || options.fetch_all_uri)
         {
-            let mut stdout = resolution_preamble(request, stats);
-            render_missing_set_targets(&mut stdout, request, &resolved.missing_targets);
-            return (stdout, String::new());
+            // display_problems still writes the missing set atoms to stderr.
+            let mut stderr = String::new();
+            render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
+            return (resolution_preamble(request, stats), stderr, false);
         }
         let (mut stdout, stderr) = render_plan_streams(
             request,
@@ -2129,7 +2152,7 @@ impl Session {
             None,
         );
         stdout.push_str(&self.changed_deps_report(request));
-        (stdout, stderr)
+        (stdout, stderr, resolved.outcome.error.is_some())
     }
 
     /// Portage's autounmask USE path: when an atom with USE dependencies
@@ -3640,11 +3663,10 @@ impl Session {
             let (stdout, stderr, status) = self.depclean_pretend_streams(request);
             return (stdout, stderr, Some(status));
         }
-        let (stdout, stderr) = self.dispatch_streams_unchecked(request);
-        (stdout, stderr, None)
+        self.dispatch_streams_unchecked(request)
     }
 
-    fn dispatch_streams_unchecked(&self, request: &EmergeRequest) -> (String, String) {
+    fn dispatch_streams_unchecked(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         if !request.options.pretend
             && request.options.package_moves != crate::cli::YesNo::No
             && !matches!(
@@ -3663,17 +3685,17 @@ impl Session {
                         Ok(session) => out.push_str(&session.dispatch_action(request)),
                         Err(error) => out.push_str(&format!("!!! Global update error: {error}\n")),
                     }
-                    return (out, String::new());
+                    return (out, String::new(), None);
                 }
                 Err(error) => {
-                    return (format!("!!! Global update error: {error}\n"), String::new());
+                    return (format!("!!! Global update error: {error}\n"), String::new(), None);
                 }
             }
         }
         self.dispatch_action_streams(request)
     }
 
-    fn dispatch_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+    fn dispatch_action_streams(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         if matches!(
             request.action,
             EmergeAction::Depclean
@@ -3688,22 +3710,23 @@ impl Session {
             if checks_sets
                 && let Some(problem) = self.removal_set_configuration_problem()
             {
-                return (String::new(), problem);
+                return (String::new(), problem, None);
             }
             if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
-                return (String::new(), problem);
+                return (String::new(), problem, None);
             }
         }
         if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
             self.merge_action_streams(request)
         } else {
-            (self.dispatch_action(request), String::new())
+            (self.dispatch_action(request), String::new(), None)
         }
     }
 
     /// Runs a merge action, keeping emerge's split between the report on
-    /// stdout and the resolution problems it writes to stderr.
-    fn merge_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+    /// stdout and the resolution problems it writes to stderr, plus the exit
+    /// status when the action decides it (`None`: derived from the output).
+    fn merge_action_streams(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         let stdout = if request.options.autounmask_only.is_yes() {
             let unsupported = self.unsupported_merge_options(request, false);
             if unsupported.is_empty() {
@@ -3740,7 +3763,8 @@ impl Session {
         } else if request.options.pretend {
             let unsupported = session_option_unwired(&request.options);
             if unsupported.is_empty() {
-                return self.pretend_streams(request);
+                let (stdout, stderr, status) = self.pretend_streams_status(request);
+                return (stdout, stderr, Some(status));
             } else {
                 format!(
                     "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
@@ -3758,6 +3782,7 @@ impl Session {
                         unsupported.join(", ")
                     ),
                     String::new(),
+                    None,
                 );
             }
             print!("{}", self.pretend(request));
@@ -3777,7 +3802,7 @@ impl Session {
                 )
             }
         };
-        (stdout, String::new())
+        (stdout, String::new(), None)
     }
 
     fn dispatch_action(&self, request: &EmergeRequest) -> String {
@@ -3807,7 +3832,7 @@ impl Session {
         }
         match request.action {
             EmergeAction::Merge => {
-                let (stdout, stderr) = self.merge_action_streams(request);
+                let (stdout, stderr, _) = self.merge_action_streams(request);
                 stdout + &stderr
             }
             EmergeAction::Search => self.search(&request.raw_targets),
@@ -9230,8 +9255,12 @@ fn render_plan_streams(
             out.push_str(&format!("  ={cpv} ~{}\n", session.arch()));
         }
     }
-    render_missing_set_targets(&mut out, request, missing_targets);
-    (out, String::new())
+    // depgraph.display_problems writes the missing set atoms ("Ebuilds for
+    // the following packages are either all masked or don't exist") with
+    // writemsg, i.e. to stderr, after display() printed the merge list.
+    let mut problems = String::new();
+    render_missing_set_targets(&mut problems, request, missing_targets);
+    (out, problems)
 }
 
 /// `_get_dep_chain`'s package node: `cpv::repo`, followed by the USE flags
@@ -9316,7 +9345,7 @@ fn render_use_change_streams(
         Some(ResolveFailure::AutounmaskUseRequired) | None => {
             let mut outcome = resolved.outcome.clone();
             outcome.error = None;
-            let (stdout, _) = render_plan_streams(
+            let (stdout, missing) = render_plan_streams(
                 request,
                 &outcome,
                 session,
@@ -9326,6 +9355,7 @@ fn render_use_change_streams(
                 None,
                 Some(params),
             );
+            problems.push_str(&missing);
             (stdout, problems)
         }
         Some(err) => {
