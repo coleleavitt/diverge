@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{ConfigLoadError, ParseError, RootedReader, validate_mirror_map};
 use crate::dbapi::{
     DbKind,
+    LazyCandidate,
     PackageCandidate,
     PackageDb,
     PackageIdentity,
@@ -179,28 +180,83 @@ impl Repository {
         let mut db = PackageDb::new();
         // The eclass-resolved metadata cache, if the repo ships one.
         let cache_root = root.join("metadata").join("md5-cache");
+        let metadata_cache = std::sync::Arc::new(metadata_eval::MetadataCache::new(root));
 
+        // List the package directories in order first (a listing error ends
+        // the walk where the sequential loader stopped), evaluate the
+        // packages in parallel, then insert them in listing order so the
+        // result and the first reported error do not depend on scheduling.
+        let mut work: Vec<Result<(String, String), RepositoryError>> = Vec::new();
         for category in read_dir_sorted(root)? {
             let cat_path = root.join(&category);
             if !cat_path.is_dir() || is_reserved_top_dir(&category) {
                 continue;
             }
-            for package in read_dir_sorted(&cat_path)? {
-                let pkg_path = cat_path.join(&package);
-                if !pkg_path.is_dir() {
-                    continue;
+            match read_dir_sorted(&cat_path) {
+                Ok(packages) => {
+                    for package in packages {
+                        if cat_path.join(&package).is_dir() {
+                            work.push(Ok((category.clone(), package)));
+                        }
+                    }
                 }
-                load_package(
-                    root,
-                    &pkg_path,
+                Err(error) => {
+                    work.push(Err(error));
+                    break;
+                }
+            }
+        }
+        if tolerate_metadata_errors && backend == MetadataBackend::Bounded {
+            // Best-effort loads list every ebuild now and evaluate its
+            // metadata on first use, like portdbapi's cp_list/aux_get: a run
+            // reads the metadata of the packages it visits, not of the whole
+            // tree (an overlay without metadata/md5-cache would otherwise
+            // evaluate every ebuild before anything else happens).
+            let listed = crate::parallel::parallel_map(&work, |item| {
+                let Ok((category, package)) = item else {
+                    return Ok(Vec::new());
+                };
+                lazy_package(
+                    &root.join(category).join(package),
                     &cache_root,
-                    &category,
-                    &package,
+                    category,
+                    package,
                     candidate_context,
-                    backend,
-                    tolerate_metadata_errors,
-                    &mut db,
-                )?;
+                    &metadata_cache,
+                )
+            });
+            for (item, candidates) in work.into_iter().zip(listed) {
+                item?;
+                for candidate in candidates? {
+                    db.insert_lazy(candidate);
+                }
+            }
+            return Ok(Self {
+                name,
+                root_role,
+                priority,
+                db,
+            });
+        }
+        let loaded = crate::parallel::parallel_map(&work, |item| {
+            let Ok((category, package)) = item else {
+                return Ok(Vec::new());
+            };
+            load_package(
+                &root.join(category).join(package),
+                &cache_root,
+                category,
+                package,
+                candidate_context,
+                backend,
+                tolerate_metadata_errors,
+                &metadata_cache,
+            )
+        });
+        for (item, candidates) in work.into_iter().zip(loaded) {
+            item?;
+            for candidate in candidates? {
+                db.insert_candidate(candidate);
             }
         }
 
@@ -235,6 +291,7 @@ pub fn regen_md5_cache_with_backend(
     }
     repository_name(root)?;
     let cache_root = root.join("metadata").join("md5-cache");
+    let metadata_cache = metadata_eval::MetadataCache::new(root);
     let mut count = 0usize;
 
     for category in read_dir_sorted(root)? {
@@ -255,8 +312,7 @@ pub fn regen_md5_cache_with_backend(
                     continue;
                 };
                 let ebuild_path = package_path.join(&file);
-                let metadata = metadata_eval::evaluate(
-                    root,
+                let metadata = metadata_cache.evaluate(
                     &ebuild_path,
                     &category,
                     &package,
@@ -341,8 +397,97 @@ fn read_dir_sorted(path: &Path) -> Result<Vec<String>, RepositoryError> {
     Ok(names)
 }
 
+/// One `<package>-<version>.ebuild` file of a package directory, with the
+/// md5-cache entry that would describe it.
+struct EbuildFile {
+    identity: PackageIdentity,
+    ebuild_path: PathBuf,
+    cache_entry: PathBuf,
+    version: String,
+}
+
+/// Lists the ebuilds of one package directory in filename order. The version
+/// is the filename stem minus the package-name prefix; files that are not
+/// `<package>-*.ebuild` are skipped (portdbapi.cp_list's layout).
+fn list_ebuilds(
+    pkg_path: &Path,
+    cache_root: &Path,
+    category: &str,
+    package: &str,
+    candidate_context: CandidateContext<'_>,
+) -> Result<Vec<EbuildFile>, RepositoryError> {
+    let mut ebuilds = Vec::new();
+    for file in read_dir_sorted(pkg_path)? {
+        let Some(stem) = file.strip_suffix(".ebuild") else {
+            continue;
+        };
+        let Some(version) = stem.strip_prefix(&format!("{package}-")) else {
+            continue;
+        };
+        let pf = format!("{package}-{version}");
+        ebuilds.push(EbuildFile {
+            identity: PackageIdentity::new(
+                format!("{category}/{pf}"),
+                candidate_context.repository,
+                candidate_context.root_role,
+                DbKind::Ebuild,
+            ),
+            cache_entry: cache_root.join(category).join(&pf),
+            ebuild_path: pkg_path.join(&file),
+            version: version.to_string(),
+        });
+    }
+    Ok(ebuilds)
+}
+
+/// Reads one ebuild's metadata: the eclass-resolved md5-cache entry when it is
+/// current, else the `backend` evaluator. With `tolerate_metadata_errors` a
+/// failure of the bounded evaluator falls back to the sandboxed Bash
+/// evaluator, and an ebuild nothing can read yields `None` (left out of the
+/// tree); otherwise the error is returned.
+#[allow(clippy::too_many_arguments)]
+fn read_ebuild_metadata(
+    metadata_cache: &metadata_eval::MetadataCache,
+    ebuild_path: &Path,
+    cache_entry: &Path,
+    category: &str,
+    package: &str,
+    version: &str,
+    repo_name: &str,
+    backend: MetadataBackend,
+    tolerate_metadata_errors: bool,
+) -> Result<Option<PackageMetadata>, RepositoryError> {
+    match load_metadata(
+        metadata_cache,
+        ebuild_path,
+        cache_entry,
+        category,
+        package,
+        version,
+        repo_name,
+        backend,
+    ) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if !tolerate_metadata_errors => Err(error),
+        Err(_) if backend == MetadataBackend::Bounded => Ok(metadata_cache
+            .evaluate(
+                ebuild_path,
+                category,
+                package,
+                version,
+                MetadataBackend::SandboxedBash,
+            )
+            .ok()
+            .map(|evaluated| metadata_from_vars(&evaluated.vars(), repo_name))),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Eagerly loads the ebuilds of one package directory. Best-effort bounded
+/// loads go through [`lazy_package`] instead, so here a tolerated error only
+/// arises with the sandboxed Bash backend.
+#[allow(clippy::too_many_arguments)]
 fn load_package(
-    repo_root: &Path,
     pkg_path: &Path,
     cache_root: &Path,
     category: &str,
@@ -350,73 +495,89 @@ fn load_package(
     candidate_context: CandidateContext<'_>,
     backend: MetadataBackend,
     tolerate_metadata_errors: bool,
-    db: &mut PackageDb,
-) -> Result<(), RepositoryError> {
-    let CandidateContext {
-        repository: repo_name,
-        root_role,
-        priority,
-    } = candidate_context;
-    let ebuild_suffix = ".ebuild";
-    for file in read_dir_sorted(pkg_path)? {
-        let Some(stem) = file.strip_suffix(ebuild_suffix) else {
-            continue;
-        };
-        // The version is the filename stem minus the package-name prefix.
-        let Some(version) = stem.strip_prefix(&format!("{package}-")) else {
-            continue;
-        };
-        let pf = format!("{package}-{version}");
-
-        // Prefer the eclass-resolved md5-cache entry (which carries the real
-        // KEYWORDS/SLOT/EAPI/deps for ebuilds that inherit eclasses); fall back
-        // to parsing the raw ebuild when no cache entry exists.
-        let cache_entry = cache_root.join(category).join(&pf);
-        let ebuild_path = pkg_path.join(&file);
-        let metadata = match load_metadata(
-            repo_root,
-            &ebuild_path,
-            &cache_entry,
+    metadata_cache: &metadata_eval::MetadataCache,
+) -> Result<Vec<PackageCandidate>, RepositoryError> {
+    let mut candidates = Vec::new();
+    for ebuild in list_ebuilds(pkg_path, cache_root, category, package, candidate_context)? {
+        let Some(metadata) = read_ebuild_metadata(
+            metadata_cache,
+            &ebuild.ebuild_path,
+            &ebuild.cache_entry,
             category,
             package,
-            version,
-            repo_name,
+            &ebuild.version,
+            candidate_context.repository,
             backend,
-        ) {
-            Ok(metadata) => metadata,
-            Err(error) if tolerate_metadata_errors => {
-                if backend == MetadataBackend::Bounded
-                    && let Ok(evaluated) = metadata_eval::evaluate(
-                        repo_root,
-                        &ebuild_path,
-                        category,
-                        package,
-                        version,
-                        MetadataBackend::SandboxedBash,
-                    )
-                {
-                    metadata_from_vars(&evaluated.vars(), repo_name)
-                } else {
-                    let _ = error;
-                    continue;
-                }
-            }
-            Err(error) => return Err(error),
+            tolerate_metadata_errors,
+        )?
+        else {
+            continue;
         };
-        let identity = PackageIdentity::new(
-            format!("{category}/{pf}"),
-            repo_name,
-            root_role,
-            DbKind::Ebuild,
-        );
-        db.insert_candidate(PackageCandidate::new(identity, metadata, priority));
+        candidates.push(PackageCandidate::new(
+            ebuild.identity,
+            metadata,
+            candidate_context.priority,
+        ));
     }
-    Ok(())
+    Ok(candidates)
+}
+
+/// Lists the ebuilds of one package directory as lazy candidates whose
+/// metadata is read on first use by [`read_ebuild_metadata`] in best-effort
+/// bounded mode (an ebuild nothing can read is left out).
+fn lazy_package(
+    pkg_path: &Path,
+    cache_root: &Path,
+    category: &str,
+    package: &str,
+    candidate_context: CandidateContext<'_>,
+    metadata_cache: &std::sync::Arc<metadata_eval::MetadataCache>,
+) -> Result<Vec<LazyCandidate>, RepositoryError> {
+    let priority = candidate_context.priority;
+    let ebuilds = list_ebuilds(pkg_path, cache_root, category, package, candidate_context)?;
+    Ok(ebuilds
+        .into_iter()
+        .map(|ebuild| {
+            let EbuildFile {
+                identity,
+                ebuild_path,
+                cache_entry,
+                version,
+            } = ebuild;
+            let (category, package, repo_name) = (
+                category.to_string(),
+                package.to_string(),
+                candidate_context.repository.to_string(),
+            );
+            let metadata_cache = std::sync::Arc::clone(metadata_cache);
+            let loaded_identity = identity.clone();
+            LazyCandidate::new(identity, move || {
+                let metadata = read_ebuild_metadata(
+                    &metadata_cache,
+                    &ebuild_path,
+                    &cache_entry,
+                    &category,
+                    &package,
+                    &version,
+                    &repo_name,
+                    MetadataBackend::Bounded,
+                    true,
+                )
+                .ok()
+                .flatten()?;
+                Some(PackageCandidate::new(
+                    loaded_identity.clone(),
+                    metadata,
+                    priority,
+                ))
+            })
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn load_metadata(
-    repo_root: &Path,
+    metadata_cache: &metadata_eval::MetadataCache,
     ebuild_path: &Path,
     cache_entry: &Path,
     category: &str,
@@ -426,12 +587,11 @@ fn load_metadata(
     backend: MetadataBackend,
 ) -> Result<PackageMetadata, RepositoryError> {
     if let Ok(cache_text) = std::fs::read_to_string(cache_entry)
-        && metadata_eval::cache_is_current(repo_root, ebuild_path, &cache_text)?
+        && metadata_cache.cache_is_current(ebuild_path, &cache_text)?
     {
         return Ok(parse_md5_cache_entry(&cache_text, repo_name));
     }
-    let evaluated =
-        metadata_eval::evaluate(repo_root, ebuild_path, category, package, version, backend)?;
+    let evaluated = metadata_cache.evaluate(ebuild_path, category, package, version, backend)?;
     Ok(metadata_from_vars(&evaluated.vars(), repo_name))
 }
 

@@ -1,0 +1,27 @@
+[
+  {
+    "thread": "T134",
+    "root_cause": "On a large repository without a current md5-cache, every best-effort load evaluated every ebuild's metadata up front, so even emerge --pretend --nodeps on one package ran past the time budget.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-editors/nano-7.2": {
+          "EAPI": "8",
+          "IUSE": "spell",
+          "RDEPEND": "sys-libs/ncurses"
+        },
+        "sys-libs/ncurses-6.4": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--pretend",
+        "--nodeps",
+        "app-editors/nano"
+      ]
+    }
+  }
+]

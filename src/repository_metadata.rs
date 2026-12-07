@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use super::{MetadataBackend, RepositoryError};
@@ -205,39 +206,141 @@ impl EvaluatedMetadata {
     }
 }
 
-pub(super) fn evaluate(
-    repo_root: &Path,
-    ebuild_path: &Path,
-    category: &str,
-    package: &str,
-    version: &str,
-    backend: MetadataBackend,
-) -> Result<EvaluatedMetadata, RepositoryError> {
-    match backend {
-        MetadataBackend::Bounded => {
-            evaluate_bounded(repo_root, ebuild_path, category, package, version)
+/// Per-repository state shared by every ebuild of one load: the canonical
+/// root, the discovered eclass lookup and the memoized eclass sources. Portage
+/// likewise discovers a repository's eclass_cache once and hashes each eclass
+/// once (`portage.eclass_cache.cache`), instead of once per cache entry.
+#[derive(Debug)]
+pub(super) struct MetadataCache {
+    repo_root: PathBuf,
+    canonical_root: Mutex<Option<PathBuf>>,
+    lookup: Mutex<Option<EclassLookup>>,
+}
+
+impl MetadataCache {
+    pub(super) fn new(repo_root: &Path) -> Self {
+        Self {
+            repo_root: repo_root.to_path_buf(),
+            canonical_root: Mutex::new(None),
+            lookup: Mutex::new(None),
         }
-        MetadataBackend::SandboxedBash => {
-            evaluate_bash(repo_root, ebuild_path, category, package, version)
+    }
+
+    fn canonical_root(&self) -> Result<PathBuf, RepositoryError> {
+        let mut cached = self
+            .canonical_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(root) = cached.as_ref() {
+            return Ok(root.clone());
+        }
+        let root = self.repo_root.canonicalize().map_err(|error| {
+            RepositoryError::Io(format!("{}: {error}", self.repo_root.display()))
+        })?;
+        *cached = Some(root.clone());
+        Ok(root)
+    }
+
+    /// The eclass lookup for this repository; a failed discovery is not
+    /// cached, so every caller sees the same error it would have alone.
+    fn lookup(&self, canonical_root: PathBuf) -> Result<EclassLookup, RepositoryError> {
+        let mut cached = self
+            .lookup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lookup) = cached.as_ref() {
+            return Ok(lookup.clone());
+        }
+        let lookup = EclassLookup::discover(canonical_root)?;
+        *cached = Some(lookup.clone());
+        Ok(lookup)
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        ebuild_path: &Path,
+        category: &str,
+        package: &str,
+        version: &str,
+        backend: MetadataBackend,
+    ) -> Result<EvaluatedMetadata, RepositoryError> {
+        match backend {
+            MetadataBackend::Bounded => {
+                evaluate_bounded(self, ebuild_path, category, package, version)
+            }
+            MetadataBackend::SandboxedBash => {
+                evaluate_bash(self, ebuild_path, category, package, version)
+            }
         }
     }
 }
 
+/// Eclass sources read during one repository load, keyed by canonical path
+/// and revalidated against the file's size and mtime on every reuse.
+#[derive(Debug, Default)]
+struct SourceMemo {
+    files: Mutex<HashMap<PathBuf, Arc<MemoizedSource>>>,
+}
+
+#[derive(Debug)]
+struct MemoizedSource {
+    content: Vec<u8>,
+    mtime_ns: u128,
+    md5: String,
+}
+
+impl SourceMemo {
+    fn read(&self, root: &Path, path: &Path) -> Result<Arc<MemoizedSource>, RepositoryError> {
+        if let Ok(canonical) = path.canonicalize()
+            && canonical.starts_with(root)
+            && let Ok(metadata) = std::fs::metadata(&canonical)
+            && metadata.is_file()
+        {
+            let mtime_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos());
+            let files = self
+                .files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(source) = files.get(&canonical)
+                && source.content.len() as u64 == metadata.len()
+                && source.mtime_ns == mtime_ns
+            {
+                return Ok(Arc::clone(source));
+            }
+        }
+        let source = read_contained(root, path)?;
+        let memoized = Arc::new(MemoizedSource {
+            md5: md5(&source.content),
+            content: source.content,
+            mtime_ns: source.mtime_ns,
+        });
+        if let Ok(canonical) = path.canonicalize() {
+            self.files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(canonical, Arc::clone(&memoized));
+        }
+        Ok(memoized)
+    }
+}
+
 fn evaluate_bounded(
-    repo_root: &Path,
+    cache: &MetadataCache,
     ebuild_path: &Path,
     category: &str,
     package: &str,
     version: &str,
 ) -> Result<EvaluatedMetadata, RepositoryError> {
-    let canonical_root = repo_root
-        .canonicalize()
-        .map_err(|error| RepositoryError::Io(format!("{}: {error}", repo_root.display())))?;
+    let canonical_root = cache.canonical_root()?;
     let ebuild = read_contained(&canonical_root, ebuild_path)?;
     let ebuild_md5 = md5(&ebuild.content);
     let ebuild_text = String::from_utf8_lossy(&ebuild.content);
     let eapi = parse_eapi_head(&ebuild_text, ebuild_path)?;
-    let lookup = EclassLookup::discover(canonical_root)?;
+    let lookup = cache.lookup(canonical_root)?;
 
     let mut evaluator = Evaluator::new(lookup, category, package, version, ebuild_path, eapi);
     evaluator.evaluate_source(&ebuild_text, ebuild_path, Source::Ebuild)?;
@@ -245,15 +348,13 @@ fn evaluate_bounded(
 }
 
 fn evaluate_bash(
-    repo_root: &Path,
+    cache: &MetadataCache,
     ebuild_path: &Path,
     category: &str,
     package: &str,
     version: &str,
 ) -> Result<EvaluatedMetadata, RepositoryError> {
-    let canonical_root = repo_root
-        .canonicalize()
-        .map_err(|error| RepositoryError::Io(format!("{}: {error}", repo_root.display())))?;
+    let canonical_root = cache.canonical_root()?;
     let canonical_ebuild = ebuild_path
         .canonicalize()
         .map_err(|error| RepositoryError::Io(format!("{}: {error}", ebuild_path.display())))?;
@@ -264,7 +365,7 @@ fn evaluate_bash(
     let ebuild_md5 = md5(&ebuild.content);
     let ebuild_text = String::from_utf8_lossy(&ebuild.content);
     let eapi = parse_eapi_head(&ebuild_text, &canonical_ebuild)?;
-    let lookup = EclassLookup::discover(canonical_root.clone())?;
+    let lookup = cache.lookup(canonical_root.clone())?;
     let roots = lookup
         .roots
         .iter()
@@ -328,7 +429,7 @@ fn evaluate_bash(
                 path: canonical_root.join("eclass").join(format!("{name}.eclass")),
             });
         };
-        let source = read_contained(&root.path, &path)?;
+        let source = lookup.memo.read(&root.path, &path)?;
         total_bytes = total_bytes
             .checked_add(source.content.len() as u64)
             .ok_or_else(|| metadata_error(&path, 0, "inherited eclass byte count overflow"))?;
@@ -343,7 +444,7 @@ fn evaluate_bash(
         }
         eclasses.push(EclassProvenance {
             name: name.to_string(),
-            md5: md5(&source.content),
+            md5: source.md5.clone(),
             mtime_ns: source.mtime_ns,
         });
     }
@@ -377,8 +478,18 @@ fn evaluate_bash(
 
 /// Legacy fixture caches without hashes remain readable. Once provenance is
 /// present, both the ebuild and every inherited eclass must still match.
-pub(super) fn cache_is_current(
-    repo_root: &Path,
+impl MetadataCache {
+    pub(super) fn cache_is_current(
+        &self,
+        ebuild_path: &Path,
+        cache_text: &str,
+    ) -> Result<bool, RepositoryError> {
+        cache_is_current_with(self, ebuild_path, cache_text)
+    }
+}
+
+fn cache_is_current_with(
+    cache: &MetadataCache,
     ebuild_path: &Path,
     cache_text: &str,
 ) -> Result<bool, RepositoryError> {
@@ -397,9 +508,7 @@ pub(super) fn cache_is_current(
     let Some(expected_ebuild) = fields.get("_md5_") else {
         return Ok(true);
     };
-    let canonical_root = repo_root
-        .canonicalize()
-        .map_err(|error| RepositoryError::Io(format!("{}: {error}", repo_root.display())))?;
+    let canonical_root = cache.canonical_root()?;
     if md5(&read_contained(&canonical_root, ebuild_path)?.content) != *expected_ebuild {
         return Ok(false);
     }
@@ -422,7 +531,7 @@ pub(super) fn cache_is_current(
     if !expected_mtimes.is_empty() && expected_mtimes.keys().ne(expected_eclasses.keys()) {
         return Ok(false);
     }
-    let lookup = EclassLookup::discover(canonical_root)?;
+    let lookup = cache.lookup(canonical_root)?;
     for (name, expected) in expected_eclasses {
         if !valid_eclass_name(name) {
             return Ok(false);
@@ -430,10 +539,10 @@ pub(super) fn cache_is_current(
         let Ok(Some((root, path))) = lookup.find(name) else {
             return Ok(false);
         };
-        let Ok(source) = read_contained(&root.path, &path) else {
+        let Ok(source) = lookup.memo.read(&root.path, &path) else {
             return Ok(false);
         };
-        if md5(&source.content) != expected {
+        if source.md5 != expected {
             return Ok(false);
         }
         if let Some(expected_mtime) = expected_mtimes.get(name)
@@ -501,11 +610,12 @@ fn parse_pairs(serialized: &str) -> Option<BTreeMap<&str, &str>> {
     Some(parsed)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct EclassLookup {
     repo_root: PathBuf,
     roots: Vec<RepositoryRoot>,
     portdir: PathBuf,
+    memo: Arc<SourceMemo>,
 }
 
 #[derive(Debug, Clone)]
@@ -619,6 +729,7 @@ impl EclassLookup {
             repo_root,
             roots,
             portdir,
+            memo: Arc::default(),
         })
     }
 
@@ -2443,9 +2554,9 @@ impl Evaluator {
                     .join(format!("{name}.eclass")),
             });
         };
-        let source = read_contained(&root.path, &path)?;
+        let source = self.lookup.memo.read(&root.path, &path)?;
         self.account_sourced_file(&path, source.content.len())?;
-        let digest = md5(&source.content);
+        let digest = source.md5.clone();
         let content = String::from_utf8_lossy(&source.content).into_owned();
 
         let keys = self.incremental_keys();

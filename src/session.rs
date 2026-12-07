@@ -1238,45 +1238,38 @@ impl Session {
     fn resolver_available(&self, request: &EmergeRequest) -> PackageDb {
         let available = self.available_without_excludes(&request.options.exclude);
         let running = self.installed_for_root(RootRole::Running);
-        let mut normalized = PackageDb::new();
-        for candidate in available.candidates() {
-            let mut candidate = candidate.clone();
-            let eapi = candidate
-                .metadata
+        let has_target_root = self.has_target_root();
+        let runtime_root_deps = request.options.root_deps == Some(crate::cli::RootDeps::Runtime);
+        let mut normalized = available.map_metadata(std::sync::Arc::new(move |metadata| {
+            let eapi = metadata
                 .eapi
                 .as_deref()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or_default();
             if eapi < 8 {
-                candidate.metadata.deps.remove("IDEPEND");
+                metadata.deps.remove("IDEPEND");
             }
-            if self.has_target_root()
-                && request.options.root_deps == Some(crate::cli::RootDeps::Runtime)
-                && eapi < 7
-            {
-                candidate.metadata.deps.remove("DEPEND");
+            if has_target_root && runtime_root_deps && eapi < 7 {
+                metadata.deps.remove("DEPEND");
             }
-            if self.has_target_root() {
+            if has_target_root {
                 for key in ["BDEPEND", "IDEPEND"] {
-                    if candidate
-                        .metadata
+                    if metadata
                         .raw(key)
                         .is_some_and(|value| dependency_expression_satisfied(value, &running))
                     {
-                        candidate.metadata.deps.remove(key);
+                        metadata.deps.remove(key);
                     }
                 }
                 if eapi < 7
-                    && candidate
-                        .metadata
+                    && metadata
                         .raw("DEPEND")
                         .is_some_and(|value| dependency_expression_satisfied(value, &running))
                 {
-                    candidate.metadata.deps.remove("DEPEND");
+                    metadata.deps.remove("DEPEND");
                 }
             }
-            normalized.insert_candidate(candidate);
-        }
+        }));
         if !request.options.useoldpkg_atoms.is_empty() {
             for installed_cpv in self.installed.cpv_all() {
                 if !self
@@ -7908,47 +7901,18 @@ const MOO: &str = concat!(
 /// Loads every configured repository into one combined [`PackageDb`]. A
 /// malformed/foreign tree is skipped rather than aborting the run.
 fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<PackageDb, SessionError> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
-
-    if repos.is_empty() {
-        return Ok(PackageDb::new());
-    }
-    let worker_count = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(repos.len());
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-    let mut loaded = (0..repos.len()).map(|_| None).collect::<Vec<_>>();
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let sender = sender.clone();
-            let next = &next;
-            scope.spawn(move || {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(repo) = repos.get(index) else {
-                        break;
-                    };
-                    let database = repo.location.is_dir().then(|| {
-                        Repository::load_best_effort(
-                            &repo.location,
-                            root_role,
-                            i32::try_from(index).unwrap_or(i32::MAX),
-                        )
-                        .ok()
-                        .map(|repository| repository.db)
-                    });
-                    if sender.send((index, database.flatten())).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(sender);
-        for (index, database) in receiver {
-            loaded[index] = database;
-        }
+    let indexed = repos.iter().enumerate().collect::<Vec<_>>();
+    let loaded = crate::parallel::parallel_map(&indexed, |(index, repo)| {
+        repo.location.is_dir().then(|| {
+            Repository::load_best_effort(
+                &repo.location,
+                root_role,
+                i32::try_from(*index).unwrap_or(i32::MAX),
+            )
+            .ok()
+            .map(|repository| repository.db)
+        })
+        .flatten()
     });
 
     let mut combined = PackageDb::new();

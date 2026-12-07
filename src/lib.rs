@@ -14,6 +14,7 @@ pub mod gpkg;
 pub mod manifest;
 pub mod matching;
 pub mod news;
+mod parallel;
 pub mod preserved_libs;
 pub mod profile;
 pub mod quickpkg;

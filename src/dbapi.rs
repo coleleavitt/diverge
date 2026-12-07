@@ -22,6 +22,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use crate::atom::Atom;
 use crate::dep::{DepError, SonameAtom, parse_soname_deps};
@@ -479,15 +480,115 @@ impl PackageCandidate {
     }
 }
 
+/// A package candidate whose metadata is computed on first use.
+///
+/// Portage's `portdbapi` lists an ebuild repository's cpvs from the ebuild
+/// file names (`cp_list`) and reads an ebuild's metadata only when
+/// `aux_get` asks for it, so a run touches the metadata of the packages it
+/// visits and nothing else. A lazy candidate keeps that shape: its identity is
+/// known up front, and `load` evaluates the metadata once, on the first query
+/// that needs it. A load that yields `None` (metadata that cannot be
+/// evaluated) leaves the candidate out of every query, exactly as if it had
+/// never been inserted.
+///
+/// Lazy candidates are repository ebuilds; their metadata never carries the
+/// built-package `PROVIDES` key, which lets SONAME matching skip them without
+/// evaluating them.
+pub struct LazyCandidate {
+    identity: PackageIdentity,
+    load: Box<dyn Fn() -> Option<PackageCandidate> + Send + Sync>,
+    cell: OnceLock<Option<PackageCandidate>>,
+}
+
+impl LazyCandidate {
+    /// A candidate for `identity` whose metadata `load` computes on demand.
+    /// The loaded candidate must carry the same identity.
+    pub fn new(
+        identity: PackageIdentity,
+        load: impl Fn() -> Option<PackageCandidate> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            identity,
+            load: Box::new(load),
+            cell: OnceLock::new(),
+        }
+    }
+
+    /// The candidate's identity, known without loading it.
+    pub fn identity(&self) -> &PackageIdentity {
+        &self.identity
+    }
+
+    /// Loads (once) and returns the candidate, or `None` when it is unusable.
+    pub fn get(&self) -> Option<&PackageCandidate> {
+        self.cell
+            .get_or_init(|| {
+                let mut candidate = (self.load)()?;
+                candidate.identity = self.identity.clone();
+                candidate
+                    .metadata
+                    .repo
+                    .clone_from(&candidate.identity.repository);
+                candidate.refresh_matcher();
+                Some(candidate)
+            })
+            .as_ref()
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.cell.get().is_some()
+    }
+}
+
+impl std::fmt::Debug for LazyCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyCandidate")
+            .field("identity", &self.identity)
+            .field("loaded", &self.cell.get())
+            .finish()
+    }
+}
+
+/// One stored package: either already built or loaded on first use.
+#[derive(Debug, Clone)]
+enum Entry {
+    Ready(PackageCandidate),
+    Lazy(Arc<LazyCandidate>),
+}
+
+impl Entry {
+    fn identity(&self) -> &PackageIdentity {
+        match self {
+            Self::Ready(candidate) => &candidate.identity,
+            Self::Lazy(lazy) => lazy.identity(),
+        }
+    }
+
+    fn get(&self) -> Option<&PackageCandidate> {
+        match self {
+            Self::Ready(candidate) => Some(candidate),
+            Self::Lazy(lazy) => lazy.get(),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Lazy(lazy) if !lazy.is_loaded())
+    }
+}
+
 /// An in-memory package database with a CPV-only compatibility projection.
 ///
 /// Identity-aware methods retain candidates that share a CPV. Legacy methods
 /// select the candidate with the highest repository priority, then BUILD_ID,
 /// then insertion order. This keeps `metadata(cpv)` deterministic and keeps
 /// `match_atom` deduplicated like `fakedbapi.match`.
+///
+/// Entries may be [`LazyCandidate`]s: queries scoped to a package (by cp or
+/// cpv) load only that package's entries, while whole-db views (`cpv_all`,
+/// `iter`, `candidates`, `len`) load every pending entry first.
 #[derive(Debug, Clone, Default)]
 pub struct PackageDb {
-    entries: Vec<PackageCandidate>,
+    entries: Vec<Entry>,
     by_identity: BTreeMap<PackageIdentity, usize>,
     by_cpv: BTreeMap<String, Vec<usize>>,
     by_cp: BTreeMap<String, Vec<String>>,
@@ -503,8 +604,7 @@ impl PackageDb {
     pub fn insert(&mut self, cpv: impl Into<String>, metadata: PackageMetadata) {
         let cpv = cpv.into();
         let old_position = if self.by_cpv.contains_key(&cpv) {
-            self.entries
-                .retain(|candidate| candidate.identity.cpv != cpv);
+            self.entries.retain(|entry| entry.identity().cpv != cpv);
             let position = self
                 .cpv_order
                 .iter()
@@ -533,17 +633,27 @@ impl PackageDb {
             .repo
             .clone_from(&candidate.identity.repository);
         candidate.refresh_matcher();
-        if let Some(index) = self.by_identity.get(&candidate.identity).copied() {
-            self.entries[index] = candidate;
+        self.insert_entry(Entry::Ready(candidate));
+    }
+
+    /// Inserts or replaces one exact package identity whose metadata is
+    /// loaded on first use.
+    pub fn insert_lazy(&mut self, candidate: LazyCandidate) {
+        self.insert_entry(Entry::Lazy(Arc::new(candidate)));
+    }
+
+    fn insert_entry(&mut self, entry: Entry) {
+        if let Some(index) = self.by_identity.get(entry.identity()).copied() {
+            self.entries[index] = entry;
             return;
         }
 
         let index = self.entries.len();
-        let cpv = candidate.identity.cpv.clone();
+        let cpv = entry.identity().cpv.clone();
         let new_cpv = !self.by_cpv.contains_key(&cpv);
-        self.by_identity.insert(candidate.identity.clone(), index);
+        self.by_identity.insert(entry.identity().clone(), index);
         self.by_cpv.entry(cpv.clone()).or_default().push(index);
-        self.entries.push(candidate);
+        self.entries.push(entry);
         if new_cpv {
             self.by_cp
                 .entry(split_cpv(&cpv).0)
@@ -553,27 +663,76 @@ impl PackageDb {
         }
     }
 
+    /// Rebuilds this db with `edit` applied to every candidate's metadata,
+    /// in insertion order, as inserting each edited candidate into a new db
+    /// would. Lazy entries stay lazy: `edit` runs when one is first loaded.
+    pub fn map_metadata(
+        &self,
+        edit: Arc<dyn Fn(&mut PackageMetadata) + Send + Sync>,
+    ) -> PackageDb {
+        let mut mapped = PackageDb::new();
+        for entry in &self.entries {
+            match entry {
+                Entry::Lazy(lazy) if !lazy.is_loaded() => {
+                    let source = Arc::clone(lazy);
+                    let edit = Arc::clone(&edit);
+                    mapped.insert_lazy(LazyCandidate::new(lazy.identity().clone(), move || {
+                        let mut candidate = source.get()?.clone();
+                        edit(&mut candidate.metadata);
+                        Some(candidate)
+                    }));
+                }
+                _ => {
+                    let Some(candidate) = entry.get() else {
+                        continue;
+                    };
+                    let mut candidate = candidate.clone();
+                    edit(&mut candidate.metadata);
+                    mapped.insert_candidate(candidate);
+                }
+            }
+        }
+        mapped
+    }
+
     /// Removes a package by cpv (mirrors `fakedbapi.cpv_remove`).
     pub fn remove(&mut self, cpv: &str) {
-        self.entries
-            .retain(|candidate| candidate.identity.cpv != cpv);
+        self.entries.retain(|entry| entry.identity().cpv != cpv);
         self.cpv_order.retain(|candidate| candidate != cpv);
         self.rebuild_indexes();
     }
 
+    /// Returns true while some entry for `cpv` is a lazy candidate whose
+    /// metadata has not been loaded yet.
+    pub fn is_pending(&self, cpv: &str) -> bool {
+        self.by_cpv
+            .get(cpv)
+            .is_some_and(|indexes| indexes.iter().any(|index| self.entries[*index].is_pending()))
+    }
+
     /// Returns true when no packages are stored.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        !self.entries.iter().any(|entry| entry.get().is_some())
     }
 
     /// Number of stored packages.
     pub fn len(&self) -> usize {
-        self.cpv_order.len()
+        self.load_all();
+        self.cpv_order
+            .iter()
+            .filter(|cpv| self.selected_candidate(cpv).is_some())
+            .count()
     }
 
     /// All stored cpvs, sorted by category/package then version.
     pub fn cpv_all(&self) -> Vec<String> {
-        let mut all = self.cpv_order.clone();
+        self.load_all();
+        let mut all = self
+            .cpv_order
+            .iter()
+            .filter(|cpv| self.selected_candidate(cpv).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
         all.sort_by(|a, b| cpv_cmp(a, b));
         all
     }
@@ -592,19 +751,20 @@ impl PackageDb {
 
     /// Number of exact package identities, including duplicate CPVs.
     pub fn candidate_count(&self) -> usize {
-        self.entries.len()
+        self.candidates().count()
     }
 
     /// Looks up one exact package identity.
     pub fn candidate(&self, identity: &PackageIdentity) -> Option<&PackageCandidate> {
         self.by_identity
             .get(identity)
-            .map(|index| &self.entries[*index])
+            .and_then(|index| self.entries[*index].get())
     }
 
     /// Iterates all exact package candidates in insertion order.
     pub fn candidates(&self) -> impl Iterator<Item = &PackageCandidate> {
-        self.entries.iter()
+        self.load_all();
+        self.entries.iter().filter_map(Entry::get)
     }
 
     /// Returns all identities for `cpv` in ascending configured preference.
@@ -614,7 +774,7 @@ impl PackageDb {
             .get(cpv)
             .into_iter()
             .flatten()
-            .map(|index| &self.entries[*index])
+            .filter_map(|index| self.entries[*index].get())
             .collect::<Vec<_>>();
         candidates.sort_by(|left, right| compare_candidates(left, right));
         candidates
@@ -623,17 +783,19 @@ impl PackageDb {
     /// Merges every entry from `other` into this db (later inserts win),
     /// used to overlay multiple configured repositories into one store.
     pub fn merge_from(&mut self, other: &PackageDb) {
-        for candidate in &other.entries {
-            if candidate.identity.source == DbKind::Legacy {
-                self.insert(candidate.identity.cpv.clone(), candidate.metadata.clone());
-            } else {
-                self.insert_candidate(candidate.clone());
+        for entry in &other.entries {
+            match entry {
+                Entry::Ready(candidate) if candidate.identity.source == DbKind::Legacy => {
+                    self.insert(candidate.identity.cpv.clone(), candidate.metadata.clone());
+                }
+                _ => self.insert_entry(entry.clone()),
             }
         }
     }
 
     /// Iterates the stored `(cpv, metadata)` entries in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &PackageMetadata)> {
+        self.load_all();
         self.cpv_order.iter().filter_map(|cpv| {
             self.selected_candidate(cpv)
                 .map(|candidate| (cpv.as_str(), &candidate.metadata))
@@ -644,6 +806,7 @@ impl PackageDb {
     /// version ascending.
     pub fn match_atom(&self, atom: &Atom) -> Vec<String> {
         let mut matched = if atom.category.contains('*') || atom.package.contains('*') {
+            self.load_all();
             self.cpv_order
                 .iter()
                 .filter_map(|cpv| self.selected_candidate(cpv))
@@ -669,14 +832,14 @@ impl PackageDb {
     pub fn match_candidates(&self, atom: &Atom) -> Vec<&PackageCandidate> {
         let matches = |candidate: &&PackageCandidate| candidate_matches(atom, &candidate.matcher);
         let mut matched = if atom.category.contains('*') || atom.package.contains('*') {
-            self.entries.iter().filter(matches).collect::<Vec<_>>()
+            self.candidates().filter(matches).collect::<Vec<_>>()
         } else {
             self.by_cp
                 .get(&atom.cp())
                 .into_iter()
                 .flatten()
                 .flat_map(|cpv| self.by_cpv.get(cpv).into_iter().flatten())
-                .map(|index| &self.entries[*index])
+                .filter_map(|index| self.entries[*index].get())
                 .filter(matches)
                 .collect::<Vec<_>>()
         };
@@ -689,9 +852,19 @@ impl PackageDb {
     pub fn match_soname(&self, atom: &SonameAtom) -> Result<Vec<String>, DepError> {
         let mut matched = Vec::new();
         for cpv in &self.cpv_order {
-            let entry = self
-                .selected_candidate(cpv)
-                .expect("ordered CPV has a selected candidate");
+            // A cpv stored only as lazy repository ebuilds selects an ebuild
+            // (or nothing), and ebuild metadata has no PROVIDES.
+            let only_lazy = self.by_cpv.get(cpv).is_some_and(|indexes| {
+                indexes
+                    .iter()
+                    .all(|index| matches!(self.entries[*index], Entry::Lazy(_)))
+            });
+            if only_lazy {
+                continue;
+            }
+            let Some(entry) = self.selected_candidate(cpv) else {
+                continue;
+            };
             if entry
                 .metadata
                 .provides_soname(atom)
@@ -735,10 +908,8 @@ impl PackageDb {
         self.by_cpv
             .get(cpv)?
             .iter()
-            .copied()
-            .max_by(|left, right| {
-                let left_candidate = &self.entries[*left];
-                let right_candidate = &self.entries[*right];
+            .filter_map(|index| self.entries[*index].get().map(|candidate| (*index, candidate)))
+            .max_by(|(left, left_candidate), (right, right_candidate)| {
                 left_candidate
                     .repository_priority
                     .cmp(&right_candidate.repository_priority)
@@ -750,17 +921,32 @@ impl PackageDb {
                     })
                     .then_with(|| left.cmp(right))
             })
-            .map(|index| &self.entries[index])
+            .map(|(_, candidate)| candidate)
+    }
+
+    /// Loads every pending lazy entry, spreading the work over the CPUs.
+    fn load_all(&self) {
+        let pending = self
+            .entries
+            .iter()
+            .filter(|entry| entry.is_pending())
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return;
+        }
+        crate::parallel::parallel_map(&pending, |entry| {
+            entry.get();
+        });
     }
 
     fn rebuild_indexes(&mut self) {
         self.by_identity.clear();
         self.by_cpv.clear();
         self.by_cp.clear();
-        for (index, candidate) in self.entries.iter().enumerate() {
-            self.by_identity.insert(candidate.identity.clone(), index);
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.by_identity.insert(entry.identity().clone(), index);
             self.by_cpv
-                .entry(candidate.identity.cpv.clone())
+                .entry(entry.identity().cpv.clone())
                 .or_default()
                 .push(index);
         }
