@@ -6313,13 +6313,10 @@ fn topological_order(
             continue;
         }
 
-        if cycle_edges
-            .iter()
-            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
-        {
-            return Err(ResolveFailure::CircularDependency(cycle));
-        }
-
+        // Portage's DepPrioritySatisfiedRange ranks a build-time dependency
+        // that an installed package already satisfies as soft: a node whose
+        // remaining dependencies are all soft is merged first, even when the
+        // cycle also holds an unsatisfied (hard) build-time edge.
         if cycle_edges.iter().any(|(_, _, priorities)| {
             priorities
                 .iter()
@@ -6329,6 +6326,13 @@ fn topological_order(
             remaining.remove(&cpv);
             emitted.push(cpv);
             continue;
+        }
+
+        if cycle_edges
+            .iter()
+            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
+        {
+            return Err(ResolveFailure::CircularDependency(cycle));
         }
 
         let (owner, dependency, _) = cycle_edges
