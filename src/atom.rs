@@ -301,11 +301,16 @@ impl Atom {
             matches!(operator, Some(Operator::Equal)) && package_version.ends_with('*');
         if glob_version {
             operator = Some(Operator::EqualGlob);
+        } else if operator.is_some() && package_version.ends_with('*') && !options.allow_wildcard {
+            // Portage's atom regex only allows the trailing `*` in its
+            // `(?P<star>=cpv\*)` branch; `~`, `<`, `>` and friends take a
+            // plain cpv.
+            return Err(AtomError::InvalidVersion);
         }
 
         let (package, version) = if operator.is_some() {
-            split_package_version(package_version, glob_version)?
-        } else if looks_versioned(package_version) {
+            split_package_version(package_version, glob_version, options.allow_wildcard)?
+        } else if looks_versioned(package_version, options.allow_wildcard) {
             return Err(AtomError::VersionWithoutOperator);
         } else {
             (package_version.to_string(), None)
@@ -318,6 +323,12 @@ impl Atom {
             validate_wildcard_name(&package)?;
         } else {
             validate_name(&package)?;
+            // Portage parses atoms without an EAPI, so `_get_atom_re` uses
+            // `_pkg['dots_disallowed_in_PN']` (`[\w+][\w+-]*?`): a package
+            // name never contains a dot, while a category may.
+            if package.contains('.') {
+                return Err(AtomError::InvalidCategoryPackage);
+            }
         }
 
         if operator.is_some() && version.is_none() {
@@ -626,7 +637,10 @@ fn parse_slot(input: &str) -> Result<SlotDependency, AtomError> {
         (input, None)
     };
 
-    if input.is_empty() || input.ends_with('/') {
+    // Portage's slot dep regex (`_get_slot_dep_re` with slot operators):
+    // `_slot?(\*|=|/_slot=?)?` — the `*` operator stands alone, never after
+    // a slot name.
+    if input.is_empty() || input.ends_with('/') || operator.as_deref() == Some("*") {
         return Err(AtomError::InvalidSlot);
     }
 
@@ -665,7 +679,11 @@ fn split_category_package(input: &str) -> Result<(&str, &str), AtomError> {
     Ok((category, package))
 }
 
-fn split_package_version(input: &str, glob: bool) -> Result<(String, Option<String>), AtomError> {
+fn split_package_version(
+    input: &str,
+    glob: bool,
+    allow_wildcard: bool,
+) -> Result<(String, Option<String>), AtomError> {
     let candidate = if glob {
         input.strip_suffix('*').ok_or(AtomError::InvalidVersion)?
     } else {
@@ -674,34 +692,41 @@ fn split_package_version(input: &str, glob: bool) -> Result<(String, Option<Stri
     for index in candidate.match_indices('-').map(|(index, _)| index).rev() {
         let package = &candidate[..index];
         let version = &candidate[index + 1..];
-        if !package.is_empty() && is_version(version) {
+        if !package.is_empty() && is_version(version, allow_wildcard) {
             return Ok((package.to_string(), Some(version.to_string())));
         }
     }
     Err(AtomError::OperatorRequiresVersion)
 }
 
-fn looks_versioned(input: &str) -> bool {
+fn looks_versioned(input: &str, allow_wildcard: bool) -> bool {
     input
         .match_indices('-')
         .map(|(index, _)| &input[index + 1..])
-        .any(is_version)
+        .any(|version| is_version(version, allow_wildcard))
 }
 
-fn is_version(input: &str) -> bool {
-    if input.is_empty() {
-        return false;
+/// Portage's `_vr` (portage/versions.py), the version part of the atom
+/// regex's cpv: `(\d+)((\.\d+)*)([a-z]?)((_(pre|p|beta|alpha|rc)\d*)*)(-r\d+)?`.
+/// A glob atom's trailing `*` is stripped before this check. Extended
+/// (wildcard) atoms, which Portage parses with `_extended_cpv`-style
+/// patterns, keep the looser shape that admits `*` inside the version.
+fn is_version(input: &str, allow_wildcard: bool) -> bool {
+    if allow_wildcard && input.contains('*') {
+        return is_wildcard_version(input);
     }
+    !input.is_empty() && crate::version::is_version(input)
+}
+
+fn is_wildcard_version(input: &str) -> bool {
     let without_revision = match input.rsplit_once("-r") {
         Some((base, rev)) if !base.is_empty() && rev.chars().all(|c| c.is_ascii_digit()) => base,
-        Some(_) => input,
-        None => input,
+        _ => input,
     };
-    let starts_like_version = without_revision
+    without_revision
         .chars()
         .next()
-        .is_some_and(|c| c.is_ascii_digit() || c == '*');
-    starts_like_version
+        .is_some_and(|c| c.is_ascii_digit() || c == '*')
         && without_revision
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '*'))
@@ -731,20 +756,32 @@ fn validate_wildcard_name(input: &str) -> Result<(), AtomError> {
     Ok(())
 }
 
+/// Portage's `_repo_name` regex: `[\w][\w-]*` (no dots, no leading hyphen).
 fn is_valid_repo(input: &str) -> bool {
-    input
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    let bytes = input.as_bytes();
+    bytes.first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// The flag part of Portage's `_get_usedep_re`:
+/// `[A-Za-z0-9][A-Za-z0-9+_@-]*` (a flag starts with a letter or digit).
 fn is_valid_flag(input: &str) -> bool {
-    input
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'@'))
+    let bytes = input.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'@'))
 }
 
+/// Portage's `_slot` regex (portage/dep/__init__.py): `[\w][\w+.-]*` —
+/// a slot or sub-slot starts with a word character, never `+`, `.` or `-`
+/// (checked against emerge: `:+1`, `:-1` and `:.1` are invalid).
 fn is_valid_slot_part(input: &str) -> bool {
-    input
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.'))
+    let bytes = input.as_bytes();
+    bytes.first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.'))
 }

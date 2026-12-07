@@ -131,6 +131,57 @@ fn atom_rejects_representative_invalid_portage_cases() {
     }
 }
 
+/// Component regexes of Portage's atom parser (portage/dep/__init__.py
+/// `_get_atom_re`, `_get_slot_dep_re`, `_get_usedep_re`, `_repo_name`, and
+/// portage/versions.py `_vr` / `_pkg['dots_disallowed_in_PN']`), parsed like
+/// `Atom(s, allow_repo=True, allow_wildcard=False)`. Each verdict was checked
+/// against emerge's own Atom.
+#[test]
+fn atom_component_syntax_follows_portage_regexes() {
+    let options = AtomParseOptions {
+        allow_wildcard: false,
+        allow_repo: true,
+    };
+    for input in [
+        "app-misc/top::alpha.beta",
+        "app-misc/top::-alpha",
+        "app-misc/top:-3",
+        "app-misc/top:.3",
+        "app-misc/top:+3",
+        "app-misc/top:3/-4",
+        "app-misc/top:3*",
+        "app-misc/top[_zz]",
+        "app-misc/top[--zz]",
+        "app-misc/top[+zz]",
+        "app-misc/top[@zz]",
+        "=app-misc/top-3.*",
+        "~app-misc/top-3*",
+        ">=app-misc/top-3.0zz",
+        "=app-misc/top-3_zz",
+        "=app-misc/top-3.0.",
+        "=app-misc/top-3-r1a",
+        "app-misc/to.p",
+        "=app-misc/to.p-3",
+    ] {
+        assert!(!is_valid_atom(input, options), "{input} should be rejected");
+    }
+    for input in [
+        "app-misc/top::_alpha",
+        "app-misc/top::9alpha",
+        "app-misc/top:_3",
+        "app-misc/top:3+.-_",
+        "app-misc/top:3/_4.+=",
+        "app-misc/top[9zz,zz@,yy+]",
+        "a.b/top",
+        "=app-misc/top-3-r1*",
+        "<app-misc/top-3_rc1-r3",
+        "=app-misc/top-3.2.1b_alpha2_p",
+        "=app-misc/top-3x",
+    ] {
+        assert!(is_valid_atom(input, options), "{input} should parse");
+    }
+}
+
 #[test]
 fn isvalidatom_representative_cases_match_portage() {
     for (input, expected, allow_wildcard, allow_repo) in [

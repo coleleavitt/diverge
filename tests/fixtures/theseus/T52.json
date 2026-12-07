@@ -1,0 +1,58 @@
+[
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": "cat/pkg::foo.bar"
+    }
+  },
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": "cat/pkg:-1"
+    }
+  },
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": "cat/pkg:1*"
+    }
+  },
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": "cat/pkg[_foo]"
+    }
+  },
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": ">=cat/pkg-1.0foo"
+    }
+  },
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": "~cat/pkg-1*"
+    }
+  },
+  {
+    "thread": "T52",
+    "root_cause": "diverge's atom parser accepted atoms Portage's Atom rejects: repo names with dots or a leading hyphen, slot parts starting with '+', '.' or '-', a slot followed by '*', USE-dep flags not starting with a letter or digit, versions outside _vr (e.g. 1.0foo, 1_foo, 1.0., 1-r1a, glob 1.*), a '*' after a non-'=' operator, and dots in package names.",
+    "case": {
+      "kind": "atom",
+      "atom": "cat/p.q"
+    }
+  }
+]
