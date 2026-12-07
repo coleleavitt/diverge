@@ -2254,39 +2254,37 @@ impl Session {
     /// installed category provides (`cpv_expand`'s `AmbiguousPackageName`)
     /// aborts with the list of fully-qualified names on stderr.
     fn ambiguous_installed_target(&self, targets: &[String]) -> Option<String> {
-        for target in targets {
-            if !is_unqualified_package_target(target) {
-                continue;
-            }
-            let matches: BTreeSet<String> = self
-                .installed
-                .cpv_all()
-                .into_iter()
-                .map(|cpv| crate::version::split_cpv(&cpv).0)
-                .filter(|cp| cp.rsplit('/').next() == Some(target.as_str()))
-                .collect();
-            if matches.len() < 2 {
-                continue;
-            }
-            // cpv_expand assumes the non-virtual is wanted when exactly one of
-            // two matches is a virtual.
-            if matches.len() == 2 && matches.iter().any(|cp| cp.starts_with("virtual/")) {
-                continue;
-            }
-            let message = format!(
-                "The short ebuild name \"{target}\" is ambiguous.  Please specify one of the following fully-qualified ebuild names instead:"
-            );
-            let mut out = String::new();
-            for line in python_textwrap(&message, 70) {
-                out.push_str(&format!("!!! {line}\n"));
-            }
-            for cp in &matches {
-                out.push_str(&format!("    {cp}\n"));
-            }
-            out.push('\n');
-            return Some(out);
+        targets
+            .iter()
+            .filter(|target| is_unqualified_package_target(target))
+            .find_map(|target| self.ambiguous_installed_name(target, target))
+    }
+
+    /// `cpv_expand`'s `AmbiguousPackageName` for `target`, whose package
+    /// name without a category is `name`: the report when more than one
+    /// installed category provides it.
+    fn ambiguous_installed_name(&self, target: &str, name: &str) -> Option<String> {
+        let matches = self.installed_cps_named(name);
+        if matches.len() < 2 {
+            return None;
         }
-        None
+        // cpv_expand assumes the non-virtual is wanted when exactly one of
+        // two matches is a virtual.
+        if matches.len() == 2 && matches.iter().any(|cp| cp.starts_with("virtual/")) {
+            return None;
+        }
+        let message = format!(
+            "The short ebuild name \"{target}\" is ambiguous.  Please specify one of the following fully-qualified ebuild names instead:"
+        );
+        let mut out = String::new();
+        for line in python_textwrap(&message, 70) {
+            out.push_str(&format!("!!! {line}\n"));
+        }
+        for cp in &matches {
+            out.push_str(&format!("    {cp}\n"));
+        }
+        out.push('\n');
+        Some(out)
     }
 
     fn package_name_matches(&self, target: &str) -> Vec<String> {
@@ -3935,6 +3933,13 @@ impl Session {
             let (stdout, stderr, status) = self.depclean_pretend_streams(request);
             return (stdout, stderr, Some(status));
         }
+        if request.action == EmergeAction::Unmerge
+            && request.options.pretend
+            && request.options.sync_submodule.is_empty()
+            && let Some((stdout, stderr, failed)) = self.unmerge_pretend_streams(request)
+        {
+            return (stdout, stderr, Some(i32::from(failed)));
+        }
         self.dispatch_streams_unchecked(request)
     }
 
@@ -4000,6 +4005,238 @@ impl Session {
         } else {
             (self.dispatch_action(request), String::new(), None)
         }
+    }
+
+    /// actions.py `action_uninstall` runs `dep_expand(x, mydb=vardb)` on each
+    /// argument: a name without a category gets the category of the one
+    /// installed cp with that name (`cpv_expand` prefers the non-virtual of a
+    /// virtual/non-virtual pair; real ambiguity was rejected before). A name
+    /// nothing installed has is left as is, so it matches nothing.
+    fn expand_installed_short_name(&self, target: &str) -> String {
+        let Some((operator, name, rest)) = uncategorized_atom_name(target) else {
+            return target.to_string();
+        };
+        let cps = self.installed_cps_named(&name);
+        let chosen = match cps.len() {
+            1 => cps.iter().next(),
+            2 => cps.iter().find(|cp| !cp.starts_with("virtual/")),
+            _ => None,
+        };
+        match chosen.and_then(|cp| cp.split_once('/')) {
+            Some((category, _)) => format!("{operator}{category}/{rest}"),
+            None => target.to_string(),
+        }
+    }
+
+    /// The installed cps whose package name is `name` (`cpv_expand`'s
+    /// vardb lookup for a name without a category).
+    fn installed_cps_named(&self, name: &str) -> BTreeSet<String> {
+        self.installed
+            .cpv_all()
+            .into_iter()
+            .map(|cpv| crate::version::split_cpv(&cpv).0)
+            .filter(|cp| cp.rsplit('/').next() == Some(name))
+            .collect()
+    }
+
+    /// The pretend unmerge action, following the path `run_action` takes for
+    /// "unmerge" (`_emerge/actions.py`):
+    ///
+    /// 1. `expand_set_arguments`: the bare words "system" and "world" become
+    ///    `@system`/`@world`; each `@set` argument is checked in argument
+    ///    order (`s == "installed"` first ewarns, textwrap 57, about bug
+    ///    #387059), and a set whose `supportsOperation("unmerge")` is false
+    ///    writes "<prog>: the given set 's' does not support unmerge
+    ///    operations" on stderr and makes the run return 1 after the loop.
+    ///    Sets diverge cannot evaluate return `None` (the caller keeps the
+    ///    general path).
+    /// 2. `action_uninstall` checks every argument before calling unmerge:
+    ///    `is_valid_package_atom(x, allow_repo=True)`, or (`ignore_missing_eq`
+    ///    for "unmerge") `is_valid_package_atom("=" + x)`, which `dep_expand`
+    ///    turns into "=x" ("Missing '=' prefix is allowed for backward
+    ///    compatibility"); `AmbiguousPackageName` aborts with the list of
+    ///    names, a USE conditional aborts with "contains a conditional which
+    ///    is not allowed", anything else aborts with "'x' is not a valid
+    ///    package atom." (each status 1, nothing on stdout). A `cat/pkg`
+    ///    wildcard argument stands for the installed cps it matches, in vardb
+    ///    directory order (`vardbapi.cp_all` over `listdir`, unsorted), with
+    ///    the rest of the atom kept; one matching nothing drops out. When
+    ///    arguments were given but none is left (`files and not
+    ///    valid_atoms`), it returns 1 silently.
+    /// 3. The "This action can remove important packages!" ewarn (textwrap
+    ///    72, skipped under --quiet), then unmerge.py `unmerge(...,
+    ///    ordered=True)`, whose `_unmerge_display` prints the report and
+    ///    returns 1 when nothing is selected, while `unmerge` stops after the
+    ///    display under --pretend.
+    ///
+    /// `_unmerge_display` for "unmerge":
+    /// - no arguments: "<prog> unmerge can only be used with specific package
+    ///   names", status 1;
+    /// - the ">>> These are the packages that would be unmerged:" header
+    ///   (--pretend, not --quiet);
+    /// - one pkgmap entry per argument, in argument order (`ordered`), whose
+    ///   `selected` set is every `vartree.dbapi.match(x)`; an argument matching
+    ///   nothing prints "--- Couldn't find 'x' to unmerge." on stderr (the
+    ///   `null/` of a short name dep_expand could not place is stripped);
+    /// - no selected package: ">>> No packages selected for removal by
+    ///   unmerge", status 1;
+    /// - `all_selected` is the union of every entry's `selected` set; an
+    ///   entry's `omitted` holds the other installed versions of its cp
+    ///   (`vartree.dep_match(cp)`) that are in no entry's selection;
+    /// - each entry prints its cp and the selected/protected/omitted versions
+    ///   sorted by version, `(mytype + ": ").rjust(14)` labels, "none " when
+    ///   empty (under --quiet: "cp: " and the three lists on one line);
+    /// - "All selected packages:" joins `all_selected` in CPython set order
+    ///   ([`crate::pyset`]), then the 'Selected'/'Protected' legend unless
+    ///   --quiet.
+    fn unmerge_pretend_streams(&self, request: &EmergeRequest) -> Option<(String, String, bool)> {
+        let quiet = request.options.quiet.is_yes();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let program = crate::cli::program_name();
+
+        // expand_set_arguments.
+        let mut set_failed = false;
+        let mut files: Vec<String> = Vec::new();
+        for argument in &request.raw_args {
+            let argument = match argument.as_str() {
+                "system" | "world" => format!("@{argument}"),
+                _ => argument.clone(),
+            };
+            let Some(set) = argument.strip_prefix('@') else {
+                files.push(argument);
+                continue;
+            };
+            if !SETS_WITHOUT_UNMERGE.contains(&set) {
+                return None;
+            }
+            if set == "installed" {
+                let warning = "The @installed set is not recommended when updating packages \
+                               because it will often introduce unsolved blocker conflicts. \
+                               Please refer to bug #387059 for details.";
+                for line in python_textwrap(warning, 57) {
+                    stderr.push_str(&format!(" * {line}\n"));
+                }
+            }
+            stderr.push_str(&format!(
+                "{program}: the given set '{set}' does not support unmerge operations\n"
+            ));
+            set_failed = true;
+        }
+        if set_failed {
+            return Some((stdout, stderr, true));
+        }
+
+        // action_uninstall's argument check.
+        let mut valid_atoms: Vec<String> = Vec::new();
+        for argument in &files {
+            if let Some(expanded) = self.expand_installed_wildcard(argument) {
+                valid_atoms.extend(expanded);
+                continue;
+            }
+            let atom_text = if crate::atom::is_valid_package_atom(argument, true) {
+                argument.clone()
+            } else if crate::atom::is_valid_package_atom(&format!("={argument}"), true) {
+                format!("={argument}")
+            } else if argument.starts_with('/') || argument.starts_with("./") {
+                // Owner lookups (iter_owners) are not ported.
+                return None;
+            } else {
+                stderr.push_str(&format!(
+                    "!!! '{argument}' is not a valid package atom.\n\
+                     !!! Please check ebuild(5) for full details.\n"
+                ));
+                return Some((stdout, stderr, true));
+            };
+            // dep_expand(x, mydb=vardb) raises AmbiguousPackageName for any
+            // argument without a category, operator, slot or USE dep included.
+            if let Some((_, name, _)) = uncategorized_atom_name(&atom_text)
+                && let Some(problem) = self.ambiguous_installed_name(argument, &name)
+            {
+                stderr.push_str(&problem);
+                return Some((stdout, stderr, true));
+            }
+            if atom_has_use_conditional(&atom_text) {
+                stderr.push_str(&format!(
+                    "\n\n!!! '{argument}' contains a conditional which is not allowed.\n\
+                     !!! Please check ebuild(5) for full details.\n"
+                ));
+                return Some((stdout, stderr, true));
+            }
+            valid_atoms.push(atom_text);
+        }
+        if !files.is_empty() && valid_atoms.is_empty() {
+            return Some((stdout, stderr, true));
+        }
+
+        if !quiet {
+            let warning = format!(
+                "This action can remove important packages! In order to be safer, use \
+                 `{program} -pv --depclean <atom>` to check for reverse dependencies before \
+                 removing packages."
+            );
+            for line in python_textwrap(&warning, 72) {
+                stderr.push_str(&format!(" * {line}\n"));
+            }
+        }
+        if valid_atoms.is_empty() {
+            stdout.push_str(&format!(
+                "\n{program} unmerge can only be used with specific package names\n\n"
+            ));
+            return Some((stdout, stderr, true));
+        }
+        let mut entries: Vec<Vec<String>> = Vec::new();
+        let mut selected: Vec<String> = Vec::new();
+        for target in &valid_atoms {
+            let expanded = self.expand_installed_short_name(target);
+            let matched = self.installed.match_str(&expanded).unwrap_or_default();
+            if matched.is_empty() {
+                stderr.push_str(&format!("\n--- Couldn't find '{expanded}' to unmerge.\n"));
+                continue;
+            }
+            // A package an earlier argument already selected is not selected
+            // again (it stays in `all_selected` only once).
+            let fresh: Vec<String> = matched
+                .into_iter()
+                .filter(|cpv| !selected.contains(cpv))
+                .collect();
+            selected.extend(fresh.iter().cloned());
+            entries.push(fresh);
+        }
+        let (preview, problems) = self.unmerge_preview(&entries, true, quiet);
+        stdout.push_str(&preview);
+        stderr.push_str(&problems);
+        Some((stdout, stderr, selected.is_empty()))
+    }
+
+    /// A `cat/pkg` wildcard argument (`Atom(x, allow_wildcard=True)`, no
+    /// operator) as the unmerge arguments it stands for: the argument with
+    /// its wildcard cp replaced by each installed cp that has a match.
+    /// `None` when the argument is no wildcard atom.
+    fn expand_installed_wildcard(&self, argument: &str) -> Option<Vec<String>> {
+        let atom = Atom::parse_with_options(
+            argument,
+            AtomParseOptions {
+                allow_wildcard: true,
+                allow_repo: true,
+            },
+        )
+        .ok()?;
+        if !(atom.category.contains('*') || atom.package.contains('*'))
+            || atom.operator.is_some()
+            || atom.blocker.is_some()
+        {
+            return None;
+        }
+        let suffix = &argument[argument.find([':', '[']).unwrap_or(argument.len())..];
+        let mut cps: Vec<String> = Vec::new();
+        for cpv in self.installed.match_atom(&atom) {
+            let cp = crate::version::split_cpv(&cpv).0;
+            if !cps.contains(&cp) {
+                cps.push(cp);
+            }
+        }
+        Some(cps.into_iter().map(|cp| format!("{cp}{suffix}")).collect())
     }
 
     /// Runs a merge action, keeping emerge's split between the report on
@@ -6843,7 +7080,8 @@ impl Session {
                 out.push_str(">>> Calculating removal order...\n");
             }
             let (order, ordered) = self.depclean_removal_order(&cleanlist, &resolver);
-            let (preview, problems) = self.unmerge_preview(&order, ordered, quiet);
+            let entries: Vec<Vec<String>> = order.iter().map(|cpv| vec![cpv.clone()]).collect();
+            let (preview, problems) = self.unmerge_preview(&entries, ordered, quiet);
             out.push_str(&preview);
             err.push_str(&problems);
             cleanlist = order;
@@ -7226,14 +7464,22 @@ impl Session {
     }
 
     /// The preview `unmerge` prints under --pretend (_emerge/unmerge.py
-    /// `_unmerge_display`), for the "=cpv" arguments depclean passes it.
-    fn unmerge_preview(&self, cpvs: &[String], ordered: bool, quiet: bool) -> (String, String) {
+    /// `_unmerge_display`). `entries` holds one pkgmap entry per argument,
+    /// each with the cpvs it selects: one "=cpv" each for depclean, every
+    /// vardb match not selected earlier for the unmerge action.
+    fn unmerge_preview(
+        &self,
+        entries: &[Vec<String>],
+        ordered: bool,
+        quiet: bool,
+    ) -> (String, String) {
         let mut out = String::new();
         let mut err = String::new();
         if !quiet {
             out.push_str("\n>>> These are the packages that would be unmerged:\n");
         }
-        let mut all_selected = crate::pyset::str_set_order(cpvs);
+        let cpvs: Vec<String> = entries.iter().flatten().cloned().collect();
+        let mut all_selected = crate::pyset::str_set_order(&cpvs);
         // _unmerge_display: with `unmerge_action != "clean" and
         // root_config.root == "/"` (RootConfig.root is settings["EROOT"], so
         // under PORTAGE_OVERRIDE_EPREFIX=<tree> it is the tree path and
@@ -7264,19 +7510,27 @@ impl Session {
         }
         all_selected.retain(|cpv| !protected.contains(cpv));
         if all_selected.is_empty() {
-            out.push_str("\n>>> No packages selected for removal by unmerge\n");
+            // unmerge.py _unmerge_display writes this line with
+            // portage.writemsg_stdout(...) at the default noiselevel 0, and
+            // actions.py run_action sets portage.util.noiselimit = -1 under
+            // --quiet (next to spinner.update_quiet); writemsg only prints when
+            // noiselevel <= noiselimit, so the line is dropped. The "Couldn't
+            // find" lines use portage.writemsg(..., noiselevel=-1) and stay.
+            if !quiet {
+                out.push_str("\n>>> No packages selected for removal by unmerge\n");
+            }
             return (out, err);
         }
         // pkgmap: one entry per argument; unordered, merged per cp in sorted
         // order.
         let mut pkgmap: Vec<(String, Vec<String>)> = Vec::new();
         if ordered {
-            for cpv in cpvs {
-                pkgmap.push((crate::version::split_cpv(cpv).0, vec![cpv.clone()]));
+            for entry in entries.iter().filter(|entry| !entry.is_empty()) {
+                pkgmap.push((crate::version::split_cpv(&entry[0]).0, entry.clone()));
             }
         } else {
             let mut by_cp: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for cpv in cpvs {
+            for cpv in &cpvs {
                 by_cp
                     .entry(crate::version::split_cpv(cpv).0)
                     .or_default()
@@ -10610,6 +10864,66 @@ fn python_textwrap(text: &str, width: usize) -> Vec<String> {
         }
     }
     lines
+}
+
+/// The default sets whose `PackageSet.supportsOperation("unmerge")` is
+/// false, so `expand_set_arguments` refuses them for the unmerge actions.
+/// `supportsOperation` reads the class's `_operations` (the base
+/// `PackageSet._operations` is `["merge"]`; only some classes add
+/// "unmerge"). The class of each set comes from the `class = ...` entries
+/// of the sets.conf Portage ships (cnf/sets/portage.conf, read by
+/// SetConfig from the installed Portage, not from the configured root), and
+/// diverge has no sets.conf reader and no set classes (src/sets.rs models
+/// only @selected, @system, @world and static sets), so the configured
+/// class can't be read here. The list is the result of `supportsOperation`
+/// for each default set, checked against the legacy with `-pC @set`; sets
+/// not listed fall back to the general path.
+const SETS_WITHOUT_UNMERGE: &[&str] = &[
+    "installed",
+    "profile",
+    "rebuilt-binaries",
+    "security",
+    "selected",
+    "selected-packages",
+    "selected-sets",
+    "system",
+    "world",
+];
+
+/// Whether an atom's USE dependencies hold a conditional (`flag?`,
+/// `!flag?`, `flag=`, `!flag=`): `atom.use.conditional`.
+fn atom_has_use_conditional(atom_text: &str) -> bool {
+    let Some(start) = atom_text.find('[') else {
+        return false;
+    };
+    let end = atom_text.rfind(']').unwrap_or(atom_text.len()).max(start + 1);
+    atom_text[start + 1..end]
+        .split(',')
+        .map(|flag| flag.split('(').next().unwrap_or(flag).trim())
+        .any(|flag| flag.ends_with('?') || flag.ends_with('='))
+}
+
+/// Splits an argument that names no category, as `dep_expand` /
+/// `insert_category_into_atom` see it: the operator prefix, the package name
+/// (version and `*` dropped when there is an operator) and the atom text after
+/// the operator. `None` when the part before any `:` holds a `/`
+/// (`is_valid_package_atom`'s category test).
+fn uncategorized_atom_name(target: &str) -> Option<(&str, String, &str)> {
+    if crate::atom::names_category(target) {
+        return None;
+    }
+    let operator_len = target
+        .find(|c: char| !matches!(c, '<' | '>' | '=' | '~' | '!'))
+        .unwrap_or(target.len());
+    let (operator, rest) = target.split_at(operator_len);
+    let atom_text = &rest[..rest.find([':', '[']).unwrap_or(rest.len())];
+    let name = if operator.is_empty() {
+        atom_text.to_string()
+    } else {
+        let atom_text = atom_text.strip_suffix('*').unwrap_or(atom_text);
+        crate::version::split_cpv(atom_text).0
+    };
+    Some((operator, name, rest))
 }
 
 fn is_unqualified_package_target(target: &str) -> bool {

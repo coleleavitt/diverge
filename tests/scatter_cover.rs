@@ -120,10 +120,17 @@ fn session_depclean_and_install_error() {
         report.contains("!!! Aborting due to set configuration errors displayed above."),
         "report: {report}"
     );
-    // the removal preview of an unmerge that selects nothing.
-    let req = EmergeRequest::parse(["--unmerge", "--pretend"]).unwrap();
+    // the removal preview of a clean that selects nothing.
+    let req = EmergeRequest::parse(["--clean", "--pretend"]).unwrap();
     let report = s.dispatch(&req);
     assert!(report.contains("Total: 0 package"), "report: {report}");
+    // a pretend unmerge with no argument (unmerge.py _unmerge_display).
+    let req = EmergeRequest::parse(["--unmerge", "--pretend"]).unwrap();
+    let report = s.dispatch(&req);
+    assert!(
+        report.contains("unmerge can only be used with specific package names"),
+        "report: {report}"
+    );
     // install_image of a missing image -> error (session install error arm).
     let res = s.install_image("app/x-1", &dir.path().join("no-image"), true);
     assert!(res.is_err());

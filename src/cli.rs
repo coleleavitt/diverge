@@ -39,6 +39,17 @@ pub enum EmergeAction {
 impl EmergeAction {
     /// True when this action operates on a package list (and therefore
     /// validates/keeps atom targets).
+    /// Whether the action checks its arguments itself instead of through
+    /// this target check. `action_uninstall` validates the unmerge arguments
+    /// after set expansion with `ignore_missing_eq` ("For backward compat,
+    /// leading '=' is not required"), and expands `cat/pkg` wildcards; a
+    /// prior `is_valid_package_atom` check would reject both, which the
+    /// legacy accepts (`-pC cat/pkg-1` and `-pC */pkg` unmerge). Session's
+    /// unmerge path reports invalid ones in action_uninstall's words.
+    fn validates_own_targets(self) -> bool {
+        matches!(self, Self::Unmerge)
+    }
+
     fn takes_targets(self) -> bool {
         matches!(
             self,
@@ -1999,7 +2010,7 @@ impl EmergeRequest {
         S: Into<String>,
     {
         let request = Self::parse_options(args)?;
-        if request.action.takes_targets() {
+        if request.action.takes_targets() && !request.action.validates_own_targets() {
             for target in &request.raw_targets {
                 if !is_deferred_package_name(target) {
                     check_target(target)?;
@@ -2241,7 +2252,7 @@ impl EmergeRequest {
     /// versioned atom without an operator. Every other target is checked as
     /// typed with `isvalidatom(allow_blockers=False, allow_repo=True)`.
     pub fn validate_targets(&self) -> Result<(), CliError> {
-        if !self.action.takes_targets() {
+        if !self.action.takes_targets() || self.action.validates_own_targets() {
             return Ok(());
         }
         for target in &self.raw_targets {
@@ -2271,6 +2282,8 @@ fn check_target(target: &str) -> Result<(), CliError> {
     parse_target_atom(target).map(|_| ())
 }
 
+/// A plain package name without a category, resolved later against the
+/// databases.
 fn is_deferred_package_name(target: &str) -> bool {
     !target.contains('/')
         && !matches!(

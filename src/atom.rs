@@ -225,6 +225,39 @@ pub const DEPENDENCY_ATOM_OPTIONS: AtomParseOptions = AtomParseOptions {
     allow_repo: true,
 };
 
+/// portage.dep `is_valid_package_atom`'s category test: whether the part
+/// before any `:` holds a `/` (`"/" in x.split(":")[0]`).
+pub fn names_category(atom: &str) -> bool {
+    atom.split(':').next().unwrap_or_default().contains('/')
+}
+
+/// portage.dep `insert_category_into_atom`: `category/` inserted before the
+/// first `[*\w]` character, `None` when there is none.
+pub fn insert_category_into_atom(atom: &str, category: &str) -> Option<String> {
+    let start = atom.find(|c: char| c == '*' || c == '_' || c.is_alphanumeric())?;
+    Some(format!("{}{category}/{}", &atom[..start], &atom[start..]))
+}
+
+/// portage.dep `is_valid_package_atom(x, allow_repo)`: an argument that
+/// names no category gets the dummy one from `insert_category_into_atom(x,
+/// "cat")`, then `isvalidatom(x, allow_blockers=False, allow_repo)` (no
+/// wildcards).
+pub fn is_valid_package_atom(atom: &str, allow_repo: bool) -> bool {
+    let candidate = if names_category(atom) {
+        atom.to_string()
+    } else {
+        insert_category_into_atom(atom, "cat").unwrap_or_else(|| atom.to_string())
+    };
+    Atom::parse_with_options(
+        &candidate,
+        AtomParseOptions {
+            allow_wildcard: false,
+            allow_repo,
+        },
+    )
+    .is_ok_and(|parsed| parsed.blocker.is_none())
+}
+
 impl Atom {
     pub fn parse(input: &str) -> Result<Self, AtomError> {
         Self::parse_with_options(input, AtomParseOptions::default())
@@ -311,7 +344,11 @@ impl Atom {
 
         let (package, version) = if operator.is_some() {
             split_package_version(package_version, glob_version, options.allow_wildcard)?
-        } else if looks_versioned(package_version, options.allow_wildcard) {
+        } else if looks_versioned(package_version, false) {
+            // Without an operator, Atom's extended (wildcard) syntax matches
+            // the package part with `[\w+*][\w+*-]*?` and has no version
+            // part, so only a strict `_vr` tail marks a version: a "-*" tail
+            // is part of the name.
             return Err(AtomError::VersionWithoutOperator);
         } else {
             (package_version.to_string(), None)

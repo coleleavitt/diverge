@@ -227,4 +227,29 @@ mod tests {
         let order = str_set_order(&["a/b-1", "c/d-2", "a/b-1"]);
         assert_eq!(order.len(), 2);
     }
+
+    // Orders of legacy pretend-unmerge "All selected packages" lines (seed 0).
+    #[test]
+    fn matches_measured_unmerge_selection_orders() {
+        assert_eq!(
+            str_set_order(&["x11-libs/qq-1", "x11-libs/qq-1.10-r1", "x11-libs/qq-2"]),
+            ["x11-libs/qq-1", "x11-libs/qq-2", "x11-libs/qq-1.10-r1"]
+        );
+        assert_eq!(
+            str_set_order(&[
+                "media-gfx/pix-1",
+                "media-gfx/pix-3",
+                "x11-libs/qq-1",
+                "x11-libs/qq-1.10-r1",
+                "x11-libs/qq-2"
+            ]),
+            [
+                "media-gfx/pix-1",
+                "media-gfx/pix-3",
+                "x11-libs/qq-1",
+                "x11-libs/qq-1.10-r1",
+                "x11-libs/qq-2"
+            ]
+        );
+    }
 }

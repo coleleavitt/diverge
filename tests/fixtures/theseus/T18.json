@@ -67,5 +67,63 @@
         "bar"
       ]
     }
+  },
+  {
+    "thread": "T18",
+    "root_cause": "For emerge -pC/--unmerge --pretend, diverge printed a stub 'These are the packages that would be unmerged ... Total: N package(s)' list with no warning and exit 0, while emerge's run_action/action_uninstall expands set arguments, checks each argument, prints the 'can remove important packages' ewarn on stderr and unmerge.py _unmerge_display's per-argument selected/protected/omitted report (or 'No packages selected for removal by unmerge' with exit 1, and 'Couldn't find' on stderr).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/B-1": {
+          "RDEPEND": "|| ( dev-libs/A dev-libs/C )"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "SLOT": "2"
+        },
+        "dev-libs/B-1": {
+          "RDEPEND": "!dev-libs/D"
+        }
+      },
+      "world": [
+        "dev-libs/B"
+      ],
+      "args": [
+        "-pC",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T18",
+    "root_cause": "For emerge -pC/--unmerge --pretend, diverge printed a stub 'These are the packages that would be unmerged ... Total: N package(s)' list with no warning and exit 0, while emerge's run_action/action_uninstall expands set arguments, checks each argument, prints the 'can remove important packages' ewarn on stderr and unmerge.py _unmerge_display's per-argument selected/protected/omitted report (or 'No packages selected for removal by unmerge' with exit 1, and 'Couldn't find' on stderr).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/B-1": {
+          "RDEPEND": "|| ( dev-libs/A dev-libs/C )"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "SLOT": "2"
+        },
+        "dev-libs/B-1": {
+          "RDEPEND": "!dev-libs/D"
+        }
+      },
+      "world": [
+        "dev-libs/B"
+      ],
+      "args": [
+        "-pC",
+        "dev-libs/nothere"
+      ]
+    }
   }
 ]
