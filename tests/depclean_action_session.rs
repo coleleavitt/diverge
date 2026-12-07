@@ -163,3 +163,70 @@ fn depclean_refuses_host_root() {
             .contains("refusing to depclean ROOT=/")
     );
 }
+
+// actions.py run_action expands removal-action targets with dep_expand against
+// the installed database; cpv_expand raises AmbiguousPackageName for a short
+// name that two installed categories provide.
+#[test]
+fn removal_actions_reject_ambiguous_short_names_on_stderr() {
+    let dir = fixture();
+    let root = dir.path();
+    record(root, "app-misc/orphan-1", "usr/lib/liborphan2.so");
+
+    let session = Session::load(root, root).expect("session");
+    for args in [
+        &["--depclean", "--pretend", "orphan"][..],
+        &["--prune", "--pretend", "orphan"][..],
+        &["--unmerge", "--pretend", "orphan"][..],
+        &["--deselect", "--pretend", "orphan"][..],
+    ] {
+        let request = EmergeRequest::parse(args.iter().copied()).expect("request");
+        let (stdout, stderr) = session.dispatch_streams(&request);
+        assert_eq!(stdout, "", "{args:?}");
+        assert_eq!(
+            stderr,
+            "!!! The short ebuild name \"orphan\" is ambiguous.  Please specify one of\n\
+             !!! the following fully-qualified ebuild names instead:\n    \
+             app-misc/orphan\n    dev-libs/orphan\n\n",
+            "{args:?}"
+        );
+    }
+}
+
+// Two matches of which one is a virtual: cpv_expand assumes the non-virtual.
+#[test]
+fn removal_short_name_prefers_non_virtual_over_one_virtual() {
+    let dir = fixture();
+    let root = dir.path();
+    record(root, "virtual/orphan-1", "usr/lib/liborphan2.so");
+
+    let session = Session::load(root, root).expect("session");
+    let request = EmergeRequest::parse(["--depclean", "--pretend", "orphan"]).expect("request");
+    let (_, stderr) = session.dispatch_streams(&request);
+    assert!(!stderr.contains("ambiguous"), "{stderr}");
+}
+
+// emerge aborts depclean with arguments and prune when @world is empty.
+#[test]
+fn depclean_and_prune_abort_on_empty_world_set() {
+    let dir = fixture();
+    let root = dir.path();
+    std::fs::remove_file(root.join("var/lib/portage/world")).expect("remove world");
+
+    let session = Session::load(root, root).expect("session");
+    for args in [
+        &["--depclean", "--pretend", "dev-libs/orphan"][..],
+        &["--prune", "--pretend"][..],
+    ] {
+        let request = EmergeRequest::parse(args.iter().copied()).expect("request");
+        let (stdout, stderr) = session.dispatch_streams(&request);
+        assert_eq!(stdout, "", "{args:?}");
+        assert_eq!(
+            stderr,
+            "!!! You have no system list.\n!!! You have no world file.\n\
+             !!! Your @world set is empty.\n\
+             !!! Aborting due to set configuration errors displayed above.\n",
+            "{args:?}"
+        );
+    }
+}
