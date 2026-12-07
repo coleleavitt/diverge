@@ -995,7 +995,7 @@ fn split_default_opts(input: &str) -> Result<Vec<String>, CliError> {
 }
 
 /// Resolves a short flag cluster character to its long option name.
-fn short_to_long(flag: char) -> Option<&'static str> {
+pub(crate) fn short_to_long(flag: char) -> Option<&'static str> {
     Some(match flag {
         '1' => "--oneshot",
         'A' => "--alert",

@@ -171,6 +171,41 @@ fn weak_blocker_does_not_block_its_owners_slot() {
     assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
 }
 
+/// `--onlydeps` argument packages are never merged, so Portage's
+/// `_validate_blockers` has none of their blockers to resolve: an installed
+/// world package they block neither fails the resolution nor is uninstalled.
+#[test]
+fn onlydeps_argument_blockers_are_ignored() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "app-misc/C !dev-libs/B")])),
+        ("app-misc/C-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg(&[]))]);
+    let params = ResolveParams::default()
+        .with_onlydeps(true)
+        .with_protected_atoms(["dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert!(
+        outcome
+            .mergelist
+            .iter()
+            .all(|entry| !entry.contains("dev-libs/B"))
+    );
+
+    // A dependency's blocker still applies.
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "app-misc/C")])),
+        ("app-misc/C-1", pkg(&[("RDEPEND", "!dev-libs/B")])),
+    ]);
+    let params = ResolveParams::default()
+        .with_onlydeps(true)
+        .with_protected_atoms(["dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+}
+
 /// An installed package's blockers leave with it: when a slot-operator
 /// rebuild replaces it with the same version, whose ebuild no longer blocks,
 /// Portage merges the formerly blocked package.
@@ -199,4 +234,34 @@ fn rebuilt_installed_package_drops_its_old_blockers() {
         outcome.mergelist,
         ["dev-libs/C-2", "dev-libs/X-1", "app-misc/Q-1"]
     );
+}
+
+/// Portage `dep_zapdeps` promotes an any-of choice that upgrades a package
+/// shared with an earlier choice, so `|| ( B:1 B:2 )` pulls B:2; a blocker
+/// against B:2 is then left unsolved rather than avoided with B:1.
+#[test]
+fn any_of_prefers_upgraded_slot_even_when_it_is_blocked() {
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg(&[("RDEPEND", "|| ( dev-libs/B:1 dev-libs/B:2 ) app-misc/D")]),
+        ),
+        ("app-misc/D-1", pkg(&[("RDEPEND", "!dev-libs/B:2")])),
+        ("dev-libs/B-1", pkg_slot("1", &[])),
+        ("dev-libs/B-2", pkg_slot("2", &[])),
+    ]);
+    let installed = db(&[]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "|| ( dev-libs/B:1 dev-libs/B:2 )")])),
+        ("dev-libs/B-1", pkg_slot("1", &[])),
+        ("dev-libs/B-2", pkg_slot("2", &[])),
+    ]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/B-2", "app-misc/A-1"]);
 }

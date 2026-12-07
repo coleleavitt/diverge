@@ -291,6 +291,10 @@ pub struct ResolveParams {
     /// When true, propose keyword changes (accept `~arch`) for packages that
     /// are only available unstable, instead of failing (`--autounmask`).
     pub autounmask: bool,
+    /// `--autounmask-keep-keywords`: autounmask may not propose keyword
+    /// changes (Portage's depgraph only adds `allow_unstable_keywords`
+    /// autounmask levels when this option is off).
+    pub autounmask_keep_keywords: bool,
     /// `--update`: reinstall an installed dependency when a higher visible
     /// version is available (otherwise installed deps are left as-is).
     pub update: bool,
@@ -364,6 +368,9 @@ pub struct ResolveParams {
     /// Atoms of the required sets (`@world` and `@system`). An installed
     /// package they keep cannot be uninstalled to resolve a blocker.
     pub protected_atoms: Vec<String>,
+    /// `--onlydeps`: the argument packages are not merged, so their blockers
+    /// do not apply.
+    pub onlydeps: bool,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -381,6 +388,7 @@ impl Default for ResolveParams {
             noreplace: false,
             selective: false,
             autounmask: false,
+            autounmask_keep_keywords: false,
             update: false,
             update_if_installed: false,
             deep: false,
@@ -416,6 +424,7 @@ impl Default for ResolveParams {
                 "PDEPEND".to_string(),
             ],
             protected_atoms: Vec::new(),
+            onlydeps: false,
             use_overrides: BTreeMap::new(),
         }
     }
@@ -456,6 +465,11 @@ impl ResolveParams {
 
     pub fn with_autounmask(mut self, enabled: bool) -> Self {
         self.autounmask = enabled;
+        self
+    }
+
+    pub fn with_autounmask_keep_keywords(mut self, keep: bool) -> Self {
+        self.autounmask_keep_keywords = keep;
         self
     }
 
@@ -627,6 +641,13 @@ impl ResolveParams {
     /// Enables validation of installed reverse dependencies against the plan.
     /// Sets the required-set atoms (`@world` and `@system`) whose installed
     /// packages, and everything they need, must survive blocker resolution.
+    /// Marks the argument packages as `--onlydeps` nodes: only their
+    /// dependencies are merged and their blockers are ignored.
+    pub fn with_onlydeps(mut self, enabled: bool) -> Self {
+        self.onlydeps = enabled;
+        self
+    }
+
     pub fn with_protected_atoms<I, S>(mut self, atoms: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -981,6 +1002,31 @@ impl ResolveParams {
             }
         }
         keyword_tokens_visible(keywords, &accepted)
+    }
+
+    /// The keyword column emerge's merge list shows for an ebuild (`~` for a
+    /// testing keyword, `*` for a missing one) when the global
+    /// `ACCEPT_KEYWORDS` alone would not accept it, so only a
+    /// package.accept_keywords entry made it visible.
+    pub(crate) fn keyword_mask_display(&self, metadata: &crate::dbapi::PackageMetadata) -> Option<char> {
+        let mut accepted = BTreeSet::from([self.arch.clone()]);
+        apply_incremental_tokens(
+            &mut accepted,
+            self.accept_keywords.iter().map(String::as_str),
+        );
+        if keyword_tokens_visible(&metadata.keywords, &accepted) {
+            return None;
+        }
+        let unstable = self.unstable_arch();
+        if metadata
+            .keywords
+            .iter()
+            .any(|keyword| keyword == &unstable || keyword == "~*")
+        {
+            Some('~')
+        } else {
+            Some('*')
+        }
     }
 
     /// True when `keywords` are visible if we also accept the unstable arch
@@ -3155,6 +3201,9 @@ impl<'a> Resolver<'a> {
     /// require a keyword change, with `error` still set (the caller must approve
     /// the change), mirroring emerge's `--autounmask` reporting.
     fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolveOutcome> {
+        if self.params.autounmask_keep_keywords {
+            return None;
+        }
         let relaxed = Resolver::new(
             self.available,
             self.installed,
@@ -4153,7 +4202,11 @@ impl GraphBuilder<'_> {
         for dependency in dep_atoms {
             if let Some(strong) = dependency.blocker {
                 let _ = strong;
-                self.blockers.push((dependency.atom, cpv.to_string(), false));
+                // Portage never merges an --onlydeps argument package, so
+                // _validate_blockers has no blocker of its to resolve.
+                if !(self.resolver.params.onlydeps && is_target && depth == 0) {
+                    self.blockers.push((dependency.atom, cpv.to_string(), false));
+                }
                 continue;
             }
             if dependency.kind.is_build()
@@ -4935,16 +4988,20 @@ impl GraphBuilder<'_> {
         }) {
             return (selected, branch.clone());
         }
+        // Portage dep_zapdeps promotes a choice in front of an earlier one
+        // when it upgrades a package they share (e.g. `|| ( B:1 B:2 )`).
+        let ordered = self.promote_upgrades(candidates().collect());
         // 4. Avoid replacing an unmasked installed package with an older one
         // when another available branch does not require a downgrade.
-        if let Some((selected, branch)) =
-            candidates().find(|(_, b)| !self.branch_downgrades_unmasked(b))
+        if let Some((selected, branch)) = ordered
+            .iter()
+            .find(|(_, b)| !self.branch_downgrades_unmasked(b))
         {
-            return (selected, branch.clone());
+            return (*selected, (*branch).clone());
         }
         // 5. The first branch whose atoms are all available.
-        if let Some((selected, branch)) = candidates().next() {
-            return (selected, branch.clone());
+        if let Some((selected, branch)) = ordered.first() {
+            return (*selected, (*branch).clone());
         }
         // 6. Reuse a previously tried viable branch before selecting an
         // unavailable branch merely to manufacture a different failure.
@@ -4961,6 +5018,59 @@ impl GraphBuilder<'_> {
             })
             .map(|(selected, branch)| (selected, branch.clone()))
             .unwrap_or_default()
+    }
+
+    /// Portage `dep_zapdeps`: within a bin of satisfiable choices, each
+    /// choice (in order) is moved in front of the first earlier choice it
+    /// shares a package with when its selected versions of the shared
+    /// packages only upgrade (vercmp > 0) and never downgrade.
+    fn promote_upgrades<'b>(
+        &self,
+        mut choices: Vec<(usize, &'b Vec<DependencyAtom>)>,
+    ) -> Vec<(usize, &'b Vec<DependencyAtom>)> {
+        let cp_map = |branch: &[DependencyAtom]| -> BTreeMap<String, String> {
+            let mut map = BTreeMap::new();
+            for dependency in branch {
+                if dependency.blocker.is_some() {
+                    continue;
+                }
+                if let Some(cpv) = self.select_dependency(dependency) {
+                    map.insert(dependency.atom.cp(), cpv);
+                }
+            }
+            map
+        };
+        let originals: Vec<usize> = choices.iter().skip(1).map(|(index, _)| *index).collect();
+        for choice_1 in originals {
+            let position_1 = choices
+                .iter()
+                .position(|(index, _)| *index == choice_1)
+                .expect("choice present");
+            let map_1 = cp_map(choices[position_1].1);
+            for position_2 in 0..choices.len() {
+                if choices[position_2].0 == choice_1 {
+                    break;
+                }
+                let map_2 = cp_map(choices[position_2].1);
+                let mut has_upgrade = false;
+                let mut has_downgrade = false;
+                for (cp, version_1) in &map_1 {
+                    if let Some(version_2) = map_2.get(cp) {
+                        match crate::version::cpv_cmp(version_1, version_2) {
+                            std::cmp::Ordering::Greater => has_upgrade = true,
+                            std::cmp::Ordering::Less => has_downgrade = true,
+                            std::cmp::Ordering::Equal => {}
+                        }
+                    }
+                }
+                if has_upgrade && !has_downgrade {
+                    let moved = choices.remove(position_1);
+                    choices.insert(position_2, moved);
+                    break;
+                }
+            }
+        }
+        choices
     }
 
     fn viable_branch_indices(&self, branches: &[Vec<DependencyAtom>]) -> BTreeSet<usize> {
