@@ -71,5 +71,94 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage's create_depgraph_params puts 'selective' in the depgraph params for --noreplace and --reinstall (and drops it for --selective=n), but diverge's Session never forwarded --noreplace, so an argument already satisfied by an installed package (or an older installed version) was merged again where Portage merges nothing.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "installed": {
+        "dev-libs/A-1": {
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "args": [
+        "--noreplace",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage's create_depgraph_params puts 'selective' in the depgraph params for --noreplace and --reinstall (and drops it for --selective=n), but diverge's Session never forwarded --noreplace, so an argument already satisfied by an installed package (or an older installed version) was merged again where Portage merges nothing.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--noreplace",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage's create_depgraph_params puts 'selective' in the depgraph params for --noreplace and --reinstall (and drops it for --selective=n), but diverge's Session never forwarded --noreplace, so an argument already satisfied by an installed package (or an older installed version) was merged again where Portage merges nothing.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/B-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--noreplace",
+        "dev-libs/A",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Portage's create_depgraph_params puts 'selective' in the depgraph params for --noreplace and --reinstall (and drops it for --selective=n), but diverge's Session never forwarded --noreplace, so an argument already satisfied by an installed package (or an older installed version) was merged again where Portage merges nothing.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "IUSE": "+foo",
+          "USE": "foo"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--noreplace",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

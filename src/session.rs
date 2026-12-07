@@ -459,12 +459,17 @@ impl Session {
             .with_use_tokens(use_tokens)
             .with_update(request.options.update)
             .with_update_if_installed(request.options.update_if_installed)
+            // Portage create_depgraph_params: --noreplace and --reinstall
+            // imply selective; --selective=n removes it again.
             .with_selective(
-                request.options.selective
-                    || request.options.newrepo
+                request.options.selective_value != crate::cli::YesNo::No
+                    && (request.options.selective
+                        || request.options.noreplace
+                        || request.options.reinstall.is_some()
+                        || request.options.newrepo
                     || request.options.changed_deps.is_yes()
                     || request.options.changed_slot.is_yes()
-                    || !request.options.reinstall_atoms.is_empty(),
+                        || !request.options.reinstall_atoms.is_empty()),
             )
             .with_newuse(
                 request.options.newuse
