@@ -8960,6 +8960,16 @@ fn render_unsatisfied_target(
         out.push_str("!!! One of the following masked packages is required to complete your request:\n");
         render_masked_packages(out, session, &candidates);
         out.push('\n');
+        // _show_unsatisfied_dep: when show_masked_packages saw an EAPI mask,
+        // the upgrade note, textwrap.wrap(msg, 75), then "\n".
+        if candidates.iter().any(|candidate| candidate.eapi_masked) {
+            let note = format!(
+                "The current version of portage supports EAPI '{}'. You must upgrade to a newer version of portage before EAPI masked packages can be installed.",
+                crate::depgraph::PORTAGE_EAPI
+            );
+            out.push_str(&wrap_words(&note, 75));
+            out.push('\n');
+        }
         render_unsatisfied_parents(out, session, params, unsatisfied);
         out.push_str(MASK_DOCS);
         out.push('\n');
@@ -8978,6 +8988,22 @@ fn render_unsatisfied_target(
             )),
         }
     }
+}
+
+/// Python `"\n".join(textwrap.wrap(text, width))` for text of single-spaced
+/// words, none longer than `width`.
+fn wrap_words(text: &str, width: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.len() + 1 + word.len() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines.join("\n")
 }
 
 /// Portage `show_mask_docs` (`_emerge/depgraph.py`).

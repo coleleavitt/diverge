@@ -591,6 +591,10 @@ fn load_metadata(
     {
         return Ok(parse_md5_cache_entry(&cache_text, repo_name));
     }
+    if let Some(eapi) = metadata_eval::unsupported_head_eapi(metadata_cache, ebuild_path) {
+        let vars = HashMap::from([("EAPI".to_string(), eapi)]);
+        return Ok(metadata_from_vars(&vars, repo_name));
+    }
     let evaluated = metadata_cache.evaluate(ebuild_path, category, package, version, backend)?;
     Ok(metadata_from_vars(&evaluated.vars(), repo_name))
 }
@@ -652,6 +656,9 @@ fn metadata_from_vars(vars: &HashMap<String, String>, repo_name: &str) -> Packag
 const METADATA_KEYS: &[&str] = &[
     // Raw IUSE keeps the `+`/`-` defaults that visibility checks against EAPI.
     "IUSE",
+    // Raw SLOT keeps the value Package.__init__ validates against the EAPI's
+    // slot regex (versions._get_slot_re).
+    "SLOT",
     "DEPEND",
     "RDEPEND",
     "PDEPEND",

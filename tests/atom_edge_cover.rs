@@ -49,7 +49,7 @@ fn nested_use_dep_brackets_invalid() {
 #[test]
 #[should_panic(expected = "called `Result::unwrap_err()` on an `Ok` value")]
 fn duplicate_use_flag_invalid() {
-    // Same flag twice (atom.rs 390-391).
+    // Same flag twice: valid in Portage, so err() panics.
     assert_eq!(err("dev-libs/A[foo,foo]"), AtomError::InvalidUseDependency);
 }
 
@@ -62,6 +62,23 @@ fn duplicate_use_flag_only_conflicting_defaults_invalid() {
     assert!(Atom::parse_with_options("dev-libs/A[foo?,!foo=]", WILD).is_ok());
     assert_eq!(err("dev-libs/A[foo(+),foo(-)]"), AtomError::InvalidUseDependency);
     assert_eq!(err("dev-libs/A[foo(-)?,-foo(+)]"), AtomError::InvalidUseDependency);
+    // Checked against emerge: an item with no default conflicts with a
+    // (+)/(-) one for the same flag too (no_default).
+    assert_eq!(err("dev-libs/A[foo(+),foo]"), AtomError::InvalidUseDependency);
+    assert_eq!(err("dev-libs/A[foo,foo(-)?]"), AtomError::InvalidUseDependency);
+}
+
+#[test]
+fn use_dep_default_follows_the_conditional_suffix_invalid() {
+    // Portage dep/__init__.py _get_usedep_re: prefix, flag, an optional
+    // (+)/(-) default, then the optional ? / = suffix, so a default after
+    // the suffix (or two defaults) fails the regex and raises InvalidAtom.
+    assert_eq!(err("dev-libs/A[foo=(+)]"), AtomError::InvalidUseDependency);
+    assert_eq!(err("dev-libs/A[!foo?(-)]"), AtomError::InvalidUseDependency);
+    assert_eq!(err("dev-libs/A[foo(+)(-)]"), AtomError::InvalidUseDependency);
+    for input in ["dev-libs/A[foo(+)=]", "dev-libs/A[!foo(-)?]", "dev-libs/A[-foo(+)]"] {
+        assert!(Atom::parse_with_options(input, WILD).is_ok(), "{input}");
+    }
 }
 
 #[test]

@@ -46,6 +46,8 @@ const SUPPORTED_EAPIS: &[&str] = &[
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9-pre1", "3_pre1", "3_pre2", "4_pre1",
     "5_pre1", "5_pre2", "6_pre1", "7_pre1",
 ];
+/// Portage `portage.const.EAPI`, the newest EAPI this Portage supports.
+pub(crate) const PORTAGE_EAPI: &str = "9";
 const DEPRECATED_EAPIS: &[&str] = &[
     "3_pre1", "3_pre2", "4_pre1", "5_pre1", "5_pre2", "6_pre1", "7_pre1",
 ];
@@ -883,6 +885,17 @@ impl ResolveParams {
         &self,
         metadata: &crate::dbapi::PackageMetadata,
     ) -> Vec<InvalidMetadata> {
+        self.invalid_metadata_for(metadata, is_binary_metadata(metadata))
+    }
+
+    /// [`Self::invalid_metadata`] for a package whose builtness is known:
+    /// `_validate_deps` checks slot-operator "built" atoms and REQUIRED_USE
+    /// only for packages that are not built.
+    pub(crate) fn invalid_metadata_for(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+        built: bool,
+    ) -> Vec<InvalidMetadata> {
         let mut declared: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
         if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
             declared.extend(self.profile_policy.use_expand.implicit.iter().map(String::as_str));
@@ -898,6 +911,19 @@ impl ResolveParams {
             declared.extend(self.profile_policy.use_force.iter().map(String::as_str));
         }
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
+        // Portage versions._pkg_str: a SLOT that fails _get_slot_re for the
+        // EAPI (no sub-slot before EAPI 5, no leading '+', '.' or '-') sets
+        // slot_invalid, and Package.__init__ marks the package SLOT.invalid
+        // and validates nothing else.
+        let mut init_invalid: Vec<InvalidMetadata> = Vec::new();
+        if let Some(slot) = metadata.raw("SLOT")
+            && !valid_slot_value(slot, eapi_supports_slot_operator(eapi))
+        {
+            init_invalid.push(InvalidMetadata {
+                category: "SLOT.invalid",
+                message: format!("SLOT: invalid value: '{slot}'"),
+            });
+        }
         // Portage eapi.py: iuse_defaults is false only for EAPI 0, so a
         // `+flag`/`-flag` IUSE token there makes the ebuild invalid. Checked
         // with emerge: such an ebuild is reported with this reason alone.
@@ -907,10 +933,13 @@ impl ResolveParams {
                     .any(|token| token.starts_with(['+', '-']))
             })
         {
-            return vec![InvalidMetadata {
+            init_invalid.push(InvalidMetadata {
                 category: "IUSE.invalid",
                 message: "IUSE contains defaults, but EAPI doesn't allow them".to_string(),
-            }];
+            });
+        }
+        if !init_invalid.is_empty() {
+            return init_invalid;
         }
         let is_valid_flag = |flag: &str| declared.contains(flag);
         let token_class = |token: &str| portage_atom_check(eapi, token, &is_valid_flag);
@@ -925,9 +954,38 @@ impl ResolveParams {
             let Some(expression) = metadata.raw(key) else {
                 continue;
             };
-            let Err(error) = use_reduce_checked(expression, &options) else {
-                continue;
+            let error = match use_reduce_checked(expression, &options) {
+                Ok(_) => {
+                    // Package._validate_deps: once use_reduce(..., matchall=True,
+                    // token_class=Atom, flat=True) accepts the key, an unbuilt
+                    // package loops `for atom in atoms: if not isinstance(atom,
+                    // Atom): continue; if atom.slot_operator_built:
+                    // self._metadata_exception(k, InvalidDependString("Improper
+                    // context for slot-operator \"built\" atom syntax: %s" %
+                    // (atom.unevaluated_atom,)))` with no break, so every such
+                    // atom (inside conditionals too, matchall) adds its own
+                    // uncategorized message. The flat list holds `||` and the
+                    // parentheses as strings and drops `flag?`;
+                    // slot_operator_built_token answers false for all of them.
+                    if !built {
+                        for raw in expression
+                            .split_whitespace()
+                            .filter(|raw| slot_operator_built_token(raw))
+                        {
+                            recorded.push(InvalidMetadata {
+                                category: "dependency.syntax",
+                                message: format!(
+                                    "{key}: Improper context for slot-operator \"built\" atom syntax: {raw}"
+                                ),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                Err(error) => error,
             };
+            // _metadata_exception: qacat is "dependency.syntax" for a key
+            // ending in DEPEND (every key here), k + ".syntax" otherwise.
             if error.errors.is_empty() {
                 recorded.push(InvalidMetadata {
                     category: "dependency.syntax",
@@ -938,6 +996,30 @@ impl ResolveParams {
                     category: error.category,
                     message: format!("{key}: {}", error.message),
                 }));
+            }
+        }
+        // Package._validate_deps: an unbuilt package's REQUIRED_USE needs an
+        // EAPI with required_use, and must pass check_required_use with
+        // is_valid_flag=self.iuse.is_valid_flag.
+        if !built
+            && let Some(required_use) = metadata.raw("REQUIRED_USE")
+            && !required_use.trim().is_empty()
+        {
+            if !eapi_has_required_use(eapi) {
+                recorded.push(InvalidMetadata {
+                    category: "EAPI.incompatible",
+                    message: format!("REQUIRED_USE set, but EAPI='{eapi}' doesn't allow it"),
+                });
+            } else if let Err(error) = crate::dep::check_required_use(
+                required_use,
+                &[],
+                |flag| declared.contains(flag),
+                Some(eapi),
+            ) {
+                recorded.push(InvalidMetadata {
+                    category: "REQUIRED_USE.syntax",
+                    message: format!("REQUIRED_USE: {}", error.0),
+                });
             }
         }
         // Package.invalid is a dict of lists: one entry per category, in the
@@ -1278,6 +1360,8 @@ pub struct MaskedCandidate {
     pub repo: String,
     pub reasons: Vec<String>,
     pub mask_atom: Option<String>,
+    /// `show_masked_packages`' eapi_masked: the EAPI is unsupported.
+    pub eapi_masked: bool,
 }
 
 impl std::ops::Deref for ResolvePlanOutcome {
@@ -2372,6 +2456,19 @@ impl<'a> Resolver<'a> {
             let Some(metadata) = self.available.metadata(&cpv) else {
                 continue;
             };
+            // Portage get_mask_info: an unsupported EAPI builds no Package;
+            // its only reason is `EAPI <eapi>` (no package.mask or keywords).
+            let eapi = metadata.eapi.as_deref().unwrap_or("0");
+            if !SUPPORTED_EAPIS.contains(&eapi.trim()) {
+                candidates.push(MaskedCandidate {
+                    cpv: cpv.clone(),
+                    repo: metadata.repo.clone().unwrap_or_default(),
+                    reasons: vec![format!("EAPI {eapi}")],
+                    mask_atom: None,
+                    eapi_masked: true,
+                });
+                continue;
+            }
             let mut reasons = Vec::new();
             let mask_atom = self.mask_atom_for(&cpv, metadata);
             if mask_atom.is_some() {
@@ -2410,6 +2507,7 @@ impl<'a> Resolver<'a> {
                 repo: metadata.repo.clone().unwrap_or_default(),
                 reasons,
                 mask_atom,
+                eapi_masked: false,
             });
         }
         (!candidates.is_empty()).then_some(candidates)
@@ -2510,7 +2608,7 @@ impl<'a> Resolver<'a> {
         } else {
             self.params.effective_use_for(cpv, metadata)
         };
-        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags)
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, is_binary_metadata(metadata))
     }
 
     fn binary_metadata_policy_rejection(
@@ -2519,7 +2617,7 @@ impl<'a> Resolver<'a> {
         metadata: &PackageMetadata,
     ) -> Option<PolicyRejection> {
         let use_flags = metadata.use_enabled.iter().cloned().collect();
-        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags)
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, true)
     }
 
     fn metadata_policy_rejection_with_use(
@@ -2527,6 +2625,7 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         metadata: &PackageMetadata,
         use_flags: &BTreeSet<String>,
+        built: bool,
     ) -> Option<PolicyRejection> {
         let other = |reason: String| Some(PolicyRejection::Other(reason));
         let accept_properties = package_acceptance(
@@ -2554,7 +2653,7 @@ impl<'a> Resolver<'a> {
                 .unwrap_or(tokens)
         });
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
-        let invalid = self.params.invalid_metadata(metadata);
+        let invalid = self.params.invalid_metadata_for(metadata, built);
         if !SUPPORTED_EAPIS.contains(&eapi) {
             other(format!("unsupported EAPI {eapi}"))
         } else if DEPRECATED_EAPIS.contains(&eapi) {
@@ -4035,6 +4134,12 @@ fn eapi_supports_slot_operator(eapi: &str) -> bool {
     !matches!(eapi, "0" | "1" | "2" | "3" | "4" | "3_pre1" | "3_pre2" | "4_pre1")
 }
 
+/// Portage eapi.py `eapi_has_required_use` (`_get_eapi_attrs` required_use):
+/// every EAPI except 0, 1, 2, 3 and the 3 prereleases.
+fn eapi_has_required_use(eapi: &str) -> bool {
+    !matches!(eapi, "0" | "1" | "2" | "3" | "3_pre1" | "3_pre2")
+}
+
 fn eapi_supports_iuse_effective(eapi: &str) -> bool {
     matches!(
         eapi,
@@ -4569,9 +4674,10 @@ impl GraphBuilder<'_> {
                 });
                 return Ok(());
             }
+            // rejected_candidate skips invalid metadata (a mask, not a policy
+            // failure), so only other policy rejections fail here.
             if let Some((cpv, reason)) =
-                self.resolver
-                    .rejected_candidate(atom, required_iuse, &self.pins)
+                self.resolver.rejected_candidate(atom, required_iuse, &self.pins)
             {
                 return Err(ResolveFailure::PolicyRejected { cpv, reason });
             }
@@ -7141,6 +7247,33 @@ fn collect_blocker_atoms(nodes: &[Dep], out: &mut Vec<Atom>) {
 /// Dependency keys Portage's `Package._dep_keys` validates.
 const VALIDATED_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
 
+/// Portage `Atom.slot_operator_built`: a dependency atom carrying a
+/// sub-slot together with the `=` slot operator (`:slot/sub=`; a plain
+/// `:slot=` is not "built").
+fn slot_operator_built_token(token: &str) -> bool {
+    if !token.contains('/') || token.ends_with('?') {
+        return false;
+    }
+    Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
+        .is_ok_and(|atom| atom.slot_operator() == Some("=") && atom.sub_slot().is_some())
+}
+
+/// Portage `versions._get_slot_re`: `[\w][\w+.-]*`, followed by an optional
+/// `/sub-slot` of the same form when the EAPI has slot operators.
+fn valid_slot_value(slot: &str, sub_slots: bool) -> bool {
+    let name = |part: &str| {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_alphanumeric() || first == '_')
+            && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+    };
+    match slot.split_once('/') {
+        Some((slot, sub)) => sub_slots && name(slot) && name(sub),
+        None => name(slot),
+    }
+}
+
 /// Portage `Atom.__init__(token, eapi=eapi, is_valid_flag=is_valid_flag)`
 /// as `use_reduce`'s `token_class` in `Package._validate_deps`.
 ///
@@ -7168,6 +7301,15 @@ fn portage_atom_check(
         category: None,
     };
     let Ok(atom) = Atom::parse_syntax(token, DEPENDENCY_ATOM_OPTIONS) else {
+        // The atom regex takes any `[...]`; _use_dep.__init__ then raises
+        // InvalidAtom("Invalid use dep: '<item>'") for an item failing
+        // _get_usedep_re.
+        if let Some(item) = crate::atom::invalid_use_dep_item(token, DEPENDENCY_ATOM_OPTIONS) {
+            return Err(InvalidAtomError {
+                message: format!("Invalid use dep: '{item}'"),
+                category: None,
+            });
+        }
         return Err(malformed());
     };
     // _use_dep.__init__, run once the regex matched: a default conflicting
@@ -8400,12 +8542,129 @@ mod conditional_use_dep_tests {
         assert!(invalid("4", &[], "RDEPEND", "flag? ( app-misc/child )"));
         assert!(invalid("4", &[], "RDEPEND", "!flag? ( app-misc/child )"));
         assert!(!invalid("4", &["flag"], "RDEPEND", "app-misc/child[flag?,!flag=]"));
+        assert!(!invalid("4", &["flag", "other"], "RDEPEND", "app-misc/child[flag?,!other=]"));
         assert!(!invalid("4", &["flag"], "RDEPEND", "flag? ( app-misc/child[flag] )"));
         // Unconditional USE deps name the child's flags, not the parent's.
         assert!(!invalid("4", &[], "RDEPEND", "app-misc/child[other,-flag(+)]"));
         // config._get_implicit_iuse: ARCH is implicit before IUSE_EFFECTIVE.
         assert!(!invalid("4", &[], "RDEPEND", "x86? ( app-misc/child )"));
         assert!(invalid("5", &[], "RDEPEND", "x86? ( app-misc/child )"));
+    }
+
+    fn invalid_reason(iuse: &[&str], deps: &str) -> Option<String> {
+        let metadata = PackageMetadata {
+            eapi: Some("5".to_string()),
+            iuse: iuse.iter().map(|flag| flag.to_string()).collect(),
+            deps: BTreeMap::from([("DEPEND".to_string(), deps.to_string())]),
+            ..PackageMetadata::default()
+        };
+        ResolveParams::default()
+            .invalid_metadata(&metadata)
+            .first()
+            .map(|entry| format!("{}: {}", entry.category, entry.message))
+    }
+
+    // Portage Package._validate_deps runs use_reduce(token_class=Atom,
+    // matchall=True, is_valid_flag=...) on each key: every non-operator token
+    // becomes an Atom (a bare word is an invalid atom), bracket errors are
+    // raised at the token that shows them, and a `flag?` conditional is
+    // checked by is_active only when its group closes, after the atoms
+    // inside it (tests/dep/test_use_reduce.py error cases).
+    #[test]
+    fn use_reduce_errors_invalidate_package_in_token_order() {
+        let syntax = |message: &str| Some(format!("dependency.syntax: DEPEND: {message}"));
+        assert_eq!(invalid_reason(&[], "bogus"), syntax("Invalid atom (bogus), token 1"));
+        assert_eq!(invalid_reason(&[], "( app-misc/a"), syntax("Missing ')' at end of string"));
+        assert_eq!(invalid_reason(&[], "app-misc/a )"), syntax("no matching '(' for ')', token 2"));
+        assert_eq!(
+            invalid_reason(&["flag"], "flag? app-misc/a"),
+            syntax("expected: '(', got: 'app-misc/a', token 2")
+        );
+        assert_eq!(
+            invalid_reason(&["flag"], "app-misc/a flag?"),
+            syntax("Missing '(' at end of string")
+        );
+        assert_eq!(invalid_reason(&[], "|| ||"), syntax("expected: '(', got: '||', token 2"));
+        assert_eq!(
+            invalid_reason(&[], "|| ( )"),
+            syntax("expected: dependency string, got: ')', token 2")
+        );
+        assert_eq!(
+            invalid_reason(&[], "app-misc/a -> b"),
+            syntax("SRC_URI arrow are only allowed in SRC_URI: token 2")
+        );
+        // The atom inside the group fails before the group's conditional.
+        assert_eq!(invalid_reason(&[], "flag? ( bogus )"), syntax("Invalid atom (bogus), token 3"));
+        assert_eq!(
+            invalid_reason(&[], "flag? ( app-misc/a )"),
+            Some(
+                "IUSE.missing: DEPEND: USE flag 'flag' referenced in conditional 'flag?' is not in IUSE"
+                    .to_string()
+            )
+        );
+        assert_eq!(invalid_reason(&["flag"], "|| ( app-misc/a flag? ( app-misc/b ) )"), None);
+        // Atom.__init__ -> _use_dep: an item failing _get_usedep_re raises
+        // InvalidAtom("Invalid use dep: '<item>'"), which use_reduce wraps.
+        assert_eq!(
+            invalid_reason(&[], "app-misc/c app-misc/d[ok,bad=(+)]"),
+            syntax("Invalid atom (Invalid use dep: 'bad=(+)'), token 2")
+        );
+        assert_eq!(
+            invalid_reason(&[], "app-misc/d[!bad]"),
+            syntax("Invalid atom (Invalid use dep: '!bad'), token 1")
+        );
+        // _use_dep.__init__: a default conflicting with an earlier item for
+        // the same flag names that item.
+        assert_eq!(
+            invalid_reason(&[], "app-misc/d[dup(+),ok,dup(-)?]"),
+            syntax("Invalid atom (Invalid use dep: 'dup(-)?'), token 1")
+        );
+        assert_eq!(invalid_reason(&["dup"], "app-misc/d[dup,-dup,dup=]"), None);
+    }
+
+    // Portage Package._metadata_exception(k, e) files an error with no
+    // categorized part under qacat ("dependency.syntax" for every key ending
+    // in DEPEND, k + ".syntax" otherwise), and depgraph._get_masking_status lists Package.invalid, a dict
+    // keyed by msg_type, group by group in first-insertion order. So the
+    // DEPEND and RDEPEND syntax errors come out together, before the
+    // categorized PDEPEND error that was recorded between them.
+    #[test]
+    fn invalid_reasons_group_dependency_syntax_errors_in_insertion_order() {
+        let metadata = PackageMetadata {
+            eapi: Some("5".to_string()),
+            deps: BTreeMap::from([
+                ("DEPEND".to_string(), "bogus".to_string()),
+                ("PDEPEND".to_string(), "flag? ( app-misc/c )".to_string()),
+                ("RDEPEND".to_string(), "app-misc/c other".to_string()),
+            ]),
+            ..PackageMetadata::default()
+        };
+        assert_eq!(
+            ResolveParams::default()
+                .invalid_metadata(&metadata)
+                .into_iter()
+                .map(|entry| format!("invalid: {}", entry.message))
+                .collect::<Vec<_>>(),
+            vec![
+                "invalid: DEPEND: Invalid atom (bogus), token 1".to_string(),
+                "invalid: RDEPEND: Invalid atom (other), token 2".to_string(),
+                "invalid: PDEPEND: USE flag 'flag' referenced in conditional 'flag?' is not in IUSE"
+                    .to_string(),
+            ]
+        );
+        let built = PackageMetadata {
+            eapi: Some("5".to_string()),
+            deps: BTreeMap::from([("RDEPEND".to_string(), "app-misc/c:0/1=".to_string())]),
+            ..PackageMetadata::default()
+        };
+        assert_eq!(
+            ResolveParams::default()
+                .invalid_metadata_for(&built, false)
+                .first()
+                .map(|entry| format!("{}: {}", entry.category, entry.message))
+                .as_deref(),
+            Some("dependency.syntax: RDEPEND: Improper context for slot-operator \"built\" atom syntax: app-misc/c:0/1=")
+        );
     }
 
     // Portage dep Atom.__init__ with eapi (tests/dep/testAtom eapi cases):
@@ -8433,7 +8692,83 @@ mod conditional_use_dep_tests {
         assert!(!invalid("2", &[], "DEPEND", "!!app-misc/child"));
         assert!(invalid("4", &[], "DEPEND", "app-misc/child:="));
         assert!(invalid("4", &[], "DEPEND", "app-misc/child:0/1"));
-        assert!(!invalid("5", &[], "DEPEND", "app-misc/child:0/1="));
+        assert!(!invalid("5", &[], "DEPEND", "app-misc/child:0/1"));
         assert!(invalid("8", &[], "DEPEND", "app-misc/child::gentoo"));
+    }
+
+    // Portage versions._get_slot_re / Package.__init__ (SLOT.invalid): no
+    // sub-slot before EAPI 5, and a slot name never starts with '+', '.' or '-'.
+    #[test]
+    fn slot_invalid_for_eapi_masks_package() {
+        assert!(invalid("4", &[], "SLOT", "0/1"));
+        assert!(!invalid("5", &[], "SLOT", "0/1"));
+        assert!(invalid("5", &[], "SLOT", "0/1/2"));
+        assert!(invalid("5", &[], "SLOT", "+x"));
+        assert!(invalid("5", &[], "SLOT", ""));
+        assert!(!invalid("5", &[], "SLOT", "x.y-z_w+"));
+    }
+
+    // Portage Package._validate_deps: an ebuild's slot-operator "built" atom
+    // is an improper context; built packages are not checked.
+    #[test]
+    fn slot_operator_built_atom_invalidates_ebuild() {
+        assert!(invalid("5", &[], "DEPEND", "app-misc/child:0/1="));
+        // A slot without a sub-slot (`:0=`) is not the built form.
+        assert!(!invalid("5", &[], "RDEPEND", "app-misc/child:0="));
+        assert!(!invalid("5", &[], "DEPEND", "app-misc/child:="));
+        let metadata = PackageMetadata {
+            eapi: Some("5".to_string()),
+            deps: BTreeMap::from([("RDEPEND".to_string(), "app-misc/child:0/1=".to_string())]),
+            ..PackageMetadata::default()
+        };
+        assert!(ResolveParams::default().invalid_metadata_for(&metadata, true).is_empty());
+        // Package._validate_deps loops `for atom in atoms: ... if
+        // atom.slot_operator_built: self._metadata_exception(k, ...)` with no
+        // break, so each built atom of each key adds its own message (blockers
+        // and atoms inside || and conditionals included, matchall), all under
+        // _metadata_exception's "dependency.syntax" qacat; _get_masking_status
+        // prints them in insertion order (keys in _dep_keys order).
+        let metadata = PackageMetadata {
+            eapi: Some("5".to_string()),
+            iuse: vec!["opt".to_string()],
+            deps: BTreeMap::from([
+                (
+                    "RDEPEND".to_string(),
+                    "alpha/one:0/1= || ( alpha/two:2/3= alpha/one ) opt? ( alpha/three:0/1= ) !alpha/four:1/2= alpha/five:0="
+                        .to_string(),
+                ),
+                ("DEPEND".to_string(), "alpha/six:4/5=".to_string()),
+            ]),
+            ..PackageMetadata::default()
+        };
+        let reasons: Vec<String> = ResolveParams::default()
+            .invalid_metadata_for(&metadata, false)
+            .into_iter()
+            .map(|entry| format!("{}: {}", entry.category, entry.message))
+            .collect();
+        let built = |key: &str, atom: &str| {
+            format!("dependency.syntax: {key}: Improper context for slot-operator \"built\" atom syntax: {atom}")
+        };
+        assert_eq!(
+            reasons,
+            vec![
+                built("DEPEND", "alpha/six:4/5="),
+                built("RDEPEND", "alpha/one:0/1="),
+                built("RDEPEND", "alpha/two:2/3="),
+                built("RDEPEND", "alpha/three:0/1="),
+                built("RDEPEND", "!alpha/four:1/2="),
+            ]
+        );
+    }
+
+    // Portage Package._validate_deps: REQUIRED_USE needs EAPI 4 and must pass
+    // check_required_use against the package's IUSE.
+    #[test]
+    fn required_use_validated_against_eapi_and_iuse() {
+        assert!(invalid("3", &["foo"], "REQUIRED_USE", "foo"));
+        assert!(!invalid("4", &["foo"], "REQUIRED_USE", "foo"));
+        assert!(invalid("4", &["foo"], "REQUIRED_USE", "|| ( foo bar )"));
+        assert!(invalid("4", &["foo", "bar"], "REQUIRED_USE", "?? ( foo bar )"));
+        assert!(!invalid("5", &["foo", "bar"], "REQUIRED_USE", "?? ( foo bar )"));
     }
 }

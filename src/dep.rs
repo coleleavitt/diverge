@@ -625,7 +625,21 @@ pub fn use_reduce_checked(
         ));
     }
 
-    let ctx = UseReduceCtx {
+    let ctx = use_reduce_ctx(options);
+
+    let working = if ctx.subset.is_some() {
+        let reduced = paren_reduce(depstr)?;
+        let selected = select_subset(&ctx, &reduced, false, false)?;
+        paren_enclose(&selected)
+    } else {
+        depstr.to_string()
+    };
+
+    Ok(reduce_tokens(&ctx, &working)?)
+}
+
+fn use_reduce_ctx<'a>(options: &UseReduceOptions<'a>) -> UseReduceCtx<'a> {
+    UseReduceCtx {
         uselist: options.uselist.iter().copied().collect(),
         masklist: options.masklist.iter().copied().collect(),
         excludeall: options.excludeall.iter().copied().collect(),
@@ -637,17 +651,7 @@ pub fn use_reduce_checked(
         is_valid_flag: options.is_valid_flag,
         token_class: options.token_class,
         empty_groups_always_true: options.empty_groups_always_true,
-    };
-
-    let working = if ctx.subset.is_some() {
-        let reduced = paren_reduce(depstr)?;
-        let selected = select_subset(&ctx, &reduced, false, false)?;
-        paren_enclose(&selected)
-    } else {
-        depstr.to_string()
-    };
-
-    reduce_tokens(&ctx, &working)
+    }
 }
 
 /// Reduces USE conditionals and converts `|| ( ... )` pairs into canonical
@@ -747,7 +751,7 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
             // SRC_URI arrow handling is intentionally out of scope for the
             // dependency-string reducer; reject it as a malformed token.
             return Err(InvalidDependString::plain(format!(
-                "SRC_URI arrow is invalid in dependency strings: token {}",
+                "SRC_URI arrow are only allowed in SRC_URI: token {}",
                 pos + 1
             )));
         } else {
@@ -1408,7 +1412,7 @@ pub fn check_required_use(
         if flag.is_empty() || !iuse_match(flag) {
             if !attrs.at_most_one_of && flag == "?" {
                 return Err(DepError(format!(
-                    "Operator '??' is invalid under EAPI '{}'",
+                    "Operator '??' is not supported with EAPI '{}'",
                     eapi.unwrap_or("")
                 )));
             }

@@ -1,0 +1,129 @@
+[
+  {
+    "thread": "T139",
+    "root_cause": "Ebuilds with an unsupported EAPI, a SLOT sub-slot before EAPI 5, REQUIRED_USE before EAPI 4, a USE dep whose default conflicts with an earlier item for the same flag, or slot-operator \"built\" atoms (:slot/sub=) were accepted by the port, while Portage's Package._validate_deps / _use_dep.__init__ mark them invalid and the masked-packages report lists them.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "99"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T139",
+    "root_cause": "Ebuilds with an unsupported EAPI, a SLOT sub-slot before EAPI 5, REQUIRED_USE before EAPI 4, a USE dep whose default conflicts with an earlier item for the same flag, or slot-operator \"built\" atoms (:slot/sub=) were accepted by the port, while Portage's Package._validate_deps / _use_dep.__init__ mark them invalid and the masked-packages report lists them.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "SLOT": "1/2",
+          "EAPI": "4"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T139",
+    "root_cause": "Ebuilds with an unsupported EAPI, a SLOT sub-slot before EAPI 5, REQUIRED_USE before EAPI 4, a USE dep whose default conflicts with an earlier item for the same flag, or slot-operator \"built\" atoms (:slot/sub=) were accepted by the port, while Portage's Package._validate_deps / _use_dep.__init__ mark them invalid and the masked-packages report lists them.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "3",
+          "IUSE": "a b",
+          "REQUIRED_USE": "|| ( a b )"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T139",
+    "root_cause": "Ebuilds with an unsupported EAPI, a SLOT sub-slot before EAPI 5, REQUIRED_USE before EAPI 4, a USE dep whose default conflicts with an earlier item for the same flag, or slot-operator \"built\" atoms (:slot/sub=) were accepted by the port, while Portage's Package._validate_deps / _use_dep.__init__ mark them invalid and the masked-packages report lists them.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "4",
+          "IUSE": "zz",
+          "RDEPEND": "net-misc/ww[zz(+),zz]"
+        },
+        "net-misc/ww-1": {
+          "EAPI": "4",
+          "IUSE": "zz"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T139",
+    "root_cause": "Ebuilds with an unsupported EAPI, a SLOT sub-slot before EAPI 5, REQUIRED_USE before EAPI 4, a USE dep whose default conflicts with an earlier item for the same flag, or slot-operator \"built\" atoms (:slot/sub=) were accepted by the port, while Portage's Package._validate_deps / _use_dep.__init__ mark them invalid and the masked-packages report lists them.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "IUSE": "yy",
+          "RDEPEND": "net-misc/zz:0/1= || ( net-misc/ww:2/3= net-misc/zz ) yy? ( net-misc/vv:0/1= )",
+          "DEPEND": "net-misc/uu:4/5="
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T139",
+    "root_cause": "Ebuilds with an unsupported EAPI, a SLOT sub-slot before EAPI 5, REQUIRED_USE before EAPI 4, a USE dep whose default conflicts with an earlier item for the same flag, or slot-operator \"built\" atoms (:slot/sub=) were accepted by the port, while Portage's Package._validate_deps / _use_dep.__init__ mark them invalid and the masked-packages report lists them.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "5",
+          "RDEPEND": "!net-misc/zz:0/1="
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  }
+]

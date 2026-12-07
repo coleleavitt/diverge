@@ -238,39 +238,37 @@ impl Atom {
         Ok(atom)
     }
 
-    /// The USE dependency item Portage's `_use_dep.__init__` refuses, which
-    /// it checks once the atom regex has matched: a `(+)` default on a flag
-    /// already in `missing_disabled` or a `(-)` default on one already in
-    /// `missing_enabled` raises `InvalidAtom(_("Invalid use dep: '%s'") % (x,))`.
-    /// Repeating a flag is otherwise allowed.
+    /// The USE dependency item Portage's `_use_dep.__init__`
+    /// (portage/dep/__init__.py) refuses once the atom regex has matched,
+    /// raising `InvalidAtom(_("Invalid use dep: '%s'") % (x,))`: an item
+    /// whose missing-flag default conflicts with an earlier item for the same
+    /// flag. It tracks missing_enabled (`(+)`), missing_disabled (`(-)`) and
+    /// no_default (no default): `(+)` conflicts with missing_disabled or
+    /// no_default, `(-)` with missing_enabled or no_default, and no default
+    /// with missing_enabled or missing_disabled. Checked against emerge:
+    /// `[x(+),x]`, `[x,x(+)]` and `[x(-),x]` are invalid, while a flag
+    /// repeated with the same default (`[x?,!x=]`, `[x,-x]`) is accepted.
     pub fn conflicting_use_default(&self) -> Option<&str> {
         let body = self.use_deps.as_deref()?;
         let body = body.strip_prefix('[')?.strip_suffix(']')?;
         let mut missing_enabled: Vec<&str> = Vec::new();
         let mut missing_disabled: Vec<&str> = Vec::new();
-        for item in body.split(',') {
-            let bare = item.trim_end_matches(['?', '=']);
-            let (flag, enabled_default) = if let Some(flag) = bare.strip_suffix("(+)") {
-                (flag, true)
-            } else if let Some(flag) = bare.strip_suffix("(-)") {
-                (flag, false)
-            } else {
-                continue;
+        let mut no_default: Vec<&str> = Vec::new();
+        body.split(',').find(|item| {
+            let Some(flag) = use_dep_item_flag(item) else {
+                return false;
             };
-            let flag = flag.trim_start_matches(['!', '-']);
-            if enabled_default {
-                if missing_disabled.contains(&flag) {
-                    return Some(item);
-                }
-                missing_enabled.push(flag);
-            } else {
-                if missing_enabled.contains(&flag) {
-                    return Some(item);
-                }
-                missing_disabled.push(flag);
+            let (own, others): (&mut Vec<&str>, [&Vec<&str>; 2]) = match use_dep_item_default(item) {
+                Some("(+)") => (&mut missing_enabled, [&missing_disabled, &no_default]),
+                Some(_) => (&mut missing_disabled, [&missing_enabled, &no_default]),
+                None => (&mut no_default, [&missing_enabled, &missing_disabled]),
+            };
+            if others.iter().any(|set| set.contains(&flag)) {
+                return true;
             }
-        }
-        None
+            own.push(flag);
+            false
+        })
     }
 
     /// Parses the atom's syntax (Portage's atom regex and its component
@@ -519,46 +517,69 @@ fn validate_use_deps(body: &str) -> Result<(), AtomError> {
     if body.is_empty() || body.starts_with(',') || body.ends_with(',') {
         return Err(AtomError::InvalidUseDependency);
     }
-
-    for token in body.split(',') {
-        if token.is_empty() {
-            return Err(AtomError::InvalidUseDependency);
-        }
-        let mut flag = token;
-        let mut bang = false;
-        if let Some(rest) = flag.strip_prefix('!') {
-            bang = true;
-            flag = rest;
-            if flag.starts_with('-') || flag.is_empty() {
-                return Err(AtomError::InvalidUseDependency);
-            }
-        } else if let Some(rest) = flag.strip_prefix('-') {
-            flag = rest;
-            if flag.ends_with('?') || flag.ends_with('=') || flag.is_empty() {
-                return Err(AtomError::InvalidUseDependency);
-            }
-        }
-
-        let had_conditional_suffix = flag.ends_with('=') || flag.ends_with('?');
-        if flag.ends_with("(+)") || flag.ends_with("(-)") {
-            flag = &flag[..flag.len() - 3];
-        }
-        if flag.ends_with('=') || flag.ends_with('?') {
-            flag = &flag[..flag.len() - 1];
-        }
-        if flag.ends_with("(+)") || flag.ends_with("(-)") {
-            flag = &flag[..flag.len() - 3];
-        }
-
-        if bang && !had_conditional_suffix {
-            return Err(AtomError::InvalidUseDependency);
-        }
-
-        if flag.is_empty() || !is_valid_flag(flag) {
-            return Err(AtomError::InvalidUseDependency);
-        }
+    if body.split(',').any(|item| use_dep_item_flag(item).is_none()) {
+        return Err(AtomError::InvalidUseDependency);
     }
     Ok(())
+}
+
+/// The first item of an atom's `[...]` USE dependency that fails
+/// `_get_usedep_re`, which Portage's `_use_dep.__init__` rejects with
+/// `Invalid use dep: '<item>'` once the rest of the atom matched the atom
+/// regex; `None` when the atom without its USE dependency does not parse
+/// (a bare InvalidAtom) or every item matches.
+pub(crate) fn invalid_use_dep_item(atom: &str, options: AtomParseOptions) -> Option<&str> {
+    let open = atom.find('[')?;
+    let body = atom[open + 1..].strip_suffix(']')?;
+    if body.is_empty() || Atom::parse_syntax(&atom[..open], options).is_err() {
+        return None;
+    }
+    body.split(',').find(|item| use_dep_item_flag(item).is_none())
+}
+
+/// The `(+)`/`(-)` default of a USE dependency item that matched
+/// `_get_usedep_re` (it sits right before the optional ? / = suffix).
+fn use_dep_item_default(item: &str) -> Option<&'static str> {
+    let item = item.strip_suffix(['?', '=']).unwrap_or(item);
+    if item.ends_with("(+)") {
+        Some("(+)")
+    } else if item.ends_with("(-)") {
+        Some("(-)")
+    } else {
+        None
+    }
+}
+
+/// Portage `_get_usedep_re` on one USE dependency item: the `!` or `-`
+/// prefix, the flag, an optional (+)/(-) default, then the optional ? or =
+/// suffix, in that order (`!` needs the suffix, `-` forbids it). Returns
+/// the flag when the item matches.
+fn use_dep_item_flag(token: &str) -> Option<&str> {
+    let mut flag = token;
+    let mut bang = false;
+    if let Some(rest) = flag.strip_prefix('!') {
+        bang = true;
+        flag = rest;
+        if flag.starts_with('-') {
+            return None;
+        }
+    } else if let Some(rest) = flag.strip_prefix('-') {
+        flag = rest;
+        if flag.ends_with('?') || flag.ends_with('=') {
+            return None;
+        }
+    }
+    let had_conditional_suffix = flag.ends_with('=') || flag.ends_with('?');
+    if had_conditional_suffix {
+        flag = &flag[..flag.len() - 1];
+    }
+    if flag.ends_with("(+)") || flag.ends_with("(-)") {
+        flag = &flag[..flag.len() - 3];
+    }
+    if bang && !had_conditional_suffix {
+        return None;
+    }
+    (!flag.is_empty() && is_valid_flag(flag)).then_some(flag)
 }
 
 fn strip_repo(input: &str, allow_repo: bool) -> Result<(&str, Option<String>), AtomError> {

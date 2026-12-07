@@ -2860,7 +2860,41 @@ fn read_contained(root: &Path, path: &Path) -> Result<SourceFile, RepositoryErro
     Ok(SourceFile { content, mtime_ns })
 }
 
+/// Portage `EbuildMetadataPhase._start`: an ebuild whose head `EAPI=`
+/// assignment (`_parse_eapi_ebuild_head`) names an EAPI `eapi_is_supported`
+/// rejects is never sourced. Its metadata is `{"EAPI": eapi}` alone, so the
+/// package stays in the tree and `get_mask_info` masks it as `EAPI <eapi>`.
+/// Returns that EAPI, or `None` when the head EAPI is supported or unreadable.
+pub(super) fn unsupported_head_eapi(
+    cache: &MetadataCache,
+    ebuild_path: &Path,
+) -> Option<String> {
+    let canonical_root = cache.canonical_root().ok()?;
+    let ebuild = read_contained(&canonical_root, ebuild_path).ok()?;
+    let eapi = declared_head_eapi(&String::from_utf8_lossy(&ebuild.content), ebuild_path).ok()?;
+    // Portage _pms_eapi_re: the value is `[A-Za-z0-9+_.-]*`.
+    let well_formed = !eapi.is_empty()
+        && eapi
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '.' | '-'));
+    (well_formed && supported_eapi_number(&eapi).is_none()).then_some(eapi)
+}
+
 fn parse_eapi_head(content: &str, path: &Path) -> Result<String, RepositoryError> {
+    let eapi = declared_head_eapi(content, path)?;
+    if supported_eapi_number(&eapi).is_none() {
+        let line = content
+            .lines()
+            .position(|raw| raw.trim().starts_with("EAPI="))
+            .map_or(0, |index| index + 1);
+        return Err(metadata_error(path, line, format!("unsupported EAPI '{eapi}'")));
+    }
+    Ok(eapi)
+}
+
+/// The EAPI the ebuild's first non-blank, non-comment line assigns ("0" when
+/// that line is not an `EAPI=` assignment), whether or not it is supported.
+fn declared_head_eapi(content: &str, path: &Path) -> Result<String, RepositoryError> {
     for (index, raw) in content.lines().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -2874,15 +2908,7 @@ fn parse_eapi_head(content: &str, path: &Path) -> Result<String, RepositoryError
         if words.len() != 1 {
             return Err(metadata_error(path, index + 1, "invalid EAPI assignment"));
         }
-        let eapi = restore_literal_dollars(&words[0]);
-        if supported_eapi_number(&eapi).is_none() {
-            return Err(metadata_error(
-                path,
-                index + 1,
-                format!("unsupported EAPI '{eapi}'"),
-            ));
-        }
-        return Ok(eapi);
+        return Ok(restore_literal_dollars(&words[0]));
     }
     Ok("0".to_string())
 }

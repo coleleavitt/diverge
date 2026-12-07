@@ -357,3 +357,52 @@ fn conflicting_use_dep_defaults_mask_the_ebuild() {
         )
     );
 }
+
+fn add_ebuild_text(root: &Path, cat_pkg_ver: &str, body: &str) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        body,
+    );
+}
+
+/// Portage `EbuildMetadataPhase._start` keeps an ebuild whose head EAPI is
+/// unsupported with metadata `{"EAPI": eapi}`; `get_mask_info` gives it the
+/// single reason `EAPI <eapi>` (no package.mask or keyword reason), and
+/// `_show_unsatisfied_dep` prints the wrapped upgrade note after
+/// `show_masked_packages` reports an EAPI mask.
+#[test]
+fn an_unsupported_eapi_ebuild_is_reported_as_eapi_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "sys-apps/top-1", "amd64", "", ">=sys-apps/low-2");
+    add_ebuild(dir.path(), "sys-apps/low-1", "amd64", "", "");
+    add_ebuild_text(dir.path(), "sys-apps/low-2", "EAPI=42\nSLOT=0\nKEYWORDS=\"~amd64\"\n");
+    add_ebuild_text(dir.path(), "sys-apps/low-3", "# header\nEAPI=\"x-y\"\n");
+    write(&dir.path().join("etc/portage/package.mask"), "=sys-apps/low-2\n");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "sys-apps/top"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \">=sys-apps/low-2\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - sys-apps/low-3::gentoo (masked by: EAPI x-y)\n\
+             - sys-apps/low-2::gentoo (masked by: EAPI 42)\n\
+             \n\
+             The current version of portage supports EAPI '9'. You must upgrade to a\n\
+             newer version of portage before EAPI masked packages can be installed.\n\
+             (dependency required by \"sys-apps/top-1::gentoo\" [ebuild])\n\
+             (dependency required by \"sys-apps/top\" [argument])\n\
+             {MASK_DOCS}"
+        )
+    );
+    // The supported older version still resolves.
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let streams =
+        session.pretend_streams(&EmergeRequest::parse(["-p", "sys-apps/low"]).unwrap());
+    assert!(streams.0.contains("sys-apps/low-1"), "{}", streams.0);
+}
