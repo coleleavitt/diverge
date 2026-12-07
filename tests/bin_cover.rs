@@ -64,11 +64,32 @@ fn binary_version_and_search() {
 fn binary_cli_error_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
     fixture(dir.path());
-    // Errors raised after argparse (here two actions) exit 1.
-    let out = run(&["--info", "--version"], dir.path());
+    // An EMERGE_DEFAULT_OPTS that shlex.split cannot split has no message of
+    // emerge's own (Python raises ValueError), so diverge reports it under its
+    // own name and exits 1.
+    write(
+        &dir.path().join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nEMERGE_DEFAULT_OPTS=\"'unterminated\"\n",
+    );
+    let out = run(&["-p", "app-misc/hello"], dir.path());
     assert!(!out.status.success());
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("diverge:"));
+}
+
+#[test]
+fn binary_multiple_actions_print_portage_text() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    // Errors raised after argparse (here two actions) exit 1, with
+    // `_emerge/main.py` multiple_actions' text; the `actions` frozenset puts
+    // "version" before "info".
+    let out = run(&["--info", "--version"], dir.path());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "\n!!! Multiple actions requested... Please choose one only.\n!!! 'version' or 'info'\n\n"
+    );
 }
 
 #[test]
@@ -84,6 +105,35 @@ fn binary_argparse_error_exits_two() {
         String::from_utf8_lossy(&out.stderr)
             .contains(": error: unrecognized arguments: --definitely-not-an-option")
     );
+}
+
+/// `_emerge/main.py` emerge_main's first `parse_opts(args, silent=True)`
+/// makes no value or search-term checks. The second pass, over
+/// EMERGE_DEFAULT_OPTS and the command line, reaches run_action, whose
+/// --pkg-format check runs before action_search looks for search terms; a
+/// --jobs value from EMERGE_DEFAULT_OPTS fails parse_opts' check there.
+#[test]
+fn binary_default_opts_checked_before_missing_search_terms() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    for (opts, code, suffix) in [
+        (
+            "--pkg-format=zip",
+            1,
+            ": --pkg-format is not set correctly. Format 'zip' is not supported.\n",
+        ),
+        ("--jobs=many", 2, ": error: Invalid --jobs parameter: 'many'\n\n"),
+    ] {
+        write(
+            &dir.path().join("etc/portage/make.conf"),
+            &format!("ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nEMERGE_DEFAULT_OPTS=\"{opts}\"\n"),
+        );
+        let out = run(&["--search"], dir.path());
+        assert_eq!(out.status.code(), Some(code), "{opts}");
+        assert!(out.stdout.is_empty(), "{opts}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.ends_with(suffix), "{opts}: {stderr}");
+    }
 }
 
 #[test]

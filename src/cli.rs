@@ -10,6 +10,8 @@
 //! Parsing is split from execution: this module produces a typed
 //! [`EmergeRequest`]; the actions layer (and resolver/executor) consume it.
 
+use std::collections::BTreeMap;
+
 use crate::atom::{Atom, AtomParseOptions, DEPENDENCY_ATOM_OPTIONS};
 
 /// The top-level emerge action. Exactly one action is in effect per request;
@@ -37,6 +39,55 @@ pub enum EmergeAction {
 }
 
 impl EmergeAction {
+    /// The name `_emerge.main.parse_opts` gives this action: the option string
+    /// without its leading `--` (`myaction = action_opt`), as
+    /// `multiple_actions` prints it.
+    pub fn option_name(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Deselect => "deselect",
+            Self::Sync => "sync",
+            Self::Metadata => "metadata",
+            Self::Search => "search",
+            Self::Info => "info",
+            Self::Depclean => "depclean",
+            Self::Unmerge => "unmerge",
+            Self::Prune => "prune",
+            Self::Clean => "clean",
+            Self::RageClean => "rage-clean",
+            Self::Config => "config",
+            Self::ListSets => "list-sets",
+            Self::CheckNews => "check-news",
+            Self::Regen => "regen",
+            Self::Version => "version",
+            Self::Help => "help",
+            Self::Moo => "moo",
+        }
+    }
+
+    /// Position of this action in the `actions` frozenset iteration order
+    /// (fixed by PYTHONHASHSEED=0). `parse_opts` registers the argparse
+    /// action options with `for action_opt in actions`, so the usage line
+    /// lists them in that order too, and it walks the same frozenset when it
+    /// picks `myaction` and calls `multiple_actions(myaction, action_opt)`.
+    fn frozenset_position(self) -> usize {
+        let option = format!("--{}", self.option_name());
+        USAGE_ACTIONS
+            .iter()
+            .position(|(name, _)| *name == option)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// True for actions whose positional arguments `_emerge.actions.run_action`
+    /// never looks at (`--version`, `--list-sets`, `--help`, `--moo`,
+    /// `--check-news`): emerge ignores them, it does not reject them.
+    fn ignores_targets(self) -> bool {
+        matches!(
+            self,
+            Self::Version | Self::ListSets | Self::Help | Self::Moo | Self::CheckNews
+        )
+    }
+
     /// True when this action operates on a package list (and therefore
     /// validates/keeps atom targets).
     /// Whether the action checks its arguments itself instead of through
@@ -310,6 +361,13 @@ pub enum CliError {
         first: EmergeAction,
         second: EmergeAction,
     },
+    /// `--pkg-format` names a format `run_action` does not support.
+    UnsupportedPkgFormat(String),
+    /// argparse stored an empty string (`--jobs=`) that a `parse_opts` value
+    /// check rejects: "Invalid --jobs parameter: ''". Kept apart from an
+    /// [`Self::InvalidOptionValue`] with an empty value, which is argparse's
+    /// own "expected one argument".
+    EmptyParameter(String),
 }
 
 impl std::fmt::Display for CliError {
@@ -388,6 +446,11 @@ impl std::fmt::Display for CliError {
             Self::MultipleActions { first, second } => {
                 write!(f, "multiple actions requested: {first:?} and {second:?}")
             }
+            Self::UnsupportedPkgFormat(format) => write!(
+                f,
+                "--pkg-format is not set correctly. Format '{format}' is not supported."
+            ),
+            Self::EmptyParameter(option) => writeln!(f, "Invalid {option} parameter: ''"),
         }
     }
 }
@@ -422,7 +485,27 @@ impl CliError {
                 | Self::AmbiguousOption { .. }
                 | Self::MissingOptionValue { .. }
                 | Self::InvalidOptionValue { .. }
+                | Self::EmptyParameter(_)
         )
+    }
+
+    /// The text emerge writes to stderr for an error it reports itself, after
+    /// argparse succeeded (each one exits with status 1), or None for argparse
+    /// usage errors and errors emerge reports some other way.
+    pub fn emerge_stderr(&self) -> Option<String> {
+        match self {
+            // _emerge.main.multiple_actions.
+            Self::MultipleActions { first, second } => Some(format!(
+                "\n!!! Multiple actions requested... Please choose one only.\n!!! '{}' or '{}'\n\n",
+                first.option_name(),
+                second.option_name()
+            )),
+            // _emerge.actions.run_action: each line through writemsg_level,
+            // prefixed with "!!! ".
+            Self::InvalidTarget { .. } => self.portage_stderr(),
+            Self::UnsupportedPkgFormat(_) => Some(format!("{}: {self}\n", program_name())),
+            _ => None,
+        }
     }
 }
 
@@ -1078,6 +1161,19 @@ pub(crate) fn short_to_long(flag: char) -> Option<&'static str> {
 
 struct Parser {
     actions: Vec<EmergeAction>,
+    /// Arguments argparse matched to no option. `parse_args` collects them
+    /// all and reports them together ("unrecognized arguments: A B") once
+    /// parsing ends, so an error argparse raises while parsing a later
+    /// argument (a bad choice, a missing value) wins over them.
+    unrecognized: Vec<String>,
+    /// The raw strings argparse stored for the options `parse_opts` checks
+    /// itself ([`PARSE_OPTS_CHECKS`], `--search-similarity`): the last value
+    /// given (argparse's "store") or, for the atom-list options, every value
+    /// ("append"). [`Parser::parse_opts_checks`] validates them.
+    stored_values: BTreeMap<&'static str, Vec<String>>,
+    /// Run the checks `_emerge.actions.run_action` makes before it looks at
+    /// the arguments (the `--pkg-format` check), as the emerge command does.
+    run_action_checks: bool,
     options: EmergeOptions,
     raw_targets: Vec<String>,
     sets: Vec<String>,
@@ -1088,6 +1184,9 @@ impl Parser {
     fn new() -> Self {
         Self {
             actions: Vec::new(),
+            unrecognized: Vec::new(),
+            stored_values: BTreeMap::new(),
+            run_action_checks: false,
             options: EmergeOptions {
                 regex_search_auto: YesNo::Yes,
                 ..EmergeOptions::default()
@@ -1114,7 +1213,29 @@ impl Parser {
     }
 
     /// Applies one normalized long option (`name`) with an optional `=value`.
+    /// For an option `parse_opts` validates itself, argparse only stores the
+    /// string, so the value is recorded for [`Parser::parse_opts_checks`] and
+    /// a value that check rejects is not applied here.
     fn apply_long(&mut self, name: &str, value: Option<&str>) -> Result<(), CliError> {
+        if let Some(option) = parse_opts_checked_option(name)
+            // A bare `--jobs`/`--deep`/`--load-average` stores argparse's
+            // const "True"; for the other options a missing value is argparse's
+            // own error, raised by apply_long_value.
+            && let Some(raw) = value.or(OPTIONAL_TRUE_CONST.contains(&option).then_some("True"))
+        {
+            let stored = self.stored_values.entry(option).or_default();
+            if !is_atom_list_option(option) {
+                stored.clear();
+            }
+            stored.push(raw.to_string());
+            if parse_opts_rejects(option, &[raw.to_string()]).is_some() {
+                return Ok(());
+            }
+        }
+        self.apply_long_value(name, value)
+    }
+
+    fn apply_long_value(&mut self, name: &str, value: Option<&str>) -> Result<(), CliError> {
         if let Some(value) = value
             && (action_for(name).is_some() || is_switch(name))
         {
@@ -1554,8 +1675,12 @@ impl Parser {
             }
 
             for (index, flag) in pending.char_indices() {
-                let long = short_to_long(flag)
-                    .ok_or_else(|| CliError::UnknownOption(format!("-{}", &pending[index..])))?;
+                let Some(long) = short_to_long(flag) else {
+                    // argparse keeps the rest of the cluster as one
+                    // unrecognized argument.
+                    self.unrecognized.push(format!("-{}", &pending[index..]));
+                    return Ok(());
+                };
                 if flag == 'X' {
                     let value_start = index + flag.len_utf8();
                     let value = if value_start < pending.len() {
@@ -1867,6 +1992,100 @@ fn is_switch(name: &str) -> bool {
     )
 }
 
+/// `portage.const.SUPPORTED_BINPKG_FORMATS`, the values `run_action` accepts
+/// for `--pkg-format`.
+const SUPPORTED_BINPKG_FORMATS: &[&str] = &["tar", "rpm"];
+
+/// The option values `_emerge.main.parse_opts` validates itself after its
+/// `for action_opt in actions` loop (each through `parser.error`, skipped
+/// when `silent`), in the order the checks run. research/portage is not
+/// readable from this worktree, so the order was measured against emerge
+/// with pairs of bad values (the first one checked is the one reported,
+/// whatever the command-line order): the `_find_bad_atoms` atom-list checks
+/// (--buildpkg-exclude, --exclude, --getbinpkg-exclude, --getbinpkg-include,
+/// --reinstall-atoms, --rebuild-exclude, --rebuild-ignore, --usepkg-exclude,
+/// --usepkg-include, --useoldpkg-atoms), then --backtrack, --deep, --jobs,
+/// --jobs-tmpdir-require-free-gb, --load-average and
+/// --rebuilt-binaries-timestamp. A `multiple_actions` abort wins over all of
+/// them; `--search-similarity` is checked before that loop.
+const PARSE_OPTS_CHECKS: &[&str] = &[
+    "--buildpkg-exclude",
+    "--exclude",
+    "--getbinpkg-exclude",
+    "--getbinpkg-include",
+    "--reinstall-atoms",
+    "--rebuild-exclude",
+    "--rebuild-ignore",
+    "--usepkg-exclude",
+    "--usepkg-include",
+    "--useoldpkg-atoms",
+    "--backtrack",
+    "--deep",
+    "--jobs",
+    "--jobs-tmpdir-require-free-gb",
+    "--load-average",
+    "--rebuilt-binaries-timestamp",
+];
+
+/// The checked options argparse declares with `nargs="?"` and
+/// `const="True"`, so a bare option stores "True".
+const OPTIONAL_TRUE_CONST: &[&str] = &["--deep", "--jobs", "--load-average"];
+
+/// The option `parse_opts` checks itself, as its static name.
+fn parse_opts_checked_option(name: &str) -> Option<&'static str> {
+    PARSE_OPTS_CHECKS
+        .iter()
+        .chain(&["--search-similarity"])
+        .copied()
+        .find(|option| *option == name)
+}
+
+/// The atom-list options, which argparse declares with `action="append"`.
+fn is_atom_list_option(option: &str) -> bool {
+    option == "--buildpkg-exclude" || STRICT_ATOM_LIST_OPTIONS.contains(&option)
+}
+
+/// What `parse_opts` reports for the stored `values` of `option`, or None
+/// when it accepts them: for an atom-list option the bad atoms of every value
+/// joined by "," (`_find_bad_atoms`), otherwise the last value when its
+/// check fails. An empty value passes the checks guarded by
+/// `if myoptions.<option>:` and fails the --backtrack, --deep and --jobs
+/// checks (measured: "Invalid --jobs parameter: ''"). NaN passes the range
+/// checks, as Python's comparisons with nan are false.
+fn parse_opts_rejects(option: &str, values: &[String]) -> Option<String> {
+    if is_atom_list_option(option) {
+        let less_strict = option == "--buildpkg-exclude";
+        let bad: Vec<&str> = values
+            .iter()
+            .flat_map(|value| value.split_whitespace())
+            .filter(|token| !is_valid_atom_list_token(token, less_strict))
+            .collect();
+        return (!bad.is_empty()).then(|| bad.join(","));
+    }
+    let value = values.last()?;
+    let accepted = match option {
+        "--backtrack" => parse_nonnegative_integer(value).is_some(),
+        "--deep" => value == "True" || parse_nonnegative_integer(value).is_some(),
+        "--jobs" => {
+            matches!(value.as_str(), "True" | "y" | "n") || parse_signed_integer(value).is_some()
+        }
+        "--jobs-tmpdir-require-free-gb" => {
+            value.is_empty() || parse_signed_integer(value).is_some()
+        }
+        "--load-average" => {
+            matches!(value.as_str(), "True" | "") || parse_float(value).is_some_and(|v| v > 0.0 || v.is_nan())
+        }
+        "--rebuilt-binaries-timestamp" => {
+            value.is_empty() || parse_nonnegative_integer(value).is_some()
+        }
+        "--search-similarity" => {
+            value.is_empty() || parse_float(value).is_some_and(|v| v.is_nan() || (0.0..=100.0).contains(&v))
+        }
+        _ => true,
+    };
+    (!accepted).then(|| value.clone())
+}
+
 /// Atom-list options `_emerge/main.py` checks with `_find_bad_atoms` and
 /// `less_strict=False` (only package names and slot atoms, with wildcards).
 const STRICT_ATOM_LIST_OPTIONS: &[&str] = &[
@@ -2033,6 +2252,45 @@ impl EmergeRequest {
         parse_args(args)?.finish()
     }
 
+    /// Parses the arguments of the emerge command itself: as [`Self::parse`],
+    /// plus the checks `_emerge.actions.run_action` makes before it reads the
+    /// arguments (an unsupported `--pkg-format`).
+    pub fn parse_emerge_command<I, S>(args: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut parser = parse_args(args)?;
+        parser.run_action_checks = true;
+        parser.finish()
+    }
+
+    /// emerge_main's first `parse_opts(args, silent=True)`, made before the
+    /// config is loaded to read the options that locate it (`--root`,
+    /// `--config-root`, `--color`, `--help`). It reports only argparse's
+    /// errors, the `--search-similarity` check and `multiple_actions`; the
+    /// value checks, `run_action`'s checks (`--pkg-format`, the search
+    /// terms, the atoms) wait for the second pass
+    /// ([`Self::parse_emerge_command_with_default_opts`]). `targets` is left
+    /// empty.
+    pub fn parse_emerge_preliminary<I, S>(args: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut parser = parse_args(args)?;
+        let action = parser.parse_opts_checks(true)?;
+        normalize_options(&mut parser.options);
+        Ok(Self {
+            action,
+            options: parser.options,
+            targets: Vec::new(),
+            raw_targets: parser.raw_targets,
+            sets: parser.sets,
+            raw_args: parser.raw_args,
+        })
+    }
+
     /// Parses command-line arguments with an explicit `EMERGE_DEFAULT_OPTS`
     /// value. Defaults are shell-split and prepended, unless the command line
     /// enables `--ignore-default-opts` (including via an abbreviation). Like
@@ -2042,25 +2300,60 @@ impl EmergeRequest {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let args: Vec<String> = args.into_iter().map(Into::into).collect();
-        let command_line = parse_args(args.iter().cloned())?;
-        command_line.selected_action()?;
-        if command_line.options.ignore_default_opts {
-            return command_line.finish();
-        }
+        parse_with_default_opts(args, default_opts, false)
+    }
 
-        let mut merged = split_default_opts(default_opts)?;
-        if merged.is_empty() {
-            return command_line.finish();
-        }
-        merged.extend(args);
-        parse_args(merged)?.finish()
+    /// [`Self::parse_with_default_opts`] for the emerge command, with the
+    /// checks of [`Self::parse_emerge_command`].
+    pub fn parse_emerge_command_with_default_opts<I, S>(
+        args: I,
+        default_opts: &str,
+    ) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        parse_with_default_opts(args, default_opts, true)
     }
 }
 
+fn parse_with_default_opts<I, S>(
+    args: I,
+    default_opts: &str,
+    run_action_checks: bool,
+) -> Result<EmergeRequest, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    // _emerge.main.emerge_main parses the command line twice: first
+    // `parse_opts(args, silent=True)` (argparse, --search-similarity and
+    // multiple_actions only), then, once the config is loaded,
+    // `parse_opts(tmpcmdline)` over EMERGE_DEFAULT_OPTS (unless
+    // --ignore-default-opts) followed by the command line, whose value checks
+    // and run_action's checks are the ones that report.
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let command_line = parse_args(args.iter().cloned())?;
+    command_line.parse_opts_checks(true)?;
+    let mut tmpcmdline = Vec::new();
+    if !command_line.options.ignore_default_opts {
+        tmpcmdline = split_default_opts(default_opts)?;
+    }
+    tmpcmdline.extend(args);
+    let mut parser = parse_args(tmpcmdline)?;
+    parser.run_action_checks = run_action_checks;
+    parser.finish()
+}
+
 impl Parser {
+    /// `parse_opts`' `for action_opt in actions` loop: the first action set in
+    /// the frozenset's order becomes `myaction`, and the next one set aborts
+    /// with `multiple_actions(myaction, action_opt)`, whatever order the
+    /// command line gave them in.
     fn selected_action(&self) -> Result<EmergeAction, CliError> {
-        match self.actions.as_slice() {
+        let mut actions = self.actions.clone();
+        actions.sort_by_key(|action| action.frozenset_position());
+        match actions.as_slice() {
             [first, second, ..] => Err(CliError::MultipleActions {
                 first: *first,
                 second: *second,
@@ -2071,9 +2364,59 @@ impl Parser {
         }
     }
 
+    /// The checks `_emerge.main.parse_opts` makes once argparse has parsed
+    /// the arguments, in its order: argparse reports the unrecognized
+    /// arguments, then `--search-similarity` is checked, then the `for
+    /// action_opt in actions` loop aborts on a second action
+    /// (`multiple_actions`), then, unless `silent` (emerge_main's first,
+    /// pre-config pass), the stored values of [`PARSE_OPTS_CHECKS`] are
+    /// checked in that order. Returns the selected action.
+    fn parse_opts_checks(&self, silent: bool) -> Result<EmergeAction, CliError> {
+        if !self.unrecognized.is_empty() {
+            return Err(CliError::UnknownOption(self.unrecognized.join(" ")));
+        }
+        self.check_stored_value("--search-similarity")?;
+        let action = self.selected_action()?;
+        if !silent {
+            for option in PARSE_OPTS_CHECKS {
+                self.check_stored_value(option)?;
+            }
+        }
+        Ok(action)
+    }
+
+    /// `parser.error` for a stored value `parse_opts` rejects.
+    fn check_stored_value(&self, option: &str) -> Result<(), CliError> {
+        let Some(values) = self.stored_values.get(option) else {
+            return Ok(());
+        };
+        match parse_opts_rejects(option, values) {
+            None => Ok(()),
+            Some(value) if value.is_empty() => Err(CliError::EmptyParameter(option.to_string())),
+            Some(value) => Err(CliError::InvalidOptionValue {
+                option: option.to_string(),
+                value,
+            }),
+        }
+    }
+
     fn finish(mut self) -> Result<EmergeRequest, CliError> {
         normalize_options(&mut self.options);
-        let action = self.selected_action()?;
+        let action = self.parse_opts_checks(false)?;
+        // _emerge.main.emerge_main answers --help and --moo before it loads the
+        // config; every other action reaches run_action, which rejects a
+        // --pkg-format not in portage.const.SUPPORTED_BINPKG_FORMATS
+        // before the search terms or the atoms are looked at.
+        // parse_opts stores an argument option only when its value is
+        // non-empty, so `--pkg-format=` leaves it unset.
+        if self.run_action_checks
+            && !matches!(action, EmergeAction::Help | EmergeAction::Moo)
+            && let Some(format) = self.options.pkg_format.as_deref()
+            && !format.is_empty()
+            && !SUPPORTED_BINPKG_FORMATS.contains(&format)
+        {
+            return Err(CliError::UnsupportedPkgFormat(format.to_string()));
+        }
         finish(
             action,
             self.options,
@@ -2103,7 +2446,13 @@ where
                 Some((n, v)) => (format!("--{n}"), Some(v.to_string())),
                 None => (arg.clone(), None),
             };
-            let resolved = resolve_long_option(&name, &arg)?;
+            let resolved = match resolve_long_option(&name, &arg) {
+                Err(CliError::UnknownOption(unknown)) => {
+                    parser.unrecognized.push(unknown);
+                    continue;
+                }
+                resolved => resolved?,
+            };
             let name = resolved.name;
             let value = if value.is_none() {
                 match value_spec(name) {
@@ -2171,10 +2520,19 @@ fn finish(
         return Err(CliError::MissingSearchTerm);
     }
 
+    // run_action checks every argument of --info with is_valid_package_atom
+    // and aborts on the first invalid one, as it does for the package actions.
+    if action == EmergeAction::Info {
+        for target in &raw_targets {
+            parse_target_atom(target)?;
+        }
+    }
+
     // Actions that take neither atoms nor free terms reject stray targets,
     // unless a package set was given (e.g. `--depclean @world`).
     if !action.takes_targets()
         && !action.takes_free_terms()
+        && !action.ignores_targets()
         && let Some(target) = raw_targets.first()
         && (sets.is_empty() || action == EmergeAction::Info)
     {
@@ -2209,8 +2567,10 @@ fn parse_target_atom(target: &str) -> Result<Option<Atom>, CliError> {
         target: target.to_string(),
         reason,
     };
+    // A name without a category is resolved later; check_target holds the
+    // is_valid_package_atom rule for it.
     if is_deferred_package_name(target) {
-        return Ok(None);
+        return check_target(target).map(|()| None);
     }
 
     let atom = Atom::parse_with_options(target, DEPENDENCY_ATOM_OPTIONS)

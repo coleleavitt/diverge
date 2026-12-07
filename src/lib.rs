@@ -81,6 +81,10 @@ impl RunError {
                 let parts = cli::usage_parts(indent);
                 format!("usage: {prog} {parts}\n{prog}: error: {e}\n")
             }
+            Self::Cli(e) => match e.emerge_stderr() {
+                Some(text) => text,
+                None => format!("diverge: {self}\n"),
+            },
             _ => format!("diverge: {self}\n"),
         }
     }
@@ -114,13 +118,11 @@ where
     S: Into<String>,
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
-    // This first parse only reads the color and config options, so it leaves
-    // the target check to the full parse below (run_action checks targets
-    // after parse_opts has merged EMERGE_DEFAULT_OPTS).
-    let command_line = match cli::EmergeRequest::parse_options(argv.iter().cloned()) {
-        Ok(command_line) => command_line,
-        Err(error) => return cli_failure(error),
-    };
+    // emerge_main's first, silent parse_opts pass: only the options that
+    // locate the config matter here. The search-term and target checks belong
+    // to run_action/action_search, after the second pass below.
+    let command_line =
+        cli::EmergeRequest::parse_emerge_preliminary(argv.iter().cloned()).map_err(RunError::Cli)?;
 
     // Resolve the `--color y|n` policy (else auto) into a single colorize flag.
     let color_mode = match command_line.options.color {
@@ -148,10 +150,13 @@ where
         .variables
         .get("EMERGE_DEFAULT_OPTS")
         .map_or("", String::as_str);
-    let request = match cli::EmergeRequest::parse_with_default_opts(argv, default_opts)
+    // run_action: the --pkg-format check (in the parse), then action_search's
+    // missing search terms, then the target check.
+    let request = match cli::EmergeRequest::parse_emerge_command_with_default_opts(argv, default_opts)
         .and_then(|request| request.validate_targets().map(|()| request))
     {
         Ok(request) => request,
+        Err(cli::CliError::MissingSearchTerm) => return Ok(missing_search_terms()),
         Err(error) => return cli_failure(error),
     };
 
@@ -185,6 +190,13 @@ where
     print!("{output}");
     eprint!("{problems}");
     Ok(status.unwrap_or(i32::from(resolution_failed || dispatch_failed)))
+}
+
+/// `emerge --search` without a term: `_emerge.actions.action_search` prints
+/// "emerge: no search terms provided." to stdout and returns, so emerge exits 0.
+fn missing_search_terms() -> i32 {
+    println!("{}: no search terms provided.", cli::program_name());
+    0
 }
 
 /// Writes the stderr text emerge prints for a rejected command line and

@@ -88,11 +88,19 @@ fn onlydeps_pretend_hides_requested_package_from_plan() {
 }
 
 #[test]
-fn onlydeps_handles_unqualified_versioned_targets() {
+fn onlydeps_rejects_versioned_short_names_and_resolves_bare_ones() {
     let dir = tempfile::tempdir().unwrap();
     repo_with_leaf_and_dependency(dir.path());
     let session = diverge::session::Session::load(dir.path(), dir.path()).unwrap();
-    let request = diverge::parse(["--pretend", "--onlydeps", "leaf-1"]).unwrap();
+    // Portage's is_valid_package_atom checks a name without a category as
+    // "cat/leaf-1", which has a version but no operator, so emerge rejects
+    // "leaf-1" ("'leaf-1' is not a valid package atom."). The unqualified name
+    // itself resolves through cpv_expand.
+    assert!(matches!(
+        diverge::parse(["--pretend", "--onlydeps", "leaf-1"]).and_then(|request| request.validate_targets()),
+        Err(diverge::cli::CliError::InvalidTarget { .. })
+    ));
+    let request = diverge::parse(["--pretend", "--onlydeps", "leaf"]).unwrap();
 
     let report = session.pretend(&request);
 

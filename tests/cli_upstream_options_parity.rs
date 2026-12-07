@@ -14,6 +14,7 @@ enum ErrorClass {
     InvalidTarget,
     InvalidOptionValue,
     MultipleActions,
+    UnsupportedPkgFormat,
 }
 
 fn error_class(error: &CliError) -> ErrorClass {
@@ -25,7 +26,10 @@ fn error_class(error: &CliError) -> ErrorClass {
         CliError::MissingOptionValue { .. } => ErrorClass::MissingOptionValue,
         CliError::InvalidTarget { .. } => ErrorClass::InvalidTarget,
         CliError::InvalidOptionValue { .. } => ErrorClass::InvalidOptionValue,
+        // parse_opts rejecting an empty stored value ("Invalid --jobs parameter: ''").
+        CliError::EmptyParameter(_) => ErrorClass::InvalidOptionValue,
         CliError::MultipleActions { .. } => ErrorClass::MultipleActions,
+        CliError::UnsupportedPkgFormat(_) => ErrorClass::UnsupportedPkgFormat,
         CliError::InvalidDefaultOptions(_) => unreachable!("tested through the defaults API"),
     }
 }
@@ -787,7 +791,15 @@ fn short_select_and_deselect_values_match_portage() {
 
 #[test]
 fn double_dash_terminates_option_parsing() {
-    let request = EmergeRequest::parse(["--", "--pretend", "-p"]).unwrap();
+    // After `--`, `--pretend` is a positional argument, not an option, so
+    // run_action checks it with is_valid_package_atom and rejects it as
+    // "'--pretend' is not a valid package atom." (as emerge does).
+    assert!(matches!(
+        EmergeRequest::parse(["--", "--pretend", "-p"]).and_then(|request| request.validate_targets()),
+        Err(CliError::InvalidTarget { target, .. }) if target == "--pretend"
+    ));
+    // As search terms they are kept as given.
+    let request = EmergeRequest::parse(["--search", "--", "--pretend", "-p"]).unwrap();
     assert!(!request.options.pretend);
     assert_eq!(request.raw_args, ["--pretend", "-p"]);
     assert_eq!(request.raw_targets, ["--pretend", "-p"]);
@@ -1012,7 +1024,8 @@ fn upstream_option_class_differential_table() {
         ("short optional value", &["-j4"]),
         ("short required value", &["-Xcat/pkg"]),
         ("unique abbreviation", &["--pret"]),
-        ("terminator", &["--", "--pretend"]),
+        ("terminator", &["--", "cat/pkg"]),
+        ("terminated option as a search term", &["--search", "--", "--pretend"]),
     ];
 
     for (class, args) in cases {
@@ -1075,6 +1088,11 @@ fn upstream_invalid_case_differential_table() {
             ErrorClass::MultipleActions,
         ),
         (
+            "terminated option is a package argument",
+            &["--", "--pretend"],
+            ErrorClass::InvalidTarget,
+        ),
+        (
             "syntax error precedes action conflict",
             &["--depclean", "--unmerge", "--wat"],
             ErrorClass::UnknownOption,
@@ -1087,7 +1105,10 @@ fn upstream_invalid_case_differential_table() {
     ];
 
     for (name, args, expected) in cases {
-        let error = EmergeRequest::parse(args.iter().copied()).unwrap_err();
+        // run_action's target check (validate_targets) follows the parse.
+        let error = EmergeRequest::parse(args.iter().copied())
+            .and_then(|request| request.validate_targets())
+            .unwrap_err();
         assert_eq!(error_class(&error), *expected, "{name}: {error}");
     }
 }
@@ -1244,9 +1265,13 @@ fn ignore_default_opts_is_decided_from_the_explicit_command_line() {
         assert!(!request.options.verbose);
     }
 
-    let after_terminator =
-        EmergeRequest::parse_with_default_opts(["--", "--ignore-default-opts"], "--verbose")
-            .unwrap();
+    // A search term, since run_action rejects `--ignore-default-opts` as a
+    // package atom once `--` made it a positional argument.
+    let after_terminator = EmergeRequest::parse_with_default_opts(
+        ["--search", "--", "--ignore-default-opts"],
+        "--verbose",
+    )
+    .unwrap();
     assert!(after_terminator.options.verbose);
     assert!(!after_terminator.options.ignore_default_opts);
 

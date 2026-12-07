@@ -1,0 +1,52 @@
+[
+  {
+    "thread": "T146",
+    "root_cause": "diverge checked option values while parsing, in command-line order with the first value winning, and ran the search-term and target checks in the pre-config parse, while emerge's parse_opts keeps argparse's last value, checks the stored values after the actions loop in its fixed order, and leaves --pkg-format, search terms and atoms to run_action after EMERGE_DEFAULT_OPTS is merged.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "args": [
+        "--jobs=x",
+        "--jobs=y",
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T146",
+    "root_cause": "diverge checked option values while parsing, in command-line order with the first value winning, and ran the search-term and target checks in the pre-config parse, while emerge's parse_opts keeps argparse's last value, checks the stored values after the actions loop in its fixed order, and leaves --pkg-format, search terms and atoms to run_action after EMERGE_DEFAULT_OPTS is merged.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "args": [
+        "--load-average=x",
+        "--jobs=x",
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T146",
+    "root_cause": "diverge checked option values while parsing, in command-line order with the first value winning, and ran the search-term and target checks in the pre-config parse, while emerge's parse_opts keeps argparse's last value, checks the stored values after the actions loop in its fixed order, and leaves --pkg-format, search terms and atoms to run_action after EMERGE_DEFAULT_OPTS is merged.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "user_config": {
+        "make.conf": [
+          "EMERGE_DEFAULT_OPTS=\"--pkg-format=qqfmt\""
+        ]
+      },
+      "args": [
+        "-s"
+      ]
+    }
+  }
+]

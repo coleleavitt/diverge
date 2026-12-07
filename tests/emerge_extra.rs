@@ -675,3 +675,250 @@ fn parse_opts_value_errors_use_portage_messages() {
         );
     }
 }
+
+/// `_emerge/main.py` `parse_opts` walks the `actions` frozenset (iteration
+/// order fixed by PYTHONHASHSEED=0, the order argparse lists the action
+/// options in its usage) and aborts on the second action set with
+/// `multiple_actions(myaction, action_opt)`, exit status 1, whatever order the
+/// command line gave them in.
+#[test]
+fn multiple_actions_use_portage_text_and_frozenset_order() {
+    for (args, first, second) in [
+        (&["--check-news", "--regen"][..], "regen", "check-news"),
+        (&["-pcs", "foo"], "depclean", "search"),
+        (&["-pP", "--unmerge", "x/y"], "unmerge", "prune"),
+        (&["--version", "--depclean"], "depclean", "version"),
+        (&["--rage-clean", "--list-sets"], "list-sets", "rage-clean"),
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("multiple actions");
+        assert_eq!(error.exit_code(), 1, "{args:?}");
+        assert_eq!(
+            error.stderr_text(),
+            format!(
+                "\n!!! Multiple actions requested... Please choose one only.\n!!! '{first}' or '{second}'\n\n"
+            ),
+            "{args:?}"
+        );
+    }
+}
+
+/// `parse_opts` checks the integer and atom-list option values only after its
+/// actions loop, so `multiple_actions` wins over them; argparse's own errors
+/// (wherever they sit on the command line) and the --search-similarity check
+/// come before it.
+#[test]
+fn post_action_value_checks_follow_the_multiple_actions_check() {
+    for args in [
+        &["--jobs=x", "--depclean", "--search", "y"][..],
+        &["--exclude=>=a/b-1", "--depclean", "-s", "y"],
+        &["--backtrack=x", "--depclean", "-s", "y"],
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("multiple actions");
+        assert_eq!(error.exit_code(), 1, "{args:?}");
+        assert!(error.stderr_text().contains("!!! 'depclean' or 'search'"), "{args:?}");
+    }
+    for args in [
+        &["--color=maybe", "--depclean", "--search", "y"][..],
+        &["--search-similarity=x", "--depclean", "-s", "y"],
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("argparse error");
+        assert_eq!(error.exit_code(), 2, "{args:?}");
+    }
+    let text = diverge::run(["--jobs=x", "--color=maybe", "-p", "x/y"])
+        .expect_err("argparse error")
+        .stderr_text();
+    assert!(
+        text.ends_with(": error: argument --color: invalid choice: 'maybe' (choose from 'y', 'n')\n"),
+        "{text}"
+    );
+}
+
+/// `_emerge/actions.py` `run_action` rejects a --pkg-format outside
+/// `portage.const.SUPPORTED_BINPKG_FORMATS` ("tar", "rpm") for every action
+/// but --help and --moo (answered earlier in emerge_main), before it looks at
+/// the search terms or the atoms; `parse_opts` leaves an empty value unset.
+#[test]
+fn unsupported_pkg_format_aborts_the_emerge_command() {
+    for (args, format) in [
+        (&["--pkg-format=gpkg", "--version"][..], "gpkg"),
+        (&["--pkg-format=xpak", "-p", "dev-libs/A"], "xpak"),
+        (&["--pkg-format=foo", "-p", "=dev-libs/A"], "foo"),
+        (&["--pkg-format=foo", "--search"], "foo"),
+        (&["--pkg-format=tar,rpm"], "tar,rpm"),
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("pkg-format");
+        assert_eq!(error.exit_code(), 1, "{args:?}");
+        let text = error.stderr_text();
+        assert!(
+            text.ends_with(&format!(
+                ": --pkg-format is not set correctly. Format '{format}' is not supported.\n"
+            )),
+            "{args:?}: {text}"
+        );
+        assert_eq!(text.lines().count(), 1, "{args:?}: {text}");
+    }
+    for args in [
+        &["--pkg-format=tar", "--version"][..],
+        &["--pkg-format=rpm", "--version"],
+        &["--pkg-format=", "--version"],
+        &["--pkg-format=foo", "--help"],
+        &["--pkg-format=foo", "--moo"],
+    ] {
+        assert!(EmergeRequest::parse_emerge_command(args.iter().copied()).is_ok(), "{args:?}");
+    }
+    // The request API itself keeps the value for the binary-package writer.
+    assert!(EmergeRequest::parse(["--pkg-format=gpkg", "--version"]).is_ok());
+}
+
+/// `run_action` checks every argument with `is_valid_package_atom` (a name
+/// without a category is checked as insert_category_into_atom(x, "cat")) and
+/// prints "!!! '<arg>' is not a valid package atom." plus the ebuild(5) hint,
+/// exit status 1; --info arguments are checked too.
+#[test]
+fn invalid_atom_arguments_use_portage_text() {
+    for args in [
+        &["-p", "=dev-libs/A"][..],
+        &["-p", "dev-libs/A-1"],
+        &["-pv", "foo bar"],
+        &["-pv", "cat/"],
+        &["-c", "=x/y"],
+        &["--info", "=x/y"],
+        &["-p", "dev-libs/A", "=x/y", "z/w-1"],
+    ] {
+        // diverge::run writes this text and returns 1 (cli_failure).
+        let error = EmergeRequest::parse(args.iter().copied())
+            .and_then(|request| request.validate_targets())
+            .expect_err("invalid atom");
+        let target = args.iter().find(|arg| !arg.starts_with('-') && **arg != "dev-libs/A").unwrap();
+        assert_eq!(diverge::RunError::Cli(error.clone()).exit_code(), 1, "{args:?}");
+        assert_eq!(
+            error.portage_stderr().unwrap_or_default(),
+            format!("!!! '{target}' is not a valid package atom.\n!!! Please check ebuild(5) for full details.\n"),
+            "{args:?}"
+        );
+    }
+}
+
+/// emerge never reads the arguments of --version, --list-sets, --help, --moo or
+/// --check-news, so it neither validates nor rejects them; and --search with no
+/// term prints action_search's no-search-terms message to stdout
+/// and exits 0.
+#[test]
+fn ignored_arguments_and_missing_search_terms_are_not_errors() {
+    for (args, action) in [
+        (&["--version", "foo"][..], EmergeAction::Version),
+        (&["--list-sets", "=x/y"], EmergeAction::ListSets),
+        (&["--help", "foo"], EmergeAction::Help),
+        (&["--moo", "=x/y"], EmergeAction::Moo),
+        (&["--check-news", "foo"], EmergeAction::CheckNews),
+    ] {
+        assert_eq!(EmergeRequest::parse(args.iter().copied()).unwrap().action, action);
+    }
+    assert_eq!(diverge::run(["--search"]).unwrap(), 0);
+    assert_eq!(diverge::run(["-p", "--search"]).unwrap(), 0);
+}
+
+/// `_emerge/main.py` parse_opts: argparse keeps the last value given for an
+/// option, and parse_opts checks the stored values only after its
+/// `for action_opt in actions` loop, each check in a fixed order, so an
+/// earlier bad value is overridden and the command-line order of two bad
+/// options does not matter.
+#[test]
+fn parse_opts_checks_the_last_stored_value_in_its_own_order() {
+    let request = EmergeRequest::parse(["--jobs=abc", "--jobs=3", "-p", "x/y"]).unwrap();
+    assert_eq!(request.options.jobs, Some(3));
+    assert_eq!(
+        EmergeRequest::parse(["--jobs=abc", "--jobs=def", "-p", "x/y"]),
+        Err(CliError::InvalidOptionValue {
+            option: "--jobs".to_string(),
+            value: "def".to_string(),
+        })
+    );
+    // --jobs is checked before --load-average, whatever order they come in.
+    for args in [
+        ["--load-average=abc", "--jobs=def", "-p", "x/y"],
+        ["--jobs=def", "--load-average=abc", "-p", "x/y"],
+    ] {
+        assert_eq!(
+            EmergeRequest::parse(args),
+            Err(CliError::InvalidOptionValue {
+                option: "--jobs".to_string(),
+                value: "def".to_string(),
+            }),
+            "{args:?}"
+        );
+    }
+    // --getbinpkg-include before --rebuild-exclude; atom-list options are
+    // append actions, so every value's bad atoms are reported together.
+    for args in [
+        ["--rebuild-exclude=%a", "--getbinpkg-include=%b", "--getbinpkg-include=%c x/y"],
+        ["--getbinpkg-include=%b", "--rebuild-exclude=%a", "--getbinpkg-include=%c x/y"],
+    ] {
+        assert_eq!(
+            EmergeRequest::parse(args),
+            Err(CliError::InvalidOptionValue {
+                option: "--getbinpkg-include".to_string(),
+                value: "%b,%c".to_string(),
+            }),
+            "{args:?}"
+        );
+    }
+    // A later valid --search-similarity overrides an invalid one.
+    assert!(EmergeRequest::parse(["--search-similarity=abc", "--search-similarity=50", "-s", "q"]).is_ok());
+    // argparse stores `--jobs=` as '', which the --jobs check rejects.
+    let empty = EmergeRequest::parse(["--jobs=", "-p", "x/y"]).unwrap_err();
+    assert_eq!(empty, CliError::EmptyParameter("--jobs".to_string()));
+    assert_eq!(empty.to_string(), "Invalid --jobs parameter: ''\n");
+    assert!(empty.is_usage_error());
+}
+
+/// argparse's parse_args collects every argument it cannot match and reports
+/// them together once parsing ends ("unrecognized arguments: A B"), so an
+/// error it raises while parsing a later argument wins; parse_opts' own
+/// checks (here multiple_actions and --search-similarity) come after it.
+#[test]
+fn argparse_reports_all_unrecognized_arguments_after_parsing() {
+    assert_eq!(
+        EmergeRequest::parse(["--frob-one", "-p", "--frob-two", "x/y"]),
+        Err(CliError::UnknownOption("--frob-one --frob-two".to_string()))
+    );
+    assert!(matches!(
+        EmergeRequest::parse(["--frob-one", "--color=maybe", "x/y"]),
+        Err(CliError::InvalidOptionValue { option, .. }) if option == "--color"
+    ));
+    assert_eq!(
+        EmergeRequest::parse(["--depclean", "--frob-one", "--unmerge"]),
+        Err(CliError::UnknownOption("--frob-one".to_string()))
+    );
+    assert_eq!(
+        EmergeRequest::parse(["--search-similarity=abc", "--frob-one", "-s", "q"]),
+        Err(CliError::UnknownOption("--frob-one".to_string()))
+    );
+}
+
+/// emerge_main's first `parse_opts(args, silent=True)` reports argparse's
+/// errors, the --search-similarity check and multiple_actions, but none of the
+/// value checks or run_action's checks.
+#[test]
+fn preliminary_parse_is_silent_about_value_and_run_action_checks() {
+    for args in [
+        &["--jobs=abc", "-p", "x/y"][..],
+        &["--pkg-format=zip", "-p", "x/y"],
+        &["-p", "foo bar"],
+        &["--search"],
+    ] {
+        assert!(EmergeRequest::parse_emerge_preliminary(args.iter().copied()).is_ok(), "{args:?}");
+    }
+    assert!(matches!(
+        EmergeRequest::parse_emerge_preliminary(["--depclean", "--unmerge"]),
+        Err(CliError::MultipleActions { .. })
+    ));
+    assert!(matches!(
+        EmergeRequest::parse_emerge_preliminary(["--search-similarity=abc", "-s", "q"]),
+        Err(CliError::InvalidOptionValue { .. })
+    ));
+    assert!(matches!(
+        EmergeRequest::parse_emerge_preliminary(["--frob-one"]),
+        Err(CliError::UnknownOption(_))
+    ));
+}
