@@ -84,3 +84,26 @@ fn autounmask_prefers_stable_when_available() {
     assert!(outcome.mergelist.contains(&"app-misc/W-2".to_string()));
     assert!(!outcome.mergelist.contains(&"app-misc/W-1".to_string()));
 }
+
+#[test]
+fn autounmask_reports_keyword_change_when_resolution_still_fails() {
+    // Portage's _pkg_visibility_check adds a package to
+    // _needed_unstable_keywords as soon as autounmask selects it, so a ~x86
+    // dependency is still reported when the resolution then fails on a
+    // missing one (app-misc/Missing has no ebuild).
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg_kw(&["x86"], &[("RDEPEND", "app-misc/B app-misc/Missing")]),
+        ),
+        ("app-misc/B-1", pkg_kw(&["~x86"], &[])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_autounmask(true);
+    let resolver = Resolver::new(&available, &installed, params);
+    let outcome = resolver.resolve(&["app-misc/A"]);
+    assert!(!outcome.is_success());
+    assert!(matches!(outcome.error, Some(ResolveFailure::Unsatisfied(_))), "{:?}", outcome);
+    assert_eq!(outcome.unstable_keywords, vec!["app-misc/B-1"]);
+    assert!(!outcome.needs_autounmask());
+}
