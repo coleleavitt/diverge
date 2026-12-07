@@ -30,6 +30,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -276,6 +277,10 @@ def materialize(case):
 
 
 def main():
+    # The harness stops an adapter with SIGTERM (a check runs one case in a fresh
+    # process, then kills it); without a handler Python skips the finally below and
+    # the gpg-agent outlives it.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     mode_materialize = "--materialize" in sys.argv[1:]
     out = sys.stdout
     sys.stdout = sys.stderr  # nothing but answers on the real stdout
@@ -292,6 +297,8 @@ def main():
                     answer = {"steps": KINDS[case["kind"]](case)}
             except Exception as e:  # noqa: BLE001
                 answer = {"crash": f"{type(e).__name__}: {e}"[:2000]}
+            # An agent started for this case stops with it, whatever ends the process later.
+            stop_gpg()
             out.write(json.dumps(answer) + "\n")
             out.flush()
     finally:
