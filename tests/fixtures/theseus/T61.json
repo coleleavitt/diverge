@@ -1,7 +1,36 @@
 [
   {
     "thread": "T61",
-    "root_cause": "When a missing dependency made the port backtrack to an older version that hit an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency (and checks a package's unselectable atoms before the sibling atoms that select a package, so the missing dependency fails before a sibling's USE change is recorded).",
+    "root_cause": "When a missing dependency made the port backtrack to an older version that met an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency, checking a package's unselectable atoms before the sibling atoms that select a package (depgraph._minimize_children).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/Z"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "+foo",
+          "RDEPEND": "!dev-libs/A"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T61",
+    "root_cause": "When a missing dependency made the port backtrack to an older version that met an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency, checking a package's unselectable atoms before the sibling atoms that select a package (depgraph._minimize_children).",
     "case": {
       "kind": "emerge",
       "ebuilds": {
@@ -33,36 +62,7 @@
   },
   {
     "thread": "T61",
-    "root_cause": "When a missing dependency made the port backtrack to an older version that hit an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency (and checks a package's unselectable atoms before the sibling atoms that select a package, so the missing dependency fails before a sibling's USE change is recorded).",
-    "case": {
-      "kind": "emerge",
-      "ebuilds": {
-        "dev-libs/A-1": {
-          "EAPI": "2",
-          "RDEPEND": "dev-libs/B[foo]"
-        },
-        "dev-libs/B-2": {
-          "EAPI": "2",
-          "IUSE": "foo",
-          "RDEPEND": "dev-libs/Z"
-        },
-        "dev-libs/B-1": {
-          "EAPI": "2",
-          "IUSE": "+foo",
-          "RDEPEND": "!dev-libs/A"
-        }
-      },
-      "installed": {},
-      "world": [],
-      "args": [
-        "-p",
-        "dev-libs/A"
-      ]
-    }
-  },
-  {
-    "thread": "T61",
-    "root_cause": "When a missing dependency made the port backtrack to an older version that hit an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency (and checks a package's unselectable atoms before the sibling atoms that select a package, so the missing dependency fails before a sibling's USE change is recorded).",
+    "root_cause": "When a missing dependency made the port backtrack to an older version that met an unsolvable blocker, it reported the blocker, while Portage reports the first run's missing dependency, checking a package's unselectable atoms before the sibling atoms that select a package (depgraph._minimize_children).",
     "case": {
       "kind": "emerge",
       "ebuilds": {

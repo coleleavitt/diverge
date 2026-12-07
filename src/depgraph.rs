@@ -3936,7 +3936,12 @@ impl GraphBuilder<'_> {
         self.edges.entry(cpv.to_string()).or_default();
 
         let dep_atoms = self.dependencies_of(cpv, is_target)?;
-        let dep_atoms = self.unselectable_first(dep_atoms);
+        let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
+        for probed_cpv in probed {
+            if !self.trace.selected.contains(&probed_cpv) {
+                self.trace.selected.push(probed_cpv);
+            }
+        }
         let child_depth = dependency_depth(cpv, depth);
         for dependency in dep_atoms {
             if let Some(strong) = dependency.blocker {
@@ -4029,7 +4034,14 @@ impl GraphBuilder<'_> {
     /// come first, in their order, and the atoms that select a package
     /// follow. So a missing dependency of a package is reported before a USE
     /// change a sibling atom would need.
-    fn unselectable_first(&self, dep_atoms: Vec<DependencyAtom>) -> Vec<DependencyAtom> {
+    ///
+    /// The generator still calls `_select_package` on the atoms before the
+    /// first missing one (in the dependency string that fails), which records
+    /// their keyword changes; those packages are returned second.
+    fn unselectable_first(
+        &self,
+        dep_atoms: Vec<DependencyAtom>,
+    ) -> (Vec<DependencyAtom>, Vec<String>) {
         let mut kinds: Vec<DependencyKind> = Vec::new();
         for dependency in &dep_atoms {
             if !kinds.contains(&dependency.kind) {
@@ -4037,18 +4049,34 @@ impl GraphBuilder<'_> {
             }
         }
         let mut ordered = Vec::with_capacity(dep_atoms.len());
+        let mut probed = Vec::new();
+        let mut failing_group_seen = false;
         for kind in kinds {
-            let (first, rest): (Vec<_>, Vec<_>) = dep_atoms
-                .iter()
-                .filter(|dependency| dependency.kind == kind)
-                .cloned()
-                .partition(|dependency| {
-                    dependency.blocker.is_some() || !self.dependency_selectable(dependency)
-                });
+            let mut first = Vec::new();
+            let mut rest = Vec::new();
+            let mut group_probed = Vec::new();
+            let mut missing_seen = false;
+            for dependency in dep_atoms.iter().filter(|dependency| dependency.kind == kind) {
+                if dependency.blocker.is_some() {
+                    first.push(dependency.clone());
+                } else if !self.dependency_selectable(dependency) {
+                    missing_seen = true;
+                    first.push(dependency.clone());
+                } else {
+                    if !missing_seen && let Some(cpv) = self.select_dependency(dependency) {
+                        group_probed.push(cpv);
+                    }
+                    rest.push(dependency.clone());
+                }
+            }
+            if missing_seen && !failing_group_seen {
+                failing_group_seen = true;
+                probed = group_probed;
+            }
             ordered.extend(first);
             ordered.extend(rest);
         }
-        ordered
+        (ordered, probed)
     }
 
     /// Whether Portage's `_select_package` would find a package for the
