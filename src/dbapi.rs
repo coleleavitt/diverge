@@ -411,6 +411,22 @@ impl PackageMetadata {
         }
     }
 
+    /// The flags `Package.iuse.is_valid_flag` accepts for this package
+    /// (implicit ARCH/profile flags aside). For a built package (installed
+    /// or binary) Portage's `config._iuse_implicit_cnstr` also counts every
+    /// flag recorded in its USE as implicit IUSE, so a USE dependency on
+    /// such a flag is judged by USE alone (match_from_list, and the
+    /// `atom.unevaluated_atom.use.required` check in depgraph's
+    /// `_iter_match_pkgs`/`_select_pkg_highest_available_imp`).
+    pub fn valid_iuse(&self, built: bool) -> std::collections::BTreeSet<&str> {
+        let mut flags: std::collections::BTreeSet<&str> =
+            self.iuse.iter().map(String::as_str).collect();
+        if built {
+            flags.extend(self.use_enabled.iter().map(String::as_str));
+        }
+        flags
+    }
+
     /// Tests this package metadata and cpv against an already-parsed atom.
     pub fn matches_atom(&self, cpv: &str, atom: &Atom) -> bool {
         let candidate = MatchCandidate {
@@ -469,13 +485,21 @@ impl PackageCandidate {
     }
 
     fn refresh_matcher(&mut self) {
+        let built = matches!(self.identity.source, DbKind::Installed | DbKind::Binary)
+            || crate::depgraph::is_binary_metadata(&self.metadata);
+        let iuse = self
+            .metadata
+            .valid_iuse(built)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         self.matcher = MatchCandidate {
             cpv: self.identity.cpv.clone(),
             slot: self.metadata.slot.clone(),
             sub_slot: self.metadata.sub_slot.clone(),
             repo: self.metadata.repo.clone(),
             use_enabled: self.metadata.use_enabled.iter().cloned().collect(),
-            iuse: self.metadata.iuse.iter().cloned().collect(),
+            iuse,
         };
     }
 }

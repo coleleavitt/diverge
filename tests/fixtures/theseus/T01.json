@@ -196,5 +196,116 @@
         "cat/a"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Resolutions failed where Portage succeeds for three reasons: an installed package's USE flags outside its IUSE did not satisfy USE deps (Portage counts a built package's USE as implicit IUSE); an unbuilt := dependency below the --deep limit was always updated (Portage keeps the installed child, _too_deep); and when masking the parent of a missing dependency made the rerun succeed by keeping the installed version, the port still reported the first run's failure (_backtrack_depgraph uses that successful rerun).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/X-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "app-misc/D[bar]"
+        },
+        "app-misc/D-2": {
+          "EAPI": "7",
+          "SLOT": "0"
+        }
+      },
+      "installed": {
+        "app-misc/D-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "USE": "bar"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/X"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Resolutions failed where Portage succeeds for three reasons: an installed package's USE flags outside its IUSE did not satisfy USE deps (Portage counts a built package's USE as implicit IUSE); an unbuilt := dependency below the --deep limit was always updated (Portage keeps the installed child, _too_deep); and when masking the parent of a missing dependency made the rerun succeed by keeping the installed version, the port still reported the first run's failure (_backtrack_depgraph uses that successful rerun).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/D-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "dev-libs/C:0="
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "IUSE": "+foo"
+        },
+        "dev-libs/C-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "dev-libs/A[ssl]"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "IUSE": "ssl"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "USE": ""
+        },
+        "app-misc/D-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--newuse",
+        "app-misc/D"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Resolutions failed where Portage succeeds for three reasons: an installed package's USE flags outside its IUSE did not satisfy USE deps (Portage counts a built package's USE as implicit IUSE); an unbuilt := dependency below the --deep limit was always updated (Portage keeps the installed child, _too_deep); and when masking the parent of a missing dependency made the rerun succeed by keeping the installed version, the port still reported the first run's failure (_backtrack_depgraph uses that successful rerun).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/top-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "app-misc/missing"
+        }
+      },
+      "installed": {
+        "app-misc/top-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "USE": ""
+        }
+      },
+      "world": [
+        "app-misc/top"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "@world"
+      ]
+    }
   }
 ]

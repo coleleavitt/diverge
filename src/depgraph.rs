@@ -1878,9 +1878,7 @@ impl<'a> Resolver<'a> {
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
                 self.available.metadata(cpv).is_some_and(|metadata| {
-                    required_iuse
-                        .iter()
-                        .all(|flag| metadata.iuse.contains(flag))
+                    metadata_has_required_iuse(metadata, required_iuse, is_binary_metadata(metadata))
                 })
             });
         }
@@ -2037,9 +2035,7 @@ impl<'a> Resolver<'a> {
                 .into_iter()
                 .filter(|cpv| {
                     self.installed.metadata(cpv).is_some_and(|metadata| {
-                        required_iuse
-                            .iter()
-                            .all(|flag| metadata.iuse.contains(flag))
+                        metadata_has_required_iuse(metadata, required_iuse, true)
                     })
                 })
                 .collect()
@@ -2091,9 +2087,7 @@ impl<'a> Resolver<'a> {
             || (!self.params.emptytree
                 && self.installed.match_atom(atom).into_iter().any(|cpv| {
                     self.installed.metadata(&cpv).is_some_and(|metadata| {
-                        required_iuse
-                            .iter()
-                            .all(|flag| metadata.iuse.contains(flag))
+                        metadata_has_required_iuse(metadata, required_iuse, true)
                     })
                 }))
     }
@@ -2615,7 +2609,28 @@ impl<'a> Resolver<'a> {
             || self.params.changed_deps
             || self.params.rebuilt_binaries
             || self.params.binary.buildpkg_proactive
-            || atom.slot_operator() == Some("=")
+            // A `:=` dependency below the depth limit is reconsidered only
+            // when Portage's slot-operator probes look at it: an installed
+            // parent's built `:slot/sub-slot=` atom
+            // (_slot_operator_update_probe), or an installed child whose
+            // ebuild changed SLOT/sub-slot without a revbump
+            // (_slot_change_probe). Otherwise it is subject to _too_deep like
+            // any other dependency (_want_update_pkg), so the installed
+            // child is kept.
+            || (atom.slot_operator() == Some("=")
+                && (atom.sub_slot().is_some() || self.slot_change_probe(atom)))
+    }
+
+    /// Portage's `depgraph._slot_change_probe`: an installed package
+    /// matching `atom` whose same-version ebuild now has a different SLOT
+    /// or sub-slot (a slot change without revbump, bug 456208) must be
+    /// rebuilt.
+    fn slot_change_probe(&self, atom: &Atom) -> bool {
+        self.installed.match_atom(atom).iter().any(|cpv| {
+            self.available.metadata(cpv).is_some()
+                && package_slot_identity(self.installed, cpv)
+                    != package_slot_identity(self.available, cpv)
+        })
     }
 
     fn installed_deps_changed(&self, atom: &Atom) -> bool {
@@ -2770,9 +2785,7 @@ impl<'a> Resolver<'a> {
             .into_iter()
             .filter(|cpv| {
                 self.installed.metadata(cpv).is_some_and(|metadata| {
-                    required_iuse
-                        .iter()
-                        .all(|flag| metadata.iuse.contains(flag))
+                    metadata_has_required_iuse(metadata, required_iuse, true)
                 })
             })
             .collect();
@@ -5818,9 +5831,12 @@ impl GraphBuilder<'_> {
             .map(|cpv| package_slot_key(self.resolver.available, cpv))
             .collect();
         let mut final_db = PackageDb::new();
-        for (cpv, metadata) in self.resolver.installed.iter() {
+        // Keep the installed entries' identity: they are built packages,
+        // which match USE deps on their recorded USE (valid_iuse).
+        for candidate in self.resolver.installed.candidates() {
+            let cpv = candidate.identity.cpv.as_str();
             if !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv)) {
-                final_db.insert(cpv, metadata.clone());
+                final_db.insert_candidate(candidate.clone());
             }
         }
         for cpv in &self.selected {
@@ -6632,6 +6648,19 @@ fn metadata_number(metadata: &PackageMetadata, key: &str) -> Option<u64> {
 
 pub(crate) fn is_binary_metadata(metadata: &PackageMetadata) -> bool {
     metadata.raw(BINARY_MARKER) == Some("1")
+}
+
+/// Portage's `pkg.iuse.is_valid_flag(atom.unevaluated_atom.use.required)`
+/// test in depgraph's package selection: every flag the atom references
+/// must be valid IUSE. A built (installed or binary) package also accepts
+/// the flags recorded in its USE (`PackageMetadata::valid_iuse`).
+fn metadata_has_required_iuse(
+    metadata: &PackageMetadata,
+    required_iuse: &BTreeSet<String>,
+    built: bool,
+) -> bool {
+    let valid = metadata.valid_iuse(built);
+    required_iuse.iter().all(|flag| valid.contains(flag.as_str()))
 }
 
 fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPackageSource {

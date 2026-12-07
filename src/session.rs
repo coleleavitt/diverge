@@ -277,6 +277,8 @@ struct SessionResolveOutcome {
     /// `--onlydeps` argument packages were removed from it (so an emptied
     /// list stays an empty list rather than None).
     has_mergelist: bool,
+    /// Portage's backtrack count for this result (`backtrack: N/20`).
+    backtracked: usize,
 }
 
 /// One entry of Portage's `_needed_use_config_changes`: the package, its
@@ -640,8 +642,27 @@ impl Session {
         ))
     }
 
+    /// Portage's `_backtrack_depgraph` around one resolution: a failed run
+    /// that recorded "missing dependency" backtrack info reruns with its
+    /// parent in `runtime_pkg_mask`, and the first rerun that succeeds is
+    /// the result (the masked update is skipped, e.g. the installed version
+    /// is kept). Otherwise the first run's failure stays, with the number of
+    /// backtrack steps taken.
     fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
-        self.resolve_with_runtime_masks(request, &[])
+        let mut resolved = self.resolve_with_runtime_masks(request, &[]);
+        if resolved.outcome.error.is_some() && !resolved.outcome.needs_autounmask() {
+            let (backtracked, rerun) = self.portage_backtrack(
+                request,
+                resolved.outcome.error.as_ref(),
+                resolved.missing_parent.as_deref(),
+            );
+            if let Some(mut rerun) = rerun {
+                rerun.backtracked = backtracked;
+                return rerun;
+            }
+            resolved.backtracked = backtracked;
+        }
+        resolved
     }
 
     /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
@@ -685,6 +706,7 @@ impl Session {
                     missing_chain: crate::depgraph::MissingChain::default(),
                     unsatisfied_chain: None,
                     has_mergelist: false,
+                    backtracked: 0,
                 };
             }
         }
@@ -708,6 +730,7 @@ impl Session {
                     missing_chain: crate::depgraph::MissingChain::default(),
                     unsatisfied_chain: None,
                     has_mergelist: false,
+                    backtracked: 0,
                 };
             }
         };
@@ -852,6 +875,7 @@ impl Session {
             missing_chain,
             unsatisfied_chain,
             has_mergelist,
+            backtracked: 0,
         }
     }
 
@@ -862,18 +886,21 @@ impl Session {
     /// `Backtracker` masks that parent and reruns, counting each rerun, until a
     /// run needs no restart, `backtracked >= max_retries`, or the next node
     /// exceeds `max_depth = max(1, (max_retries + 1) // 2)` mask steps.
-    fn portage_backtrack_count(
+    ///
+    /// Also returns the rerun that succeeded, if one did: Portage's
+    /// backtracker stops there and uses that depgraph.
+    fn portage_backtrack(
         &self,
         request: &EmergeRequest,
         first_failure: Option<&ResolveFailure>,
         first_missing_parent: Option<&str>,
-    ) -> usize {
+    ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
             .options
             .backtrack
             .map_or(20, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
         if max_retries == 0 {
-            return 0;
+            return (0, None);
         }
         let max_depth = max_retries.saturating_add(1).div_euclid(2).max(1);
         let mut runtime_masks: Vec<String> = Vec::new();
@@ -897,7 +924,7 @@ impl Session {
             runtime_masks.push(cpv);
             let rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
             if rerun.outcome.error.is_none() {
-                break;
+                return (backtracked, Some(rerun));
             }
             failure.clone_from(&rerun.outcome.error);
             parent = rerun.missing_parent.or_else(|| {
@@ -908,7 +935,7 @@ impl Session {
                 )
             });
         }
-        backtracked
+        (backtracked, None)
     }
 
     /// Whether the unsatisfied atom only fails on its USE deps: `_add_dep` in
@@ -2043,20 +2070,9 @@ impl Session {
                 stats,
             );
         }
-        let backtracked = if resolved.outcome.error.is_some()
-            && !resolved.outcome.needs_autounmask()
-        {
-            self.portage_backtrack_count(
-                request,
-                resolved.outcome.error.as_ref(),
-                resolved.missing_parent.as_deref(),
-            )
-        } else {
-            0
-        };
         let stats = ResolutionStats {
             elapsed: started.elapsed(),
-            backtracked,
+            backtracked: resolved.backtracked,
         };
         // Backtracking for a missing dependency only makes later runs worse,
         // so Portage displays the problems of its first run, traced here.
