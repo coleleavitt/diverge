@@ -313,9 +313,9 @@ fn symlinked_eroot_cannot_escape_config_memory_or_lock_path() {
 
     let prepare_result = diverge::vardb::prepare_vdb_root(&eroot);
     if prepare_result.is_ok() {
-        let _ = diverge::executor::locks::AdvisoryLock::acquire(
+        let _ = diverge::executor::locks::AdvisoryLock::acquire_removable(
             &eroot,
-            std::path::Path::new("var/db/pkg/.diverge-transaction.lock"),
+            std::path::Path::new("var/db/.pkg.portage_lockfile"),
         );
     }
     assert_eq!(snapshot_tree(outside.path()), before);

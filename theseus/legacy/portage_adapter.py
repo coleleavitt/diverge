@@ -295,7 +295,14 @@ def merge_state(eprefix):
     vdb = os.path.join(eprefix, "var", "db", "pkg")
     installed = []
     for cat in sorted(os.listdir(vdb)) if os.path.isdir(vdb) else []:
+        if not os.path.isdir(os.path.join(vdb, cat)):
+            # Portage leaves nothing but category directories in the vdb.
+            installed.append(f"stray file in the vdb: {cat}")
+            continue
         for pf in sorted(os.listdir(os.path.join(vdb, cat))):
+            if not os.path.isdir(os.path.join(vdb, cat, pf)):
+                installed.append(f"stray file in the vdb: {cat}/{pf}")
+                continue
             d = os.path.join(vdb, cat, pf)
 
             def key(name):
@@ -306,7 +313,9 @@ def merge_state(eprefix):
 
             use = " ".join(sorted(key("USE").split()))
             installed.append(f"{cat}/{pf} SLOT={key('SLOT')} USE={use} repository={key('repository')}")
-            for line in key("CONTENTS").splitlines():
+            # dblink.mergeme writes CONTENTS in os.listdir order, which the
+            # filesystem decides: the order is not part of the result.
+            for line in sorted(key("CONTENTS").splitlines()):
                 parts = line.split(" ")
                 if parts[0] == "obj":  # obj path md5 mtime
                     installed.append("  obj " + rel(" ".join(parts[1:-2])) + " " + parts[-2])
@@ -332,7 +341,10 @@ def merge_state(eprefix):
                 files.append(f"{rp} -> {os.readlink(p)}")
             else:
                 with open(p, "rb") as f:
-                    h = hashlib.sha256(f.read()).hexdigest()[:16]
+                    # Generated files (env-update's) name the tree: hash them as
+                    # if it were ${EPREFIX}, like every other path here.
+                    data = f.read().replace(eprefix.encode(), b"${EPREFIX}")
+                    h = hashlib.sha256(data).hexdigest()[:16]
                 files.append(f"{rp} {oct(os.stat(p).st_mode & 0o7777)} {h}")
         if not filenames and not dirnames and not links and r:
             files.append(r + "/")

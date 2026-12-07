@@ -47,6 +47,7 @@ fn world_update_expands_selected_packages_and_build_dependencies() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -86,16 +87,13 @@ fn exact_world_update_cluster_fetches_and_mutates_only_after_confirmation() {
 
     let confirmed = run_world_update(root.path(), b"y\n");
 
+    // The Scheduler's progress lines (Portage's "Emerging"/"Completed").
     assert!(
-        confirmed.contains(">>> Fetched app-misc/leaf-2"),
+        confirmed.contains(">>> Completed (1 of 2) dev-build/tool-1::"),
         "{confirmed}"
     );
     assert!(
-        confirmed.contains(">>> Merged dev-build/tool-1"),
-        "{confirmed}"
-    );
-    assert!(
-        confirmed.contains(">>> Merged app-misc/leaf-2"),
+        confirmed.contains(">>> Completed (2 of 2) app-misc/leaf-2::"),
         "{confirmed}"
     );
     assert!(!root.path().join("var/db/pkg/app-misc/leaf-1").exists());
@@ -285,6 +283,7 @@ fn merge_expands_user_defined_package_sets() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -340,6 +339,7 @@ fn world_merge_does_not_add_dependencies_to_selected_world() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -400,6 +400,7 @@ fn dependency_is_merged_before_dependent_build_phases_run() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

@@ -79,6 +79,9 @@ pub struct AdvisoryLock {
     file: File,
     path: PathBuf,
     locked: bool,
+    /// Portage's `lockdir`/`lockfile(wantnewlockfile=True)`: the lock file is
+    /// removed when the lock is released, so nothing is left behind.
+    remove_on_release: bool,
 }
 
 impl AdvisoryLock {
@@ -98,6 +101,33 @@ impl AdvisoryLock {
         self.release()
     }
 
+    /// A lock on `path` whose file is removed on release, like the
+    /// `<dir>.portage_lockfile` Portage's `lockdir` takes on the vdb.
+    pub fn acquire_removable(
+        root: impl AsRef<Path>,
+        path: impl AsRef<Path>,
+    ) -> Result<Self, LockError> {
+        loop {
+            let mut lock = Self::acquire_inner(root.as_ref(), path.as_ref(), false)?;
+            lock.remove_on_release = true;
+            // portage.locks.lockfile: a holder may have removed the file while
+            // this process waited on it; the lock then guards nothing.
+            if lock.still_linked() {
+                return Ok(lock);
+            }
+            lock.remove_on_release = false;
+            drop(lock);
+        }
+    }
+
+    fn still_linked(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(&self.path), self.file.metadata()) {
+            (Ok(on_disk), Ok(held)) => on_disk.dev() == held.dev() && on_disk.ino() == held.ino(),
+            _ => false,
+        }
+    }
+
     fn acquire_inner(root: &Path, path: &Path, nonblocking: bool) -> Result<Self, LockError> {
         let (file, path) = open_rooted_lock(root, path)?;
         lock_fd(&file, nonblocking)?;
@@ -105,11 +135,16 @@ impl AdvisoryLock {
             file,
             path,
             locked: true,
+            remove_on_release: false,
         })
     }
 
     fn release(&mut self) -> Result<(), LockError> {
         if self.locked {
+            if self.remove_on_release {
+                // Removed while still held, as portage.locks.unlockfile does.
+                let _ = std::fs::remove_file(&self.path);
+            }
             flock_retry(self.file.as_raw_fd(), LOCK_UN, false)?;
             self.locked = false;
         }

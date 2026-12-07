@@ -1,0 +1,308 @@
+[
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--quiet-build=y",
+        "app-misc/a"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8",
+          "RDEPEND": "app-misc/b",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/b-2": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--update",
+        "dev-libs/delta"
+      ],
+      "ebuilds": {
+        "app-misc/beta-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_compile() {\n\tdie \"the build is broken\"\n}"
+        },
+        "app-misc/beta-2-r1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "dev-libs/delta-3": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}"
+        }
+      },
+      "features": {
+        "cmd_update": true,
+        "installed": true,
+        "kind_merge": true,
+        "merge_body_0": true,
+        "merge_body_2": true,
+        "merge_body_4": true
+      },
+      "installed": {
+        "app-misc/beta-1": {
+          "COUNTER": "1",
+          "EAPI": "8"
+        }
+      },
+      "kind": "merge",
+      "user_config": {},
+      "world": [
+        "app-misc/beta"
+      ]
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--update",
+        "dev-libs/delta"
+      ],
+      "ebuilds": {
+        "app-misc/alpha-2": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}"
+        },
+        "app-misc/alpha-3": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}"
+        },
+        "app-misc/beta-2": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\texeinto /usr/bin\n\tnewexe - ${PN} <<< \"#!/bin/sh\"\n\tinsinto /etc/${PN}\n\tnewins - ${PN}.conf <<< \"version=${PV}\"\n}"
+        },
+        "dev-libs/delta-2": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}",
+          "RDEPEND": "app-misc/alpha"
+        }
+      },
+      "features": {
+        "cmd_update": true,
+        "deps": true,
+        "kind_merge": true,
+        "merge_body_1": true,
+        "merge_body_2": true,
+        "merge_body_3": true
+      },
+      "installed": {},
+      "kind": "merge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--nodeps",
+        "dev-libs/delta"
+      ],
+      "ebuilds": {
+        "dev-libs/delta-2": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}",
+          "RDEPEND": "dev-libs/gamma"
+        },
+        "dev-libs/gamma-2-r1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        }
+      },
+      "features": {
+        "cmd_nodeps": true,
+        "deps": true,
+        "installed": true,
+        "kind_merge": true,
+        "merge_body_0": true,
+        "merge_body_2": true
+      },
+      "installed": {
+        "dev-libs/gamma-2-r1": {
+          "COUNTER": "1",
+          "EAPI": "8"
+        }
+      },
+      "kind": "merge",
+      "user_config": {},
+      "world": [
+        "dev-libs/gamma"
+      ]
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--nodeps",
+        "dev-libs/gamma"
+      ],
+      "ebuilds": {
+        "dev-libs/gamma-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}"
+        },
+        "dev-libs/gamma-3": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}"
+        }
+      },
+      "features": {
+        "cmd_nodeps": true,
+        "installed": true,
+        "kind_merge": true,
+        "merge_body_2": true,
+        "merge_body_3": true
+      },
+      "installed": {
+        "dev-libs/gamma-1": {
+          "COUNTER": "1",
+          "EAPI": "8"
+        }
+      },
+      "kind": "merge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--unmerge",
+        "dev-libs/delta"
+      ],
+      "ebuilds": {
+        "dev-libs/delta-2": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}"
+        },
+        "dev-libs/delta-2-r1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\texeinto /usr/bin\n\tnewexe - ${PN} <<< \"#!/bin/sh\"\n\tinsinto /etc/${PN}\n\tnewins - ${PN}.conf <<< \"version=${PV}\"\n}"
+        }
+      },
+      "features": {
+        "cmd_unmerge": true,
+        "installed": true,
+        "kind_merge": true,
+        "merge_body_1": true,
+        "merge_body_3": true
+      },
+      "installed": {
+        "dev-libs/delta-2-r1": {
+          "COUNTER": "1",
+          "EAPI": "8"
+        }
+      },
+      "kind": "merge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--update",
+        "app-misc/alpha"
+      ],
+      "ebuilds": {
+        "app-misc/alpha-2": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}"
+        },
+        "app-misc/alpha-3": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}",
+          "RDEPEND": "dev-libs/delta"
+        },
+        "dev-libs/delta-2": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}"
+        },
+        "dev-libs/delta-3": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tkeepdir /var/lib/${PN}\n\tinsinto /usr/share/${PN}\n\tnewins - data <<< \"${PF}\"\n\tdosym data /usr/share/${PN}/link\n}"
+        }
+      },
+      "features": {
+        "cmd_update": true,
+        "deps": true,
+        "installed": true,
+        "kind_merge": true,
+        "merge_body_2": true,
+        "merge_body_3": true
+      },
+      "installed": {
+        "app-misc/alpha-3": {
+          "COUNTER": "1",
+          "EAPI": "8"
+        }
+      },
+      "kind": "merge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "install",
+    "root_cause": "Real installs (merge cases) must leave the same tree, vdb, world file and output as emerge: helpers (new* from stdin, keepdir .keep_<cat>_<pn>-<slot>, doman sections), the phase sandbox mount order, CONTENTS with EPREFIX, removable vdb/news locks, env-update, the Scheduler progress lines, elog echo summary, saveNomergeFavorites, the unmerge display.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--update",
+        "app-misc/alpha"
+      ],
+      "ebuilds": {
+        "app-misc/alpha-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}",
+          "RDEPEND": "app-misc/beta"
+        },
+        "app-misc/beta-1.5": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}"
+        }
+      },
+      "features": {
+        "cmd_update": true,
+        "deps": true,
+        "kind_merge": true,
+        "merge_body_0": true,
+        "merge_body_3": true
+      },
+      "installed": {},
+      "kind": "merge",
+      "user_config": {},
+      "world": []
+    }
+  }
+]

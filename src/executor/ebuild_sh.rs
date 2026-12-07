@@ -899,7 +899,8 @@ exeinto() { if [ "$1" = "/" ]; then __E_EXEDESTTREE=""; else __E_EXEDESTTREE="$1
 docinto() { if [ "$1" = "/" ]; then __E_DOCDESTTREE=""; else __E_DOCDESTTREE="/${1#/}"; fi; }
 
 dodir() { mkdir -p $DIROPTIONS "${D%/}/${1#/}" || die "dodir $1"; while [ $# -gt 1 ]; do shift; mkdir -p $DIROPTIONS "${D%/}/${1#/}" || die "dodir $1"; done; }
-keepdir() { for d in "$@"; do dodir "$d"; : > "${D%/}/${d#/}/.keep" || die "keepdir $d"; done; }
+# Portage bin/ebuild-helpers/keepdir: the marker is .keep_<category>_<PN>-<SLOT>.
+keepdir() { for d in "$@"; do dodir "$d"; : >> "${D%/}/${d#/}/.keep_${CATEGORY}_${PN}-${SLOT%/*}" || die "keepdir $d"; done; }
 
 dobin() { dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${D%/}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
 dosbin() { dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${D%/}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
@@ -919,7 +920,25 @@ doins() {
 dolib() { dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${D%/}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
 dolib_so() { dolib "$@"; }
 dolib_a() { dolib "$@"; }
-dosym() { local tgt="$1" lnk="$2"; dodir "$(dirname "${lnk}")"; ln -snf "$tgt" "${D%/}/${lnk#/}" || die "dosym $tgt $lnk"; }
+# Portage bin/ebuild-helpers/dosym; -r (EAPI 8) makes the target relative.
+dosym() {
+	local relative=
+	if [[ ${1:-} == -r ]]; then
+		(( ${EAPI:-0} >= 8 )) || die "dosym: -r is not supported in EAPI ${EAPI:-0}"
+		relative=1
+		shift
+	fi
+	(( $# == 2 )) || die "dosym: two arguments needed"
+	local tgt=$1 lnk=$2
+	[[ ${lnk} == */ ]] && die "dosym: dosym target omits basename: '${lnk}'"
+	if [[ -n ${relative} ]]; then
+		[[ ${tgt} == /* ]] || die "dosym: -r specified but no absolute target path: '${tgt}'"
+		local comp linkdir=$(dirname "/${lnk#/}")
+		tgt=$(realpath -m -s --relative-to="${linkdir}" "${tgt}") || die "dosym -r ${1}"
+	fi
+	dodir "$(dirname "/${lnk#/}")"
+	ln -snf -- "${tgt}" "${D%/}/${lnk#/}" || die "dosym ${tgt} ${lnk}"
+}
 dodoc() {
 	local recursive= file destination=${D%/}/usr/share/doc/${PF:-pkg}${__E_DOCDESTTREE}
 	[[ ${1:-} != -r ]] || { recursive=1; shift; }
@@ -934,9 +953,137 @@ dodoc() {
 		fi
 	done
 }
-doman() { dodir "/usr/share/man/man1"; for f in "$@"; do install -m0644 "$f" "${D%/}/usr/share/man/man1/" || die "doman $f"; done; }
-newbin() { local s="$1" n="$2"; dodir "${__E_DESTTREE}/bin"; install -m0755 "$s" "${D%/}/${__E_DESTTREE#/}/bin/${n}" || die "newbin"; }
-newins() { local s="$1" n="$2"; dodir "${__E_INSDESTTREE}"; install $INSOPTIONS "$s" "${D%/}/${__E_INSDESTTREE#/}/${n}" || die "newins"; }
+# Portage bin/ebuild-helpers/doman: the section comes from the suffix
+# (foo.1 -> man1), a language from foo.<ll>.1 (EAPI 2 and later) or -i18n=.
+doman() {
+	(( $# >= 1 )) || die "doman: at least one argument needed"
+	local x i18n= suffix realname name mandir ret=0
+	for x in "$@"; do
+		if [[ ${x:0:6} == -i18n= ]]; then i18n=${x:6}/; continue; fi
+		[[ ${x:0:6} == .keep_ ]] && continue
+		suffix=${x##*.}
+		if [[ ${suffix} == @(Z|gz|bz2) ]]; then
+			realname=${x%.*}
+			suffix=${realname##*.}
+		fi
+		if { [[ ${EAPI:-0} == [23] ]] || [[ -z ${i18n} ]]; } && [[ ${EAPI:-0} != [01] ]] \
+			&& [[ ${x} =~ (.*)\.([a-z][a-z](_[A-Z][A-Z])?)\.(.*) ]]; then
+			name=${BASH_REMATCH[1]##*/}.${BASH_REMATCH[4]}
+			mandir=${BASH_REMATCH[2]}/man${suffix:0:1}
+		else
+			name=${x##*/}
+			mandir=${i18n#/}man${suffix:0:1}
+		fi
+		if [[ ${mandir} == *man[0-9n] ]]; then
+			if [[ -s ${x} ]]; then
+				install -d "${D%/}/usr/share/man/${mandir}" && \
+					install -m0644 "${x}" "${D%/}/usr/share/man/${mandir}/${name}" || ret=1
+			elif [[ ! -e ${x} ]]; then
+				echo "!!! doman: ${x} does not exist" 1>&2
+				ret=1
+			fi
+		else
+			echo "doman: '${x}' is probably not a man page; skipping" 1>&2
+			ret=1
+		fi
+	done
+	(( ret == 0 )) || die "doman failed"
+}
+# The new* helpers (Portage bin/ebuild-helpers/newins): copy the source, or
+# read stdin when it is "-" (EAPI 5 and later), into a fresh directory under
+# T with the new name, then install it with the matching do* helper.
+__diverge_new() {
+	local helper=$1 src=$2 name=$3 tmpdir ret
+	shift 3
+	if [[ -z ${T:-} || -z ${name} ]]; then
+		die "${helper}: Need two arguments, old file and new file"
+	fi
+	tmpdir=$(mktemp -d -- "${T}/${helper}.XXXXXX") || die "${helper} failed"
+	if [[ ${src} == - ]] && (( ${EAPI:-0} >= 5 )); then
+		if [[ -t 0 ]]; then
+			rm -rf -- "${tmpdir}"
+			die "!!! ${helper}: Input is from a terminal"
+		fi
+		cat > "${tmpdir}/${name}"
+		ret=$?
+	else
+		if [[ ! -e ${src} ]]; then
+			rm -rf -- "${tmpdir}"
+			die "!!! ${helper}: ${src} does not exist"
+		fi
+		local cp_args=-f
+		if [[ ${helper} == newins ]] && (( ${EAPI:-0} >= 4 )); then cp_args+=" -P"; fi
+		cp ${cp_args} "${src}" "${tmpdir}/${name}"
+		ret=$?
+	fi
+	if (( ret == 0 )); then
+		"do${helper#new}" "${tmpdir}/${name}"
+		ret=$?
+	fi
+	rm -rf -- "${tmpdir}"
+	(( ret == 0 )) || die "${helper} failed"
+}
+newbin() { __diverge_new newbin "$@"; }
+newsbin() { __diverge_new newsbin "$@"; }
+newins() { __diverge_new newins "$@"; }
+newexe() { __diverge_new newexe "$@"; }
+newdoc() { __diverge_new newdoc "$@"; }
+newman() { __diverge_new newman "$@"; }
+newconfd() { __diverge_new newconfd "$@"; }
+newenvd() { __diverge_new newenvd "$@"; }
+newinitd() { __diverge_new newinitd "$@"; }
+newheader() { __diverge_new newheader "$@"; }
+newlib.a() { __diverge_new newlib.a "$@"; }
+newlib.so() { __diverge_new newlib.so "$@"; }
+dolib.a() { dolib_a "$@"; }
+dolib.so() { dolib_so "$@"; }
+# doconfd/doenvd/doheader (doins into a fixed tree) and doinitd (doexe): they
+# respect INSOPTIONS/EXEOPTIONS only up to EAPI 7 (Portage bin/ebuild-helpers).
+__diverge_fixed_doins() {
+	local tree=$1
+	shift
+	(( $# >= 1 )) || die "${FUNCNAME[1]}: at least one argument needed"
+	(
+		__E_INSDESTTREE=${tree}
+		if (( ${EAPI:-0} >= 8 )); then INSOPTIONS=-m0644; DIROPTIONS=; fi
+		doins "$@"
+	)
+}
+doconfd() { __diverge_fixed_doins /etc/conf.d/ "$@"; }
+doenvd() { __diverge_fixed_doins /etc/env.d/ "$@"; }
+doheader() {
+	(( ${EAPI:-0} >= 5 )) || die "doheader is not supported in EAPI ${EAPI:-0}"
+	__diverge_fixed_doins /usr/include/ "$@"
+}
+doinitd() {
+	(( $# >= 1 )) || die "doinitd: at least one argument needed"
+	(
+		__E_EXEDESTTREE=/etc/init.d/
+		if (( ${EAPI:-0} >= 8 )); then EXEOPTIONS=-m0755; DIROPTIONS=; fi
+		doexe "$@"
+	)
+}
+doinfo() {
+	(( $# >= 1 )) || die "doinfo: at least one argument needed"
+	install -d "${D%/}/usr/share/info" || die "doinfo: failed to install ${D%/}/usr/share/info"
+	install -m0644 "$@" "${D%/}/usr/share/info" || die "doinfo failed"
+}
+domo() {
+	(( ${EAPI:-0} <= 8 )) || die "'domo' has been banned for EAPI '${EAPI}'"
+	(( $# >= 1 )) || die "domo: at least one argument needed"
+	local tree=${__E_DESTTREE:-/usr} x dir ret=0
+	(( ${EAPI:-0} >= 7 )) || tree=/usr
+	for x in "$@"; do
+		if [[ -e ${x} ]]; then
+			dir="${D%/}/${tree#/}/share/locale/$(basename "${x%.*}")/LC_MESSAGES"
+			install -d "${dir}" && install -m0644 "${x}" "${dir}/${MOPREFIX:-${PN}}.mo" || ret=1
+		else
+			echo "!!! domo: ${x} does not exist" 1>&2
+			ret=1
+		fi
+	done
+	(( ret == 0 )) || die "domo failed"
+}
 fperms() { local mode="$1"; shift; for f in "$@"; do chmod "$mode" "${D%/}/${f#/}" || die "fperms $f"; done; }
 fowners() {
 	local owner=$1 file
@@ -2692,13 +2839,16 @@ impl EbuildSpawner {
             "/",
             "/",
         ]);
-        command.arg("--bind").arg(build_dir).arg(build_dir);
+        // bwrap applies mounts in order and a later one covers an earlier one:
+        // ROOT (read-only) first, then the build directory, which can live
+        // under it (a prefix's EPREFIX/var/tmp/portage), writable on top.
         if let Some(root) = env.get("ROOT")
             && let Ok(root) = std::fs::canonicalize(root)
             && root != Path::new("/")
         {
             command.arg("--ro-bind").arg(&root).arg(&root);
         }
+        command.arg("--bind").arg(build_dir).arg(build_dir);
         command.args(["--dev", "/dev", "--proc", "/proc"]);
         if isolation.network {
             command.arg("--unshare-net").arg("--unshare-uts");

@@ -439,10 +439,14 @@ impl NewsManager {
         }
     }
 
+    /// `NewsManager`: `lockfile(news-<repo>.unread, wantnewlockfile=1)`, the
+    /// lock file `.news-<repo>.unread.portage_lockfile` beside it, removed on
+    /// release.
     fn lock_state(&self, state_dir: &Path) -> Result<AdvisoryLock, NewsError> {
-        let relative = Path::new(NEWS_STATE_PATH).join(format!(".news-{}.lock", self.repository));
-        AdvisoryLock::acquire(&self.root, &relative).map_err(|error| NewsError::Io {
-            path: state_dir.join(format!(".news-{}.lock", self.repository)),
+        let name = format!(".news-{}.unread.portage_lockfile", self.repository);
+        let relative = Path::new(NEWS_STATE_PATH).join(&name);
+        AdvisoryLock::acquire_removable(&self.root, &relative).map_err(|error| NewsError::Io {
+            path: state_dir.join(&name),
             source: io::Error::new(error.kind(), error.to_string()),
         })
     }

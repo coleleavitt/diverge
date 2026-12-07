@@ -75,6 +75,9 @@ pub struct Session {
     pub config_root: PathBuf,
     /// The install root (`ROOT`/`EROOT`, holds `var/db/pkg`).
     pub eroot: PathBuf,
+    /// Portage's `EPREFIX` (`PORTAGE_OVERRIDE_EPREFIX`), empty without a
+    /// prefix; `eroot` ends with it.
+    pub eprefix: String,
     /// Merged make.globals + make.conf + profile make.defaults variables.
     pub variables: HashMap<String, String>,
     /// Combined available packages across all configured repositories.
@@ -116,6 +119,21 @@ pub struct MergeReport {
     pub failed: Option<String>,
     /// cpvs not attempted after a failure (resume state).
     pub remaining: Vec<String>,
+    /// The packages the merge list holds (the `n` of "(i of n)").
+    pub total: usize,
+    /// The resolution's backtrack count and time, for the preamble Portage
+    /// prints before merging (`Dependency resolution took ...`).
+    pub backtracked: usize,
+    pub resolve_millis: u64,
+    /// The atoms this merge added to the world file, by cpv merged.
+    pub world_recorded: Vec<(String, String)>,
+    /// depgraph.saveNomergeFavorites: argument atoms whose package is kept
+    /// (nomerge), recorded in the world file before anything merges.
+    pub nomerge_favorites: Vec<String>,
+    /// Each merged package's ebuild messages (elog/ewarn/eerror...) that
+    /// PORTAGE_ELOG_CLASSES keeps, in phase order, for the elog `echo`
+    /// module's summary at the end of the run: (cpv, [(class, line)]).
+    pub elog: Vec<(String, Vec<(String, String)>)>,
 }
 
 /// One fixed-argv command run after a successful package filesystem change.
@@ -351,6 +369,29 @@ struct ResolutionStats {
 impl Session {
     /// Loads a session from a config root and install root. Pass `/` for both
     /// to operate on the host system (read-only until an explicit merge).
+    /// The session with Portage's `EPREFIX`: `eroot` is `ROOT` with it
+    /// appended (see `session_roots`).
+    #[must_use]
+    pub fn with_eprefix(mut self, eprefix: impl Into<String>) -> Self {
+        self.eprefix = eprefix.into();
+        self
+    }
+
+    /// `ROOT`: `eroot` without the `EPREFIX` at its end.
+    fn target_root(&self) -> PathBuf {
+        let prefix = Path::new(self.eprefix.trim_start_matches('/'));
+        if self.eprefix.is_empty() {
+            return self.eroot.clone();
+        }
+        let mut root = self.eroot.clone();
+        if root.ends_with(prefix) {
+            for _ in prefix.components() {
+                root.pop();
+            }
+        }
+        root
+    }
+
     pub fn load(
         config_root: impl AsRef<Path>,
         eroot: impl AsRef<Path>,
@@ -384,6 +425,7 @@ impl Session {
         Ok(Self {
             config_root,
             eroot,
+            eprefix: String::new(),
             variables,
             available,
             installed,
@@ -2561,7 +2603,7 @@ impl Session {
                 (
                     installed_cpv.to_string(),
                     installed.clone(),
-                    crate::vardb::read_contents(&vdb, installed_cpv),
+                    crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, installed_cpv),
                 )
             })
             .collect();
@@ -2573,7 +2615,7 @@ impl Session {
             .map(|(installed_cpv, _)| {
                 (
                     installed_cpv.to_string(),
-                    crate::vardb::read_contents(&vdb, installed_cpv)
+                    crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, installed_cpv)
                         .into_iter()
                         .map(|entry| entry.path().to_string())
                         .collect(),
@@ -2693,9 +2735,13 @@ impl Session {
         }
 
         // Record into the VDB using the available metadata (or a default).
-        if let Err(error) =
-            crate::vardb::record_install(&vdb, cpv, &metadata, &pending.result().contents)
-        {
+        if let Err(error) = crate::vardb::record_install_with_prefix(
+            &vdb,
+            &self.eprefix,
+            cpv,
+            &metadata,
+            &pending.result().contents,
+        ) {
             let memory_restore = crate::vardb::write_config_memory(&vdb, &original_config_memory)
                 .err()
                 .map(|error| error.to_string());
@@ -2955,9 +3001,12 @@ impl Session {
     ) -> Result<crate::executor::locks::AdvisoryLock, SessionError> {
         crate::vardb::prepare_vdb_root(&self.eroot)
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
-        crate::executor::locks::AdvisoryLock::acquire(
+        // vartree's lock(): portage.locks.lockdir on the vdb, which locks
+        // var/db/.pkg.portage_lockfile (lockfile's wantnewlockfile: "." +
+        // basename + ".portage_lockfile" beside it) and removes it when done.
+        crate::executor::locks::AdvisoryLock::acquire_removable(
             &self.eroot,
-            Path::new("var/db/pkg/.diverge-transaction.lock"),
+            Path::new("var/db/.pkg.portage_lockfile"),
         )
         .map_err(|error| SessionError::Io(format!("package transaction lock: {error}")))
     }
@@ -3103,8 +3152,13 @@ impl Session {
                 .iter()
                 .map(|path| path.as_str().trim_start_matches('/').to_string())
                 .collect();
-            crate::vardb::remove_from_contents(&vdb, owner.cpv(), &relative)
-                .map_err(|error| SessionError::Vardb(error.to_string()))?;
+            crate::vardb::remove_from_contents_with_prefix(
+                &vdb,
+                &self.eprefix,
+                owner.cpv(),
+                &relative,
+            )
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
         }
         Ok(())
     }
@@ -3220,6 +3274,84 @@ impl Session {
 
     /// Adds a cpv's `category/package` to the world file (read-modify-write),
     /// creating it if absent. Returns whether it was newly added.
+    /// Portage's elog for one package (`portage.elog.elog_process` with the
+    /// `echo` module): the `${T}/logging/<phase>` files the ebuild helpers
+    /// wrote ("CLASS message" lines), phases in `EBUILD_PHASES` order, the
+    /// classes `PORTAGE_ELOG_CLASSES` names (default "log warn error"). Empty
+    /// when `PORTAGE_ELOG_SYSTEM` has no `echo` module.
+    fn collected_elog(&self, env: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        const EBUILD_PHASES: [&str; 18] = [
+            "pretend",
+            "setup",
+            "unpack",
+            "prepare",
+            "configure",
+            "compile",
+            "test",
+            "install",
+            "package",
+            "instprep",
+            "preinst",
+            "postinst",
+            "prerm",
+            "postrm",
+            "nofetch",
+            "config",
+            "info",
+            "other",
+        ];
+        let system = self
+            .variables
+            .get("PORTAGE_ELOG_SYSTEM")
+            .map_or("save_summary:log,warn,error,qa echo", String::as_str);
+        let echo_classes: Option<Vec<String>> = system.split_whitespace().find_map(|module| {
+            let (name, classes) = module.split_once(':').unwrap_or((module, ""));
+            (name == "echo").then(|| {
+                let classes = if classes.is_empty() {
+                    self.variables
+                        .get("PORTAGE_ELOG_CLASSES")
+                        .map_or("log warn error", String::as_str)
+                        .to_string()
+                } else {
+                    classes.replace(',', " ")
+                };
+                classes
+                    .split_whitespace()
+                    .map(str::to_ascii_uppercase)
+                    .collect()
+            })
+        });
+        let Some(classes) = echo_classes else {
+            return Vec::new();
+        };
+        let Some(temp) = env.get("T") else {
+            return Vec::new();
+        };
+        let logging = Path::new(temp).join("logging");
+        let mut messages = Vec::new();
+        for phase in EBUILD_PHASES {
+            let Ok(text) = std::fs::read_to_string(logging.join(phase)) else {
+                continue;
+            };
+            for line in text.lines() {
+                let (class, message) = line.split_once(' ').unwrap_or((line, ""));
+                if classes.iter().any(|wanted| wanted == class) {
+                    messages.push((class.to_string(), message.to_string()));
+                }
+            }
+        }
+        messages
+    }
+
+    /// Whether the world file already selects `cp`.
+    fn world_contains(&self, cp: &str) -> bool {
+        let existing = std::fs::read_to_string(self.world_path()).unwrap_or_default();
+        crate::sets::WorldFile::parse(&existing)
+            .atoms()
+            .iter()
+            .any(|atom| atom == cp)
+    }
+
     fn add_to_world(&self, cpv: &str) -> Result<bool, SessionError> {
         let path = self.world_path();
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -3350,7 +3482,9 @@ impl Session {
         let remaining_owned_paths: Vec<String> = installed
             .iter()
             .filter(|(installed_cpv, _)| !removing.contains(*installed_cpv))
-            .flat_map(|(installed_cpv, _)| crate::vardb::read_contents(&vdb, installed_cpv))
+            .flat_map(|(installed_cpv, _)| {
+                crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, installed_cpv)
+            })
             .map(|entry| entry.path().to_string())
             .collect();
         let remaining_owned_paths: Vec<&str> =
@@ -3526,17 +3660,26 @@ impl Session {
                 ),
             ]
         };
-        if self.eroot.join("etc/env.d").is_dir() {
+        // vartree's dblink runs env_update after a merge or unmerge that
+        // touched files: the env.d files become profile.env, csh.env,
+        // environment.d and ld.so.conf (crate::env_update).
+        crate::env_update::env_update(&self.eroot, &self.eprefix)
+            .map_err(|error| format!("env-update: {error}"))?;
+        // Then EROOT/sbin/ldconfig -X -r ROOT, only when that is an
+        // executable file (portage/util/env_update.py; never the host's).
+        let ldconfig = self.eroot.join("sbin/ldconfig");
+        let executable = std::fs::metadata(&ldconfig).is_ok_and(|metadata| {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        });
+        if executable {
             runner.run(&PostTransactionCommand {
-                program: PathBuf::from("/usr/bin/env-update"),
-                args: vec![OsString::from("--no-ldconfig")],
-                env: base_env(),
-            })?;
-        }
-        if self.eroot.join("etc/ld.so.conf").is_file() {
-            runner.run(&PostTransactionCommand {
-                program: PathBuf::from("/usr/bin/ldconfig"),
-                args: vec![OsString::from("-r"), self.eroot.as_os_str().to_os_string()],
+                program: ldconfig,
+                args: vec![
+                    OsString::from("-X"),
+                    OsString::from("-r"),
+                    self.target_root().into_os_string(),
+                ],
                 env: base_env(),
             })?;
         }
@@ -3754,6 +3897,20 @@ impl Session {
     }
 
     fn execute_merge_request(&self, request: &EmergeRequest) -> String {
+        // run_action: GLEP 42 news before action_build (not under --pretend);
+        // the update also creates the news state directory.
+        let pre_news = if self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "news")
+        {
+            match self.news_counts() {
+                Ok(counts) => crate::news::render_news_notifications(&counts),
+                Err(error) => format!("!!! News update failed: {error}\n"),
+            }
+        } else {
+            String::new()
+        };
         let changed_deps_report = self.changed_deps_report(request);
         let mut request = request.clone();
         let request = &mut request;
@@ -3785,21 +3942,107 @@ impl Session {
             &mut |_| {},
             |_| None,
         );
-        let successful = result.as_ref().is_ok_and(|report| report.failed.is_none());
-        let mut output = render_merge(result);
+        let vdb_changed = result
+            .as_ref()
+            .is_ok_and(|report| !report.merged.is_empty() || !report.unmerged.is_empty());
+        let mut output = match &result {
+            Ok(report)
+                if report.failed.is_none()
+                    && (!report.merged.is_empty() || !report.nomerge_favorites.is_empty()) =>
+            {
+                self.render_merge_progress(request, report)
+            }
+            _ => render_merge(result),
+        };
         output.push_str(&changed_deps_report);
-        if successful
-            && self
-                .configured_tokens("FEATURES")
-                .iter()
-                .any(|feature| feature == "news")
-        {
+        let features = self.configured_tokens("FEATURES");
+        if vdb_changed && features.iter().any(|feature| feature == "news") {
             match self.news_counts() {
                 Ok(counts) => output.push_str(&crate::news::render_news_notifications(&counts)),
                 Err(error) => output.push_str(&format!("!!! News update failed: {error}\n")),
             }
         }
-        output
+        format!("{pre_news}{output}")
+    }
+
+    /// What emerge prints while it merges, after the run: the resolution
+    /// preamble, then for each package the Scheduler's "Emerging",
+    /// "Installing" and "Completed" lines ("(i of n) cpv::repo"), with the
+    /// world file update between the last two, and post_emerge's info
+    /// directory check. The job status lines a non-terminal stdout also gets
+    /// are left out.
+    fn render_merge_progress(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        let stats = ResolutionStats {
+            elapsed: std::time::Duration::from_millis(report.resolve_millis),
+            backtracked: report.backtracked,
+        };
+        let mut out = resolution_preamble(request, stats);
+        for cp in &report.nomerge_favorites {
+            out.push_str(&format!(
+                ">>> Recording {cp} in \"world\" favorites file...\n"
+            ));
+        }
+        if report.merged.is_empty() {
+            // Nothing merged: only the job status display's last newline.
+            out.push('\n');
+            return out;
+        }
+        out.push_str(">>> Verifying ebuild manifests\n");
+        let total = report.total.max(report.merged.len());
+        for (index, cpv) in report.merged.iter().enumerate() {
+            let repo = self
+                .available
+                .metadata(cpv)
+                .and_then(|metadata| metadata.repo.clone())
+                .unwrap_or_default();
+            let n = index + 1;
+            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
+            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
+            for (_, atom) in report
+                .world_recorded
+                .iter()
+                .filter(|(merged, _)| merged == cpv)
+            {
+                out.push_str(&format!(
+                    ">>> Recording {atom} in \"world\" favorites file...\n"
+                ));
+            }
+            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
+        }
+        // The job status display ends with a newline.
+        out.push('\n');
+        // post_emerge: the elog echo module's summary (_flush_elog_mod_echo),
+        // then chk_updated_info_files, when /usr/bin/install-info exists and
+        // FEATURES has no noinfo; an info dir that did not change needs no
+        // regeneration.
+        for (cpv, messages) in &report.elog {
+            out.push_str(&format!("\n * Messages for package {cpv}:\n\n"));
+            for (_, line) in messages {
+                out.push_str(&format!(" * {line}\n"));
+            }
+        }
+        let noinfo = self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "noinfo");
+        if !noinfo && Path::new("/usr/bin/install-info").exists() && !self.info_dirs_changed() {
+            out.push_str("\n * GNU info directory index is up-to-date.\n");
+        }
+        out
+    }
+
+    /// Whether an info directory holds files to index (chk_updated_info_files
+    /// compares its mtime with the last run's; a fresh one has none).
+    fn info_dirs_changed(&self) -> bool {
+        self.info_directories().iter().any(|dir| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with('.') && !name.starts_with("dir")
+                })
+            })
+        })
     }
 
     fn changed_deps_report(&self, request: &EmergeRequest) -> String {
@@ -3970,9 +4213,10 @@ impl Session {
             let (stdout, stderr, status) = self.depclean_pretend_streams(request);
             return (stdout, stderr, Some(status));
         }
+        // A real unmerge under --ask keeps the confirmation path below.
         if request.action == EmergeAction::Unmerge
-            && request.options.pretend
             && request.options.sync_submodule.is_empty()
+            && (request.options.pretend || !request.options.ask.is_yes())
             && let Some((stdout, stderr, failed)) = self.unmerge_pretend_streams(request)
         {
             return (stdout, stderr, Some(i32::from(failed)));
@@ -4128,6 +4372,7 @@ impl Session {
     ///   --quiet.
     fn unmerge_pretend_streams(&self, request: &EmergeRequest) -> Option<(String, String, bool)> {
         let quiet = request.options.quiet.is_yes();
+        let pretend = request.options.pretend;
         let mut stdout = String::new();
         let mut stderr = String::new();
         let program = crate::cli::program_name();
@@ -4240,10 +4485,79 @@ impl Session {
             selected.extend(fresh.iter().cloned());
             entries.push(fresh);
         }
-        let (preview, problems) = self.unmerge_preview(&entries, true, quiet);
+        let (preview, problems) = self.unmerge_preview_with_header(&entries, true, quiet, pretend);
         stdout.push_str(&preview);
         stderr.push_str(&problems);
-        Some((stdout, stderr, selected.is_empty()))
+        if pretend || selected.is_empty() {
+            return Some((stdout, stderr, selected.is_empty()));
+        }
+        // unmerge.py `unmerge`: the CLEAN_DELAY countdown, then each selected
+        // package in pkgmap order, "(i of n)", removed from the world file as
+        // it goes (--deselect defaults to y for unmerge).
+        let delay = self
+            .variables
+            .get("CLEAN_DELAY")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if delay > 0 {
+            use std::io::Write as _;
+            print!(
+                "{stdout}>>> Waiting {delay} seconds before starting...\n>>> (Control-C to abort)...\n>>> Unmerging in:"
+            );
+            stdout.clear();
+            for second in (1..=delay).rev() {
+                print!(" {second}");
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            println!();
+        }
+        let deselect = request.options.deselect != crate::cli::YesNo::No;
+        let total = selected.len();
+        let mut removed_any = false;
+        for (index, cpv) in entries.iter().flatten().enumerate() {
+            stdout.push_str(&format!(
+                ">>> Unmerging ({} of {total}) {cpv}...\n",
+                index + 1
+            ));
+            match self.unmerge_action_with_deselect(&[format!("={cpv}")], deselect) {
+                Ok(removed) => removed_any |= !removed.is_empty(),
+                Err(error) => {
+                    stderr.push_str(&format!("!!! {error}\n"));
+                    return Some((stdout, stderr, true));
+                }
+            }
+        }
+        if removed_any {
+            stdout.push_str(&self.post_emerge_report(request, true));
+        }
+        Some((stdout, stderr, false))
+    }
+
+    /// `post_emerge` after the vdb changed: the news update (FEATURES news),
+    /// then chk_updated_info_files' "GNU info directory index is
+    /// up-to-date." when /usr/bin/install-info exists and FEATURES has no
+    /// noinfo.
+    fn post_emerge_report(&self, request: &EmergeRequest, vdb_changed: bool) -> String {
+        let mut out = String::new();
+        if !vdb_changed {
+            return out;
+        }
+        let features = self.configured_tokens("FEATURES");
+        if !features.iter().any(|feature| feature == "noinfo")
+            && Path::new("/usr/bin/install-info").exists()
+            && !self.info_dirs_changed()
+            && !request.options.quiet.is_yes()
+        {
+            out.push_str("\n * GNU info directory index is up-to-date.\n");
+        }
+        if features.iter().any(|feature| feature == "news") {
+            match self.news_counts() {
+                Ok(counts) => out.push_str(&crate::news::render_news_notifications(&counts)),
+                Err(error) => out.push_str(&format!("!!! News update failed: {error}\n")),
+            }
+        }
+        out
     }
 
     /// A `cat/pkg` wildcard argument (`Atom(x, allow_wildcard=True)`, no
@@ -4442,6 +4756,7 @@ impl Session {
         Ok(Self {
             config_root: self.config_root.clone(),
             eroot: self.eroot.clone(),
+            eprefix: self.eprefix.clone(),
             variables: self.variables.clone(),
             available: self.available.clone(),
             installed,
@@ -5362,7 +5677,7 @@ impl Session {
         let removing: BTreeSet<String> = cpvs.iter().cloned().collect();
         let mut removed = Vec::new();
         for cpv in cpvs {
-            let contents = crate::vardb::read_contents(&vdb, cpv);
+            let contents = crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, cpv);
             self.unmerge_package_with_lifecycle_locked(
                 cpv,
                 &contents,
@@ -5389,7 +5704,7 @@ impl Session {
         if installed.metadata(cpv).is_none() {
             return Ok(());
         }
-        let contents = crate::vardb::read_contents(&vdb, cpv);
+        let contents = crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, cpv);
         self.unmerge_package_with_lifecycle_locked(
             cpv,
             &contents,
@@ -5691,6 +6006,8 @@ impl Session {
         };
         let spawner: &mut dyn crate::executor::PhaseSpawner = &mut session_spawner;
 
+        let resolve_started = std::time::Instant::now();
+        let mut resolve_backtracked = 0;
         let binary_selection_requested = request.options.usepkg
             || request.options.usepkgonly
             || request.options.getbinpkg.is_yes()
@@ -5719,8 +6036,11 @@ impl Session {
             self.resolve_binary_merge(request)?
         } else {
             let resolved = self.resolve_with_target_context(request);
+            resolve_backtracked = resolved.backtracked;
             (resolved.outcome, resolved.plan, HashMap::new())
         };
+        let resolve_millis =
+            u64::try_from(resolve_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(ResolveFailure::Unsatisfied(atom)) = &outcome.error
             && (request.options.usepkgonly || request.options.getbinpkgonly.is_yes())
         {
@@ -5926,6 +6246,43 @@ impl Session {
             )?
         };
 
+        report.total = mergelist.len();
+        report.backtracked = resolve_backtracked;
+        report.resolve_millis = resolve_millis;
+        // depgraph.saveNomergeFavorites (action_build, unless --resume): an
+        // argument already installed and not merged goes into the world file.
+        if !(request.options.oneshot
+            || request.options.onlydeps
+            || request.options.buildpkgonly
+            || request.options.fetchonly
+            || request.options.fetch_all_uri
+            || request.options.resume)
+        {
+            let merging: HashSet<String> = mergelist
+                .iter()
+                .map(|cpv| crate::version::split_cpv(cpv).0)
+                .collect();
+            // Only plain atom arguments (__non_set_args__), not set members.
+            let argument_cps: Vec<String> = request.targets.iter().map(Atom::cp).collect();
+            let mut favorites: Vec<String> = argument_cps
+                .iter()
+                .filter(|cp| !merging.contains(*cp))
+                .filter(|cp| {
+                    self.installed
+                        .cpv_all()
+                        .iter()
+                        .any(|cpv| crate::version::split_cpv(cpv).0 == **cp)
+                })
+                .filter(|cp| !self.world_contains(cp))
+                .cloned()
+                .collect();
+            favorites.sort();
+            favorites.dedup();
+            for cp in &favorites {
+                self.add_to_world(&format!("{cp}-0"))?;
+            }
+            report.nomerge_favorites = favorites;
+        }
         let buildpkg = request.options.buildpkg || resume_buildpkg || effective_buildpkgonly;
         let buildpkgonly = effective_buildpkgonly;
         let oneshot = request.options.oneshot
@@ -6725,6 +7082,7 @@ impl Session {
             return Ok(false);
         }
         let cp = crate::version::split_cpv(cpv).0;
+        let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
         let merged = self.install_image_with_options(
             cpv,
             image,
@@ -6732,10 +7090,19 @@ impl Session {
             noconfmem,
         )?;
         report.merged.push(cpv.to_string());
+        if record_world {
+            report.world_recorded.push((cpv.to_string(), cp.clone()));
+        }
         let postinst = spawner.run_phase(
             crate::executor::Phase::PkgPostinst,
             &context.environment(crate::executor::Phase::PkgPostinst),
         );
+        // elog_process after the merge: the messages the phases logged.
+        let messages =
+            self.collected_elog(&context.environment(crate::executor::Phase::PkgPostinst));
+        if !messages.is_empty() {
+            report.elog.push((cpv.to_string(), messages));
+        }
         if !merged.contents.is_empty()
             && let Err(error) = self.run_post_transaction_hooks(command_runner)
         {
@@ -7508,9 +7875,21 @@ impl Session {
         ordered: bool,
         quiet: bool,
     ) -> (String, String) {
+        self.unmerge_preview_with_header(entries, ordered, quiet, true)
+    }
+
+    /// `_unmerge_display`; the "These are the packages that would be
+    /// unmerged" header only under --pretend (`header`).
+    fn unmerge_preview_with_header(
+        &self,
+        entries: &[Vec<String>],
+        ordered: bool,
+        quiet: bool,
+        header: bool,
+    ) -> (String, String) {
         let mut out = String::new();
         let mut err = String::new();
-        if !quiet {
+        if !quiet && header {
             out.push_str("\n>>> These are the packages that would be unmerged:\n");
         }
         let cpvs: Vec<String> = entries.iter().flatten().cloned().collect();

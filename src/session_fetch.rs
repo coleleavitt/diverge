@@ -51,14 +51,7 @@ pub fn fetch_only(
     resolve_params: &ResolveParams,
     outcome: crate::depgraph::ResolveOutcome,
 ) -> Result<MergeReport, SessionError> {
-    let mut report = MergeReport {
-        fetched: Vec::new(),
-        packaged: Vec::new(),
-        merged: Vec::new(),
-        unmerged: Vec::new(),
-        failed: None,
-        remaining: Vec::new(),
-    };
+    let mut report = MergeReport::default();
     let distdir = prepare_distdir(session).map_err(fetch_session_error)?;
     let mirrors = configured_mirrors(session).map_err(fetch_session_error)?;
     let policy = session.mirror_policy()?;

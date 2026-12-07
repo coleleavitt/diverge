@@ -17,6 +17,5 @@ linker = "clang"
 rustflags = [
     "-C", "linker=clang",
     "-C", "linker-flavor=gcc",
-    "-C", "link-self-contained=no",
     "-C", "target-cpu=native",
 ]

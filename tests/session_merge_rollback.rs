@@ -204,7 +204,6 @@ fn fixture(obstruct_new_vdb: bool) -> Fixture {
         digest(b"previous package update\n"),
     )]);
     diverge::vardb::write_config_memory(&vdb, &original_memory).unwrap();
-    write(&vdb.join(".diverge-transaction.lock"), b"");
 
     let image_payload = image.path().join("opt/demo");
     write(&image_payload.join("tool"), b"new tool\n");
@@ -234,6 +233,7 @@ fn fixture(obstruct_new_vdb: bool) -> Fixture {
     let session = Session {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
+        eprefix: String::new(),
         variables: [(
             "CONFIG_PROTECT".to_string(),
             "/opt/demo/settings.conf".to_string(),
@@ -342,13 +342,12 @@ fn assert_no_staging_artifacts(root: &Path) {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if name.starts_with(".diverge-") {
-            assert_eq!(
-                path,
-                Path::new("var/db/pkg/.diverge-transaction.lock"),
-                "staging artifact remained at {}",
-                root.join(path).display()
-            );
-        }
+        // The vdb lock (var/db/pkg.portage_lockfile) is removed on release
+        // too, as Portage's lockdir does: nothing at all is left behind.
+        assert!(
+            !name.starts_with(".diverge-") && !name.ends_with(".portage_lockfile"),
+            "staging artifact remained at {}",
+            root.join(path).display()
+        );
     }
 }

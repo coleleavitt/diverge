@@ -13,7 +13,11 @@ fn unmerge_removes_matching_world_atom_by_default() {
 
     let output = session.dispatch(&request);
 
-    assert!(output.contains("Unmerging app-misc/hello-1"), "{output}");
+    // unmerge.py: ">>> Unmerging (i of n) cpv...".
+    assert!(
+        output.contains(">>> Unmerging (1 of 1) app-misc/hello-1..."),
+        "{output}"
+    );
     assert_eq!(
         fs::read_to_string(root.path().join("var/lib/portage/world")).unwrap(),
         ""
@@ -29,7 +33,10 @@ fn unmerge_deselect_n_preserves_world_atom() {
 
     let output = session.dispatch(&request);
 
-    assert!(output.contains("Unmerging app-misc/hello-1"), "{output}");
+    assert!(
+        output.contains(">>> Unmerging (1 of 1) app-misc/hello-1..."),
+        "{output}"
+    );
     assert_eq!(
         fs::read_to_string(root.path().join("var/lib/portage/world")).unwrap(),
         "app-misc/hello\n"

@@ -120,18 +120,12 @@ impl PostTransactionCommandRunner for RecordingCommands {
             .to_string_lossy()
             .into_owned();
         match program.as_str() {
-            "env-update" => {
-                assert_eq!(command.args, ["--no-ldconfig"]);
-                assert!(
-                    command
-                        .env
-                        .iter()
-                        .any(|(key, value)| { key == "ROOT" && value == self.root.as_os_str() })
-                );
-            }
+            // Only EROOT/sbin/ldconfig runs (with -X -r ROOT); env-update is
+            // native and leaves its files in EROOT/etc instead.
             "ldconfig" => {
-                assert_eq!(command.args[0], "-r");
-                assert_eq!(command.args[1], self.root.as_os_str());
+                assert_eq!(command.program, self.root.join("sbin/ldconfig"));
+                assert_eq!(command.args[..2], ["-X", "-r"]);
+                assert_eq!(command.args[2], self.root.as_os_str());
             }
             "install-info" => {
                 assert!(
@@ -182,14 +176,11 @@ fn unmerge_orders_prerm_removal_postrm_and_root_scoped_hooks() {
     assert_eq!(removed, [CPV]);
     assert_eq!(
         *events.borrow(),
-        [
-            "pkg_prerm",
-            "pkg_postrm",
-            "env-update",
-            "ldconfig",
-            "install-info",
-        ]
+        ["pkg_prerm", "pkg_postrm", "install-info"]
     );
+    // env-update (portage/util/env_update.py) ran after the removal.
+    assert!(root.join("etc/profile.env").is_file());
+    assert!(root.join("etc/ld.so.conf").is_file());
 }
 
 #[test]
@@ -378,6 +369,7 @@ fn merge_orders_preinst_filesystem_postinst_then_hooks() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: BTreeMap::from([("ARCH".to_string(), "amd64".to_string())])
             .into_iter()
             .collect(),
@@ -414,11 +406,9 @@ fn merge_orders_preinst_filesystem_postinst_then_hooks() {
         .iter()
         .position(|event| event == "pkg_postinst")
         .unwrap();
-    let env_update = events
-        .iter()
-        .position(|event| event == "env-update")
-        .unwrap();
-    assert!(preinst < postinst && postinst < env_update, "{events:?}");
+    assert!(preinst < postinst, "{events:?}");
+    // env-update (portage/util/env_update.py) ran after the merge.
+    assert!(root.join("etc/profile.env").is_file());
 }
 
 #[test]
@@ -445,6 +435,7 @@ fn install_generates_soname_metadata_and_reload_preserves_it() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: Default::default(),
         available,
         installed: PackageDb::new(),

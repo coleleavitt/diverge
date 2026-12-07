@@ -19,6 +19,7 @@ fn unstable_session(root: &Path) -> Session {
     Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

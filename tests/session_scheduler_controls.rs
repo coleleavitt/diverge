@@ -371,6 +371,7 @@ fn config_protect_if_modified_combines_replaced_package_contents() {
     let session = Session {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
+        eprefix: String::new(),
         variables: [
             ("ARCH".to_string(), "amd64".to_string()),
             ("CONFIG_PROTECT".to_string(), "/etc".to_string()),
@@ -469,6 +470,7 @@ fn profile_soname_provided_is_wired_into_session_resolution() {
     let session = Session {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -582,6 +584,7 @@ fn sync_skips_package_moves_at_root_without_counting_a_sync_failure() {
     let session = Session {
         config_root: root.path().to_path_buf(),
         eroot: PathBuf::from("/"),
+        eprefix: String::new(),
         variables: HashMap::new(),
         available: PackageDb::new(),
         installed: PackageDb::new(),
@@ -694,6 +697,7 @@ fn session(root: &Path, cpvs: &[&str]) -> Session {
     Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

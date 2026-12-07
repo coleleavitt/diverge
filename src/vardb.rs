@@ -709,6 +709,19 @@ pub fn record_install(
     metadata: &PackageMetadata,
     contents: &[ContentEntry],
 ) -> Result<(), VardbError> {
+    record_install_with_prefix(vdb_root, "", cpv, metadata, contents)
+}
+
+/// [`record_install`] under a prefix: Portage's CONTENTS paths are absolute
+/// below ROOT, so they start with `EPREFIX` (`eprefix`, empty without a
+/// prefix) while `contents` is relative to `EROOT`.
+pub fn record_install_with_prefix(
+    vdb_root: &Path,
+    eprefix: &str,
+    cpv: &str,
+    metadata: &PackageMetadata,
+    contents: &[ContentEntry],
+) -> Result<(), VardbError> {
     let (category, pf) = split_cpv_parts(cpv)?;
     for key in metadata.deps.keys() {
         if !valid_metadata_key(key) {
@@ -727,7 +740,7 @@ pub fn record_install(
         pf,
         counter,
         metadata,
-        &render_contents(&vdb_root, contents),
+        &render_contents(&vdb_root, eprefix, contents),
     );
     if let Err(error) = write_result {
         let _ = std::fs::remove_dir_all(&staging);
@@ -744,6 +757,12 @@ pub fn record_install(
 /// values (the inverse of [`record_install`]'s `render_contents`). Returns an
 /// empty list when the package or its CONTENTS file is absent.
 pub fn read_contents(vdb_root: &Path, cpv: &str) -> Vec<ContentEntry> {
+    read_contents_with_prefix(vdb_root, "", cpv)
+}
+
+/// [`read_contents`] under a prefix: the `EPREFIX` the CONTENTS paths
+/// start with is removed, so the entries are relative to `EROOT`.
+pub fn read_contents_with_prefix(vdb_root: &Path, eprefix: &str, cpv: &str) -> Vec<ContentEntry> {
     let Ok(Some(pkg_dir)) = existing_package_dir(vdb_root, cpv) else {
         return Vec::new();
     };
@@ -751,7 +770,9 @@ pub fn read_contents(vdb_root: &Path, cpv: &str) -> Vec<ContentEntry> {
     let Ok(Some(text)) = read_regular_metadata(&path) else {
         return Vec::new();
     };
-    text.lines().filter_map(parse_contents_line).collect()
+    text.lines()
+        .filter_map(|line| parse_contents_line(line, eprefix))
+        .collect()
 }
 
 /// Loads Portage's persistent CONFIG_PROTECT memory from
@@ -877,7 +898,8 @@ fn config_memory_digest(digest: &str) -> Result<String, VardbError> {
     Ok(digest.to_ascii_lowercase())
 }
 
-fn parse_contents_line(line: &str) -> Option<ContentEntry> {
+fn parse_contents_line(line: &str, eprefix: &str) -> Option<ContentEntry> {
+    let contents_path = |path: &str| contents_path(path, eprefix);
     if let Some(path) = line.strip_prefix("dir ") {
         return Some(ContentEntry::Dir {
             path: contents_path(path)?,
@@ -920,7 +942,14 @@ fn parse_contents_line(line: &str) -> Option<ContentEntry> {
     None
 }
 
-fn contents_path(path: &str) -> Option<String> {
+fn contents_path(path: &str, eprefix: &str) -> Option<String> {
+    let path = (!eprefix.is_empty())
+        .then(|| {
+            path.strip_prefix(eprefix)
+                .filter(|rest| rest.starts_with('/'))
+        })
+        .flatten()
+        .unwrap_or(path);
     path.strip_prefix('/')
         .filter(|path| !path.is_empty())
         .map(str::to_string)
@@ -953,15 +982,25 @@ pub fn remove_from_contents(
     cpv: &str,
     paths: &std::collections::BTreeSet<String>,
 ) -> Result<(), VardbError> {
+    remove_from_contents_with_prefix(vdb_root, "", cpv, paths)
+}
+
+/// [`remove_from_contents`] under a prefix (see [`read_contents_with_prefix`]).
+pub fn remove_from_contents_with_prefix(
+    vdb_root: &Path,
+    eprefix: &str,
+    cpv: &str,
+    paths: &std::collections::BTreeSet<String>,
+) -> Result<(), VardbError> {
     if paths.is_empty() {
         return Ok(());
     }
     let Some(package_dir) = existing_package_dir(vdb_root, cpv)? else {
         return Ok(());
     };
-    let mut contents = read_contents(vdb_root, cpv);
+    let mut contents = read_contents_with_prefix(vdb_root, eprefix, cpv);
     contents.retain(|entry| !paths.contains(entry.path()));
-    let rendered = render_contents(vdb_root, &contents);
+    let rendered = render_contents(vdb_root, eprefix, &contents);
     replace_package_file(&package_dir, "CONTENTS", rendered.as_bytes())?;
 
     let needed_path = package_dir.join("NEEDED.ELF.2");
@@ -1137,39 +1176,39 @@ fn replace_package_file(package_dir: &Path, name: &str, content: &[u8]) -> Resul
 
 /// Renders a CONTENTS manifest in Portage's format: `dir <path>`,
 /// `obj <path> <md5> <mtime>`, and `sym <path> -> <target> <mtime>`.
-fn render_contents(vdb_root: &Path, contents: &[ContentEntry]) -> String {
+fn render_contents(vdb_root: &Path, eprefix: &str, contents: &[ContentEntry]) -> String {
     let installed_root = installed_root(vdb_root);
     let mut out = String::new();
     for entry in contents {
         match entry {
-            ContentEntry::Dir { path } => out.push_str(&format!("dir /{path}\n")),
+            ContentEntry::Dir { path } => out.push_str(&format!("dir {eprefix}/{path}\n")),
             ContentEntry::File { path, .. } => {
                 let (digest, mtime) = installed_root
                     .as_ref()
                     .and_then(|root| file_fingerprint(&root.join(path)))
                     .unwrap_or_else(|| ("0".to_string(), 0));
-                out.push_str(&format!("obj /{path} {digest} {mtime}\n"));
+                out.push_str(&format!("obj {eprefix}/{path} {digest} {mtime}\n"));
             }
             ContentEntry::RecordedFile {
                 path,
                 digest,
                 mtime,
-            } => out.push_str(&format!("obj /{path} {digest} {mtime}\n")),
+            } => out.push_str(&format!("obj {eprefix}/{path} {digest} {mtime}\n")),
             ContentEntry::Symlink { path, target } => {
                 let mtime = installed_root
                     .as_ref()
                     .and_then(|root| std::fs::symlink_metadata(root.join(path)).ok())
                     .and_then(|metadata| modified_seconds(&metadata))
                     .unwrap_or(0);
-                out.push_str(&format!("sym /{path} -> {target} {mtime}\n"));
+                out.push_str(&format!("sym {eprefix}/{path} -> {target} {mtime}\n"));
             }
             ContentEntry::RecordedSymlink {
                 path,
                 target,
                 mtime,
-            } => out.push_str(&format!("sym /{path} -> {target} {mtime}\n")),
-            ContentEntry::Fifo { path } => out.push_str(&format!("fif /{path}\n")),
-            ContentEntry::Device { path } => out.push_str(&format!("dev /{path}\n")),
+            } => out.push_str(&format!("sym {eprefix}/{path} -> {target} {mtime}\n")),
+            ContentEntry::Fifo { path } => out.push_str(&format!("fif {eprefix}/{path}\n")),
+            ContentEntry::Device { path } => out.push_str(&format!("dev {eprefix}/{path}\n")),
         }
     }
     out

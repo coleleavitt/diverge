@@ -9,6 +9,7 @@ fn session(root: &std::path::Path) -> Session {
     Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: HashMap::new(),
         available: PackageDb::new(),
         installed: PackageDb::new(),

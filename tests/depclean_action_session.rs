@@ -149,6 +149,7 @@ fn depclean_refuses_host_root() {
     let session = Session {
         config_root: dir.path().to_path_buf(),
         eroot: "/".into(),
+        eprefix: String::new(),
         variables: Default::default(),
         available: Default::default(),
         installed: Default::default(),

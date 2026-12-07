@@ -55,6 +55,7 @@ fn session(
     Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: variables
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
@@ -427,6 +428,7 @@ fn targetroot_identity_plan_applies_root_deps_without_changing_single_root() {
     ]);
     let target_session = Session {
         eroot: target,
+        eprefix: String::new(),
         ..session(root.path(), available.clone(), PackageDb::new(), &[])
     };
 
@@ -499,6 +501,7 @@ fn targetroot_running_install_satisfies_a_build_dependency_only() {
     ));
     let target_session = Session {
         eroot: target,
+        eprefix: String::new(),
         ..session(root.path(), available, installed, &[])
     };
     let request = EmergeRequest::parse(["dev-lang/python"]).unwrap();

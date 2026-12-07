@@ -390,6 +390,7 @@ fn test_session(root: &Path, features: &str) -> Session {
     Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: HashMap::from([
             ("ARCH".to_string(), "amd64".to_string()),
             ("BINPKG_COMPRESS".to_string(), "none".to_string()),

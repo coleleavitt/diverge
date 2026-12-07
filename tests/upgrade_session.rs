@@ -50,6 +50,7 @@ fn installing_new_same_slot_version_retires_old_vdb_and_obsolete_files() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: Default::default(),
         available,
         installed,
@@ -97,6 +98,7 @@ fn install_rejects_a_path_owned_by_another_package() {
     let session = Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: Default::default(),
         available,
         installed,

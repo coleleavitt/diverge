@@ -214,7 +214,11 @@ src_install() {
     assert!(image.join("var/lib/manual").is_dir(), "dodir");
     assert!(image.join("etc/hello.conf").exists(), "doins into /etc");
     assert!(image.join("usr/bin/hi").is_symlink(), "dosym");
-    assert!(image.join("var/lib/hello/.keep").exists(), "keepdir");
+    // Portage bin/ebuild-helpers/keepdir: .keep_<CATEGORY>_<PN>-<SLOT>.
+    assert!(
+        image.join("var/lib/hello/.keep_app-misc_hello-0").exists(),
+        "keepdir"
+    );
     assert_eq!(
         std::fs::read_to_string(image.join("etc/hello.conf")).unwrap(),
         "greeting=hi\n"

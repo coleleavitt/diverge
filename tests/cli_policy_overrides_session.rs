@@ -22,6 +22,7 @@ fn session(metadata: PackageMetadata) -> (tempfile::TempDir, Session) {
     let session = Session {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
+        eprefix: String::new(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

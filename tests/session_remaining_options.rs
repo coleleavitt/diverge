@@ -35,6 +35,7 @@ fn session(root: &Path, available: PackageDb, installed: PackageDb) -> Session {
     Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
+        eprefix: String::new(),
         variables: HashMap::from([("ARCH".to_string(), "amd64".to_string())]),
         available,
         installed,
