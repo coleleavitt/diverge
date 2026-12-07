@@ -8538,6 +8538,26 @@ fn render_unsatisfied_target(
         render_unsatisfied_parents(out, session, params, unsatisfied);
         return;
     }
+    // The `masked_packages` branch: every match is masked.
+    let masked = {
+        let available = session.resolver_available(request);
+        let installed = session.resolver_installed(request);
+        Resolver::new(&available, &installed, session.resolve_params(request))
+            .masked_report(requested)
+    };
+    if let Some(candidates) = masked {
+        out.truncate(message_start);
+        out.push_str(&format!(
+            "\n!!! All ebuilds that could satisfy \"{target}\" have been masked.\n"
+        ));
+        out.push_str("!!! One of the following masked packages is required to complete your request:\n");
+        render_masked_packages(out, session, &candidates);
+        out.push('\n');
+        render_unsatisfied_parents(out, session, params, unsatisfied);
+        out.push_str(MASK_DOCS);
+        out.push('\n');
+        return;
+    }
     render_unsatisfied_parents(out, session, params, unsatisfied);
 
     if let Some(matches) = misspell_suggestions(request, session, requested) {
@@ -8551,6 +8571,96 @@ fn render_unsatisfied_target(
             )),
         }
     }
+}
+
+/// Portage `show_mask_docs` (`_emerge/depgraph.py`).
+const MASK_DOCS: &str = "For more information, see the MASKED PACKAGES section in the emerge\n\
+                         man page or refer to the Gentoo Handbook.\n";
+
+/// Portage `show_masked_packages`: one `- cpv::repo (masked by: ...)` line
+/// per package, and under a `package.mask`ed one the comment above its mask
+/// atom (`getmaskingreason`), each comment once.
+fn render_masked_packages(
+    out: &mut String,
+    session: &Session,
+    candidates: &[crate::depgraph::MaskedCandidate],
+) {
+    let mut shown_cpvs = HashSet::new();
+    let mut shown_comments = HashSet::new();
+    for candidate in candidates {
+        let output_cpv = if candidate.repo.is_empty() {
+            candidate.cpv.clone()
+        } else {
+            format!("{}::{}", candidate.cpv, candidate.repo)
+        };
+        if !shown_cpvs.insert(output_cpv.clone()) {
+            continue;
+        }
+        out.push_str(&format!(
+            "- {output_cpv} (masked by: {})\n",
+            candidate.reasons.join(", ")
+        ));
+        if let Some((comment, location)) = candidate
+            .mask_atom
+            .as_deref()
+            .and_then(|atom| package_mask_comment(session, atom))
+            && !comment.is_empty()
+            && shown_comments.insert(comment.clone())
+        {
+            out.push_str(&format!("{location}:\n{comment}\n"));
+        }
+    }
+}
+
+/// Portage `getmaskingreason(..., return_location=True)` over the user
+/// package.mask: the `#` lines directly above `mask_atom` (a comment stays
+/// attached across consecutive mask lines until a blank line), and the file.
+fn package_mask_comment(session: &Session, mask_atom: &str) -> Option<(String, String)> {
+    let base = session.config_root.join("etc/portage/package.mask");
+    let mut files = Vec::new();
+    if base.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && !path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with('.') || name.ends_with('~'))
+            })
+            .collect();
+        entries.sort();
+        files.extend(entries);
+    } else {
+        files.push(base);
+    }
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut comment = String::new();
+        let mut comment_valid: Option<usize> = None;
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                comment.clear();
+                comment_valid = None;
+            } else if line.starts_with('#') {
+                comment.push_str(line);
+                comment.push('\n');
+                comment_valid = Some(index + 1);
+            } else if line == mask_atom {
+                if comment_valid != Some(index) {
+                    comment.clear();
+                }
+                return Some((comment, path.display().to_string()));
+            } else if let Some(valid) = comment_valid.as_mut() {
+                *valid += 1;
+            }
+        }
+    }
+    None
 }
 
 /// The "(dependency required by ...)" lines `_show_unsatisfied_dep` prints

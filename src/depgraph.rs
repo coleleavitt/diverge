@@ -667,6 +667,18 @@ impl ResolveParams {
         format!("~{}", self.arch)
     }
 
+    /// The KEYWORDS mask reason of Portage's `_getmaskingstatus` for a
+    /// package whose keywords are not accepted: `~arch keyword` when it is
+    /// keyworded unstable for the arch, else `missing keyword`.
+    pub(crate) fn keyword_mask_reason(&self, metadata: &crate::dbapi::PackageMetadata) -> String {
+        let unstable = self.unstable_arch();
+        if metadata.keywords.contains(&unstable) {
+            format!("{unstable} keyword")
+        } else {
+            "missing keyword".to_string()
+        }
+    }
+
     pub fn with_use<I, S>(mut self, flags: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -1066,6 +1078,18 @@ pub struct MissingUseCandidate {
     pub cpv: String,
     pub repo: String,
     pub reason: String,
+}
+
+/// One package of Portage's "All ebuilds that could satisfy ... have been
+/// masked" report (`show_masked_packages`): `- <cpv>::<repo> (masked by:
+/// <reasons>)`, plus the `package.mask` atom that masks it, for the comment
+/// `portage.getmaskingreason` prints under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskedCandidate {
+    pub cpv: String,
+    pub repo: String,
+    pub reasons: Vec<String>,
+    pub mask_atom: Option<String>,
 }
 
 impl std::ops::Deref for ResolvePlanOutcome {
@@ -2050,6 +2074,95 @@ impl<'a> Resolver<'a> {
             return Some(pkg_reason.into_iter().chain(parent_reason).collect());
         }
         (!iuse_reasons.is_empty() && !masked_with_iuse).then_some(iuse_reasons)
+    }
+
+    /// The packages Portage's `_show_unsatisfied_dep` lists under "All
+    /// ebuilds that could satisfy ... have been masked", or `None` when it
+    /// would not take that branch (no match, or a match that is visible).
+    ///
+    /// Every ebuild matching the atom without its USE deps, newest first,
+    /// with its `get_masking_status` reasons in Portage's order:
+    /// `package.mask`, the KEYWORDS reason, then `invalid: ...` metadata.
+    pub fn masked_report(&self, atom: &str) -> Option<Vec<MaskedCandidate>> {
+        let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
+        if atom.blocker.is_some() {
+            return None;
+        }
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let mut cpvs = self.available.match_atom(&structural);
+        cpvs.sort_by(|left, right| {
+            let left = crate::version::split_cpv(left).1.unwrap_or_default();
+            let right = crate::version::split_cpv(right).1.unwrap_or_default();
+            crate::version::vercmp(&right, &left)
+        });
+        cpvs.dedup();
+        let mut candidates = Vec::new();
+        for cpv in cpvs {
+            let Some(metadata) = self.available.metadata(&cpv) else {
+                continue;
+            };
+            let mut reasons = Vec::new();
+            let mask_atom = self.mask_atom_for(&cpv, metadata);
+            if mask_atom.is_some() {
+                reasons.push("package.mask".to_string());
+            }
+            if !self.params.keyword_visible(&cpv, metadata) {
+                reasons.push(self.params.keyword_mask_reason(metadata));
+            }
+            if self.policy_rejection(&cpv).is_some() {
+                // Only invalid metadata has a reason rendered here; any other
+                // policy mask keeps the plain report.
+                reasons.push(invalid_mask_reason(
+                    &self.params.invalid_dependency_metadata(metadata)?,
+                ));
+            }
+            if reasons.is_empty() {
+                // An unmasked match that fails the USE deps is a
+                // `missing_use` package, not a masked one.
+                let fails_use = atom.use_deps.is_some()
+                    && self.selected_use(&cpv).is_some_and(|use_enabled| {
+                        !self.available.matches_atom_with_use(&cpv, &atom, &use_enabled)
+                    });
+                if fails_use {
+                    continue;
+                }
+                return None;
+            }
+            candidates.push(MaskedCandidate {
+                cpv: cpv.clone(),
+                repo: metadata.repo.clone().unwrap_or_default(),
+                reasons,
+                mask_atom,
+            });
+        }
+        (!candidates.is_empty()).then_some(candidates)
+    }
+
+    /// The first `package.mask` atom masking `cpv` (Portage's
+    /// `config._getMaskAtom`), when it is masked.
+    fn mask_atom_for(&self, cpv: &str, metadata: &PackageMetadata) -> Option<String> {
+        if !self.metadata_is_masked(cpv, metadata) {
+            return None;
+        }
+        let cp = crate::version::split_cpv(cpv).0;
+        let first = |masks: &[String]| {
+            masks
+                .iter()
+                .filter(|mask| policy_text_may_match_cp(mask, &cp))
+                .find(|mask| self.policy_atom_matches(mask, cpv, metadata))
+                .cloned()
+        };
+        if let Some(repository) = metadata.repo.as_deref()
+            && self.params.repository_policy.get(repository).is_some()
+            && let Ok(policy) = self
+                .params
+                .repository_policy
+                .effective_masks(repository, &self.params.profile_policy)
+        {
+            return first(&policy.package_mask);
+        }
+        first(&self.params.masks)
     }
 
     /// True when `cpv` matches any configured `package.mask` atom.
@@ -3506,6 +3619,19 @@ fn package_acceptance(
         tokens.extend(rule.values.iter().cloned());
     }
     Some(tokens)
+}
+
+/// Portage `_get_masking_status`: an invalid package's reason is
+/// `invalid: <msg>`, where `Package._validate_deps` words a dependency syntax
+/// error as `<KEY>: <error>`.
+fn invalid_mask_reason(reason: &str) -> String {
+    match reason.split_once(": ") {
+        Some((category, message)) => match category.split_once('.') {
+            Some((key, "syntax")) => format!("invalid: {key}: {message}"),
+            _ => format!("invalid: {message}"),
+        },
+        None => format!("invalid: {reason}"),
+    }
 }
 
 fn keyword_tokens_visible(keywords: &[String], accepted: &BTreeSet<String>) -> bool {
