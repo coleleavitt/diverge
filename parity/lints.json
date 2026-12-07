@@ -1,1 +1,17 @@
-[]
+[
+  {
+    "pattern": "should_panic\\s*\\(\\s*expected\\s*=\\s*\"(assertion|right:|left:|outcome:)",
+    "paths": "tests/",
+    "message": "Do not invert a test so that an old wrong expectation stays asserted. Replace the expectation with Portage's real output and remove #[should_panic]."
+  },
+  {
+    "pattern": "^\\s*let _ = [a-z_][a-z0-9_]*;\\s*$",
+    "paths": "src/",
+    "message": "`let _ = var;` is a no-op that hides dead state. Remove the unused variable or field instead."
+  },
+  {
+    "pattern": "eroot\\s*==\\s*Path::new\\(\"/\"\\)",
+    "paths": "src/",
+    "message": "Portage tests root_config.root (settings['ROOT']), not EROOT. Under PORTAGE_OVERRIDE_EPREFIX, EROOT is the tree path. Compare ROOT."
+  }
+]

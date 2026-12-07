@@ -287,6 +287,18 @@ struct ResumeOptionState {
     oneshot: bool,
 }
 
+/// A resolution as Portage's `backtrack_depgraph` hands it back: the
+/// outcome, whether there is a merge list (`_mergelist_str` versus None) and
+/// the autounmask USE changes recorded on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutounmaskState {
+    pub outcome: ResolveOutcome,
+    pub has_mergelist: bool,
+    /// `_needed_use_config_changes`: per cpv, each changed flag and whether
+    /// autounmask enables it.
+    pub use_changes: crate::depgraph::UseChanges,
+}
+
 struct SessionResolveOutcome {
     outcome: ResolveOutcome,
     plan: Vec<ResolverPlanItem>,
@@ -314,6 +326,10 @@ struct SessionResolveOutcome {
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
+    /// The autounmask USE changes this run holds, its own and those carried
+    /// over from the runs backtracking went through
+    /// (`ResolvePlanOutcome::use_changes_recorded`).
+    use_changes_recorded: crate::depgraph::UseChanges,
 }
 
 /// A package `runtime_pkg_mask` masked for a "missing dependency" that the
@@ -418,7 +434,11 @@ impl Session {
                 )
             })
             .transpose()
-            .map_err(|error| SessionError::Config(format!("profile: {error}")))?;
+            .map_err(|error| SessionError::Config(format!("profile: {error}")))?
+            .map(|mut profile| {
+                profile.conf_layer = Some(config.variables.conf_values.clone());
+                profile
+            });
         let root_role = if target_root_paths_differ(&config_root, &eroot) {
             RootRole::Target
         } else {
@@ -488,14 +508,86 @@ impl Session {
         tokens
     }
 
-    fn configured_token_operations(&self, name: &str) -> Vec<String> {
-        self.profile
+    /// The global USE operations in the order Portage's `config.regenerate`
+    /// stacks its layers (USE_ORDER, lowest first): the profile's "defaults"
+    /// layer, then the "conf" layer (make.conf's USE, followed by the
+    /// `*/*` package.use tokens `extract_global_USE_changes` appends to it).
+    /// Inside each layer regenerate applies the USE tokens and then the
+    /// layer's USE_EXPAND variables; those are not in `myincrementals`, so a
+    /// variable a layer sets first removes every flag with its prefix
+    /// (`is_not_incremental`) and then adds its values, skipping `-value`
+    /// tokens. That is written here as a `-prefix_*` operation, which
+    /// regenerate's `x[-2:] == "_*"` branch also accepts in USE itself. A
+    /// make.conf PYTHON_TARGETS therefore replaces the profile's instead of
+    /// adding to it.
+    fn global_use_operations(&self) -> Vec<String> {
+        let use_expand = self.configured_tokens("USE_EXPAND");
+        let mut operations = Vec::new();
+        let mut push_layer =
+            |use_value: Option<&str>,
+             extra: &[String],
+             expand_value: &dyn Fn(&str) -> Option<Vec<String>>| {
+                operations.extend(
+                    use_value
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .map(str::to_string),
+                );
+                operations.extend(extra.iter().cloned());
+                for name in &use_expand {
+                    let Some(values) = expand_value(name) else {
+                        continue;
+                    };
+                    let prefix = format!("{}_", name.to_ascii_lowercase());
+                    operations.push(format!("-{prefix}*"));
+                    operations.extend(
+                        values
+                            .iter()
+                            .filter(|value| !value.starts_with('-'))
+                            .map(|value| format!("{prefix}{value}")),
+                    );
+                }
+            };
+        if let Some(profile) = &self.profile {
+            push_layer(
+                profile.variables.get("USE").map(String::as_str),
+                &[],
+                &|name| {
+                    profile
+                        .variables
+                        .contains_key(name)
+                        .then(|| profile.incremental_tokens(name))
+                },
+            );
+        }
+        let global_use = self
+            .profile
             .as_ref()
-            .and_then(|profile| profile.variables.get(name))
-            .into_iter()
-            .chain(self.variables.get(name))
-            .flat_map(|value| value.split_whitespace().map(str::to_string))
-            .collect()
+            .map(|profile| profile.user_global_use.as_slice())
+            .unwrap_or_default();
+        // A session loaded from disk keeps make.conf apart from the merged
+        // variables; one built in memory carries make.conf in `variables`.
+        if let Some(conf) = self
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.conf_layer.as_ref())
+        {
+            push_layer(conf.get("USE").map(String::as_str), global_use, &|name| {
+                conf.get(name)
+                    .map(|value| value.split_whitespace().map(str::to_string).collect())
+            });
+        } else {
+            push_layer(
+                self.variables.get("USE").map(String::as_str),
+                global_use,
+                &|name| {
+                    self.variables
+                        .get(name)
+                        .map(|value| value.split_whitespace().map(str::to_string).collect())
+                },
+            );
+        }
+        operations
     }
 
     fn has_configured_value(&self, name: &str) -> bool {
@@ -541,7 +633,7 @@ impl Session {
         if request.options.autounmask_continue_applied {
             accept_keywords.push(format!("~{}", self.arch()));
         }
-        let mut use_tokens = self.configured_token_operations("USE");
+        let mut use_tokens = self.global_use_operations();
         if self
             .configured_tokens("FEATURES")
             .iter()
@@ -667,9 +759,9 @@ impl Session {
         } else if self.has_configured_value("ACCEPT_RESTRICT") {
             params = params.with_accept_restrict(self.configured_tokens("ACCEPT_RESTRICT"));
         }
-        for name in self.configured_tokens("USE_EXPAND") {
-            params = params.with_use_expand(&name, self.configured_tokens(&name));
-        }
+        // global_use_operations already stacked the USE_EXPAND variables into
+        // the USE operations, layer by layer.
+        params = params.without_separate_use_expand();
         if request.options.nodeps {
             params.dep_keys.clear();
         } else {
@@ -725,9 +817,36 @@ impl Session {
     /// failed resolution keeps its (possibly empty) list when it selected
     /// packages, e.g. an `--onlydeps` argument stopped by an autounmask change.
     pub fn resolve_with_mergelist_state(&self, request: &EmergeRequest) -> (ResolveOutcome, bool) {
-        let (resolved, _, _) = self.resolve_with_autounmask_use(request);
-        let has_mergelist = resolved.has_mergelist;
-        (resolved.outcome, has_mergelist)
+        let state = self.resolve_with_autounmask_state(request);
+        (state.outcome, state.has_mergelist)
+    }
+
+    /// Resolves like [`Session::resolve_with_mergelist_state`] and also
+    /// returns the autounmask USE changes the depgraph recorded: Portage's
+    /// `depgraph._dynamic_config._needed_use_config_changes`, which maps each
+    /// package to `(new_use, changes)` where `changes` holds only the flags
+    /// autounmask turned on (`True`) or off (`False`); ResolverPlayground
+    /// reports `changes` per cpv as `use_changes`. These are the same
+    /// changes the pretend display prints in its USE change block
+    /// (`_display_autounmask`), taken from the one resolution both use.
+    pub fn resolve_with_autounmask_state(&self, request: &EmergeRequest) -> AutounmaskState {
+        let (resolved, needed, _) = self.resolve_with_autounmask_use(request);
+        // The run also holds the changes it recorded for packages it selected
+        // before a failure (siblings ahead of a missing atom in the same
+        // dependency string, see unselectable_first) and those carried over
+        // from the runs backtracking went through.
+        let mut use_changes = resolved.use_changes_recorded.clone();
+        for change in needed {
+            use_changes
+                .entry(change.cpv)
+                .or_default()
+                .extend(change.changes);
+        }
+        AutounmaskState {
+            has_mergelist: resolved.has_mergelist,
+            outcome: resolved.outcome,
+            use_changes,
+        }
     }
 
     /// Resolves the plan while retaining repository/source/root identity.
@@ -800,6 +919,7 @@ impl Session {
                 request,
                 resolved.outcome.error.as_ref(),
                 first_parent.as_ref(),
+                &resolved.use_changes_recorded,
             );
             if let Some(mut rerun) = rerun {
                 rerun.backtracked = backtracked;
@@ -886,6 +1006,7 @@ impl Session {
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    use_changes_recorded: crate::depgraph::UseChanges::new(),
                 };
             }
         }
@@ -913,6 +1034,7 @@ impl Session {
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    use_changes_recorded: crate::depgraph::UseChanges::new(),
                 };
             }
         };
@@ -977,6 +1099,7 @@ impl Session {
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
         let missing_dep_masks = resolved.missing_dep_masks.clone();
+        let use_changes_recorded = resolved.use_changes_recorded.clone();
         let missing_parent_installed = resolved
             .missing_parent
             .as_ref()
@@ -1065,6 +1188,7 @@ impl Session {
             missing_parent_installed,
             missed_updates: Vec::new(),
             missing_dep_masks,
+            use_changes_recorded,
             missing_chain,
             unsatisfied_chain,
             has_mergelist,
@@ -1087,6 +1211,7 @@ impl Session {
         request: &EmergeRequest,
         first_failure: Option<&ResolveFailure>,
         first_missing_parent: Option<&RuntimeMask>,
+        first_use_changes: &crate::depgraph::UseChanges,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
             .options
@@ -1103,6 +1228,9 @@ impl Session {
         }
         let mut backtracked = 0;
         let mut failure = first_failure.cloned();
+        // Backtracker._feedback_config: each run's USE changes go into the
+        // parameters of the node the next run starts from.
+        let mut carried_use_changes = first_use_changes.clone();
         // Each mask with the dependency it failed on (its parent_atoms).
         let mut mask_atoms: Vec<(RuntimeMask, Option<String>)> = Vec::new();
         while let Some(mask) = parent {
@@ -1123,8 +1251,13 @@ impl Session {
             mask_atoms.push((mask.clone(), atom));
             runtime_masks.push(mask);
             let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
+            crate::depgraph::merge_use_changes(
+                &mut carried_use_changes,
+                &rerun.use_changes_recorded,
+            );
             if rerun.outcome.error.is_none() {
                 rerun.missed_updates = self.missed_updates(request, &rerun, &mask_atoms);
+                rerun.use_changes_recorded = carried_use_changes;
                 return (backtracked, Some(rerun));
             }
             failure.clone_from(&rerun.outcome.error);
@@ -1572,9 +1705,9 @@ impl Session {
             .map_err(|error| error.to_string())
     }
 
-    fn available_without_excludes(&self, excludes: &[String]) -> PackageDb {
+    fn available_without_excludes(&self, excludes: &[String]) -> std::borrow::Cow<'_, PackageDb> {
         if excludes.is_empty() {
-            return self.available.clone();
+            return std::borrow::Cow::Borrowed(&self.available);
         }
         let mut available = self.available.clone();
         for cpv in self.available.cpv_all() {
@@ -1582,13 +1715,18 @@ impl Session {
                 available.remove(&cpv);
             }
         }
-        available
+        std::borrow::Cow::Owned(available)
     }
 
     fn resolver_available(&self, request: &EmergeRequest) -> PackageDb {
         let available = self.available_without_excludes(&request.options.exclude);
-        let running = self.installed_for_root(RootRole::Running);
         let has_target_root = self.has_target_root();
+        // Only a target root reads the running root's packages.
+        let running = if has_target_root {
+            self.installed_for_root(RootRole::Running)
+        } else {
+            PackageDb::new()
+        };
         let runtime_root_deps = request.options.root_deps == Some(crate::cli::RootDeps::Runtime);
         let mut normalized = available.map_metadata(std::sync::Arc::new(move |metadata| {
             let eapi = metadata
@@ -1662,13 +1800,14 @@ impl Session {
                 continue;
             }
             let cpv = candidate.identity.cpv.as_str();
-            let source = self.available.metadata(cpv);
+            // The ebuild's metadata is read only when an option compares it.
+            let source = || self.available.metadata(cpv);
             let reinstall =
                 self.package_matches_option_atoms(cpv, &request.options.reinstall_atoms);
             let changed_repo = request.options.newrepo
-                && source.is_some_and(|source| source.repo != candidate.metadata.repo);
+                && source().is_some_and(|source| source.repo != candidate.metadata.repo);
             let changed_slot = request.options.changed_slot.is_yes()
-                && source.is_some_and(|source| {
+                && source().is_some_and(|source| {
                     source.slot != candidate.metadata.slot
                         || source.sub_slot != candidate.metadata.sub_slot
                 });
@@ -1815,6 +1954,10 @@ impl Session {
     }
 
     fn package_matches_option_atoms(&self, cpv: &str, values: &[String]) -> bool {
+        // No option atom can match: skip reading the package's metadata.
+        if values.iter().all(|value| value.trim().is_empty()) {
+            return false;
+        }
         let Some(metadata) = self
             .available
             .metadata(cpv)
@@ -2519,8 +2662,9 @@ impl Session {
         {
             return (needed, overrides);
         }
-        let available = self.resolver_available(request);
-        let installed = self.resolver_installed(request);
+        // The resolver's databases are built once, and only when a run is
+        // left with an unsatisfied atom: building them walks the whole tree.
+        let mut dbs: Option<(PackageDb, PackageDb)> = None;
         for _ in 0..MAX_AUTOUNMASK_USE_ROUNDS {
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.outcome.error.as_ref() else {
                 break;
@@ -2528,8 +2672,14 @@ impl Session {
             let Ok(parsed) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
                 break;
             };
+            let (available, installed) = &*dbs.get_or_insert_with(|| {
+                (
+                    self.resolver_available(request),
+                    self.resolver_installed(request),
+                )
+            });
             let params = self.resolve_params(request).with_use_overrides(&overrides);
-            let resolver = Resolver::new(&available, &installed, params);
+            let resolver = Resolver::new(available, installed, params);
             // An argument whose installed match Portage selects at every
             // autounmask level and then refuses stays unsatisfied: the USE
             // change is never applied (see refused_installed_argument_change).
@@ -3222,6 +3372,13 @@ impl Session {
         let mut world = crate::sets::WorldFile::parse(
             &std::fs::read_to_string(&world_path).unwrap_or_default(),
         );
+        // action_deselect gets action_uninstall's valid_atoms after
+        // dep_expand; owner lookups (path arguments) are not ported and an
+        // abort was reported before (`dispatch_action_streams`).
+        let targets = match self.uninstall_arguments(&request.raw_targets, false) {
+            UninstallArguments::Atoms(arguments) => self.removal_argument_atoms(&arguments),
+            UninstallArguments::Abort(_) | UninstallArguments::Unported => Vec::new(),
+        };
         let mut output = String::new();
         let mut changed = false;
         for selected in world.atoms().to_vec() {
@@ -3234,7 +3391,7 @@ impl Session {
             ) else {
                 continue;
             };
-            let matches = request.targets.iter().any(|target| {
+            let matches = targets.iter().any(|target| {
                 target.intersects(&selected_atom)
                     && !(target.slot.is_some() && selected_atom.slot.is_none())
                     && !(target.repo.is_some() && selected_atom.repo.is_none())
@@ -4243,11 +4400,18 @@ impl Session {
                 || (request.action == EmergeAction::Depclean && !request.options.ask.is_yes()))
             && request.options.sync_submodule.is_empty()
         {
-            if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
-                return (String::new(), problem, Some(1));
+            // action_uninstall checks the arguments (ignore_missing_eq is
+            // False for depclean and prune) and passes valid_atoms on to
+            // action_depclean.
+            match self.uninstall_arguments(&request.raw_targets, false) {
+                UninstallArguments::Atoms(arguments) => {
+                    let (stdout, stderr, status) =
+                        self.depclean_pretend_streams(request, &arguments);
+                    return (stdout, stderr, Some(status));
+                }
+                UninstallArguments::Abort(problem) => return (String::new(), problem, Some(1)),
+                UninstallArguments::Unported => {}
             }
-            let (stdout, stderr, status) = self.depclean_pretend_streams(request);
-            return (stdout, stderr, Some(status));
         }
         // A real unmerge under --ask keeps the confirmation path below.
         if request.action == EmergeAction::Unmerge
@@ -4319,7 +4483,16 @@ impl Session {
             if checks_sets && let Some(problem) = self.removal_set_configuration_problem() {
                 return (String::new(), problem, None);
             }
-            if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
+            if request.action == EmergeAction::Deselect {
+                // action_uninstall's argument check runs before
+                // action_deselect (ambiguous names included).
+                if request.options.sync_submodule.is_empty()
+                    && let UninstallArguments::Abort(problem) =
+                        self.uninstall_arguments(&request.raw_targets, false)
+                {
+                    return (String::new(), problem, Some(1));
+                }
+            } else if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
                 return (String::new(), problem, None);
             }
         }
@@ -4455,47 +4628,14 @@ impl Session {
             return Some((stdout, stderr, true));
         }
 
-        // action_uninstall's argument check.
-        let mut valid_atoms: Vec<String> = Vec::new();
-        for argument in &files {
-            if let Some(expanded) = self.expand_installed_wildcard(argument) {
-                valid_atoms.extend(expanded);
-                continue;
-            }
-            let atom_text = if crate::atom::is_valid_package_atom(argument, true) {
-                argument.clone()
-            } else if crate::atom::is_valid_package_atom(&format!("={argument}"), true) {
-                format!("={argument}")
-            } else if argument.starts_with('/') || argument.starts_with("./") {
-                // Owner lookups (iter_owners) are not ported.
-                return None;
-            } else {
-                stderr.push_str(&format!(
-                    "!!! '{argument}' is not a valid package atom.\n\
-                     !!! Please check ebuild(5) for full details.\n"
-                ));
-                return Some((stdout, stderr, true));
-            };
-            // dep_expand(x, mydb=vardb) raises AmbiguousPackageName for any
-            // argument without a category, operator, slot or USE dep included.
-            if let Some((_, name, _)) = uncategorized_atom_name(&atom_text)
-                && let Some(problem) = self.ambiguous_installed_name(argument, &name)
-            {
+        let valid_atoms = match self.uninstall_arguments(&files, true) {
+            UninstallArguments::Atoms(atoms) => atoms,
+            UninstallArguments::Abort(problem) => {
                 stderr.push_str(&problem);
                 return Some((stdout, stderr, true));
             }
-            if atom_has_use_conditional(&atom_text) {
-                stderr.push_str(&format!(
-                    "\n\n!!! '{argument}' contains a conditional which is not allowed.\n\
-                     !!! Please check ebuild(5) for full details.\n"
-                ));
-                return Some((stdout, stderr, true));
-            }
-            valid_atoms.push(atom_text);
-        }
-        if !files.is_empty() && valid_atoms.is_empty() {
-            return Some((stdout, stderr, true));
-        }
+            UninstallArguments::Unported => return None,
+        };
 
         if !quiet {
             let warning = format!(
@@ -4604,6 +4744,65 @@ impl Session {
             }
         }
         out
+    }
+
+    /// `action_uninstall`'s argument check (_emerge/actions.py), which
+    /// run_action reaches for "clean", "depclean", "deselect", "prune",
+    /// "unmerge" and "rage-clean" ("Ensure atoms are valid before calling
+    /// unmerge()"). For each argument in order:
+    /// `is_valid_package_atom(x, allow_repo=True)`, or with
+    /// `ignore_missing_eq` (`action in ("clean", "rage-clean", "unmerge")`)
+    /// `is_valid_package_atom("=" + x)`; `dep_expand`'s
+    /// `AmbiguousPackageName` and a USE conditional abort. A path argument
+    /// (`os.sep` or `os.curdir + os.sep`) goes to the owner lookup, which is
+    /// not ported (`Unported`). Anything else is tried as a wildcard atom
+    /// (`Atom(x, allow_repo=True, allow_wildcard=True)`) standing for the
+    /// installed cps it matches; one that does not parse aborts with "'x' is
+    /// not a valid package atom.". Every abort returns 1, and so does
+    /// `files and not valid_atoms`, silently.
+    fn uninstall_arguments(&self, files: &[String], ignore_missing_eq: bool) -> UninstallArguments {
+        let mut valid_atoms: Vec<String> = Vec::new();
+        for argument in files {
+            // Tried first, though action_uninstall's else branch holds it: a
+            // wildcard atom is neither a valid plain atom nor a path.
+            if let Some(expanded) = self.expand_installed_wildcard(argument) {
+                valid_atoms.extend(expanded);
+                continue;
+            }
+            let atom_text = if crate::atom::is_valid_package_atom(argument, true) {
+                argument.clone()
+            } else if ignore_missing_eq
+                && crate::atom::is_valid_package_atom(&format!("={argument}"), true)
+            {
+                format!("={argument}")
+            } else if argument.starts_with('/') || argument.starts_with("./") {
+                // Owner lookups (iter_owners) are not ported.
+                return UninstallArguments::Unported;
+            } else {
+                return UninstallArguments::Abort(format!(
+                    "!!! '{argument}' is not a valid package atom.\n\
+                     !!! Please check ebuild(5) for full details.\n"
+                ));
+            };
+            // dep_expand(x, mydb=vardb) raises AmbiguousPackageName for any
+            // argument without a category, operator, slot or USE dep included.
+            if let Some((_, name, _)) = uncategorized_atom_name(&atom_text)
+                && let Some(problem) = self.ambiguous_installed_name(argument, &name)
+            {
+                return UninstallArguments::Abort(problem);
+            }
+            if atom_has_use_conditional(&atom_text) {
+                return UninstallArguments::Abort(format!(
+                    "\n\n!!! '{argument}' contains a conditional which is not allowed.\n\
+                     !!! Please check ebuild(5) for full details.\n"
+                ));
+            }
+            valid_atoms.push(atom_text);
+        }
+        if !files.is_empty() && valid_atoms.is_empty() {
+            return UninstallArguments::Abort(String::new());
+        }
+        UninstallArguments::Atoms(valid_atoms)
     }
 
     /// A `cat/pkg` wildcard argument (`Atom(x, allow_wildcard=True)`, no
@@ -7395,7 +7594,14 @@ impl Session {
     /// the graph (`depclean_graph`), the clean list built from the argument
     /// matches, the extra --nodeps hint when nothing is selected, and no
     /// package counts after the preview (`if action == "prune": return rval`).
-    fn depclean_pretend_streams(&self, request: &EmergeRequest) -> (String, String, i32) {
+    ///
+    /// `arguments` are action_uninstall's valid_atoms
+    /// ([`Self::uninstall_arguments`]).
+    fn depclean_pretend_streams(
+        &self,
+        request: &EmergeRequest,
+        arguments: &[String],
+    ) -> (String, String, i32) {
         let mut out = String::new();
         let mut err = String::new();
         let options = &request.options;
@@ -7417,7 +7623,7 @@ impl Session {
         let quiet = options.quiet.is_yes();
         let prune = request.action == EmergeAction::Prune;
         let action = if prune { "prune" } else { "depclean" };
-        let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
+        let has_args = !arguments.is_empty() || !request.sets.is_empty();
         if !quiet && !has_args && !prune {
             out.push('\n');
             let prog = crate::cli::program_name();
@@ -7432,8 +7638,8 @@ impl Session {
         // installed package matches is reported as
         // `x.replace("null/", "")`, and with no match at all nothing is
         // selected.
-        let arg_atoms = self.removal_argument_atoms(request);
-        if !request.raw_targets.is_empty() && request.sets.is_empty() {
+        let arg_atoms = self.removal_argument_atoms(arguments);
+        if !arguments.is_empty() && request.sets.is_empty() {
             let mut matched = false;
             let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
             for target in crate::pyset::str_set_order(&atom_strings) {
@@ -7484,7 +7690,7 @@ impl Session {
         }
         let params = self.resolve_params(request);
         let resolver = Resolver::new(&self.available, &self.installed, params);
-        let graph = self.depclean_graph(request, &resolver);
+        let graph = self.depclean_graph(request, &resolver, &arg_atoms);
         if !quiet {
             out.push_str("\u{8}\u{8}... done!\n");
         }
@@ -7695,10 +7901,15 @@ impl Session {
     /// dependencies nothing installed satisfies (`_initially_unsatisfied_deps`
     /// with a priority above `UnmergeDepPriority.SOFT`, i.e. not DEPEND or
     /// BDEPEND).
-    fn depclean_graph(&self, request: &EmergeRequest, resolver: &Resolver<'_>) -> DepcleanGraph {
+    fn depclean_graph(
+        &self,
+        request: &EmergeRequest,
+        resolver: &Resolver<'_>,
+        arg_atoms: &[Atom],
+    ) -> DepcleanGraph {
         // (atom, parent set name; None for the internal protected set).
         let mut roots: Vec<(String, Option<&str>)> = Vec::new();
-        let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
+        let has_args = !arg_atoms.is_empty() || !request.sets.is_empty();
         let deselect = request.options.deselect != crate::cli::YesNo::No;
         let prune = request.action == EmergeAction::Prune;
         let sorted = |mut atoms: Vec<String>| {
@@ -7728,7 +7939,6 @@ impl Session {
             );
         }
         let fake = self.depclean_fake_vardb();
-        let arg_atoms = self.removal_argument_atoms(request);
         // prune keeps the highest installed version of each cat/pn
         // (`vardb.match_pkgs(Atom(pkg.cp))[-1]`), whatever its slot.
         let mut highest: HashMap<String, String> = HashMap::new();
@@ -7863,38 +8073,26 @@ impl Session {
         graph
     }
 
-    /// The atoms of action_depclean's args_set: run_action expands each
-    /// target against the installed database (`dep_expand` with
-    /// mydb=vardb), so a name without a category takes the category of the
-    /// one installed cat/pn with that name (the non-virtual one of a
-    /// virtual/non-virtual pair, as `cpv_expand` does), else `null`.
-    /// Ambiguous names were rejected before (`ambiguous_installed_target`).
-    /// Duplicates are dropped, as adding to a set does.
-    fn removal_argument_atoms(&self, request: &EmergeRequest) -> Vec<Atom> {
+    /// The atoms of action_depclean's args_set: action_uninstall's
+    /// valid_atoms after `dep_expand(x, mydb=vardb)`, so a name without a
+    /// category takes the category of the one installed cat/pn with that
+    /// name (the non-virtual one of a virtual/non-virtual pair, as
+    /// `cpv_expand` does), else `null` (`insert_category_into_atom(x,
+    /// "null")`). Ambiguous names were rejected in
+    /// [`Self::uninstall_arguments`]. Duplicates are dropped, as adding to a
+    /// set does.
+    fn removal_argument_atoms(&self, arguments: &[String]) -> Vec<Atom> {
         let mut atoms: Vec<Atom> = Vec::new();
-        let mut qualified = request.targets.iter();
-        for target in &request.raw_targets {
-            let atom = if is_unqualified_package_target(target) {
-                let mut cps: Vec<String> = self
-                    .installed
-                    .cpv_all()
-                    .into_iter()
-                    .map(|cpv| crate::version::split_cpv(&cpv).0)
-                    .filter(|cp| cp.rsplit('/').next() == Some(target.as_str()))
-                    .collect();
-                cps.sort();
-                cps.dedup();
-                if cps.len() == 2 {
-                    cps.retain(|cp| !cp.starts_with("virtual/"));
-                }
-                let cp = match cps.as_slice() {
-                    [cp] => cp.clone(),
-                    _ => format!("null/{target}"),
-                };
-                Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+        for argument in arguments {
+            let expanded = self.expand_installed_short_name(argument);
+            let expanded = if crate::atom::names_category(&expanded) {
+                Some(expanded)
             } else {
-                qualified.next().cloned()
+                crate::atom::insert_category_into_atom(&expanded, "null")
             };
+            let atom = expanded.and_then(|text| {
+                Atom::parse_with_options(&text, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+            });
             if let Some(atom) = atom
                 && !atoms
                     .iter()
@@ -8972,20 +9170,24 @@ fn fake_vartree_view<'a>(
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
+    let slot_atom = |c: &crate::dbapi::PackageCandidate| {
+        (
+            c.identity.root,
+            crate::version::split_cpv(&c.identity.cpv).0,
+            c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
+        )
+    };
     let mut kept: Vec<&crate::dbapi::PackageCandidate> = Vec::new();
+    // Position in `kept` of each slot atom, so each candidate finds the one
+    // it competes with without comparing against every kept package.
+    let mut positions = HashMap::new();
     for candidate in candidates {
-        let slot_atom = |c: &crate::dbapi::PackageCandidate| {
-            (
-                c.identity.root,
-                crate::version::split_cpv(&c.identity.cpv).0,
-                c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
-            )
-        };
-        match kept
-            .iter()
-            .position(|other| slot_atom(other) == slot_atom(candidate))
-        {
-            None => kept.push(candidate),
+        let key = slot_atom(candidate);
+        match positions.get(&key).copied() {
+            None => {
+                positions.insert(key, kept.len());
+                kept.push(candidate);
+            }
             Some(index) => {
                 let other = kept[index];
                 let wins = counter(candidate)
@@ -10129,7 +10331,7 @@ fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<Packag
 
     let mut combined = PackageDb::new();
     for database in loaded.into_iter().flatten() {
-        combined.merge_from(&database);
+        combined.merge_owned(database);
     }
     Ok(combined)
 }
@@ -11673,6 +11875,15 @@ fn atom_has_use_conditional(atom_text: &str) -> bool {
 /// (version and `*` dropped when there is an operator) and the atom text after
 /// the operator. `None` when the part before any `:` holds a `/`
 /// (`is_valid_package_atom`'s category test).
+/// What `Session::uninstall_arguments` (action_uninstall's argument
+/// check) left: the valid atoms, an abort with its stderr text (status 1),
+/// or an owner lookup the port does not model.
+enum UninstallArguments {
+    Atoms(Vec<String>),
+    Abort(String),
+    Unported,
+}
+
 fn uncategorized_atom_name(target: &str) -> Option<(&str, String, &str)> {
     if crate::atom::names_category(target) {
         return None;

@@ -1,0 +1,160 @@
+[
+  {
+    "thread": "T528",
+    "root_cause": "diverge read /etc/portage/package.use without Portage's USE_EXPAND syntax (`*/* PYTHON_TARGETS: -* python3_13`), applied `*/*` lines per package instead of in make.conf's layer, ignored `-prefix_*`, and added make.conf's USE_EXPAND values to the profile's instead of replacing them, so on a real host it enabled other PYTHON_TARGETS than the installed packages were built with and -N/-p reinstalled long chains Portage leaves alone.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b"
+        }
+      },
+      "installed": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b",
+          "USE": "foo_b"
+        }
+      },
+      "world": [
+        "app-misc/xx"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE_EXPAND=\"FOO\"",
+          "FOO=\"a\""
+        ],
+        "package.use": [
+          "app-misc/xx FOO: b -a"
+        ]
+      },
+      "args": [
+        "-pN",
+        "app-misc/xx"
+      ]
+    }
+  },
+  {
+    "thread": "T528",
+    "root_cause": "diverge read /etc/portage/package.use without Portage's USE_EXPAND syntax (`*/* PYTHON_TARGETS: -* python3_13`), applied `*/*` lines per package instead of in make.conf's layer, ignored `-prefix_*`, and added make.conf's USE_EXPAND values to the profile's instead of replacing them, so on a real host it enabled other PYTHON_TARGETS than the installed packages were built with and -N/-p reinstalled long chains Portage leaves alone.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b"
+        }
+      },
+      "installed": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b",
+          "USE": "foo_b"
+        }
+      },
+      "world": [
+        "app-misc/xx"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE_EXPAND=\"FOO\"",
+          "FOO=\"a\""
+        ],
+        "package.use": [
+          "app-misc/xx -foo_* foo_b"
+        ]
+      },
+      "args": [
+        "-pN",
+        "app-misc/xx"
+      ]
+    }
+  },
+  {
+    "thread": "T528",
+    "root_cause": "diverge read /etc/portage/package.use without Portage's USE_EXPAND syntax (`*/* PYTHON_TARGETS: -* python3_13`), applied `*/*` lines per package instead of in make.conf's layer, ignored `-prefix_*`, and added make.conf's USE_EXPAND values to the profile's instead of replacing them, so on a real host it enabled other PYTHON_TARGETS than the installed packages were built with and -N/-p reinstalled long chains Portage leaves alone.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b"
+        }
+      },
+      "installed": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b",
+          "USE": "foo_a"
+        }
+      },
+      "world": [
+        "app-misc/xx"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE_EXPAND=\"FOO\"",
+          "FOO=\"a\""
+        ],
+        "package.use": [
+          "*/* foo_b -foo_a"
+        ]
+      },
+      "args": [
+        "-pN",
+        "app-misc/xx"
+      ]
+    }
+  },
+  {
+    "thread": "T528",
+    "root_cause": "diverge read /etc/portage/package.use without Portage's USE_EXPAND syntax (`*/* PYTHON_TARGETS: -* python3_13`), applied `*/*` lines per package instead of in make.conf's layer, ignored `-prefix_*`, and added make.conf's USE_EXPAND values to the profile's instead of replacing them, so on a real host it enabled other PYTHON_TARGETS than the installed packages were built with and -N/-p reinstalled long chains Portage leaves alone.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b"
+        }
+      },
+      "installed": {
+        "app-misc/xx-1": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo_a foo_b",
+          "USE": "foo_a"
+        }
+      },
+      "world": [
+        "app-misc/xx"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE_EXPAND=\"FOO\"",
+          "USE=\"foo_b\"",
+          "FOO=\"a\""
+        ]
+      },
+      "args": [
+        "-pN",
+        "app-misc/xx"
+      ]
+    }
+  }
+]

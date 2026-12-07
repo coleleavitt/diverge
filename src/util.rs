@@ -69,7 +69,7 @@ fn apply_parent_component(stack: &mut Vec<&str>, absolute: bool) {
 /// Normalizes one raw line the way `grabfile`/`grabdict` do: collapse internal
 /// whitespace, then drop everything at and after the first token that begins
 /// with `#`. Returns the resulting space-joined tokens.
-fn strip_comment_tokens(line: &str) -> Vec<String> {
+pub(crate) fn strip_comment_tokens(line: &str) -> Vec<String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let mut kept = Vec::new();
     for token in tokens {

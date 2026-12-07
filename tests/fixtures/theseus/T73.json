@@ -1,0 +1,105 @@
+[
+  {
+    "thread": "T73",
+    "root_cause": "The port never exposed the USE changes autounmask records (Portage's _needed_use_config_changes, which ResolverPlayground reports as use_changes): the resolve projection always printed an empty piece, the resolver dropped the change of a sibling selected ahead of a missing atom in the same dependency string, and backtracking did not carry earlier runs' changes into the run it ended on.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "4",
+          "DEPEND": "net-misc/rr[zz,-yy] net-misc/ss[ww]"
+        },
+        "net-misc/rr-1": {
+          "EAPI": "4",
+          "IUSE": "zz +yy"
+        },
+        "net-misc/ss-1": {
+          "EAPI": "4",
+          "IUSE": "ww"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T73",
+    "root_cause": "The port never exposed the USE changes autounmask records (Portage's _needed_use_config_changes, which ResolverPlayground reports as use_changes): the resolve projection always printed an empty piece, the resolver dropped the change of a sibling selected ahead of a missing atom in the same dependency string, and backtracking did not carry earlier runs' changes into the run it ended on.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "4",
+          "RDEPEND": "net-misc/rr[zz] net-misc/nope"
+        },
+        "net-misc/qq-0": {
+          "EAPI": "4"
+        },
+        "net-misc/rr-1": {
+          "EAPI": "4",
+          "IUSE": "zz"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T73",
+    "root_cause": "The port never exposed the USE changes autounmask records (Portage's _needed_use_config_changes, which ResolverPlayground reports as use_changes): the resolve projection always printed an empty piece, the resolver dropped the change of a sibling selected ahead of a missing atom in the same dependency string, and backtracking did not carry earlier runs' changes into the run it ended on.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "2",
+          "DEPEND": "net-misc/rr[zz]"
+        },
+        "net-misc/rr-1": {
+          "EAPI": "2",
+          "IUSE": "zz"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T73",
+    "root_cause": "The port never exposed the USE changes autounmask records (Portage's _needed_use_config_changes, which ResolverPlayground reports as use_changes): the resolve projection always printed an empty piece, the resolver dropped the change of a sibling selected ahead of a missing atom in the same dependency string, and backtracking did not carry earlier runs' changes into the run it ended on.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/qq-2": {
+          "EAPI": "4",
+          "RDEPEND": "net-misc/rr[yy] net-misc/nope"
+        },
+        "net-misc/qq-1": {
+          "EAPI": "4",
+          "RDEPEND": "net-misc/rr[zz] net-misc/nope2"
+        },
+        "net-misc/rr-1": {
+          "EAPI": "4",
+          "IUSE": "zz yy"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "net-misc/qq"
+      ]
+    }
+  }
+]

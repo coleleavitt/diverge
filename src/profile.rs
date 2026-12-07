@@ -722,6 +722,14 @@ pub struct StackedProfile {
     pub profile_package_unmask: Vec<String>,
     /// Raw user unmask operations retained for repository-aware stacking.
     pub user_package_unmask: Vec<String>,
+    /// The USE tokens of `/etc/portage/package.use`'s `*/*` entries, in file
+    /// order. Portage's `UseManager.extract_global_USE_changes` pops the
+    /// `*/*` key and appends its tokens to make.conf's USE, so they stack in
+    /// the conf layer instead of applying per package.
+    pub user_global_use: Vec<String>,
+    /// The make.conf variables on their own (Portage's "conf" configdict),
+    /// when the session loaded them apart from the merged variables.
+    pub conf_layer: Option<BTreeMap<String, String>>,
 }
 
 /// Incremental make.conf/make.defaults variables that accumulate rather than
@@ -881,6 +889,8 @@ impl StackedProfile {
             user_package_mask: Vec::new(),
             profile_package_unmask: package_unmask,
             user_package_unmask: Vec::new(),
+            user_global_use: Vec::new(),
+            conf_layer: None,
         })
     }
 
@@ -933,6 +943,8 @@ impl StackedProfile {
         }
         let package_use_path = config_dir.join("package.use");
         if let Some(text) = read_optional_recursive(&package_use_path)? {
+            let (text, global_use) = expand_user_package_use(&text);
+            self.user_global_use.extend(global_use);
             let values = grabdict(&text, true, false);
             self.package_use = stack_package_dict(&[self.package_use, values]);
             self.use_policy.push(UsePolicyLayer {
@@ -1062,6 +1074,51 @@ impl StackedProfile {
             user_package_unmask: self.user_package_unmask.clone(),
         }
     }
+}
+
+/// Port of the flag loop in `UseManager._parse_user_files_to_extatomdict`
+/// for `/etc/portage/package.use`: a token ending in `:` (`VIDEO_CARDS:`)
+/// names a USE_EXPAND variable whose lowercased prefix (`video_cards_`) goes
+/// in front of the following tokens until the end of the line
+/// (grabdict_package's `newlines=1` marker resets it), a `-` staying in
+/// front: `*/* VIDEO_CARDS: -* radeon` gives `-video_cards_* video_cards_radeon`.
+/// The `*/*` entries are split off as the global tokens
+/// (`extract_global_USE_changes`); every other line comes back with its
+/// flags expanded, for the per-package rules.
+fn expand_user_package_use(text: &str) -> (String, Vec<String>) {
+    let mut lines = String::new();
+    let mut global = Vec::new();
+    for raw in text.lines() {
+        if raw.trim_start().starts_with('#') {
+            continue;
+        }
+        let tokens = crate::util::strip_comment_tokens(raw);
+        let Some((atom, flags)) = tokens.split_first() else {
+            continue;
+        };
+        let mut prefix = String::new();
+        let mut expanded = Vec::new();
+        for flag in flags {
+            if let Some(name) = flag.strip_suffix(':') {
+                prefix = format!("{}_", name.to_ascii_lowercase());
+            } else if let Some(flag) = flag.strip_prefix('-') {
+                expanded.push(format!("-{prefix}{flag}"));
+            } else {
+                expanded.push(format!("{prefix}{flag}"));
+            }
+        }
+        if atom == "*/*" {
+            global.extend(expanded);
+        } else if !expanded.is_empty() {
+            lines.push_str(atom);
+            for flag in &expanded {
+                lines.push(' ');
+                lines.push_str(flag);
+            }
+            lines.push('\n');
+        }
+    }
+    (lines, global)
 }
 
 fn use_expand_flag(name: &str, value: &str, unprefixed: bool) -> String {

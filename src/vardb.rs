@@ -74,6 +74,10 @@ pub fn load(vdb_root: impl AsRef<Path>) -> Result<PackageDb, VardbError> {
         return Ok(db);
     }
 
+    // List the package directories in order, read them in parallel, then
+    // insert them in listing order, so the result does not depend on
+    // scheduling.
+    let mut packages: Vec<(String, PathBuf)> = Vec::new();
     for category in read_dir_sorted(vdb_root)? {
         let cat_path = vdb_root.join(&category);
         let Ok(category_metadata) = std::fs::symlink_metadata(&cat_path) else {
@@ -96,9 +100,12 @@ pub fn load(vdb_root: impl AsRef<Path>) -> Result<PackageDb, VardbError> {
             if !package_metadata.is_dir() || package_metadata.file_type().is_symlink() {
                 continue;
             }
-            let cpv = format!("{category}/{pf}");
-            db.insert(cpv, read_entry(&pkg_dir));
+            packages.push((format!("{category}/{pf}"), pkg_dir));
         }
+    }
+    let entries = crate::parallel::parallel_map(&packages, |(_, pkg_dir)| read_entry(pkg_dir));
+    for ((cpv, _), metadata) in packages.into_iter().zip(entries) {
+        db.insert(cpv, metadata);
     }
     Ok(db)
 }

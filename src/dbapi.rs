@@ -691,6 +691,9 @@ impl PackageDb {
     /// in insertion order, as inserting each edited candidate into a new db
     /// would. Lazy entries stay lazy: `edit` runs when one is first loaded.
     pub fn map_metadata(&self, edit: Arc<dyn Fn(&mut PackageMetadata) + Send + Sync>) -> PackageDb {
+        if let Some(mapped) = self.map_metadata_in_place(&edit) {
+            return mapped;
+        }
         let mut mapped = PackageDb::new();
         for entry in &self.entries {
             match entry {
@@ -714,6 +717,54 @@ impl PackageDb {
             }
         }
         mapped
+    }
+
+    /// [`Self::map_metadata`] without re-inserting every entry: when every
+    /// entry maps to an entry (no loaded entry is unusable) and
+    /// [`Self::cpv_order_follows_entries`], inserting the mapped entries one
+    /// by one into a new db reproduces this db's indexes exactly, so they are
+    /// copied instead. Returns `None` otherwise, and the caller re-inserts.
+    fn map_metadata_in_place(
+        &self,
+        edit: &Arc<dyn Fn(&mut PackageMetadata) + Send + Sync>,
+    ) -> Option<PackageDb> {
+        if !self.cpv_order_follows_entries() {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            entries.push(match entry {
+                Entry::Lazy(lazy) if !lazy.is_loaded() => {
+                    let source = Arc::clone(lazy);
+                    let edit = Arc::clone(edit);
+                    Entry::Lazy(Arc::new(LazyCandidate::new(
+                        lazy.identity().clone(),
+                        move || {
+                            let mut candidate = source.get()?.clone();
+                            edit(&mut candidate.metadata);
+                            Some(candidate)
+                        },
+                    )))
+                }
+                _ => {
+                    let mut candidate = entry.get()?.clone();
+                    edit(&mut candidate.metadata);
+                    candidate
+                        .metadata
+                        .repo
+                        .clone_from(&candidate.identity.repository);
+                    candidate.refresh_matcher();
+                    Entry::Ready(candidate)
+                }
+            });
+        }
+        Some(PackageDb {
+            entries,
+            by_identity: self.by_identity.clone(),
+            by_cpv: self.by_cpv.clone(),
+            by_cp: self.by_cp.clone(),
+            cpv_order: self.cpv_order.clone(),
+        })
     }
 
     /// Removes a package by cpv (mirrors `fakedbapi.cpv_remove`).
@@ -814,6 +865,44 @@ impl PackageDb {
         candidates
     }
 
+    /// [`Self::merge_from`] taking `other` by value: merged into an empty
+    /// db, it is moved in whole when re-inserting its entries one by one
+    /// would rebuild it unchanged (see [`Self::reinserts_unchanged`]).
+    pub fn merge_owned(&mut self, other: PackageDb) {
+        if self.entries.is_empty() && other.reinserts_unchanged() {
+            *self = other;
+            return;
+        }
+        self.merge_from(&other);
+    }
+
+    /// True when inserting this db's entries, in order, into an empty db
+    /// with [`Self::merge_from`] rebuilds it unchanged: no entry takes the
+    /// legacy `insert` path, and [`Self::cpv_order_follows_entries`].
+    fn reinserts_unchanged(&self) -> bool {
+        !self.entries.iter().any(|entry| {
+            matches!(entry, Entry::Ready(candidate) if candidate.identity.source == DbKind::Legacy)
+        }) && self.cpv_order_follows_entries()
+    }
+
+    /// True when `cpv_order` is the order in which the entries first name
+    /// each cpv. Inserting the entries in order through `insert_entry` then
+    /// rebuilds the same indexes (`by_cp` lists follow `cpv_order`, and
+    /// `by_cpv` lists the indexes in ascending order). Only the legacy
+    /// `insert`, which keeps a replaced cpv's old position while appending
+    /// its entry, breaks this.
+    fn cpv_order_follows_entries(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.cpv_order.len());
+        let mut order = self.cpv_order.iter();
+        for entry in &self.entries {
+            let cpv = &entry.identity().cpv;
+            if seen.insert(cpv.as_str()) && order.next() != Some(cpv) {
+                return false;
+            }
+        }
+        order.next().is_none()
+    }
+
     /// Merges every entry from `other` into this db (later inserts win),
     /// used to overlay multiple configured repositories into one store.
     pub fn merge_from(&mut self, other: &PackageDb) {
@@ -859,6 +948,34 @@ impl PackageDb {
         };
         matched.sort_by(|a, b| cpv_cmp(a, b));
         matched
+    }
+
+    /// True when `cpv` is stored and its selected candidate matches `atom`:
+    /// the same answer as `match_atom(atom).contains(cpv)` (every match
+    /// operator also checks the candidate's cp), without loading the
+    /// metadata of the other versions of the atom's package.
+    pub fn cpv_matches_atom(&self, cpv: &str, atom: &Atom) -> bool {
+        self.selected_candidate(cpv)
+            .is_some_and(|candidate| candidate_matches(atom, candidate.as_candidate()))
+    }
+
+    /// Loads the pending lazy entries of `cpvs`, spreading the work over the
+    /// CPUs. Queries answer exactly as without it; a caller about to read the
+    /// metadata of many packages one by one uses it to load them in parallel.
+    pub fn preload<'a>(&self, cpvs: impl IntoIterator<Item = &'a str>) {
+        let pending = cpvs
+            .into_iter()
+            .filter_map(|cpv| self.by_cpv.get(cpv))
+            .flatten()
+            .map(|index| &self.entries[*index])
+            .filter(|entry| entry.is_pending())
+            .collect::<Vec<_>>();
+        if pending.len() < 2 {
+            return;
+        }
+        crate::parallel::parallel_map(&pending, |entry| {
+            entry.get();
+        });
     }
 
     /// Returns every exact package candidate matching `atom`, ordered by CPV,
