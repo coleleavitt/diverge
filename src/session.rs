@@ -476,7 +476,9 @@ impl Session {
                     && (request.options.changed_use || reinstall_changed_use(&request.options)),
             )
             .with_changed_deps(request.options.changed_deps.is_yes())
-            .with_dynamic_deps(request.options.dynamic_deps.is_yes() && !request.options.nodeps)
+            .with_dynamic_deps(
+                request.options.dynamic_deps != crate::cli::YesNo::No && !request.options.nodeps,
+            )
             .with_emptytree(request.options.emptytree)
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
