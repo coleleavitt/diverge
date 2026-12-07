@@ -1,0 +1,121 @@
+[
+  {
+    "thread": "T136",
+    "root_cause": "The port ignored the runtime blockers of installed packages nothing traversed and treated any merge of the blocked cp as a replacement, so a weak blocker owned by an installed package never scheduled its [uninstall], strong or required-set-protected ones never failed, and a merge in another slot 'replaced' a blocked package a required set still needs, unlike Portage's _validate_blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {}
+      },
+      "installed": {
+        "app-misc/A-1": {
+          "RDEPEND": "!dev-libs/B"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T136",
+    "root_cause": "The port ignored the runtime blockers of installed packages nothing traversed and treated any merge of the blocked cp as a replacement, so a weak blocker owned by an installed package never scheduled its [uninstall], strong or required-set-protected ones never failed, and a merge in another slot 'replaced' a blocked package a required set still needs, unlike Portage's _validate_blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {}
+      },
+      "installed": {
+        "app-misc/A-1": {
+          "RDEPEND": "!dev-libs/B"
+        }
+      },
+      "world": [
+        "app-misc/A"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T136",
+    "root_cause": "The port ignored the runtime blockers of installed packages nothing traversed and treated any merge of the blocked cp as a replacement, so a weak blocker owned by an installed package never scheduled its [uninstall], strong or required-set-protected ones never failed, and a merge in another slot 'replaced' a blocked package a required set still needs, unlike Portage's _validate_blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {}
+      },
+      "installed": {
+        "app-misc/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "!!dev-libs/B"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T136",
+    "root_cause": "The port ignored the runtime blockers of installed packages nothing traversed and treated any merge of the blocked cp as a replacement, so a weak blocker owned by an installed package never scheduled its [uninstall], strong or required-set-protected ones never failed, and a merge in another slot 'replaced' a blocked package a required set still needs, unlike Portage's _validate_blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "!dev-libs/B:1 dev-libs/B:2"
+        },
+        "dev-libs/B-2": {
+          "SLOT": "2"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "SLOT": "1"
+        }
+      },
+      "world": [
+        "dev-libs/B:1"
+      ],
+      "user_config": {},
+      "args": [
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T136",
+    "root_cause": "The port ignored the runtime blockers of installed packages nothing traversed and treated any merge of the blocked cp as a replacement, so a weak blocker owned by an installed package never scheduled its [uninstall], strong or required-set-protected ones never failed, and a merge in another slot 'replaced' a blocked package a required set still needs, unlike Portage's _validate_blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {},
+        "app-misc/C-1": {
+          "RDEPEND": "dev-libs/B"
+        }
+      },
+      "installed": {
+        "app-misc/A-1": {
+          "RDEPEND": "!dev-libs/B"
+        },
+        "app-misc/D-1": {
+          "RDEPEND": "app-misc/A"
+        }
+      },
+      "world": [
+        "app-misc/D"
+      ],
+      "user_config": {},
+      "args": [
+        "app-misc/C"
+      ]
+    }
+  }
+]

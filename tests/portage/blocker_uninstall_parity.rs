@@ -265,3 +265,105 @@ fn any_of_prefers_upgraded_slot_even_when_it_is_blocked() {
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.mergelist, ["dev-libs/B-2", "app-misc/A-1"]);
 }
+
+/// `_validate_blockers` reads the blockers of every installed package (not
+/// only those the graph traversed) from its runtime keys
+/// (`Package._runtime_keys`). A weak blocker of an installed package nothing
+/// needs against a merge uninstalls that installed package after the merge;
+/// build-time blockers of installed packages are ignored; when a required
+/// set still needs the owner, or the blocker is strong, it stays unsolved.
+#[test]
+fn installed_owner_blocking_a_merge_is_uninstalled_unless_needed() {
+    let available = db(&[("dev-libs/B-1", pkg(&[]))]);
+    let installed = db(&[("app-misc/A-1", pkg(&[("RDEPEND", "!dev-libs/B")]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["dev-libs/B"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/B-1", "[uninstall]app-misc/A-1", "!dev-libs/B"]
+    );
+
+    let installed = db(&[("app-misc/A-1", pkg(&[("DEPEND", "!dev-libs/B")]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["dev-libs/B"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/B-1"]);
+
+    let installed = db(&[("app-misc/A-1", pkg(&[("RDEPEND", "!dev-libs/B")]))]);
+    let params = ResolveParams::default().with_protected_atoms(["app-misc/A"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/B"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+    assert_eq!(outcome.mergelist, ["dev-libs/B-1", "!dev-libs/B"]);
+
+    let installed = db(&[("app-misc/A-1", pkg(&[("RDEPEND", "!!dev-libs/B")]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["dev-libs/B"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+    assert_eq!(outcome.mergelist, ["dev-libs/B-1", "!!dev-libs/B"]);
+}
+
+/// Only a merge into the blocked package's own slot replaces it
+/// (`_validate_blockers` compares slot atoms): a blocked installed package
+/// in another slot a required set needs stays, and the blocker is unsolved.
+#[test]
+fn merge_in_another_slot_does_not_replace_a_blocked_needed_package() {
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg(&[("RDEPEND", "!dev-libs/B:1 dev-libs/B:2")]),
+        ),
+        ("dev-libs/B-2", pkg_slot("2", &[])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg_slot("1", &[]))]);
+    let params = ResolveParams::default().with_protected_atoms(["dev-libs/B:1"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/B-2", "app-misc/A-1", "!dev-libs/B:1"]
+    );
+
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/B-2",
+            "app-misc/A-1",
+            "[uninstall]dev-libs/B-1",
+            "!dev-libs/B:1"
+        ]
+    );
+}
+
+/// `_validate_blockers` leaves an installed owner's strong blocker against
+/// a merge unsolved (`blocker.atom.blocker.overlap.forbid`) even when nothing
+/// needs the owner, and `_serialize_tasks` lists every unsolved blocker. So
+/// when the resolution fails on a merge-owned blocker (two merges blocking
+/// each other), the failure merge list holds both blockers.
+#[test]
+fn failure_merge_list_keeps_installed_owners_strong_blocker() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "!dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let installed = db(&[(
+        "app-misc/X-1",
+        pkg(&[("EAPI", "2"), ("RDEPEND", "!!dev-libs/C")]),
+    )]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A", "dev-libs/B", "dev-libs/C"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+    assert_eq!(
+        outcome.mergelist[..3],
+        ["app-misc/A-1", "dev-libs/B-1", "dev-libs/C-1"]
+    );
+    // `_serialize_tasks` appends the unsolved blockers in the iteration
+    // order of a Python set, which is not modelled here; check membership.
+    let mut blockers = outcome.mergelist[3..].to_vec();
+    blockers.sort();
+    assert_eq!(blockers, ["!!dev-libs/C", "!dev-libs/B"]);
+}

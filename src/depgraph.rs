@@ -4549,7 +4549,9 @@ impl GraphBuilder<'_> {
         let child_depth = dependency_depth(&installed_cpv, depth);
         for dependency in self.dependencies_from_metadata(&installed_cpv, &metadata, false)? {
             if dependency.blocker.is_some() {
-                self.blockers.push((dependency.atom, installed_cpv.clone(), true));
+                // The blockers of every installed package are collected in
+                // `collect_installed_blockers`, traversed or not.
+                continue;
             } else {
                 // Portage's _add_pkg_deps gives a built package's build-time
                 // dependencies an optional priority, and _add_dep drops an
@@ -5377,15 +5379,19 @@ impl GraphBuilder<'_> {
     /// A pass failing on blockers also returns the merge list Portage's
     /// `_serialize_tasks` still produces: the merges, then the unsolvable
     /// blockers.
-    fn finish(self) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Vec<String>>)> {
+    fn finish(mut self) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Vec<String>>)> {
+        self.collect_installed_blockers();
         if let Err(failure) = self.check_blockers() {
             let mergelist = self.merge_order(&BTreeSet::new()).ok().map(|order| {
                 let mut mergelist = order;
                 for (blocker, owner, owner_installed) in &self.blockers {
                     let text = blocker.to_string();
-                    let conflicts = self
-                        .blocked_merge(blocker, owner, *owner_installed)
-                        .is_some();
+                    let conflicts = if *owner_installed {
+                        self.installed_blocker_unsolved(blocker, owner)
+                            .unwrap_or(true)
+                    } else {
+                        self.blocked_merge(blocker, owner, false).is_some()
+                    };
                     if conflicts && !mergelist.contains(&text) {
                         mergelist.push(text);
                     }
@@ -5485,9 +5491,50 @@ impl GraphBuilder<'_> {
         let mut operations = Vec::new();
         let mut unsolved = Vec::new();
         for (blocker, owner, owner_installed) in &self.blockers {
-            // Portage ignores an installed package's blocker against other
-            // installed packages: the damage is already done.
-            if *owner_installed || !self.selected.contains(owner) {
+            // Portage's _validate_blockers: an installed (nomerge) package
+            // blocking a package selected for merge is uninstalled once the
+            // blocked merges are done, unless the blocker is strong or the
+            // final graph still needs it (installed_blocker_unsolved); its
+            // blockers against other installed packages are ignored (the
+            // damage is done).
+            if *owner_installed {
+                let blocked = self.blocked_merges(blocker, owner, true);
+                let Some(first_blocked) = blocked.first() else {
+                    continue;
+                };
+                if planned.contains(owner) {
+                    continue;
+                }
+                if self.installed_blocker_unsolved(blocker, owner)? {
+                    unsolved.push((
+                        blocker.to_string(),
+                        ResolveFailure::Blocked {
+                            blocker: blocker.to_string(),
+                            blocked: format!("{first_blocked} (from {owner})"),
+                        },
+                    ));
+                    continue;
+                }
+                let Some(anchor) = blocked
+                    .iter()
+                    .max_by_key(|cpv| positions.get(cpv.as_str()).copied())
+                    .map(|cpv| (*cpv).clone())
+                else {
+                    continue;
+                };
+                planned.insert(owner.clone());
+                operations.push((
+                    anchor.clone(),
+                    false,
+                    ResolverPlanItem::Uninstall {
+                        cpv: owner.clone(),
+                        blocker: blocker.to_string(),
+                        replacement: anchor,
+                    },
+                ));
+                continue;
+            }
+            if !self.selected.contains(owner) {
                 continue;
             }
             for installed in self.resolver.installed.cpv_all() {
@@ -5539,6 +5586,19 @@ impl GraphBuilder<'_> {
                 {
                     continue;
                 }
+                // A merge in another slot leaves the blocked package installed,
+                // and _validate_blockers never uninstalls a package the final
+                // graph still needs (a required set, or a dependency of it).
+                if !same_slot && self.final_graph_needs(&installed)? {
+                    unsolved.push((
+                        blocker.to_string(),
+                        ResolveFailure::Blocked {
+                            blocker: blocker.to_string(),
+                            blocked: format!("{installed} (from {owner})"),
+                        },
+                    ));
+                    continue;
+                }
                 planned.insert(installed.clone());
                 let blocker = blocker.to_string();
                 let strong = blocker.starts_with("!!");
@@ -5554,6 +5614,22 @@ impl GraphBuilder<'_> {
             }
         }
         Ok((operations, unsolved))
+    }
+
+    /// Whether the blocker of an installed (nomerge) owner stays unsolved, as
+    /// Portage's `depgraph._validate_blockers` decides: it blocks a package
+    /// selected for merge, and the owner cannot be uninstalled after that
+    /// merge, either because the blocker is strong
+    /// (`blocker.atom.blocker.overlap.forbid`: even the temporary overlap of
+    /// the owner and the blocked merge is forbidden) or because the final
+    /// graph still needs the owner. `_serialize_tasks` lists every such
+    /// blocker, so both the uninstall planning and the failure merge list use
+    /// this one rule.
+    fn installed_blocker_unsolved(&self, blocker: &Atom, owner: &str) -> Result<bool, ResolveFailure> {
+        if self.blocked_merges(blocker, owner, true).is_empty() {
+            return Ok(false);
+        }
+        Ok(blocker.blocker == Some(Blocker::Strong) || self.final_graph_needs(owner)?)
     }
 
     /// For an installed package that blockers match and no selected package
@@ -5609,8 +5685,28 @@ impl GraphBuilder<'_> {
             .protected_atoms
             .iter()
             .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok());
-        for atom in protected.chain(self.argument_atoms.iter().cloned()) {
-            for cpv in final_db.match_atom(&atom) {
+        // An argument atom puts the one package it selects in the graph, not
+        // every installed slot it matches: the package selected for merge, or,
+        // when the argument is satisfied without a merge (selective mode,
+        // e.g. --noreplace or --update), the installed package that
+        // depgraph._select_pkg_highest_available returns for it, which
+        // _add_pkg then adds to the graph as a nomerge argument node (the
+        // best installed match; installed packages are the only members of
+        // the final db not selected for merge). _validate_blockers then
+        // treats it as needed, so a blocker against it stays unsolved.
+        let argument_picks = self.argument_atoms.iter().map(|atom| {
+            let mut matches = final_db.match_atom(atom);
+            let best = matches
+                .iter()
+                .find(|cpv| self.selected.contains(*cpv))
+                .or_else(|| matches.iter().max_by(|l, r| crate::version::cpv_cmp(l, r)))
+                .cloned();
+            matches.retain(|cpv| Some(cpv) == best.as_ref());
+            matches
+        });
+        let protected_matches = protected.map(|atom| final_db.match_atom(&atom));
+        for matches in protected_matches.chain(argument_picks) {
+            for cpv in matches {
                 if cpv == installed {
                     return Ok(true);
                 }
@@ -6206,6 +6302,14 @@ impl GraphBuilder<'_> {
     /// replaces are gone with it, and a weak (`!atom`) blocker never blocks a
     /// package in its owner's own slot (`pkg.slot_atom == parent.slot_atom`).
     fn blocked_merge(&self, blocker: &Atom, owner: &str, owner_installed: bool) -> Option<&String> {
+        self.blocked_merges(blocker, owner, owner_installed)
+            .into_iter()
+            .next()
+    }
+
+    /// Every package selected for merge that the blocker leaves unresolved
+    /// (see `blocked_merge`).
+    fn blocked_merges(&self, blocker: &Atom, owner: &str, owner_installed: bool) -> Vec<&String> {
         let owner_slot = if owner_installed {
             package_slot_key(self.resolver.installed, owner)
         } else {
@@ -6217,18 +6321,64 @@ impl GraphBuilder<'_> {
                 .iter()
                 .any(|cpv| package_slot_key(self.resolver.available, cpv) == owner_slot)
         {
-            return None;
+            return Vec::new();
         }
         let weak = blocker.blocker != Some(Blocker::Strong);
-        self.selected.iter().find(|cpv| {
-            package_matches_atom(self.resolver.available, cpv, blocker)
-                && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
-        })
+        self.selected
+            .iter()
+            .filter(|cpv| {
+                package_matches_atom(self.resolver.available, cpv, blocker)
+                    && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
+            })
+            .collect()
     }
 
-    /// A blocker atom must not match any package selected for merge.
+    /// Portage's `_validate_blockers` takes the blockers of every installed
+    /// package, whether the graph traversed it or not, from its runtime
+    /// dependency keys (`Package._runtime_keys`, read through the FakeVartree
+    /// so dynamic deps apply) reduced with its built USE flags (`flat=True`,
+    /// so blockers inside `|| ( )` count). Build-time blockers of installed
+    /// packages are ignored.
+    fn collect_installed_blockers(&mut self) {
+        self.blockers.retain(|(_, _, owner_installed)| !owner_installed);
+        for cpv in self.resolver.installed.cpv_all() {
+            let Some(metadata) = self.resolver.installed_dependency_metadata(&cpv) else {
+                continue;
+            };
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in INSTALLED_BLOCKER_KEYS {
+                let Some(dep_str) = metadata.raw(key) else {
+                    continue;
+                };
+                // Portage warns about an invalid atom and skips the package's
+                // blockers.
+                let Ok(reduced) = use_reduce(dep_str, &options) else {
+                    continue;
+                };
+                let mut atoms = Vec::new();
+                collect_blocker_atoms(&reduced, &mut atoms);
+                for atom in atoms {
+                    let entry = (atom, cpv.clone(), true);
+                    if !self.blockers.contains(&entry) {
+                        self.blockers.push(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A blocker atom of a package selected for merge must not match another
+    /// package selected for merge. An installed owner's blockers are resolved
+    /// by uninstalling it (`blocker_uninstalls`).
     fn check_blockers(&self) -> Result<(), ResolveFailure> {
         for (blocker, owner, owner_installed) in &self.blockers {
+            if *owner_installed {
+                continue;
+            }
             if let Some(cpv) = self.blocked_merge(blocker, owner, *owner_installed) {
                 return Err(ResolveFailure::Blocked {
                     blocker: format!("!{}", atom_to_request(blocker)),
@@ -6237,6 +6387,27 @@ impl GraphBuilder<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Portage's `Package._runtime_keys`: the keys `_validate_blockers` reads
+/// an installed package's blockers from.
+const INSTALLED_BLOCKER_KEYS: [&str; 3] = ["IDEPEND", "PDEPEND", "RDEPEND"];
+
+/// Every blocker atom of a reduced dependency structure, `|| ( )` groups
+/// included.
+fn collect_blocker_atoms(nodes: &[Dep], out: &mut Vec<Atom>) {
+    for node in nodes {
+        match node {
+            Dep::Token(token) => {
+                if token.starts_with('!')
+                    && let Ok((atom, Some(_))) = parse_dep_token(token)
+                {
+                    out.push(atom);
+                }
+            }
+            Dep::Group(inner) => collect_blocker_atoms(inner, out),
+        }
     }
 }
 
