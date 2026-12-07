@@ -320,6 +320,14 @@ pub struct ResolveParams {
     /// changes (Portage's depgraph only adds `allow_unstable_keywords`
     /// autounmask levels when this option is off).
     pub autounmask_keep_keywords: bool,
+    /// Set only on the keyword-relaxed resolver `try_autounmask` runs: the
+    /// `ACCEPT_KEYWORDS` before `~arch` was added. Portage's autounmask only
+    /// unmasks a package when no visible one matches the atom
+    /// (`_select_pkg_highest_available_imp` tries the autounmask levels only
+    /// when the default selection is empty), and `dep_zapdeps` counts an
+    /// `|| ( ... )` choice available only when `_pkg_visibility_check`
+    /// passes without autounmask (or the package is already in the graph).
+    pub autounmask_strict_accept_keywords: Option<Vec<String>>,
     /// `--update`: reinstall an installed dependency when a higher visible
     /// version is available (otherwise installed deps are left as-is).
     pub update: bool,
@@ -431,6 +439,7 @@ impl Default for ResolveParams {
             selective_dropped: false,
             autounmask: false,
             autounmask_keep_keywords: false,
+            autounmask_strict_accept_keywords: None,
             update: false,
             update_if_installed: false,
             deep: false,
@@ -1092,11 +1101,33 @@ impl ResolveParams {
     }
 
     fn keyword_visible(&self, cpv: &str, metadata: &crate::dbapi::PackageMetadata) -> bool {
+        self.keyword_visible_with(cpv, metadata, &self.accept_keywords)
+    }
+
+    /// `keyword_visible` without the autounmask pass's added `~arch`: the
+    /// visibility Portage checks before trying any autounmask level.
+    fn keyword_visible_without_autounmask(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> bool {
+        match &self.autounmask_strict_accept_keywords {
+            Some(strict) => self.keyword_visible_with(cpv, metadata, strict),
+            None => self.keyword_visible(cpv, metadata),
+        }
+    }
+
+    fn keyword_visible_with(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+        accept_keywords: &[String],
+    ) -> bool {
         let keywords = &metadata.keywords;
         let mut accepted = BTreeSet::from([self.arch.clone()]);
         apply_incremental_tokens(
             &mut accepted,
-            self.accept_keywords.iter().map(String::as_str),
+            accept_keywords.iter().map(String::as_str),
         );
         let rules = matching_rules(&self.profile_policy.package_accept_keywords, cpv, metadata);
         for rule in rules {
@@ -2060,6 +2091,19 @@ impl<'a> Resolver<'a> {
                     .get(&key)
                     .is_none_or(|versions| !versions.contains(cpv))
         });
+        // In the autounmask pass a keyword change is only made when no
+        // package visible without it matches: depgraph
+        // _select_pkg_highest_available_imp first calls
+        // _wrapped_select_pkg_highest_available_imp without an
+        // autounmask_level and returns that package when it finds one; only
+        // `if pkg is None and self._dynamic_config._autounmask is True` does
+        // it loop over `self._autounmask_levels()`, re-selecting with each
+        // level (allow_unstable_keywords among them) until a package is found.
+        if self.params.autounmask_strict_accept_keywords.is_some()
+            && matches.iter().any(|cpv| self.visible_without_autounmask(cpv))
+        {
+            matches.retain(|cpv| self.visible_without_autounmask(cpv));
+        }
         // match_atom already returns cpvs sorted ascending, so the best
         // (highest version) visible candidate is the last one.
         let best = matches.pop()?;
@@ -2067,6 +2111,14 @@ impl<'a> Resolver<'a> {
             return None;
         }
         Some(best)
+    }
+
+    /// True when `cpv`'s keywords are accepted without the autounmask pass's
+    /// `~arch`.
+    fn visible_without_autounmask(&self, cpv: &str) -> bool {
+        self.available
+            .metadata(cpv)
+            .is_some_and(|metadata| self.params.keyword_visible_without_autounmask(cpv, metadata))
     }
 
     /// Portage `depgraph._wrapped_select_pkg_highest_available_imp` collects
@@ -3486,6 +3538,7 @@ impl<'a> Resolver<'a> {
                     kw
                 },
                 autounmask: false,
+                autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
                 ..self.params.clone()
             },
         );
@@ -5626,7 +5679,7 @@ impl GraphBuilder<'_> {
             .next()
             .and_then(|selected| branches.get(*selected).map(|branch| (*selected, branch)))
             .or_else(|| {
-                // 7. With nothing selectable (a masked or missing version
+                // 6. With nothing selectable (a masked or missing version
                 // range, or --emptytree), dep_zapdeps sorts the unavailable
                 // choices into other_installed (every atom matches an
                 // installed package), other_installed_some (some atom does),
@@ -5754,7 +5807,23 @@ impl GraphBuilder<'_> {
                         || self
                             .resolver
                             .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
-                        || self.select_dependency(dependency).is_some()
+                        || self.select_dependency(dependency).is_some_and(|cpv| {
+                            // dep_zapdeps (portage/dep/dep_check.py) counts a
+                            // choice all_available only when
+                            // mydbapi_match_pkgs(atom) finds a package; the
+                            // depgraph's _dep_check_composite_db.match_pkgs
+                            // filters through _visible(), which calls
+                            // depgraph._pkg_visibility_check(pkg) with no
+                            // autounmask_level. That returns True for a
+                            // keyword-masked package only through
+                            // `trust_graph and pkg in self._dynamic_config.digraph`
+                            // (a change already recorded for it); otherwise,
+                            // with autounmask_level None, it returns False.
+                            // So an || choice needing a new keyword change
+                            // ranks after one that is visible as it is.
+                            self.selected.contains(&cpv)
+                                || self.resolver.visible_without_autounmask(&cpv)
+                        })
                 })
             })
             .map(|(index, _)| index)

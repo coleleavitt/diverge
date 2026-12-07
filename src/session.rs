@@ -448,10 +448,10 @@ impl Session {
             .map(|profile| profile.use_mask.clone())
             .unwrap_or_default();
         let mut accept_keywords = self.accept_keywords();
-        if request.options.autounmask_continue.is_yes()
-            && autounmask_enabled(&request.options)
-            && !request.options.autounmask_keep_keywords.is_yes()
-        {
+        // Portage's backtrack_depgraph (what --pretend and ResolverPlayground
+        // run) only records the keyword changes; only action_build, after
+        // --autounmask-continue wrote them, resolves again with them applied.
+        if request.options.autounmask_continue_applied {
             accept_keywords.push(format!("~{}", self.arch()));
         }
         let mut use_tokens = self.configured_token_operations("USE");
@@ -512,8 +512,8 @@ impl Session {
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
             .with_complete_graph(request.options.complete_graph)
-            .with_autounmask(autounmask_enabled(&request.options))
-            .with_autounmask_keep_keywords(request.options.autounmask_keep_keywords.is_yes())
+            .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
+            .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -3419,6 +3419,8 @@ impl Session {
 
     fn execute_merge_request(&self, request: &EmergeRequest) -> String {
         let changed_deps_report = self.changed_deps_report(request);
+        let mut request = request.clone();
+        let request = &mut request;
         match self.prepare_autounmask(request) {
             Ok(Some(output)) => return output,
             Ok(None) => {}
@@ -3505,7 +3507,10 @@ impl Session {
         output
     }
 
-    fn prepare_autounmask(&self, request: &EmergeRequest) -> Result<Option<String>, SessionError> {
+    fn prepare_autounmask(
+        &self,
+        request: &mut EmergeRequest,
+    ) -> Result<Option<String>, SessionError> {
         if request.options.autounmask == crate::cli::YesNo::No
             || (!request.options.autounmask_write.is_yes()
                 && !request.options.autounmask_continue.is_yes())
@@ -3519,6 +3524,7 @@ impl Session {
         }
         let path = self.write_autounmask_keywords(&outcome.unstable_keywords)?;
         if request.options.autounmask_continue.is_yes() {
+            request.options.autounmask_continue_applied = true;
             return Ok(None);
         }
         let mut output = render_plan(request, &outcome, self);
@@ -3547,14 +3553,13 @@ impl Session {
         output
     }
 
+    /// The depgraph run whose autounmask changes --autounmask-write/-only/
+    /// -continue act on. It keeps the request's own --autounmask setting:
+    /// create_depgraph_params decides from it which autounmask levels exist
+    /// (see autounmask_keep_keywords), so forcing --autounmask=y here would
+    /// propose keyword changes Portage never makes.
     fn autounmask_probe(&self, request: &EmergeRequest) -> ResolveOutcome {
-        if request.options.autounmask == crate::cli::YesNo::No {
-            return self.resolve(request);
-        }
-        let mut probe = request.clone();
-        probe.options.autounmask = crate::cli::YesNo::Yes;
-        probe.options.autounmask_continue = crate::cli::YesNo::No;
-        self.resolve(&probe)
+        self.resolve(request)
     }
 
     fn write_autounmask_keywords(&self, cpvs: &[String]) -> Result<PathBuf, SessionError> {
@@ -7613,12 +7618,18 @@ fn built_build_deps(options: &EmergeOptions) -> bool {
     }
 }
 
-fn autounmask_enabled(options: &EmergeOptions) -> bool {
-    options.autounmask.is_yes()
-        || (options.autounmask != crate::cli::YesNo::No
-            && (options.autounmask_continue.is_yes()
-                || options.autounmask_only.is_yes()
-                || options.autounmask_write.is_yes()))
+/// create_depgraph_params' `autounmask_keep_keywords`: an explicit
+/// `--autounmask-keep-keywords` decides; left unset, keyword changes are only
+/// proposed under an explicit `--autounmask=y`. The default autounmask
+/// (no `--autounmask`, including `--autounmask-write`, `-only` and
+/// `-continue` on their own) only changes USE, so depgraph._autounmask_levels
+/// never yields its `allow_unstable_keywords` level.
+fn autounmask_keep_keywords(options: &EmergeOptions) -> bool {
+    match options.autounmask_keep_keywords {
+        crate::cli::YesNo::Yes => true,
+        crate::cli::YesNo::No => false,
+        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
+    }
 }
 
 fn unsupported_real_merge_options(

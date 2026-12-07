@@ -64,8 +64,12 @@ fn autounmask_write_persists_deduplicated_keywords_and_stops() {
     assert!(!root.path().join("var/db/pkg").exists());
 }
 
+/// Portage's backtrack_depgraph (what --pretend and ResolverPlayground run)
+/// only records the keyword change for --autounmask-continue: the run fails,
+/// lists the change and keeps its merge list. Only actions.py action_build
+/// resolves again after writing the change.
 #[test]
-fn autounmask_continue_relaxes_the_current_resolution() {
+fn autounmask_continue_does_not_relax_the_depgraph_run() {
     let root = tempfile::tempdir().unwrap();
     let session = unstable_session(root.path());
     let request = diverge::parse([
@@ -77,8 +81,156 @@ fn autounmask_continue_relaxes_the_current_resolution() {
 
     let outcome = session.resolve(&request);
 
+    assert!(!outcome.is_success(), "outcome: {outcome:?}");
+    assert_eq!(outcome.unstable_keywords, ["app-misc/unstable-1"]);
+    assert_eq!(outcome.mergelist, ["app-misc/unstable-1"]);
+}
+
+/// The merge action applies the change it wrote, the way action_build re-runs
+/// the depgraph after --autounmask-continue.
+#[test]
+fn autounmask_continue_applied_relaxes_the_rerun() {
+    let root = tempfile::tempdir().unwrap();
+    let session = unstable_session(root.path());
+    let mut request = diverge::parse([
+        "--autounmask=y",
+        "--autounmask-continue=y",
+        "app-misc/unstable",
+    ])
+    .unwrap();
+    request.options.autounmask_continue_applied = true;
+
+    let outcome = session.resolve(&request);
+
     assert!(outcome.is_success(), "outcome: {outcome:?}");
     assert_eq!(outcome.mergelist, ["app-misc/unstable-1"]);
+}
+
+/// create_depgraph_params: without an explicit --autounmask=y (or
+/// --autounmask-keep-keywords=n) the autounmask levels never allow unstable
+/// keywords, whether or not --autounmask-write/-only/-continue is given; the
+/// argument stays masked and nothing is merged.
+#[test]
+fn keyword_changes_need_explicit_autounmask_or_keep_keywords_n() {
+    let root = tempfile::tempdir().unwrap();
+    let session = unstable_session(root.path());
+    for options in [
+        &[][..],
+        &["--autounmask-continue=y"][..],
+        &["--autounmask-write=y", "--pretend"][..],
+        &["--autounmask-only=y"][..],
+        &["--autounmask=y", "--autounmask-keep-keywords=y"][..],
+    ] {
+        let mut args: Vec<&str> = options.to_vec();
+        args.push("app-misc/unstable");
+        let outcome = session.resolve(&diverge::parse(args).unwrap());
+        assert!(outcome.unstable_keywords.is_empty(), "{options:?}: {outcome:?}");
+        assert!(outcome.mergelist.is_empty(), "{options:?}: {outcome:?}");
+        assert!(!outcome.is_success(), "{options:?}: {outcome:?}");
+    }
+    for options in [
+        &["--autounmask=y"][..],
+        &["--autounmask-keep-keywords=n"][..],
+        &["--autounmask-continue=y", "--autounmask-keep-keywords=n"][..],
+    ] {
+        let mut args: Vec<&str> = options.to_vec();
+        args.push("app-misc/unstable");
+        let outcome = session.resolve(&diverge::parse(args).unwrap());
+        assert_eq!(outcome.unstable_keywords, ["app-misc/unstable-1"], "{options:?}");
+        assert_eq!(outcome.mergelist, ["app-misc/unstable-1"], "{options:?}");
+    }
+}
+
+fn keyword_session(root: &Path, packages: &[(&str, &str, &str)]) -> Session {
+    let mut available = PackageDb::new();
+    for (cpv, keyword, rdepend) in packages {
+        available.insert(
+            *cpv,
+            PackageMetadata {
+                slot: Some("0".to_string()),
+                repo: Some("gentoo".to_string()),
+                eapi: Some("8".to_string()),
+                keywords: vec![keyword.to_string()],
+                deps: [("RDEPEND".to_string(), rdepend.to_string())]
+                    .into_iter()
+                    .collect(),
+                ..PackageMetadata::default()
+            },
+        );
+    }
+    Session {
+        available,
+        ..unstable_session(root)
+    }
+}
+
+/// depgraph._select_pkg_highest_available_imp only tries the autounmask
+/// levels when the selection without one found nothing: an atom matched by a
+/// stable version and a higher ~arch one keeps the stable version and records
+/// no keyword change for it, while the ~arch-only dependency gets one.
+#[test]
+fn autounmask_keeps_the_stable_match_when_one_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let session = keyword_session(
+        root.path(),
+        &[
+            ("sys-apps/parent-1", "amd64", "sys-apps/both sys-apps/edge"),
+            ("sys-apps/both-1", "amd64", ""),
+            ("sys-apps/both-2", "~amd64", ""),
+            ("sys-apps/edge-1", "~amd64", ""),
+        ],
+    );
+    let request = diverge::parse(["--autounmask=y", "sys-apps/parent"]).unwrap();
+
+    let outcome = session.resolve(&request);
+
+    assert!(!outcome.is_success(), "outcome: {outcome:?}");
+    assert_eq!(outcome.unstable_keywords, ["sys-apps/edge-1"]);
+    assert!(
+        outcome.mergelist.iter().any(|cpv| cpv == "sys-apps/both-1"),
+        "{outcome:?}"
+    );
+    assert!(
+        !outcome.mergelist.iter().any(|cpv| cpv == "sys-apps/both-2"),
+        "{outcome:?}"
+    );
+}
+
+/// dep_zapdeps counts an || choice all_available only when the depgraph's
+/// _dep_check_composite_db finds a package _pkg_visibility_check accepts
+/// without an autounmask_level (or one already in the graph), so in
+/// `|| ( ~arch-only stable )` the stable choice wins and only the other
+/// dependency gets a keyword change.
+#[test]
+fn autounmask_prefers_the_any_of_choice_visible_without_a_keyword_change() {
+    let root = tempfile::tempdir().unwrap();
+    let session = keyword_session(
+        root.path(),
+        &[
+            (
+                "sys-apps/parent-1",
+                "amd64",
+                "|| ( sys-apps/testing sys-apps/steady ) sys-apps/edge",
+            ),
+            ("sys-apps/testing-1", "~amd64", ""),
+            ("sys-apps/steady-1", "amd64", ""),
+            ("sys-apps/edge-1", "~amd64", ""),
+        ],
+    );
+    let request = diverge::parse(["--autounmask=y", "sys-apps/parent"]).unwrap();
+
+    let outcome = session.resolve(&request);
+
+    assert!(!outcome.is_success(), "outcome: {outcome:?}");
+    assert_eq!(outcome.unstable_keywords, ["sys-apps/edge-1"]);
+    assert!(
+        outcome.mergelist.iter().any(|cpv| cpv == "sys-apps/steady-1"),
+        "{outcome:?}"
+    );
+    assert!(
+        !outcome.mergelist.iter().any(|cpv| cpv == "sys-apps/testing-1"),
+        "{outcome:?}"
+    );
 }
 
 #[test]

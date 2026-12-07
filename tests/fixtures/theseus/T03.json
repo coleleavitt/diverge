@@ -25,5 +25,121 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "The port proposed or silently applied ~arch keyword changes for --autounmask-continue/-write/-only without an explicit --autounmask=y, and under --autounmask-continue it put ~arch into ACCEPT_KEYWORDS of the depgraph run itself, so it emitted a merge list where Portage's backtrack_depgraph keeps the package masked (merge list None); it also ignored --autounmask-keep-keywords=n, and its keyword-relaxed pass changed keywords of packages Portage selects without autounmask.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/D-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "RDEPEND": "!app-misc/D"
+        }
+      },
+      "world": [
+        "dev-libs/C"
+      ],
+      "user_config": {},
+      "args": [
+        "--autounmask-continue",
+        "app-misc/D"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "The port proposed or silently applied ~arch keyword changes for --autounmask-continue/-write/-only without an explicit --autounmask=y, and under --autounmask-continue it put ~arch into ACCEPT_KEYWORDS of the depgraph run itself, so it emitted a merge list where Portage's backtrack_depgraph keeps the package masked (merge list None); it also ignored --autounmask-keep-keywords=n, and its keyword-relaxed pass changed keywords of packages Portage selects without autounmask.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/D-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask-keep-keywords=n",
+        "app-misc/D"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "The port proposed or silently applied ~arch keyword changes for --autounmask-continue/-write/-only without an explicit --autounmask=y, and under --autounmask-continue it put ~arch into ACCEPT_KEYWORDS of the depgraph run itself, so it emitted a merge list where Portage's backtrack_depgraph keeps the package masked (merge list None); it also ignored --autounmask-keep-keywords=n, and its keyword-relaxed pass changed keywords of packages Portage selects without autounmask.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/D-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask-write",
+        "app-misc/D"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "The port proposed or silently applied ~arch keyword changes for --autounmask-continue/-write/-only without an explicit --autounmask=y, and under --autounmask-continue it put ~arch into ACCEPT_KEYWORDS of the depgraph run itself, so it emitted a merge list where Portage's backtrack_depgraph keeps the package masked (merge list None); it also ignored --autounmask-keep-keywords=n, and its keyword-relaxed pass changed keywords of packages Portage selects without autounmask.",
+    "case": {
+      "kind": "resolve",
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "ebuilds": {
+        "net-misc/top-1": {
+          "RDEPEND": "net-misc/x net-misc/u"
+        },
+        "net-misc/x-1": {},
+        "net-misc/x-2": {
+          "KEYWORDS": "~x86"
+        },
+        "net-misc/u-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "args": [
+        "--autounmask=y",
+        "net-misc/top"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "The port proposed or silently applied ~arch keyword changes for --autounmask-continue/-write/-only without an explicit --autounmask=y, and under --autounmask-continue it put ~arch into ACCEPT_KEYWORDS of the depgraph run itself, so it emitted a merge list where Portage's backtrack_depgraph keeps the package masked (merge list None); it also ignored --autounmask-keep-keywords=n, and its keyword-relaxed pass changed keywords of packages Portage selects without autounmask.",
+    "case": {
+      "kind": "resolve",
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "ebuilds": {
+        "net-misc/top-1": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( net-misc/p net-misc/q ) net-misc/u"
+        },
+        "net-misc/p-1": {
+          "KEYWORDS": "~x86"
+        },
+        "net-misc/q-1": {},
+        "net-misc/u-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "args": [
+        "--autounmask=y",
+        "net-misc/top"
+      ]
+    }
   }
 ]
