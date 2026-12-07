@@ -194,6 +194,53 @@ fn circular_build_dependency_is_detected() {
 }
 
 #[test]
+fn build_cycle_breaks_at_dependency_installed_package_satisfies() {
+    // Portage's DepPrioritySatisfiedRange (lib/_emerge/DepPrioritySatisfiedRange.py)
+    // ranks a build-time dependency an installed package satisfies as soft, so
+    // _serialize_tasks merges B before A even though A's DEPEND on B is hard.
+    let available = db(&[
+        ("dev-libs/A-2", pkg(&[("DEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[("DEPEND", "dev-libs/A")])),
+    ]);
+    let mut installed = PackageDb::new();
+    installed.insert("dev-libs/A-1", pkg(&[]));
+    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let outcome = resolver.resolve(&["dev-libs/A"]);
+    assert!(outcome.is_success(), "{:?}", outcome.error);
+    assert_eq!(outcome.mergelist, vec!["dev-libs/B-1", "dev-libs/A-2"]);
+}
+
+#[test]
+fn unsolvable_blocker_in_satisfied_build_cycle_keeps_merge_list() {
+    // With an unsolvable blocker Portage still serializes the graph (merges,
+    // then the blocker); the satisfied build-time edge breaks the A/B cycle.
+    let available = db(&[
+        (
+            "dev-libs/A-2",
+            pkg(&[("DEPEND", "dev-libs/B"), ("RDEPEND", "dev-libs/C")]),
+        ),
+        (
+            "dev-libs/B-1",
+            pkg(&[("DEPEND", "dev-libs/A"), ("RDEPEND", "!dev-libs/C")]),
+        ),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let mut installed = PackageDb::new();
+    installed.insert("dev-libs/A-1", pkg(&[]));
+    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let outcome = resolver.resolve(&["dev-libs/A"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::Blocked { .. })),
+        "{:?}",
+        outcome.error
+    );
+    assert_eq!(
+        outcome.mergelist,
+        vec!["dev-libs/C-1", "dev-libs/B-1", "dev-libs/A-2", "!dev-libs/C"]
+    );
+}
+
+#[test]
 fn required_use_violation_is_rejected() {
     // Ported from research/portage/lib/portage/tests/resolver/test_required_use.py:
     // a package with REQUIRED_USE="^^ ( foo bar )" (exactly one of) must have
