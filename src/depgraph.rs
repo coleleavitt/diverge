@@ -361,6 +361,9 @@ pub struct ResolveParams {
     /// Atoms of the required sets (`@world` and `@system`). An installed
     /// package they keep cannot be uninstalled to resolve a blocker.
     pub protected_atoms: Vec<String>,
+    /// `--onlydeps`: the argument packages are not merged, so their blockers
+    /// do not apply.
+    pub onlydeps: bool,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -413,6 +416,7 @@ impl Default for ResolveParams {
                 "PDEPEND".to_string(),
             ],
             protected_atoms: Vec::new(),
+            onlydeps: false,
             use_overrides: BTreeMap::new(),
         }
     }
@@ -624,6 +628,13 @@ impl ResolveParams {
     /// Enables validation of installed reverse dependencies against the plan.
     /// Sets the required-set atoms (`@world` and `@system`) whose installed
     /// packages, and everything they need, must survive blocker resolution.
+    /// Marks the argument packages as `--onlydeps` nodes: only their
+    /// dependencies are merged and their blockers are ignored.
+    pub fn with_onlydeps(mut self, enabled: bool) -> Self {
+        self.onlydeps = enabled;
+        self
+    }
+
     pub fn with_protected_atoms<I, S>(mut self, atoms: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -3918,7 +3929,11 @@ impl GraphBuilder<'_> {
         for dependency in dep_atoms {
             if let Some(strong) = dependency.blocker {
                 let _ = strong;
-                self.blockers.push((dependency.atom, cpv.to_string(), false));
+                // Portage never merges an --onlydeps argument package, so
+                // _validate_blockers has no blocker of its to resolve.
+                if !(self.resolver.params.onlydeps && is_target && depth == 0) {
+                    self.blockers.push((dependency.atom, cpv.to_string(), false));
+                }
                 continue;
             }
             if dependency.kind.is_build()

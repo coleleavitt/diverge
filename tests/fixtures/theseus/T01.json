@@ -172,5 +172,29 @@
         "app-misc/A"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "With --onlydeps, the port collected the blockers of the argument packages it never merges, so an installed world package they blocked failed the resolution, while Portage's _validate_blockers has nothing of theirs to resolve and succeeds.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/b-1": {},
+        "cat/c-1": {},
+        "cat/a-1": {
+          "RDEPEND": "cat/c !cat/b"
+        }
+      },
+      "installed": {
+        "cat/b-1": {}
+      },
+      "world": [
+        "cat/b"
+      ],
+      "args": [
+        "--onlydeps",
+        "cat/a"
+      ]
+    }
   }
 ]

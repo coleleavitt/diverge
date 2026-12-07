@@ -171,6 +171,41 @@ fn weak_blocker_does_not_block_its_owners_slot() {
     assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
 }
 
+/// `--onlydeps` argument packages are never merged, so Portage's
+/// `_validate_blockers` has none of their blockers to resolve: an installed
+/// world package they block neither fails the resolution nor is uninstalled.
+#[test]
+fn onlydeps_argument_blockers_are_ignored() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "app-misc/C !dev-libs/B")])),
+        ("app-misc/C-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg(&[]))]);
+    let params = ResolveParams::default()
+        .with_onlydeps(true)
+        .with_protected_atoms(["dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert!(
+        outcome
+            .mergelist
+            .iter()
+            .all(|entry| !entry.contains("dev-libs/B"))
+    );
+
+    // A dependency's blocker still applies.
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "app-misc/C")])),
+        ("app-misc/C-1", pkg(&[("RDEPEND", "!dev-libs/B")])),
+    ]);
+    let params = ResolveParams::default()
+        .with_onlydeps(true)
+        .with_protected_atoms(["dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+}
+
 /// An installed package's blockers leave with it: when a slot-operator
 /// rebuild replaces it with the same version, whose ebuild no longer blocks,
 /// Portage merges the formerly blocked package.
