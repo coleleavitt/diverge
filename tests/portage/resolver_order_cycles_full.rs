@@ -635,3 +635,88 @@ fn virtual_and_hard_build_cycles_report_only_the_actual_cycle() {
         ]))
     );
 }
+
+/// A cycle of virtuals closed by a build-time or PDEPEND edge is not a
+/// "virtual cycle" (emerge raises that only while it expands the virtuals'
+/// RDEPEND), so _serialize_tasks breaks it like any other cycle: an
+/// installed member satisfies the DEPEND/BDEPEND edge (soft at
+/// DepPrioritySatisfiedRange.ignore_soft) and a PDEPEND edge is
+/// runtime_post (DepPriorityNormalRange._ignore_runtime_post). Measured
+/// with local_check against emerge; a cycle through RDEPEND alone still
+/// fails (test_virtual_cycle.py).
+#[test]
+fn virtual_cycle_closed_by_a_soft_edge_is_ordered() {
+    for kind in ["DEPEND", "BDEPEND"] {
+        let available = db(&[
+            (
+                "app-misc/x-1",
+                metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/a")]),
+            ),
+            (
+                "virtual/a-1",
+                metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/b")]),
+            ),
+            (
+                "virtual/b-1",
+                metadata(&[("EAPI", "7"), (kind, "virtual/a")]),
+            ),
+        ]);
+        let installed = db(&[(
+            "virtual/a-1",
+            metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/b")]),
+        )]);
+        let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+            .resolve(&["app-misc/x"]);
+        assert_eq!(outcome.error, None, "{kind}");
+        assert_eq!(outcome.mergelist, ["virtual/b-1", "app-misc/x-1"], "{kind}");
+    }
+
+    let available = db(&[
+        (
+            "app-misc/x-1",
+            metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/a")]),
+        ),
+        (
+            "virtual/a-1",
+            metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/b")]),
+        ),
+        (
+            "virtual/b-1",
+            metadata(&[("EAPI", "7"), ("PDEPEND", "virtual/a")]),
+        ),
+    ]);
+    let installed = PackageDb::new();
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/x"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["virtual/b-1", "virtual/a-1", "app-misc/x-1"]
+    );
+
+    let installed = db(&[(
+        "virtual/a-1",
+        metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/b")]),
+    )]);
+    let available = db(&[
+        (
+            "app-misc/x-1",
+            metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/a")]),
+        ),
+        (
+            "virtual/a-1",
+            metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/b")]),
+        ),
+        (
+            "virtual/b-1",
+            metadata(&[("EAPI", "7"), ("RDEPEND", "virtual/a")]),
+        ),
+    ]);
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/x"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome.error
+    );
+}

@@ -8949,6 +8949,9 @@ fn topological_order(
         sort_by_rank(&mut leaves);
         leaves
     };
+    if let Some(cycle) = virtual_runtime_cycle(nodes, edges) {
+        return Err(ResolveFailure::CircularDependency(cycle));
+    }
     let soft = PriorityRange::Satisfied.level(PriorityRange::Satisfied.soft());
 
     let mut emitted = Vec::new();
@@ -8971,15 +8974,6 @@ fn topological_order(
 
         let strict = get_nodes(&graph, None);
         if strict.is_empty() {
-            // diverge reports a cycle made only of virtual packages as a
-            // circular dependency instead of ordering through it.
-            if let Some(cycle) = shortest_cycle(&graph.remaining, edges)
-                && cycle
-                    .iter()
-                    .all(|cpv| crate::version::split_cpv(cpv).0.starts_with("virtual/"))
-            {
-                return Err(ResolveFailure::CircularDependency(cycle));
-            }
             graph.mark_hard_runtime();
         }
 
@@ -9222,6 +9216,44 @@ fn order_runtime_cycle(
         ordered.push(next);
     }
     ordered
+}
+
+/// A cycle of virtual packages through their RDEPEND edges. emerge fails
+/// such a graph with "virtual cycle detected" while it expands new-style
+/// virtuals, before _serialize_tasks runs. Measured with local_check: the
+/// check sees only the virtuals' RDEPEND (an installed member included), so
+/// a cycle of virtuals closed by a DEPEND, BDEPEND or PDEPEND edge is not a
+/// virtual cycle and _serialize_tasks orders it through its
+/// DepPrioritySatisfiedRange levels like any other cycle (a satisfied
+/// build-time edge is soft).
+fn virtual_runtime_cycle(nodes: &BTreeSet<String>, edges: &DependencyEdges) -> Option<Vec<String>> {
+    let is_virtual = |cpv: &String| crate::version::split_cpv(cpv).0.starts_with("virtual/");
+    let virtuals: BTreeSet<String> = nodes
+        .iter()
+        .filter(|cpv| is_virtual(cpv))
+        .cloned()
+        .collect();
+    if virtuals.is_empty() {
+        return None;
+    }
+    let runtime: DependencyEdges = edges
+        .iter()
+        .filter(|(owner, _)| virtuals.contains(*owner))
+        .map(|(owner, dependencies)| {
+            let kept = dependencies
+                .iter()
+                .filter(|(dependency, priorities)| {
+                    virtuals.contains(*dependency)
+                        && priorities
+                            .iter()
+                            .any(|priority| priority.kind == DependencyKind::Rdepend)
+                })
+                .map(|(dependency, priorities)| (dependency.clone(), priorities.clone()))
+                .collect();
+            (owner.clone(), kept)
+        })
+        .collect();
+    shortest_cycle(&virtuals, &runtime)
 }
 
 fn shortest_cycle(remaining: &BTreeSet<String>, edges: &DependencyEdges) -> Option<Vec<String>> {

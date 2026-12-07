@@ -1,0 +1,92 @@
+[
+  {
+    "thread": "T149",
+    "root_cause": "topological_order failed any cycle made only of virtual packages as a circular dependency before trying DepPrioritySatisfiedRange's soft levels, while emerge only rejects cycles through the virtuals' RDEPEND ('virtual cycle detected') and orders a virtual cycle closed by a satisfied DEPEND/BDEPEND or a PDEPEND edge like any other cycle.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "virtual/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/b"
+        },
+        "virtual/b-1": {
+          "EAPI": "7",
+          "DEPEND": "virtual/a"
+        },
+        "app/x-1": {
+          "RDEPEND": "virtual/a"
+        }
+      },
+      "installed": {
+        "virtual/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/b"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app/x"
+      ]
+    }
+  },
+  {
+    "thread": "T149",
+    "root_cause": "topological_order failed any cycle made only of virtual packages as a circular dependency before trying DepPrioritySatisfiedRange's soft levels, while emerge only rejects cycles through the virtuals' RDEPEND ('virtual cycle detected') and orders a virtual cycle closed by a satisfied DEPEND/BDEPEND or a PDEPEND edge like any other cycle.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "virtual/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/b"
+        },
+        "virtual/b-1": {
+          "EAPI": "7",
+          "BDEPEND": "virtual/a"
+        },
+        "app/x-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/a"
+        }
+      },
+      "installed": {
+        "virtual/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/b"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app/x"
+      ]
+    }
+  },
+  {
+    "thread": "T149",
+    "root_cause": "topological_order failed any cycle made only of virtual packages as a circular dependency before trying DepPrioritySatisfiedRange's soft levels, while emerge only rejects cycles through the virtuals' RDEPEND ('virtual cycle detected') and orders a virtual cycle closed by a satisfied DEPEND/BDEPEND or a PDEPEND edge like any other cycle.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "virtual/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/b"
+        },
+        "virtual/b-1": {
+          "EAPI": "7",
+          "PDEPEND": "virtual/a"
+        },
+        "app/x-1": {
+          "EAPI": "7",
+          "RDEPEND": "virtual/a"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app/x"
+      ]
+    }
+  }
+]
