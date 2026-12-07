@@ -1,0 +1,115 @@
+[
+  {
+    "thread": "T137",
+    "root_cause": "When a package's RDEPEND needed an autounmask USE change and another of its dependencies was missing, the port checked DEPEND first, backtracked to an older version and resolved, while Portage adds RDEPEND, PDEPEND, DEPEND, BDEPEND in that order (_add_pkg_deps), records the USE change first, and need_config_change (_have_autounmask_changes) stops _backtrack_depgraph.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/C-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": ""
+        },
+        "app-misc/C-3": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "app-misc/Z",
+          "RDEPEND": "app-misc/A[foo]"
+        },
+        "app-misc/A-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo",
+          "DEPEND": "",
+          "RDEPEND": ""
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "app-misc/C"
+      ]
+    }
+  },
+  {
+    "thread": "T137",
+    "root_cause": "When a package's RDEPEND needed an autounmask USE change and another of its dependencies was missing, the port checked DEPEND first, backtracked to an older version and resolved, while Portage adds RDEPEND, PDEPEND, DEPEND, BDEPEND in that order (_add_pkg_deps), records the USE change first, and need_config_change (_have_autounmask_changes) stops _backtrack_depgraph.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/C-2": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": ""
+        },
+        "app-misc/C-3": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": "app-misc/A[foo] app-misc/B"
+        },
+        "app-misc/A-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo",
+          "DEPEND": "",
+          "RDEPEND": ""
+        },
+        "app-misc/B-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "",
+          "RDEPEND": "app-misc/Z"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "app-misc/C"
+      ]
+    }
+  },
+  {
+    "thread": "T137",
+    "root_cause": "When a package's RDEPEND needed an autounmask USE change and another of its dependencies was missing, the port checked DEPEND first, backtracked to an older version and resolved, while Portage adds RDEPEND, PDEPEND, DEPEND, BDEPEND in that order (_add_pkg_deps), records the USE change first, and need_config_change (_have_autounmask_changes) stops _backtrack_depgraph.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/C-3": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "app-misc/Y",
+          "RDEPEND": "app-misc/Z",
+          "PDEPEND": "app-misc/W"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "app-misc/C"
+      ]
+    }
+  }
+]

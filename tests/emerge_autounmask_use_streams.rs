@@ -185,3 +185,172 @@ fn a_use_change_stops_backtracking_before_a_blocked_older_version() {
         )
     );
 }
+
+fn add_ebuild_deps(root: &Path, cat_pkg_ver: &str, iuse: &str, deps: &[(&str, &str)]) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    let mut body = format!("EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nIUSE=\"{iuse}\"\n");
+    for (key, value) in deps {
+        body.push_str(&format!("{key}=\"{value}\"\n"));
+    }
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &body,
+    );
+}
+
+/// `_add_pkg_deps` adds RDEPEND before DEPEND, so the USE change an RDEPEND
+/// atom needs is recorded before the missing DEPEND atom ends the run; then
+/// `need_config_change` (`_have_autounmask_changes`) stops
+/// `_backtrack_depgraph` instead of masking the newest version and resolving
+/// with the older one.
+#[test]
+fn a_use_change_before_a_missing_build_dependency_stops_backtracking() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild_deps(dir.path(), "sys-apps/top-1", "", &[]);
+    add_ebuild_deps(
+        dir.path(),
+        "sys-apps/top-2",
+        "",
+        &[("DEPEND", "sys-apps/gone"), ("RDEPEND", "sys-apps/lib[gtk]")],
+    );
+    add_ebuild_deps(dir.path(), "sys-apps/lib-1", "gtk", &[]);
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "sys-apps/top"]),
+        format!(
+            "{USE_HEADER}# required by sys-apps/top-2::gentoo\n\
+             # required by sys-apps/top (argument)\n\
+             >=sys-apps/lib-1 gtk\n\
+             {BACKTRACK_NOTE}\n\
+             emerge: there are no ebuilds to satisfy \"sys-apps/gone\".\n\
+             (dependency required by \"sys-apps/top-2::gentoo\" [ebuild])\n\
+             (dependency required by \"sys-apps/top\" [argument])\n"
+        )
+    );
+}
+
+/// The USE change of one dependency and a missing dependency deeper under a
+/// sibling: the rerun with the change applied does not backtrack either.
+#[test]
+fn a_use_change_stops_backtracking_on_a_sibling_missing_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild_deps(dir.path(), "sys-apps/top-1", "", &[]);
+    add_ebuild_deps(
+        dir.path(),
+        "sys-apps/top-2",
+        "",
+        &[("RDEPEND", "sys-apps/lib[gtk] sys-apps/mid")],
+    );
+    add_ebuild_deps(dir.path(), "sys-apps/lib-1", "gtk", &[]);
+    add_ebuild_deps(dir.path(), "sys-apps/mid-1", "", &[("RDEPEND", "sys-apps/gone")]);
+
+    let report = stderr(dir.path(), &["-p", "sys-apps/top"]);
+    assert!(report.contains(BACKTRACK_NOTE), "{report}");
+    assert!(
+        report.ends_with(
+            "(dependency required by \"sys-apps/mid-1::gentoo\" [ebuild])\n\
+             (dependency required by \"sys-apps/top-2::gentoo\" [ebuild])\n\
+             (dependency required by \"sys-apps/top\" [argument])\n"
+        ),
+        "{report}"
+    );
+}
+
+/// Missing atoms in several dependency strings: the first string
+/// `_add_pkg_deps` adds (RDEPEND, PDEPEND, DEPEND, BDEPEND) is reported.
+#[test]
+fn missing_dependencies_are_reported_in_add_pkg_deps_order() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild_deps(
+        dir.path(),
+        "sys-apps/top-1",
+        "",
+        &[
+            ("BDEPEND", "sys-apps/gone-b"),
+            ("DEPEND", "sys-apps/gone-d"),
+            ("PDEPEND", "sys-apps/gone-p"),
+        ],
+    );
+    let report = stderr(dir.path(), &["-p", "sys-apps/top"]);
+    assert!(report.contains("\"sys-apps/gone-p\""), "{report}");
+    add_ebuild_deps(
+        dir.path(),
+        "sys-apps/top-1",
+        "",
+        &[("BDEPEND", "sys-apps/gone-b"), ("DEPEND", "sys-apps/gone-d")],
+    );
+    let report = stderr(dir.path(), &["-p", "sys-apps/top"]);
+    assert!(report.contains("\"sys-apps/gone-d\""), "{report}");
+}
+
+/// `need_config_change` looks only at the run that just finished: the
+/// newest version fails on a missing DEPEND before any USE change is
+/// recorded, so `_backtrack_depgraph` still masks it, and the older version's
+/// run records the USE change and is reported.
+#[test]
+fn a_missing_dependency_still_backtracks_to_a_version_needing_a_use_change() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild_deps(dir.path(), "cat/top-2", "", &[("DEPEND", "cat/gone")]);
+    add_ebuild_deps(dir.path(), "cat/top-1", "", &[("RDEPEND", "cat/lib[gtk]")]);
+    add_ebuild_deps(dir.path(), "cat/lib-1", "gtk", &[]);
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let (out, err) =
+        session.pretend_streams(&EmergeRequest::parse(["-p", "cat/top"]).unwrap());
+    assert!(out.contains("cat/top-1 "), "{out}");
+    assert!(!out.contains("cat/top-2"), "{out}");
+    assert!(
+        err.contains(&format!(
+            "{USE_HEADER}# required by cat/top-1::gentoo\n\
+             # required by cat/top (argument)\n\
+             >=cat/lib-1 gtk\n"
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("cat/gone\".\n(dependency required by \"cat/top-1"), "{err}");
+}
+
+/// `_have_autounmask_changes` sees only the changes the finished run put in
+/// `_needed_use_config_changes`: top-2 pulls cat/lib through a plain atom
+/// (no USE dep), so its run records no USE change even though the rerun
+/// carries lib's gtk override for cat/other's `cat/lib[gtk]`. The missing
+/// DEPEND still backtracks (`need_config_change` is false) to top-1, whose
+/// run records the change.
+#[test]
+fn a_plain_atom_on_an_overridden_package_does_not_stop_backtracking() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild_deps(
+        dir.path(),
+        "cat/top-2",
+        "",
+        &[("DEPEND", "cat/gone"), ("RDEPEND", "cat/lib")],
+    );
+    add_ebuild_deps(dir.path(), "cat/top-1", "", &[("RDEPEND", "cat/lib cat/other")]);
+    add_ebuild_deps(dir.path(), "cat/other-1", "", &[("RDEPEND", "cat/lib[gtk]")]);
+    add_ebuild_deps(dir.path(), "cat/lib-1", "gtk", &[]);
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let (out, err) =
+        session.pretend_streams(&EmergeRequest::parse(["-p", "cat/top"]).unwrap());
+    assert!(out.contains("cat/top-1 "), "{out}");
+    assert!(!out.contains("cat/top-2"), "{out}");
+    assert!(
+        err.contains(&format!(
+            "{USE_HEADER}# required by cat/other-1::gentoo\n\
+             # required by cat/top-1::gentoo\n\
+             # required by cat/top (argument)\n\
+             >=cat/lib-1 gtk\n"
+        )),
+        "{err}"
+    );
+    assert!(!err.contains(BACKTRACK_NOTE), "{err}");
+}

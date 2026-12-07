@@ -375,6 +375,10 @@ pub struct ResolveParams {
     /// selective mode Portage reinstalls such an argument, so it never falls
     /// back to an installed package without a visible ebuild.
     pub argument_cps: BTreeSet<String>,
+    /// Portage's `depgraph.need_config_change`: once a run has needed an
+    /// autounmask change, backtracking stops unless --autounmask-backtrack=y.
+    /// Set on the reruns that apply the needed USE changes.
+    pub autounmask_halts_backtrack: bool,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
@@ -430,6 +434,7 @@ impl Default for ResolveParams {
             protected_atoms: Vec::new(),
             onlydeps: false,
             argument_cps: BTreeSet::new(),
+            autounmask_halts_backtrack: false,
             use_overrides: BTreeMap::new(),
         }
     }
@@ -1446,6 +1451,16 @@ impl DependencyKind {
     fn is_build(self) -> bool {
         matches!(self, Self::Bdepend | Self::Depend)
     }
+
+    /// Position of the dependency string in `depgraph._add_pkg_deps`.
+    fn portage_add_order(self) -> u8 {
+        match self {
+            Self::Rdepend => 0,
+            Self::Pdepend => 1,
+            Self::Depend => 2,
+            Self::Bdepend => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1536,6 +1551,10 @@ struct SearchTrace {
     /// Every package this pass selected, in selection order (the packages
     /// Portage's depgraph had already added when it gave up).
     selected: Vec<String>,
+    /// The packages this pass selected for a dependency atom whose USE deps
+    /// hold only with an autounmask USE override: the changes this run put in
+    /// `_needed_use_config_changes` (`_have_autounmask_changes`).
+    use_changes_recorded: Vec<String>,
 }
 
 impl SearchTrace {
@@ -1806,6 +1825,29 @@ impl<'a> Resolver<'a> {
             }
         }
         None
+    }
+
+    /// Whether `atom`'s USE deps hold for `cpv` only because of an
+    /// autounmask USE override: Portage's `_select_pkg_highest_available_imp`
+    /// records such a change in `_needed_use_config_changes` when it selects
+    /// the package for the atom. A plain atom (or one the configured USE
+    /// already satisfies) records nothing, even for an overridden package.
+    fn use_dep_met_only_by_override(&self, cpv: &str, atom: &Atom) -> bool {
+        if atom.use_deps.is_none() || !self.params.use_overrides.contains_key(cpv) {
+            return false;
+        }
+        let Some(metadata) = self.available.metadata(cpv) else {
+            return false;
+        };
+        if is_binary_metadata(metadata) {
+            return false;
+        }
+        let mut configured = self.params.clone();
+        configured.use_overrides.remove(cpv);
+        let without = configured.effective_use_for(cpv, metadata);
+        let with = self.params.effective_use_for(cpv, metadata);
+        !self.available.matches_atom_with_use(cpv, atom, &without)
+            && self.available.matches_atom_with_use(cpv, atom, &with)
     }
 
     /// Returns the effective USE set for one available package.
@@ -3099,6 +3141,24 @@ impl<'a> Resolver<'a> {
         // when the later runs fail too it reruns with the backtracker's best
         // parameters, which display the first run's problems.
         let mut first_missing_failure: Option<ResolvePlanOutcome> = None;
+        // Portage's `_backtrack_depgraph` checks `need_config_change()` after
+        // each run: unless --autounmask-backtrack=y, it stops backtracking
+        // when `_have_autounmask_changes()` finds an autounmask change that
+        // run recorded. The session reruns with the needed USE changes as
+        // overrides, so a pass "recorded" a USE change when it selected a
+        // package for an atom whose USE deps hold only with an override
+        // (SearchTrace::use_changes_recorded). A pass that fails before that
+        // (an earlier backtrack step in Portage), or that pulls an overridden
+        // package only through atoms its configured USE satisfies, recorded
+        // nothing and still backtracks. Keyword, package.mask and license changes need no gate
+        // here: Portage reaches those autounmask levels only after
+        // backtracking without them has failed, which try_autounmask models
+        // by running after every retry.
+        let may_backtrack = |attempt: usize, trace: &SearchTrace| {
+            let recorded_use_change = self.params.autounmask_halts_backtrack
+                && !trace.use_changes_recorded.is_empty();
+            !recorded_use_change && attempt < self.params.backtrack_limit
+        };
         for attempt in 0..=self.params.backtrack_limit {
             match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
                 PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
@@ -3119,7 +3179,7 @@ impl<'a> Resolver<'a> {
                         );
                     }
                     if trace.forced_soname_rebuild_missing {
-                        if attempt < self.params.backtrack_limit
+                        if may_backtrack(attempt, &trace)
                             && self.retry_parent_version(
                                 &trace,
                                 &mut pins,
@@ -3162,7 +3222,7 @@ impl<'a> Resolver<'a> {
                             trace.blocked_mergelist.clone().unwrap_or_default();
                         return outcome;
                     }
-                    if attempt < self.params.backtrack_limit
+                    if may_backtrack(attempt, &trace)
                         && retry_or_choice(&trace, &mut rejected_choices)
                     {
                         pins.clear();
@@ -3171,7 +3231,7 @@ impl<'a> Resolver<'a> {
                     // Portage's _add_dep does not record "missing dependency"
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
-                    if attempt < self.params.backtrack_limit
+                    if may_backtrack(attempt, &trace)
                         && !self.fails_only_on_use_deps(&failure)
                         && self.retry_parent_version(
                             &trace,
@@ -3205,19 +3265,19 @@ impl<'a> Resolver<'a> {
                     // and SONAME constraint, then re-resolve with that pin.
                     match self.shared_version(&slot_key, &constraints, &rejected_versions) {
                         Some(cpv)
-                            if attempt < self.params.backtrack_limit
+                            if may_backtrack(attempt, &trace)
                                 && pins.get(&slot_key) != Some(&cpv) =>
                         {
                             pins.insert(slot_key, cpv);
                         }
                         _ => {
-                            if attempt < self.params.backtrack_limit
+                            if may_backtrack(attempt, &trace)
                                 && retry_or_choice(&trace, &mut rejected_choices)
                             {
                                 pins.clear();
                                 continue;
                             }
-                            if attempt < self.params.backtrack_limit
+                            if may_backtrack(attempt, &trace)
                                 && self.retry_parent_version(
                                     &trace,
                                     &mut pins,
@@ -4210,6 +4270,11 @@ impl GraphBuilder<'_> {
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };
 
+        if self.resolver.use_dep_met_only_by_override(&cpv, atom)
+            && !self.trace.use_changes_recorded.contains(&cpv)
+        {
+            self.trace.use_changes_recorded.push(cpv.clone());
+        }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
         self.trace.versions.push(VersionChoice {
             atom: atom.clone(),
@@ -4250,7 +4315,10 @@ impl GraphBuilder<'_> {
 
         let dep_atoms = self.dependencies_of(cpv, is_target)?;
         let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
-        for probed_cpv in probed {
+        for (probed_cpv, use_change) in probed {
+            if use_change && !self.trace.use_changes_recorded.contains(&probed_cpv) {
+                self.trace.use_changes_recorded.push(probed_cpv.clone());
+            }
             if !self.trace.selected.contains(&probed_cpv) {
                 self.trace.selected.push(probed_cpv);
             }
@@ -4358,12 +4426,34 @@ impl GraphBuilder<'_> {
     fn unselectable_first(
         &self,
         dep_atoms: Vec<DependencyAtom>,
-    ) -> (Vec<DependencyAtom>, Vec<String>) {
+    ) -> (Vec<DependencyAtom>, Vec<(String, bool)>) {
         let mut kinds: Vec<DependencyKind> = Vec::new();
         for dependency in &dep_atoms {
             if !kinds.contains(&dependency.kind) {
                 kinds.push(dependency.kind);
             }
+        }
+        // `_add_pkg_deps` adds a package's dependency strings in the order
+        // RDEPEND, PDEPEND, DEPEND, BDEPEND and stops at the first string that
+        // has a missing atom, so a USE change an RDEPEND atom needs is
+        // recorded before a missing DEPEND atom ends the run.
+        //
+        // That order is visible only in a run that fails: it decides which
+        // string's missing atom ends the run and which changes the strings
+        // before it recorded. When every atom selects a package, every string
+        // is added in full, so the recorded changes and the graph's packages
+        // do not depend on it (the merge order comes from the topological
+        // sort). The one order-sensitive part left is the || ( ) choices, and
+        // Portage does not take those in string order either:
+        // `_add_pkg_dep_string` queues them (`_queue_disjunctive_deps`) and
+        // `_pop_disjunction` resolves them after the plain atoms, so a DEPEND
+        // atom's package can satisfy an RDEPEND choice. The port's own key
+        // order (build-time strings first, ResolveParams::dep_keys) stands in
+        // for that deferral, so it is kept when nothing is missing.
+        if dep_atoms.iter().any(|dependency| {
+            dependency.blocker.is_none() && !self.dependency_selectable(dependency)
+        }) {
+            kinds.sort_by_key(|kind| kind.portage_add_order());
         }
         let mut ordered = Vec::with_capacity(dep_atoms.len());
         let mut probed = Vec::new();
@@ -4381,7 +4471,10 @@ impl GraphBuilder<'_> {
                     first.push(dependency.clone());
                 } else {
                     if !missing_seen && let Some(cpv) = self.select_dependency(dependency) {
-                        group_probed.push(cpv);
+                        let use_change = self
+                            .resolver
+                            .use_dep_met_only_by_override(&cpv, &dependency.atom);
+                        group_probed.push((cpv, use_change));
                     }
                     rest.push(dependency.clone());
                 }

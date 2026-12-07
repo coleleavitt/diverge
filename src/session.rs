@@ -649,6 +649,7 @@ impl Session {
         use_overrides: &crate::depgraph::UseChanges,
     ) -> SessionResolveOutcome {
         let mut params = self.resolve_params(request).with_use_overrides(use_overrides);
+        params.autounmask_halts_backtrack = !request.options.autounmask_backtrack.is_yes();
         match self.repository_policy() {
             Ok(Some(policy)) => params = params.with_repository_policy(policy),
             Ok(None) => {}
