@@ -2408,6 +2408,18 @@ impl Session {
     /// stderr (e.g. the world file's missing atoms) does not change it.
     fn pretend_streams_status(&self, request: &EmergeRequest) -> (String, String, i32) {
         let (stdout, stderr, failed) = self.pretend_streams_resolved(request);
+        // action_build starts with chk_updated_cfg_files(EROOT, ["/etc/portage"]).
+        let mut stdout = format!("{}{stdout}", self.updated_config_notice());
+        // post_emerge: "GLEP 42 says to display news *after* an emerge
+        // --pretend" (FEATURES news; the count updates the unread lists).
+        if self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "news")
+            && let Ok(counts) = self.news_counts()
+        {
+            stdout.push_str(&crate::news::render_news_notifications(&counts));
+        }
         let status = i32::from(failed);
         // actions.py `action_build`: --tree is dropped under --nodeps.
         if request.options.tree && request.options.nodeps {
@@ -3897,6 +3909,13 @@ impl Session {
     }
 
     fn execute_merge_request(&self, request: &EmergeRequest) -> String {
+        // action_build's chk_updated_cfg_files; under --ask the pretend
+        // display before the question already showed it.
+        let cfg_notice = if request.options.ask.is_yes() {
+            String::new()
+        } else {
+            self.updated_config_notice()
+        };
         // run_action: GLEP 42 news before action_build (not under --pretend);
         // the update also creates the news state directory.
         let pre_news = if self
@@ -3962,7 +3981,7 @@ impl Session {
                 Err(error) => output.push_str(&format!("!!! News update failed: {error}\n")),
             }
         }
-        format!("{pre_news}{output}")
+        format!("{cfg_notice}{pre_news}{output}")
     }
 
     /// What emerge prints while it merges, after the run: the resolution
@@ -4594,6 +4613,50 @@ impl Session {
     /// stdout and the resolution problems it writes to stderr, plus the exit
     /// status when the action decides it (`None`: derived from the output).
     fn merge_action_streams(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
+        self.merge_action_streams_inner(request)
+    }
+
+    /// `chk_updated_cfg_files` over `find_updated_config_files` for
+    /// /etc/portage: the `._cfg????_*` files `find` lists (dot directories
+    /// pruned, `*~` and `*.bak` skipped), only when the directory is
+    /// writable (`os.access(x, W_OK)`).
+    fn updated_config_notice(&self) -> String {
+        let dir = self.eroot.join("etc/portage");
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|metadata| {
+            std::fs::metadata(&dir).is_ok_and(|target| target.is_dir()) || metadata.is_dir()
+        }) || !writable_by_this_process(&dir)
+        {
+            return String::new();
+        }
+        let mut found: Vec<PathBuf> = Vec::new();
+        find_cfg_files(&dir, &mut found);
+        if found.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("\n * IMPORTANT: ");
+        if let [single] = found.as_slice() {
+            let name = single
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let target = single.with_file_name(name.get(10..).unwrap_or_default());
+            out.push_str(&format!(
+                "config file '{}' needs updating.\n",
+                target.display()
+            ));
+        } else {
+            out.push_str(&format!(
+                "{} config files in '{}' need updating.\n",
+                found.len(),
+                dir.display()
+            ));
+        }
+        out.push_str(" * See the CONFIGURATION FILES and CONFIGURATION FILES UPDATE TOOLS\n");
+        out.push_str(" * sections of the emerge man page to learn how to update config files.\n");
+        out
+    }
+
+    fn merge_action_streams_inner(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         let stdout = if request.options.autounmask_only.is_yes() {
             let unsupported = self.unsupported_merge_options(request, false);
             if unsupported.is_empty() {
@@ -9144,6 +9207,66 @@ fn render_removal_preview(cpvs: &[String]) -> String {
     }
     out.push_str(&format!("\nTotal: {} package(s)\n", cpvs.len()));
     out
+}
+
+/// `find <dir> -name '.*' -type d -prune -o -name '._cfg????_*' ! -name
+/// '.*~' ! -iname '.*.bak' -print0`, in the order find visits (directory
+/// order, depth first).
+fn find_cfg_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir && name.starts_with('.') {
+            continue;
+        }
+        let bytes = name.as_bytes();
+        let cfg = bytes.len() >= 10 && name.starts_with("._cfg") && bytes[9] == b'_';
+        if cfg && !name.ends_with('~') && !name.to_ascii_lowercase().ends_with(".bak") {
+            out.push(path.clone());
+        }
+        if is_dir {
+            find_cfg_files(&path, out);
+        }
+    }
+}
+
+/// `os.access(path, W_OK)` from the mode bits and this process's
+/// effective uid and groups (/proc/self/status).
+fn writable_by_this_process(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |key: &str| -> Vec<u32> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(|rest| {
+                rest.split_whitespace()
+                    .filter_map(|id| id.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let euid = field("Uid:").get(1).copied().unwrap_or(u32::MAX);
+    if euid == 0 {
+        return true;
+    }
+    let mode = metadata.mode();
+    if metadata.uid() == euid {
+        return mode & 0o200 != 0;
+    }
+    let egid = field("Gid:").get(1).copied().unwrap_or(u32::MAX);
+    if metadata.gid() == egid || field("Groups:").contains(&metadata.gid()) {
+        return mode & 0o020 != 0;
+    }
+    mode & 0o002 != 0
 }
 
 fn render_merge(result: Result<MergeReport, SessionError>) -> String {
