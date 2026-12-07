@@ -134,5 +134,63 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When the newest version of a package had a dependency that failed only on its USE deps (no visible package satisfies the atom, but its USE-less form selects one), the port's resolver retried an older parent version and reported that version's failure with extra backtracks, while Portage's _add_dep records no 'missing dependency' backtrack, so it never tries the older parent and reports the first failure with backtrack: 0/20.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When the newest version of a package had a dependency that failed only on its USE deps (no visible package satisfies the atom, but its USE-less form selects one), the port's resolver retried an older parent version and reported that version's failure with extra backtracks, while Portage's _add_dep records no 'missing dependency' backtrack, so it never tries the older parent and reports the first failure with backtrack: 0/20.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/D"
+        },
+        "dev-libs/D-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

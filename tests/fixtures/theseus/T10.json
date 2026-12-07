@@ -1,0 +1,121 @@
+[
+  {
+    "thread": "T10",
+    "root_cause": "Portage turns dynamic deps on unless --dynamic-deps=n, so with --deep the deps of an installed package come from its repository ebuild (judged against the installed USE, with built :slot/sub-slot= atoms appended). The port only did this for an explicit --dynamic-deps=y, and when it did it swapped in the whole ebuild metadata, so it left out dependencies Portage pulls in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "RDEPEND": "bar? ( dev-libs/B[foo] )"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "USE": "bar",
+          "RDEPEND": ""
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--deep",
+        "--update",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T10",
+    "root_cause": "Portage turns dynamic deps on unless --dynamic-deps=n, so with --deep the deps of an installed package come from its repository ebuild (judged against the installed USE, with built :slot/sub-slot= atoms appended). The port only did this for an explicit --dynamic-deps=y, and when it did it swapped in the whole ebuild metadata, so it left out dependencies Portage pulls in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5"
+        },
+        "dev-libs/B-2": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "",
+          "USE": ""
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--deep",
+        "--update",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T10",
+    "root_cause": "Portage turns dynamic deps on unless --dynamic-deps=n, so with --deep the deps of an installed package come from its repository ebuild (judged against the installed USE, with built :slot/sub-slot= atoms appended). The port only did this for an explicit --dynamic-deps=y, and when it did it swapped in the whole ebuild metadata, so it left out dependencies Portage pulls in.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "0/2"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B:0/1=",
+          "USE": ""
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--deep",
+        "--update",
+        "@world"
+      ]
+    }
+  }
+]
