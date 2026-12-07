@@ -8,7 +8,7 @@
 
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
 
-use crate::resolver_fixture::{db, pkg};
+use crate::resolver_fixture::{db, pkg, pkg_slot};
 
 #[test]
 fn weak_blocker_uninstalls_unreplaced_package_after_its_last_owner() {
@@ -151,4 +151,52 @@ fn unsolvable_blocker_fails_without_backtracking_to_older_versions() {
     let outcome = Resolver::new(&available, &installed, ResolveParams::default())
         .resolve(&["app-misc/A", "dev-libs/B"]);
     assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+}
+
+/// `_validate_blockers` skips a weak blocker's matches in its owner's own
+/// slot (`pkg.slot_atom == parent.slot_atom`), so a package whose `!atom`
+/// matches itself is not blocked; a strong blocker still is.
+#[test]
+fn weak_blocker_does_not_block_its_owners_slot() {
+    let installed = db(&[]);
+    let available = db(&[("app-misc/A-2", pkg(&[("RDEPEND", "!<app-misc/A-3")]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["app-misc/A-2"]);
+
+    let available = db(&[("app-misc/A-2", pkg(&[("RDEPEND", "!!<app-misc/A-3")]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+}
+
+/// An installed package's blockers leave with it: when a slot-operator
+/// rebuild replaces it with the same version, whose ebuild no longer blocks,
+/// Portage merges the formerly blocked package.
+#[test]
+fn rebuilt_installed_package_drops_its_old_blockers() {
+    let available = db(&[
+        ("app-misc/Q-1", pkg(&[("RDEPEND", "dev-libs/C:=")])),
+        ("dev-libs/C-2", pkg_slot("0/2", &[])),
+        ("dev-libs/X-1", pkg(&[])),
+    ]);
+    let installed = db(&[
+        (
+            "app-misc/Q-1",
+            pkg(&[("RDEPEND", "!dev-libs/X dev-libs/C:0/1=")]),
+        ),
+        ("dev-libs/C-1", pkg_slot("0/1", &[])),
+    ]);
+    let params = ResolveParams::default()
+        .with_update(true)
+        .with_deep(true)
+        .with_protected_atoms(["app-misc/Q"]);
+    let outcome =
+        Resolver::new(&available, &installed, params).resolve(&["app-misc/Q", "dev-libs/X"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/C-2", "dev-libs/X-1", "app-misc/Q-1"]
+    );
 }
