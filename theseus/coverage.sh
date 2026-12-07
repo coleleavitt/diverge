@@ -7,6 +7,12 @@
 # from THESEUS_HINTS and generates more of the cases that reach those files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Instrumented builds need the compiler's profiler runtime; a toolchain built
+# without it (rustc-rdr-main here) cannot measure coverage: no hints then.
+if ! ls "$(rustc --print sysroot)"/lib/rustlib/*/lib/libprofiler_builtins-*.rlib >/dev/null 2>&1; then
+    echo "coverage.sh: this toolchain has no profiler runtime (profiler_builtins); no coverage hints" >&2
+    exit 0
+fi
 export CARGO_TARGET_DIR="$PWD/.theseus/cache/coverage"
 cases=$(mktemp)
 trap 'rm -f "$cases"' EXIT
