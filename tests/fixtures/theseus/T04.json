@@ -81,5 +81,86 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "With --deep the port expanded an installed package's DEPEND/BDEPEND as hard dependencies and failed the whole resolution (no merge list) when nothing could satisfy one, while Portage's _add_pkg_deps gives a built package's build-time deps an optional priority and _add_dep silently drops an optional dep with no selectable package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/b-2": {
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/e-2": {
+          "RDEPEND": "app-misc/b !<app-misc/b-2"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "0",
+          "SLOT": "1",
+          "DEPEND": ">=dev-libs/d-2",
+          "RDEPEND": "dev-libs/d",
+          "PDEPEND": ">=app-misc/b-1",
+          "USE": ""
+        },
+        "app-misc/b-1": {
+          "EAPI": "0",
+          "SLOT": "0",
+          "DEPEND": "app-misc/a dev-libs/e",
+          "USE": ""
+        },
+        "dev-libs/d-1": {
+          "EAPI": "0",
+          "SLOT": "0",
+          "DEPEND": "!<app-misc/c-2",
+          "RDEPEND": "|| ( !app-misc/a dev-libs/e )",
+          "USE": ""
+        },
+        "dev-libs/e-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "DEPEND": "app-misc/b",
+          "RDEPEND": "!>=dev-libs/d-2",
+          "PDEPEND": ">=app-misc/b-2",
+          "USE": ""
+        }
+      },
+      "world": [
+        "app-misc/b",
+        "dev-libs/d"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "With --deep the port expanded an installed package's DEPEND/BDEPEND as hard dependencies and failed the whole resolution (no merge list) when nothing could satisfy one, while Portage's _add_pkg_deps gives a built package's build-time deps an optional priority and _add_dep silently drops an optional dep with no selectable package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/y-1": {
+          "RDEPEND": "app-misc/x"
+        }
+      },
+      "installed": {
+        "app-misc/x-1": {
+          "DEPEND": ">=dev-libs/d-2",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "app-misc/y"
+      ]
+    }
   }
 ]

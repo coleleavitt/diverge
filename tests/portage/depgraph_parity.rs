@@ -194,6 +194,25 @@ fn circular_build_dependency_is_detected() {
 }
 
 #[test]
+fn unsatisfiable_build_dependency_of_installed_package_is_dropped() {
+    // Portage's _add_pkg_deps (lib/_emerge/depgraph.py) gives a built
+    // package's DEPEND/BDEPEND an optional priority, and _add_dep returns
+    // early for an optional dependency nothing can satisfy ("This is an
+    // unnecessary build-time dep"), so --deep traversal of the installed X
+    // does not fail on its missing build dependency.
+    let available = db(&[("app-misc/Y-1", pkg(&[("RDEPEND", "app-misc/X")]))]);
+    let mut installed = PackageDb::new();
+    installed.insert("app-misc/X-1", pkg(&[("DEPEND", ">=dev-libs/D-2")]));
+    let mut params = ResolveParams::default();
+    params.update = true;
+    params.deep = true;
+    let resolver = Resolver::new(&available, &installed, params);
+    let outcome = resolver.resolve(&["app-misc/Y"]);
+    assert!(outcome.is_success(), "{:?}", outcome.error);
+    assert_eq!(outcome.mergelist, vec!["app-misc/Y-1"]);
+}
+
+#[test]
 fn build_cycle_breaks_at_dependency_installed_package_satisfies() {
     // Portage's DepPrioritySatisfiedRange (lib/_emerge/DepPrioritySatisfiedRange.py)
     // ranks a build-time dependency an installed package satisfies as soft, so
@@ -237,6 +256,47 @@ fn unsolvable_blocker_in_satisfied_build_cycle_keeps_merge_list() {
     assert_eq!(
         outcome.mergelist,
         vec!["dev-libs/C-1", "dev-libs/B-1", "dev-libs/A-2", "!dev-libs/C"]
+    );
+}
+
+#[test]
+fn build_cycle_breaks_at_runtime_dependency_installed_package_satisfies() {
+    // DepPrioritySatisfiedRange also ranks a satisfied runtime dependency as
+    // soft: B's RDEPEND on A (installed A-1) breaks the A -DEPEND-> B cycle,
+    // so Portage merges C, B, A and then reports the unsolvable blocker.
+    let available = db(&[
+        (
+            "dev-libs/A-2",
+            pkg(&[("DEPEND", "dev-libs/B"), ("RDEPEND", "dev-libs/C")]),
+        ),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A !dev-libs/C")])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let mut installed = PackageDb::new();
+    installed.insert("dev-libs/A-1", pkg(&[]));
+    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let outcome = resolver.resolve(&["dev-libs/A"]);
+    assert_eq!(
+        outcome.mergelist,
+        vec!["dev-libs/C-1", "dev-libs/B-1", "dev-libs/A-2", "!dev-libs/C"]
+    );
+}
+
+#[test]
+fn build_cycle_with_unsatisfied_runtime_edge_is_circular() {
+    // Without an installed A, B's runtime dependency on A is needed when A
+    // builds, so Portage cannot break the cycle and the resolution fails.
+    let available = db(&[
+        ("dev-libs/A-2", pkg(&[("DEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+    ]);
+    let installed = PackageDb::new();
+    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let outcome = resolver.resolve(&["dev-libs/A"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome
     );
 }
 

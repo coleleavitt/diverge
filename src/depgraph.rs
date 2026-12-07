@@ -4458,6 +4458,13 @@ impl GraphBuilder<'_> {
             if dependency.blocker.is_some() {
                 self.blockers.push((dependency.atom, installed_cpv.clone(), true));
             } else {
+                // Portage's _add_pkg_deps gives a built package's build-time
+                // dependencies an optional priority, and _add_dep drops an
+                // optional dependency nothing can satisfy ("This is an
+                // unnecessary build-time dep") instead of failing on it.
+                if dependency.kind.is_build() && !self.dependency_selectable(&dependency) {
+                    continue;
+                }
                 if let Err(failure) = self.expand_atom(
                     &dependency.atom,
                     &dependency.required_iuse,
@@ -6740,10 +6747,24 @@ fn topological_order(
             continue;
         }
 
-        if cycle_edges
+        // A cycle holding an unsatisfied build-time edge can still be broken
+        // at a dependency an installed package already satisfies (soft in
+        // DepPrioritySatisfiedRange), e.g. a runtime dependency back on the
+        // package being rebuilt. Unsatisfied runtime edges in such a cycle
+        // are needed at build time as well, so they cannot break it.
+        let has_hard_build = cycle_edges
             .iter()
-            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
-        {
+            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()));
+        let cycle_edges: Vec<_> = cycle_edges
+            .into_iter()
+            .filter(|(_, _, priorities)| {
+                !has_hard_build
+                    || priorities.iter().all(|priority| {
+                        priority.satisfied || priority.kind == DependencyKind::Pdepend
+                    })
+            })
+            .collect();
+        if cycle_edges.is_empty() {
             return Err(ResolveFailure::CircularDependency(cycle));
         }
 
