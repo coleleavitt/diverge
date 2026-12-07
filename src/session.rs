@@ -2035,6 +2035,18 @@ impl Session {
         // Backtracking for a missing dependency only makes later runs worse,
         // so Portage displays the problems of its first run, traced here.
         let unsatisfied = resolved.unsatisfied_chain.as_ref();
+        // actions.py `action_build`: --pretend shows the merge list only
+        // without --fetchonly/--fetch-all-uri; with them a successful graph
+        // goes to the Scheduler, which only lists the distfiles to fetch.
+        let options = &request.options;
+        if resolved.outcome.error.is_none()
+            && options.pretend
+            && (options.fetchonly || options.fetch_all_uri)
+        {
+            let mut stdout = resolution_preamble(request, stats);
+            render_missing_set_targets(&mut stdout, request, &resolved.missing_targets);
+            return (stdout, String::new());
+        }
         let (mut stdout, stderr) = render_plan_streams(
             request,
             &resolved.outcome,

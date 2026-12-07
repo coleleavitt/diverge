@@ -1,0 +1,40 @@
+[
+  {
+    "thread": "T86",
+    "root_cause": "With --pretend plus --fetchonly or --fetch-all-uri, Portage's action_build skips display() and hands a successful graph to the Scheduler, which only lists distfiles, but the port rendered the merge list (and Total) after the spinner.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pfv",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T86",
+    "root_cause": "With --pretend plus --fetchonly or --fetch-all-uri, Portage's action_build skips display() and hands a successful graph to the Scheduler, which only lists distfiles, but the port rendered the merge list (and Total) after the spinner.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pf",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
