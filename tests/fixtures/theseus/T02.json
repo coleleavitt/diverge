@@ -543,5 +543,90 @@
       "user_config": {},
       "world": []
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "A successful run reached by masking an update for a missing dependency (the backtracker's runtime_pkg_mask, or the port's own parent-version retry) counts that backtrack and depgraph._show_missed_update_unsatisfied_dep reports the skipped update on stderr; the port counted no backtrack and printed nothing.",
+    "case": {
+      "args": [
+        "--pretend",
+        "--update",
+        "dev-libs/foo"
+      ],
+      "ebuilds": {
+        "dev-libs/baz-3": {
+          "BDEPEND": "dev-libs/util dev-libs/glib",
+          "EAPI": "7",
+          "RDEPEND": "!!=dev-libs/glib-2[ipv6(+)] dev-libs/foo >=dev-libs/glib-3"
+        },
+        "dev-libs/foo-1": {
+          "EAPI": "8",
+          "IUSE": "qt +ssl"
+        },
+        "dev-libs/foo-2-r1": {
+          "DEPEND": "dev-libs/glib:= !=dev-libs/glib-3",
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/util-3[qt(+)]"
+        },
+        "dev-libs/foo-3": {
+          "DEPEND": "<dev-libs/util-1",
+          "EAPI": "7"
+        },
+        "dev-libs/glib-1.5": {
+          "EAPI": "6",
+          "PDEPEND": "<dev-libs/util-1 <dev-libs/util-2",
+          "RDEPEND": "dev-libs/baz <dev-libs/util-1 dev-libs/foo"
+        },
+        "dev-libs/glib-2": {
+          "EAPI": "8",
+          "IUSE": "-gtk",
+          "RDEPEND": ">=dev-libs/util-2"
+        },
+        "dev-libs/util-2-r1": {
+          "BDEPEND": "!!<dev-libs/baz-2:0=[test] !!dev-libs/glib",
+          "EAPI": "8",
+          "RDEPEND": "dev-libs/foo"
+        },
+        "dev-libs/util-3": {
+          "EAPI": "6",
+          "IUSE": "gtk ssl",
+          "SLOT": "0"
+        }
+      },
+      "features": {
+        "blocker": true,
+        "installed": true,
+        "iuse": true,
+        "kind_resolve": true,
+        "opt_update": true,
+        "slot_operator": true,
+        "slots": true,
+        "use_dep": true
+      },
+      "installed": {
+        "dev-libs/foo-1": {
+          "COUNTER": "2",
+          "EAPI": "8",
+          "IUSE": "qt +ssl",
+          "USE": ""
+        },
+        "dev-libs/foo-2-r1": {
+          "COUNTER": "3",
+          "DEPEND": "dev-libs/glib:= !=dev-libs/glib-3",
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/util-3[qt(+)]"
+        },
+        "dev-libs/glib-1.5": {
+          "COUNTER": "1",
+          "EAPI": "6",
+          "RDEPEND": "dev-libs/baz <dev-libs/util-1 dev-libs/foo"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "dev-libs/foo"
+      ]
+    }
   }
 ]

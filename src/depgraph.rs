@@ -1346,6 +1346,12 @@ pub struct ResolvePlanOutcome {
     /// For a failure: the packages the final pass had selected before it
     /// failed, in selection order.
     pub selected_before_failure: Vec<String>,
+    /// For a success: the ebuilds this resolver's passes rejected for a
+    /// missing dependency before it succeeded, each with the dependency it
+    /// failed on. Each is one "missing dependency" `runtime_pkg_mask` step
+    /// of Portage's backtracker (a counted backtrack, and a missed update
+    /// `_show_missed_update_unsatisfied_dep` may report).
+    pub missing_dep_masks: Vec<(String, String)>,
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -1446,6 +1452,7 @@ impl ResolvePlanOutcome {
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
             selected_before_failure: Vec::new(),
+            missing_dep_masks: Vec::new(),
         }
     }
 
@@ -1461,6 +1468,7 @@ impl ResolvePlanOutcome {
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
             selected_before_failure: Vec::new(),
+            missing_dep_masks: Vec::new(),
         }
     }
 
@@ -3606,6 +3614,24 @@ impl<'a> Resolver<'a> {
             }
         };
 
+        // depgraph._resolve selects a package for every argument before
+        // _create_graph adds any dependency, so an argument nothing satisfies
+        // fails the run (`return 0`) before a dependency of an earlier
+        // argument can fail or record backtrack info.
+        if parsed.len() > 1 {
+            let no_iuse = BTreeSet::new();
+            for (target, atom) in targets.iter().zip(&parsed) {
+                if atom.blocker.is_none()
+                    && self.matching_visible(atom).is_empty()
+                    && !self.installed_satisfies_for(atom, &no_iuse)
+                {
+                    let alone = self.resolve_core(&[*target]);
+                    if alone.outcome.error.is_some() {
+                        return alone;
+                    }
+                }
+            }
+        }
         let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
         let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
@@ -3633,6 +3659,8 @@ impl<'a> Resolver<'a> {
         // retry when no shared version exists) answers a slot conflict, so it
         // is a terminal _feedback_slot_conflict step.
         let mut terminal_step = false;
+        // The parent versions retried for a missing dependency, with the atom.
+        let mut missing_dep_masks: Vec<(String, String)> = Vec::new();
         // Portage's `_backtrack_depgraph` checks `need_config_change()` after
         // each run: unless --autounmask-backtrack=y, it stops backtracking
         // when `_have_autounmask_changes()` finds an autounmask change that
@@ -3682,7 +3710,11 @@ impl<'a> Resolver<'a> {
                 return outcome;
             }
             match result {
-                PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
+                PassResult::Resolved(plan) => {
+                    let mut outcome = ResolvePlanOutcome::success(plan);
+                    outcome.missing_dep_masks = missing_dep_masks;
+                    return outcome;
+                }
                 PassResult::Failed { failure, trace } => {
                     replace_installed.extend(trace.replace_installed.iter().cloned());
                     if missing_parent.is_none() {
@@ -3757,6 +3789,7 @@ impl<'a> Resolver<'a> {
                     // Portage's _add_dep does not record "missing dependency"
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
+                    let rejected_before = rejected_versions.clone();
                     if may_backtrack(attempt, &trace)
                         && !self.fails_only_on_use_deps(&failure)
                         && self.retry_parent_version(
@@ -3767,6 +3800,18 @@ impl<'a> Resolver<'a> {
                             true,
                         )
                     {
+                        if let ResolveFailure::Unsatisfied(atom) = &failure {
+                            for (slot_key, versions) in &rejected_versions {
+                                for cpv in versions {
+                                    if !rejected_before
+                                        .get(slot_key)
+                                        .is_some_and(|before| before.contains(cpv))
+                                    {
+                                        missing_dep_masks.push((cpv.clone(), atom.clone()));
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     // Every attempt failed: with only missing-dependency

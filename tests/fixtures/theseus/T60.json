@@ -403,5 +403,370 @@
         "sys-apps/glib"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "depgraph._resolve selects every argument before _create_graph adds dependencies, so a missing argument fails before any dependency (no backtrack); the port expanded the earlier argument's dependencies first.",
+    "case": {
+      "args": [
+        "-p",
+        "--verbose",
+        "--verbose-conflicts",
+        "sys-apps/libpng",
+        ">=media-libs/baz-9"
+      ],
+      "ebuilds": {
+        "media-libs/baz-1.5": {
+          "EAPI": "8"
+        },
+        "media-libs/zlib-2": {
+          "EAPI": "8",
+          "IUSE": "+qt",
+          "KEYWORDS": "~x86",
+          "SLOT": "1/2"
+        },
+        "sys-apps/libpng-1": {
+          "EAPI": "7",
+          "IUSE": "gtk",
+          "RDEPEND": "!!media-libs/zlib !gtk? ( sys-apps/util )",
+          "SLOT": "1/1"
+        },
+        "sys-apps/util-2": {
+          "DEPEND": "<media-libs/zlib-3",
+          "EAPI": "8",
+          "IUSE": "-ipv6",
+          "KEYWORDS": "~x86",
+          "RDEPEND": ">=media-libs/zlib-3"
+        }
+      },
+      "features": {
+        "blocker": true,
+        "cmd_p_verbose_verbose_conflicts": true,
+        "installed": true,
+        "iuse": true,
+        "kind_emerge": true,
+        "slots": true,
+        "unstable": true,
+        "use_conditional": true
+      },
+      "installed": {
+        "media-libs/zlib-2": {
+          "COUNTER": "1",
+          "EAPI": "8",
+          "IUSE": "+qt",
+          "SLOT": "1/2"
+        },
+        "sys-apps/libpng-1": {
+          "COUNTER": "2",
+          "EAPI": "7",
+          "IUSE": "gtk",
+          "RDEPEND": "!!media-libs/zlib !gtk? ( sys-apps/util )",
+          "SLOT": "1/1",
+          "USE": "gtk"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "media-libs/zlib",
+        "sys-apps/libpng"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "A successful run reached by masking an update for a missing dependency (the backtracker's runtime_pkg_mask, or the port's own parent-version retry) counts that backtrack and depgraph._show_missed_update_unsatisfied_dep reports the skipped update on stderr; the port counted no backtrack and printed nothing.",
+    "case": {
+      "args": [
+        "-pe",
+        "media-libs/qux"
+      ],
+      "ebuilds": {
+        "media-libs/baz-1": {
+          "EAPI": "6",
+          "KEYWORDS": "~x86"
+        },
+        "media-libs/baz-2": {
+          "EAPI": "6",
+          "IUSE": "+test gtk",
+          "KEYWORDS": "~x86",
+          "PDEPEND": "test? ( <sys-apps/libpng-2[X] )",
+          "RDEPEND": "sys-apps/libpng"
+        },
+        "media-libs/qux-1.5": {
+          "EAPI": "8",
+          "IUSE": "-static-libs X"
+        },
+        "media-libs/qux-2": {
+          "EAPI": "8",
+          "PDEPEND": ">=sys-apps/libpng-3 || ( <media-libs/baz-3 <media-libs/baz-2 )",
+          "RDEPEND": ">=sys-apps/libpng-2[qt(+)] =media-libs/baz-2 =sys-apps/libpng-1.5:0[-ssl]"
+        },
+        "media-libs/qux-3": {
+          "DEPEND": ">=media-libs/baz-3:= || ( <sys-apps/libpng-3[-qt] sys-apps/libpng )",
+          "EAPI": "8",
+          "KEYWORDS": "~x86"
+        },
+        "sys-apps/libpng-2-r1": {
+          "EAPI": "6",
+          "IUSE": "doc",
+          "RDEPEND": "media-libs/baz:0="
+        }
+      },
+      "features": {
+        "any_of": true,
+        "cmd_pe": true,
+        "iuse": true,
+        "kind_emerge": true,
+        "slot_operator": true,
+        "unstable": true,
+        "use_conditional": true,
+        "use_dep": true
+      },
+      "installed": {},
+      "kind": "emerge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "A successful run reached by masking an update for a missing dependency (the backtracker's runtime_pkg_mask, or the port's own parent-version retry) counts that backtrack and depgraph._show_missed_update_unsatisfied_dep reports the skipped update on stderr; the port counted no backtrack and printed nothing.",
+    "case": {
+      "args": [
+        "-p",
+        "--onlydeps",
+        "media-libs/util"
+      ],
+      "ebuilds": {
+        "media-libs/baz-1": {
+          "DEPEND": "media-libs/qux",
+          "EAPI": "7",
+          "IUSE": "-qt",
+          "PDEPEND": "|| ( <media-libs/util-3 media-libs/zlib )",
+          "RDEPEND": "qt? ( >=media-libs/qux-1 )"
+        },
+        "media-libs/baz-2-r1": {
+          "EAPI": "6",
+          "IUSE": "ipv6"
+        },
+        "media-libs/ncurses-2-r1": {
+          "EAPI": "7",
+          "IUSE": "+X -doc",
+          "RDEPEND": "=media-libs/baz-2 sys-apps/glib !<media-libs/qux-1",
+          "SLOT": "1"
+        },
+        "media-libs/qux-2": {
+          "EAPI": "8",
+          "IUSE": "ipv6 +static-libs"
+        },
+        "media-libs/util-2": {
+          "DEPEND": "media-libs/qux",
+          "EAPI": "8"
+        },
+        "media-libs/util-2-r1": {
+          "DEPEND": "=media-libs/qux-3:0=",
+          "EAPI": "8",
+          "IUSE": "-static-libs -test",
+          "RDEPEND": "media-libs/baz"
+        },
+        "media-libs/zlib-2-r1": {
+          "BDEPEND": "!doc? ( =media-libs/qux-1 ) !!=sys-apps/glib-1.5",
+          "EAPI": "8",
+          "IUSE": "doc gtk",
+          "SLOT": "2"
+        },
+        "sys-apps/glib-2-r1": {
+          "EAPI": "7",
+          "IUSE": "+ipv6 -doc",
+          "PDEPEND": "!doc? ( >=media-libs/ncurses-1.5 ) =media-libs/ncurses-2[ssl?] media-libs/zlib",
+          "RDEPEND": "!!=media-libs/baz-1 >=media-libs/qux-1"
+        },
+        "sys-apps/glib-3": {
+          "EAPI": "8"
+        }
+      },
+      "features": {
+        "any_of": true,
+        "blocker": true,
+        "cmd_p_onlydeps": true,
+        "installed": true,
+        "iuse": true,
+        "kind_emerge": true,
+        "slot_operator": true,
+        "slots": true,
+        "use_conditional": true,
+        "use_dep": true
+      },
+      "installed": {
+        "media-libs/baz-1": {
+          "COUNTER": "1",
+          "DEPEND": "media-libs/qux",
+          "EAPI": "7",
+          "IUSE": "-qt",
+          "RDEPEND": "qt? ( >=media-libs/qux-1 )"
+        },
+        "media-libs/util-2": {
+          "COUNTER": "2",
+          "DEPEND": "media-libs/qux",
+          "EAPI": "8"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "media-libs/baz"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "depgraph._resolve selects every argument before _create_graph adds dependencies, so a missing argument fails before any dependency (no backtrack); the port expanded the earlier argument's dependencies first.",
+    "case": {
+      "args": [
+        "-p",
+        "--fetch-all-uri",
+        "media-libs/ncurses",
+        "sys-apps/zlib",
+        "dev-libs/missing"
+      ],
+      "ebuilds": {
+        "media-libs/foo-1": {
+          "EAPI": "6",
+          "IUSE": "+gtk -test"
+        },
+        "media-libs/foo-3": {
+          "EAPI": "6",
+          "IUSE": "+gtk +ipv6",
+          "KEYWORDS": "~x86",
+          "SLOT": "0/1"
+        },
+        "media-libs/ncurses-1.5": {
+          "EAPI": "6",
+          "IUSE": "+test doc",
+          "SLOT": "0"
+        },
+        "media-libs/ncurses-2-r1": {
+          "EAPI": "8",
+          "IUSE": "+gtk -test",
+          "PDEPEND": "sys-apps/zlib"
+        },
+        "media-libs/ncurses-3": {
+          "BDEPEND": "media-libs/foo sys-apps/baz[doc?] sys-apps/zlib[-doc]",
+          "DEPEND": "sys-apps/baz",
+          "EAPI": "7",
+          "IUSE": "ipv6"
+        },
+        "sys-apps/baz-2": {
+          "BDEPEND": "!media-libs/foo:= !!media-libs/ncurses[-gtk] || ( =media-libs/ncurses-1.5:0= <media-libs/foo-1:* )",
+          "DEPEND": "media-libs/foo !doc? ( =sys-apps/zlib-1.5 )",
+          "EAPI": "7",
+          "IUSE": "ipv6 -doc"
+        },
+        "sys-apps/zlib-2-r1": {
+          "DEPEND": "!gtk? ( sys-apps/baz )",
+          "EAPI": "8",
+          "IUSE": "+gtk test",
+          "PDEPEND": "!<sys-apps/baz-2 !test? ( media-libs/ncurses:= )",
+          "RDEPEND": "|| ( <sys-apps/baz-1 <media-libs/foo-2:1[test?] ) media-libs/ncurses:*[doc?]"
+        }
+      },
+      "features": {
+        "any_of": true,
+        "blocker": true,
+        "cmd_p_fetch_all_uri": true,
+        "iuse": true,
+        "kind_emerge": true,
+        "slot_operator": true,
+        "slots": true,
+        "unstable": true,
+        "use_conditional": true,
+        "use_dep": true
+      },
+      "installed": {},
+      "kind": "emerge",
+      "user_config": {},
+      "world": []
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "A successful run reached by masking an update for a missing dependency (the backtracker's runtime_pkg_mask, or the port's own parent-version retry) counts that backtrack and depgraph._show_missed_update_unsatisfied_dep reports the skipped update on stderr; the port counted no backtrack and printed nothing.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "--pretend",
+        "--update",
+        "dev-libs/foo"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-2": {
+          "EAPI": "8"
+        },
+        "dev-libs/foo-3": {
+          "EAPI": "8",
+          "DEPEND": "dev-libs/missing"
+        }
+      },
+      "installed": {
+        "dev-libs/foo-2": {
+          "EAPI": "8",
+          "COUNTER": "1"
+        }
+      },
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "A successful run reached by masking an update for a missing dependency (the backtracker's runtime_pkg_mask, or the port's own parent-version retry) counts that backtrack and depgraph._show_missed_update_unsatisfied_dep reports the skipped update on stderr; the port counted no backtrack and printed nothing.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "--pretend",
+        "--update",
+        "--onlydeps",
+        "dev-libs/foo"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-2": {
+          "EAPI": "8"
+        },
+        "dev-libs/foo-3": {
+          "EAPI": "8",
+          "DEPEND": "dev-libs/missing"
+        }
+      },
+      "installed": {
+        "dev-libs/foo-2": {
+          "EAPI": "8",
+          "COUNTER": "1"
+        }
+      },
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "depgraph._resolve selects every argument before _create_graph adds dependencies, so a missing argument fails before any dependency (no backtrack); the port expanded the earlier argument's dependencies first.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "--pretend",
+        "app-misc/a",
+        "app-misc/gone"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8",
+          "RDEPEND": "app-misc/missing"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {}
+    }
   }
 ]

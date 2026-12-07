@@ -296,3 +296,75 @@ fn two_installed_versions_in_one_slot_keep_the_highest_counter() {
     assert!(!stderr.contains("[installed]"), "{stderr}");
     assert!(!stdout.contains("[ebuild"), "{stdout}");
 }
+
+#[test]
+fn an_update_masked_for_a_missing_dependency_is_reported_as_skipped() {
+    // depgraph._show_missed_update_unsatisfied_dep: --update selects foo-3,
+    // whose DEPEND is missing; the backtracker masks it, the next run keeps
+    // the installed foo-2 and succeeds, and display_problems reports the
+    // skipped update. Output checked against emerge.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "dev-libs/foo-2", &[("EAPI", "8")]);
+    ebuild(
+        dir.path(),
+        "dev-libs/foo-3",
+        &[("EAPI", "8"), ("DEPEND", "dev-libs/missing")],
+    );
+    installed(
+        dir.path(),
+        "dev-libs/foo-2",
+        &[("EAPI", "8"), ("COUNTER", "1")],
+    );
+
+    let skipped = |kind: &str| {
+        format!(
+            "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
+             dev-libs/foo:0\n\n\
+             \x20 selected: (dev-libs/foo-2:0/0::gentoo, installed)\n\
+             \x20 skipped: (dev-libs/foo-3:0/0::gentoo, {kind}) (see unsatisfied dependency below)\n\n\
+             emerge: there are no ebuilds to satisfy \"dev-libs/missing\".\n\
+             (dependency required by \"dev-libs/foo-3::gentoo\" [ebuild])\n\n"
+        )
+    };
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--update", "dev-libs/foo"]);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+    assert_eq!(stderr, skipped("ebuild scheduled for merge"));
+
+    // An --onlydeps argument is a nomerge node: Package.__str__ shows only
+    // its type.
+    let (_, stderr) = streams(
+        dir.path(),
+        &["-p", "--update", "--onlydeps", "dev-libs/foo"],
+    );
+    assert_eq!(stderr, skipped("ebuild"));
+
+    // _show_missed_update drops it under --quiet.
+    let (_, stderr) = streams(dir.path(), &["-p", "--quiet", "--update", "dev-libs/foo"]);
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn a_missing_argument_fails_before_any_dependency() {
+    // depgraph._resolve selects every argument before _create_graph adds a
+    // dependency: the missing app-misc/gone is reported, without a
+    // backtrack for app-misc/a's missing dependency.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("var/db/repos/gentoo/profiles/categories"),
+        "app-misc\n",
+    );
+    ebuild(
+        dir.path(),
+        "app-misc/a-1",
+        &[("EAPI", "8"), ("RDEPEND", "app-misc/missing")],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/a", "app-misc/gone"]);
+    assert_eq!(backtracks(&stdout), "0", "{stdout}");
+    assert!(
+        stderr.starts_with("\nemerge: there are no ebuilds to satisfy \"app-misc/gone\".\n"),
+        "{stderr}"
+    );
+}

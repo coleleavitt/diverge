@@ -283,6 +283,30 @@ struct SessionResolveOutcome {
     /// than an ebuild selected for merge: Portage's runtime_pkg_mask holds
     /// Package instances, so the two are masked by separate backtrack steps.
     missing_parent_installed: bool,
+    /// Updates a successful run reached only by masking them for a missing
+    /// dependency (`depgraph._get_missed_updates`).
+    missed_updates: Vec<MissedUpdate>,
+    /// The resolver's own parent-version retries for a missing dependency
+    /// (`ResolvePlanOutcome::missing_dep_masks`).
+    missing_dep_masks: Vec<(String, String)>,
+}
+
+/// A package `runtime_pkg_mask` masked for a "missing dependency" that the
+/// successful run did not replace: `_show_missed_update_unsatisfied_dep`
+/// reports it as a skipped update.
+#[derive(Debug, Clone)]
+struct MissedUpdate {
+    /// The masked (skipped) ebuild.
+    cpv: String,
+    /// The dependency it could not satisfy.
+    atom: String,
+    /// The package the run selected in that slot.
+    selected: String,
+    selected_installed: bool,
+    /// `_show_unsatisfied_dep(..., check_backtrack=True)` raised
+    /// `_backtrack_mask`: the atom's own candidates were masked by
+    /// backtracking, so only the slot is listed.
+    backtrack_masked: bool,
 }
 
 /// One `runtime_pkg_mask` entry of Portage's backtracker: a package
@@ -730,11 +754,40 @@ impl Session {
             );
             if let Some(mut rerun) = rerun {
                 rerun.backtracked = backtracked;
+                self.count_internal_masks(request, &mut rerun);
                 return rerun;
             }
             resolved.backtracked = backtracked;
         }
+        if resolved.outcome.error.is_none() {
+            self.count_internal_masks(request, &mut resolved);
+        }
         resolved
+    }
+
+    /// A successful resolution whose passes rejected parent versions for a
+    /// missing dependency took one Portage backtrack per rejection, and
+    /// those ebuilds are missed updates when the run settled on less.
+    fn count_internal_masks(&self, request: &EmergeRequest, resolved: &mut SessionResolveOutcome) {
+        if resolved.missing_dep_masks.is_empty() {
+            return;
+        }
+        let masks: Vec<(RuntimeMask, Option<String>)> = resolved
+            .missing_dep_masks
+            .iter()
+            .map(|(cpv, atom)| {
+                (
+                    RuntimeMask {
+                        cpv: cpv.clone(),
+                        installed: false,
+                    },
+                    Some(atom.clone()),
+                )
+            })
+            .collect();
+        resolved.backtracked += masks.len();
+        let mut missed = self.missed_updates(request, resolved, &masks);
+        resolved.missed_updates.append(&mut missed);
     }
 
     /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
@@ -780,6 +833,8 @@ impl Session {
                     has_mergelist: false,
                     backtracked: 0,
                     missing_parent_installed: false,
+                    missed_updates: Vec::new(),
+                    missing_dep_masks: Vec::new(),
                 };
             }
         }
@@ -801,6 +856,8 @@ impl Session {
                     has_mergelist: false,
                     backtracked: 0,
                     missing_parent_installed: false,
+                    missed_updates: Vec::new(),
+                    missing_dep_masks: Vec::new(),
                 };
             }
         };
@@ -864,6 +921,7 @@ impl Session {
         // The parent traversed as an installed package was never selected
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
+        let missing_dep_masks = resolved.missing_dep_masks.clone();
         let missing_parent_installed = resolved
             .missing_parent
             .as_ref()
@@ -951,6 +1009,8 @@ impl Session {
             missing_targets: targets.missing,
             missing_parent,
             missing_parent_installed,
+            missed_updates: Vec::new(),
+            missing_dep_masks,
             missing_chain,
             unsatisfied_chain,
             has_mergelist,
@@ -989,6 +1049,8 @@ impl Session {
         }
         let mut backtracked = 0;
         let mut failure = first_failure.cloned();
+        // Each mask with the dependency it failed on (its parent_atoms).
+        let mut mask_atoms: Vec<(RuntimeMask, Option<String>)> = Vec::new();
         while let Some(mask) = parent {
             if backtracked >= max_retries || runtime_masks.contains(&mask) {
                 break;
@@ -1000,9 +1062,15 @@ impl Session {
             if runtime_masks.len() + 1 > max_depth {
                 break;
             }
+            let atom = match failure.as_ref() {
+                Some(ResolveFailure::Unsatisfied(atom)) => Some(atom.clone()),
+                _ => None,
+            };
+            mask_atoms.push((mask.clone(), atom));
             runtime_masks.push(mask);
-            let rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
+            let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
             if rerun.outcome.error.is_none() {
+                rerun.missed_updates = self.missed_updates(request, &rerun, &mask_atoms);
                 return (backtracked, Some(rerun));
             }
             failure.clone_from(&rerun.outcome.error);
@@ -1022,6 +1090,98 @@ impl Session {
                 });
         }
         (backtracked, None)
+    }
+
+    /// Portage's `depgraph._get_missed_updates` for the "missing dependency"
+    /// masks: a masked ebuild (installed instances are left out) whose slot
+    /// the successful run filled with a lower version, or with the installed
+    /// package of the same version, the highest one per slot, in mask order.
+    fn missed_updates(
+        &self,
+        request: &EmergeRequest,
+        resolved: &SessionResolveOutcome,
+        mask_atoms: &[(RuntimeMask, Option<String>)],
+    ) -> Vec<MissedUpdate> {
+        let available = self.resolver_available(request);
+        let installed = self.resolver_installed(request);
+        let merges = resolver_plan_merges(&resolved.plan);
+        let slot_of = |db: &PackageDb, cpv: &str| {
+            (
+                crate::version::split_cpv(cpv).0,
+                db.metadata(cpv)
+                    .and_then(|metadata| metadata.slot.clone())
+                    .unwrap_or_else(|| "0".to_string()),
+            )
+        };
+        let version = |cpv: &str| crate::version::split_cpv(cpv).1.unwrap_or_default();
+        let masked_ebuilds: Vec<&str> = mask_atoms
+            .iter()
+            .filter(|(mask, _)| !mask.installed)
+            .map(|(mask, _)| mask.cpv.as_str())
+            .collect();
+        let mut missed: Vec<MissedUpdate> = Vec::new();
+        for (mask, atom) in mask_atoms {
+            let Some(atom) = atom else {
+                continue;
+            };
+            if mask.installed || available.metadata(&mask.cpv).is_none() {
+                continue;
+            }
+            let slot = slot_of(&available, &mask.cpv);
+            // The package tracker's matches for the slot: merges first, then
+            // the installed package the run kept.
+            let mut chosen: Vec<(String, bool)> = merges
+                .iter()
+                .filter(|cpv| slot_of(&available, cpv) == slot)
+                .map(|cpv| (cpv.clone(), false))
+                .collect();
+            if chosen.is_empty() {
+                chosen.extend(
+                    installed
+                        .cpv_all()
+                        .into_iter()
+                        .filter(|cpv| slot_of(&installed, cpv) == slot)
+                        .map(|cpv| (cpv, true)),
+                );
+            }
+            let Some((selected, selected_installed)) = chosen.first().cloned() else {
+                continue;
+            };
+            let replaced = chosen.iter().any(|(cpv, chosen_installed)| {
+                let order = crate::version::vercmp(&version(cpv), &version(&mask.cpv));
+                order.is_gt() || (!chosen_installed && order.is_eq())
+            });
+            if replaced {
+                continue;
+            }
+            let backtrack_masked = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                .ok()
+                .is_some_and(|parsed| {
+                    available
+                        .match_atom(&parsed)
+                        .iter()
+                        .any(|cpv| masked_ebuilds.contains(&cpv.as_str()))
+                });
+            let entry = MissedUpdate {
+                cpv: mask.cpv.clone(),
+                atom: atom.clone(),
+                selected,
+                selected_installed,
+                backtrack_masked,
+            };
+            match missed
+                .iter_mut()
+                .find(|other| slot_of(&available, &other.cpv) == slot)
+            {
+                Some(other) => {
+                    if crate::version::vercmp(&version(&other.cpv), &version(&mask.cpv)).is_lt() {
+                        *other = entry;
+                    }
+                }
+                None => missed.push(entry),
+            }
+        }
+        missed
     }
 
     /// Whether the unsatisfied atom only fails on its USE deps: `_add_dep` in
@@ -2216,7 +2376,7 @@ impl Session {
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
             return (resolution_preamble(request, stats), stderr, false);
         }
-        let (mut stdout, stderr) = render_plan_streams(
+        let (mut stdout, mut stderr) = render_plan_streams(
             request,
             &resolved.outcome,
             self,
@@ -2226,6 +2386,16 @@ impl Session {
             unsatisfied,
             None,
         );
+        if resolved.outcome.error.is_none() {
+            let params = self.resolve_params(request);
+            render_missed_updates(
+                &mut stderr,
+                request,
+                self,
+                &params,
+                &resolved.missed_updates,
+            );
+        }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
     }
@@ -9916,6 +10086,102 @@ fn render_missing_set_targets(
             .join(" "),
     );
     out.push('\n');
+}
+
+/// Portage's `Package.__str__`: `(cpv:slot/sub_slot::repo, installed)` or
+/// `(..., ebuild scheduled for merge)`.
+fn package_repr(session: &Session, cpv: &str, installed: bool, merge: bool) -> String {
+    let metadata = if installed {
+        session.installed.metadata(cpv)
+    } else {
+        session.available.metadata(cpv)
+    };
+    let slot = metadata
+        .and_then(|metadata| metadata.slot.clone())
+        .unwrap_or_else(|| "0".to_string());
+    let sub_slot = metadata
+        .and_then(|metadata| metadata.sub_slot.clone())
+        .unwrap_or_else(|| slot.clone());
+    let repo = metadata
+        .and_then(|metadata| metadata.repo.clone())
+        .unwrap_or_default();
+    let binary = metadata.is_some_and(crate::depgraph::is_binary_metadata);
+    // A package that is not merged (operation "nomerge", e.g. an --onlydeps
+    // argument) shows only its type name.
+    let kind = match (installed, binary, merge) {
+        (true, _, _) => "installed",
+        (false, true, true) => "binary scheduled for merge",
+        (false, false, true) => "ebuild scheduled for merge",
+        (false, true, false) => "binary",
+        (false, false, false) => "ebuild",
+    };
+    format!("({cpv}:{slot}/{sub_slot}::{repo}, {kind})")
+}
+
+/// `depgraph._show_missed_update_unsatisfied_dep`, run by
+/// `display_problems` when nothing is left unresolved; `--quiet` without
+/// `--debug` drops it (`_show_missed_update`).
+fn render_missed_updates(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    missed: &[MissedUpdate],
+) {
+    if missed.is_empty() || (request.options.quiet.is_yes() && !request.options.debug) {
+        return;
+    }
+    // --onlydeps: the argument packages are in the graph as nomerge nodes.
+    let onlydeps_argument = |cpv: &str| {
+        let cp = crate::version::split_cpv(cpv).0;
+        request.options.onlydeps && request.targets.iter().any(|atom| atom.cp() == cp)
+    };
+    let slot_atom = |cpv: &str| {
+        let slot = session
+            .available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.slot.clone())
+            .unwrap_or_else(|| "0".to_string());
+        format!("{}:{slot}", crate::version::split_cpv(cpv).0)
+    };
+    for update in missed.iter().filter(|update| !update.backtrack_masked) {
+        out.push_str(
+            "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n",
+        );
+        out.push_str(&slot_atom(&update.cpv));
+        out.push_str("\n\n");
+        out.push_str(&format!(
+            "  selected: {}\n",
+            package_repr(session, &update.selected, update.selected_installed, true)
+        ));
+        out.push_str(&format!(
+            "  skipped: {} (see unsatisfied dependency below)\n",
+            package_repr(session, &update.cpv, false, !onlydeps_argument(&update.cpv))
+        ));
+        let chain = UnsatisfiedParents {
+            use_atoms: Vec::new(),
+            packages: vec![update.cpv.clone()],
+            roots: Vec::new(),
+            atom: Some(update.atom.clone()),
+            installed: Vec::new(),
+        };
+        render_unsatisfied_target(out, request, session, params, &update.atom, Some(&chain));
+        out.push('\n');
+    }
+    let abbreviated: Vec<&MissedUpdate> = missed
+        .iter()
+        .filter(|update| update.backtrack_masked)
+        .collect();
+    if !abbreviated.is_empty() {
+        out.push_str(
+            "\n!!! The following update(s) have been skipped due to unsatisfied dependencies\n\
+             !!! triggered by backtracking:\n\n",
+        );
+        for update in abbreviated {
+            out.push_str(&slot_atom(&update.cpv));
+            out.push('\n');
+        }
+    }
 }
 
 fn render_unsatisfied_target(
