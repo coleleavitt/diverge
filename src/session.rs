@@ -3653,7 +3653,18 @@ impl Session {
     /// Like `dispatch_streams`, plus the exit status when the action decides
     /// it itself (`None`: the caller derives it from the output).
     pub fn dispatch_streams_status(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
-        if request.action == EmergeAction::Depclean
+        // run_action sends --prune to action_depclean like --depclean, unless
+        // --nodeps is given (then action_uninstall handles it).
+        let prune = request.action == EmergeAction::Prune && !request.options.nodeps;
+        if prune
+            && request.options.pretend
+            && request.options.sync_submodule.is_empty()
+            && let Some(problem) = self.removal_set_configuration_problem()
+        {
+            // run_action's set check for prune comes before action_depclean.
+            return (String::new(), problem, Some(1));
+        }
+        if (request.action == EmergeAction::Depclean || prune)
             && request.options.pretend
             && request.options.sync_submodule.is_empty()
         {
@@ -6349,13 +6360,21 @@ impl Session {
     /// remove-mode graph, the unresolved-dependency report, the clean list and
     /// its removal order), the `unmerge` preview of what it selected
     /// (_emerge/unmerge.py `_unmerge_display`) and the package counts.
+    ///
+    /// --prune takes the same path (action_depclean with action "prune"):
+    /// no banner, the action name in its messages, the prune protections in
+    /// the graph (`depclean_graph`), the clean list built from the argument
+    /// matches, the extra --nodeps hint when nothing is selected, and no
+    /// package counts after the preview (`if action == "prune": return rval`).
     fn depclean_pretend_streams(&self, request: &EmergeRequest) -> (String, String, i32) {
         let mut out = String::new();
         let mut err = String::new();
         let options = &request.options;
         let quiet = options.quiet.is_yes();
+        let prune = request.action == EmergeAction::Prune;
+        let action = if prune { "prune" } else { "depclean" };
         let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
-        if !quiet && !has_args {
+        if !quiet && !has_args && !prune {
             out.push('\n');
             let prog = crate::cli::program_name();
             for line in DEPCLEAN_BANNER {
@@ -6365,31 +6384,29 @@ impl Session {
             }
         }
 
-        // action_depclean: an argument no installed package matches is
-        // reported, and with no match at all nothing is selected.
+        // action_depclean: each atom of args_set (iterated as a set) that no
+        // installed package matches is reported as
+        // `x.replace("null/", "")`, and with no match at all nothing is
+        // selected.
+        let arg_atoms = self.removal_argument_atoms(request);
         if !request.raw_targets.is_empty() && request.sets.is_empty() {
-            let mut seen: Vec<&String> = Vec::new();
             let mut matched = false;
-            for target in &request.raw_targets {
-                if seen.contains(&target) {
-                    continue;
-                }
-                seen.push(target);
-                let found = Atom::parse_with_options(target, SESSION_DEPENDENCY_ATOM_OPTIONS)
-                    .is_ok_and(|atom| !self.installed.match_atom(&atom).is_empty())
-                    || request
-                        .targets
-                        .iter()
-                        .any(|atom| atom.cp() == *target && !self.installed.match_atom(atom).is_empty());
+            let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
+            for target in crate::pyset::str_set_order(&atom_strings) {
+                let found = arg_atoms
+                    .iter()
+                    .filter(|atom| atom.to_string() == target)
+                    .any(|atom| !self.installed.match_atom(atom).is_empty());
                 if found {
                     matched = true;
                 } else {
-                    err.push_str(&format!("--- Couldn't find '{target}' to depclean.\n"));
+                    let target = target.replace("null/", "");
+                    err.push_str(&format!("--- Couldn't find '{target}' to {action}.\n"));
                 }
             }
             if !matched {
                 if !quiet {
-                    out.push_str(">>> No packages selected for removal by depclean\n");
+                    out.push_str(&format!(">>> No packages selected for removal by {action}\n"));
                 }
                 return (out, err, 1);
             }
@@ -6466,6 +6483,13 @@ impl Session {
                 "Also, note that it may be necessary to manually uninstall packages that no longer exist in the repository, since it may not be possible to satisfy their dependencies.",
                 65,
             ));
+            if prune {
+                msg.push(String::new());
+                msg.extend(python_textwrap(
+                    "If you would like to ignore dependencies then use --nodeps.",
+                    65,
+                ));
+            }
             for line in msg {
                 err.push_str(" * ");
                 err.push_str(&line);
@@ -6479,18 +6503,45 @@ impl Session {
         // only those an argument matches).
         let installed_count = self.installed.cpv_all().len();
         let installed = self.depclean_fake_vardb();
-        let arg_matches: HashSet<String> = request
-            .targets
+        let arg_matches: HashSet<String> = arg_atoms
             .iter()
             .flat_map(|atom| self.installed.match_atom(atom))
             .collect();
-        let mut cleanlist = Vec::new();
-        for cpv in installed
-            .iter()
-            .filter(|cpv| !has_args || arg_matches.contains(*cpv))
-        {
+        //
+        // For prune with arguments, create_cleanlist walks args_set (a set of
+        // atoms, in its iteration order) and each atom's vardb.match_pkgs
+        // (ascending); a package two atoms match is seen twice but
+        // clean_set = set(cleanlist) keeps it once.
+        let candidates: Vec<String> = if prune && has_args {
+            let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
+            let mut matches = Vec::new();
+            for atom_string in crate::pyset::str_set_order(&atom_strings) {
+                let Some(atom) = arg_atoms.iter().find(|atom| atom.to_string() == atom_string) else {
+                    continue;
+                };
+                let mut pkgs: Vec<String> = self
+                    .installed
+                    .match_atom(atom)
+                    .into_iter()
+                    .filter(|cpv| installed.contains(cpv))
+                    .collect();
+                pkgs.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+                matches.extend(pkgs);
+            }
+            matches
+        } else {
+            installed
+                .iter()
+                .filter(|cpv| !has_args || arg_matches.contains(*cpv))
+                .cloned()
+                .collect()
+        };
+        let mut cleanlist: Vec<String> = Vec::new();
+        for cpv in &candidates {
             if !graph.required.contains(cpv) {
-                cleanlist.push(cpv.clone());
+                if !cleanlist.contains(cpv) {
+                    cleanlist.push(cpv.clone());
+                }
             } else if options.verbose {
                 out.push_str(&graph.show_parents(cpv));
             }
@@ -6504,9 +6555,12 @@ impl Session {
         }
         if cleanlist.is_empty() {
             if !quiet {
-                out.push_str(">>> No packages selected for removal by depclean\n");
+                out.push_str(&format!(">>> No packages selected for removal by {action}\n"));
                 if !options.verbose {
                     out.push_str(">>> To see reverse dependencies, use --verbose\n");
+                }
+                if prune {
+                    out.push_str(">>> To ignore dependencies, use --nodeps\n");
                 }
             }
         } else {
@@ -6519,7 +6573,7 @@ impl Session {
             err.push_str(&problems);
             cleanlist = order;
         }
-        if cleanlist.is_empty() && quiet {
+        if prune || (cleanlist.is_empty() && quiet) {
             return (out, err, 0);
         }
         out.push_str(&format!("Packages installed:   {installed_count}\n"));
@@ -6545,12 +6599,15 @@ impl Session {
         let mut roots: Vec<(String, Option<&str>)> = Vec::new();
         let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
         let deselect = request.options.deselect != crate::cli::YesNo::No;
+        let prune = request.action == EmergeAction::Prune;
         let sorted = |mut atoms: Vec<String>| {
             atoms.sort();
             atoms.dedup();
             atoms
         };
-        if !(has_args && deselect) {
+        // With --deselect (the default) depclean with arguments, and prune
+        // with or without them, start from an empty selected set.
+        if !((has_args || prune) && deselect) {
             roots.extend(
                 sorted(self.world_atoms())
                     .into_iter()
@@ -6570,14 +6627,29 @@ impl Session {
             );
         }
         let fake = self.depclean_fake_vardb();
-        if has_args {
-            // Everything installed that no argument matches is protected.
+        let arg_atoms = self.removal_argument_atoms(request);
+        // prune keeps the highest installed version of each cat/pn
+        // (`vardb.match_pkgs(Atom(pkg.cp))[-1]`), whatever its slot.
+        let mut highest: HashMap<String, String> = HashMap::new();
+        if prune {
             for cpv in &fake {
-                if !request
-                    .targets
-                    .iter()
-                    .any(|atom| self.installed.match_atom(atom).contains(cpv))
-                {
+                let cp = crate::version::split_cpv(cpv).0;
+                let entry = highest.entry(cp).or_insert_with(|| cpv.clone());
+                if crate::version::cpv_cmp(cpv, entry).is_gt() {
+                    *entry = cpv.clone();
+                }
+            }
+        }
+        if has_args || prune {
+            // Everything installed that no argument matches is protected, and
+            // for prune also the highest version of each cat/pn.
+            for cpv in &fake {
+                let unmatched = has_args
+                    && !arg_atoms
+                        .iter()
+                        .any(|atom| self.installed.match_atom(atom).contains(cpv));
+                let kept = prune && highest.get(&crate::version::split_cpv(cpv).0) == Some(cpv);
+                if unmatched || kept {
                     roots.push((format!("={cpv}"), None));
                 }
             }
@@ -6687,6 +6759,47 @@ impl Session {
             }
         }
         graph
+    }
+
+    /// The atoms of action_depclean's args_set: run_action expands each
+    /// target against the installed database (`dep_expand` with
+    /// mydb=vardb), so a name without a category takes the category of the
+    /// one installed cat/pn with that name (the non-virtual one of a
+    /// virtual/non-virtual pair, as `cpv_expand` does), else `null`.
+    /// Ambiguous names were rejected before (`ambiguous_installed_target`).
+    /// Duplicates are dropped, as adding to a set does.
+    fn removal_argument_atoms(&self, request: &EmergeRequest) -> Vec<Atom> {
+        let mut atoms: Vec<Atom> = Vec::new();
+        let mut qualified = request.targets.iter();
+        for target in &request.raw_targets {
+            let atom = if is_unqualified_package_target(target) {
+                let mut cps: Vec<String> = self
+                    .installed
+                    .cpv_all()
+                    .into_iter()
+                    .map(|cpv| crate::version::split_cpv(&cpv).0)
+                    .filter(|cp| cp.rsplit('/').next() == Some(target.as_str()))
+                    .collect();
+                cps.sort();
+                cps.dedup();
+                if cps.len() == 2 {
+                    cps.retain(|cp| !cp.starts_with("virtual/"));
+                }
+                let cp = match cps.as_slice() {
+                    [cp] => cp.clone(),
+                    _ => format!("null/{target}"),
+                };
+                Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+            } else {
+                qualified.next().cloned()
+            };
+            if let Some(atom) = atom
+                && !atoms.iter().any(|seen| seen.to_string() == atom.to_string())
+            {
+                atoms.push(atom);
+            }
+        }
+        atoms
     }
 
     /// The installed packages depclean's FakeVartree holds: one per slot,

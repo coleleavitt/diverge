@@ -78,5 +78,178 @@
         "--pretend"
       ]
     }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "emerge --prune --pretend (without --nodeps) runs action_depclean with action 'prune', but diverge printed a stub 'These are the packages that would be unmerged ... Total' list of every lower version per slot instead of _calc_depclean's prune graph, the 'No packages selected for removal by prune' hints and the _unmerge_display preview.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "7",
+          "RDEPEND": "net-misc/qq:1"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "args": [
+        "-pP",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "emerge --prune --pretend (without --nodeps) runs action_depclean with action 'prune', but diverge printed a stub 'These are the packages that would be unmerged ... Total' list of every lower version per slot instead of _calc_depclean's prune graph, the 'No packages selected for removal by prune' hints and the _unmerge_display preview.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "RDEPEND": "net-misc/qq:1"
+        },
+        "net-misc/zz-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "args": [
+        "-pP",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "emerge --prune --pretend (without --nodeps) runs action_depclean with action 'prune', but diverge printed a stub 'These are the packages that would be unmerged ... Total' list of every lower version per slot instead of _calc_depclean's prune graph, the 'No packages selected for removal by prune' hints and the _unmerge_display preview.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "args": [
+        "-pP",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "emerge --prune --pretend (without --nodeps) runs action_depclean with action 'prune', but diverge printed a stub 'These are the packages that would be unmerged ... Total' list of every lower version per slot instead of _calc_depclean's prune graph, the 'No packages selected for removal by prune' hints and the _unmerge_display preview.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "RDEPEND": "net-misc/nope"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "args": [
+        "-pP"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "emerge --prune --pretend (without --nodeps) runs action_depclean with action 'prune', but diverge printed a stub 'These are the packages that would be unmerged ... Total' list of every lower version per slot instead of _calc_depclean's prune graph, the 'No packages selected for removal by prune' hints and the _unmerge_display preview.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        }
+      },
+      "world": [
+        "net-misc/qq"
+      ],
+      "args": [
+        "-pP",
+        "qq"
+      ]
+    }
+  },
+  {
+    "thread": "T26",
+    "root_cause": "emerge --prune --pretend (without --nodeps) runs action_depclean with action 'prune', but diverge printed a stub 'These are the packages that would be unmerged ... Total' list of every lower version per slot instead of _calc_depclean's prune graph, the 'No packages selected for removal by prune' hints and the _unmerge_display preview.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "net-misc/qq-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "7",
+          "SLOT": "0"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "args": [
+        "-pqP"
+      ]
+    }
   }
 ]

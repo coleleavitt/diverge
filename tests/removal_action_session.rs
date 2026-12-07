@@ -63,9 +63,11 @@ fn clean_pretend_reports_without_removing() {
 fn prune_pretend_reports_without_removing_old_versions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
-    for (cpv, path) in [
-        ("dev-libs/fixture-1", "usr/lib/libfixture-1.so"),
-        ("dev-libs/fixture-2", "usr/lib/libfixture-2.so"),
+    // Two slots: the vardb holds one package per slot, and prune keeps the
+    // highest version of the cat/pn (actions.py calc_depclean).
+    for (cpv, path, slot) in [
+        ("dev-libs/fixture-1", "usr/lib/libfixture-1.so", "1"),
+        ("dev-libs/fixture-2", "usr/lib/libfixture-2.so", "2"),
     ] {
         std::fs::create_dir_all(root.join("usr/lib")).expect("lib dir");
         std::fs::write(root.join(path), cpv).expect("installed file");
@@ -73,7 +75,7 @@ fn prune_pretend_reports_without_removing_old_versions() {
             &diverge::vardb::vdb_path(root),
             cpv,
             &PackageMetadata {
-                slot: Some("0".into()),
+                slot: Some(slot.into()),
                 eapi: Some("8".into()),
                 ..Default::default()
             },
