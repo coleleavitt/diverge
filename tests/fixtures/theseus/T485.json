@@ -1,0 +1,104 @@
+[
+  {
+    "thread": "T485",
+    "root_cause": "On a real host, `emerge --pretend <pkg>` blew the time budget because the port resolved the request twice (run() resolved it only for an exit status that the pretend dispatch already returns, and dispatch resolved again), and each resolve rebuilt the whole-tree resolver dbs twice (autounmask_use_changes built them even with nothing unsatisfied) by re-inserting every ebuild entry; on top of that the vardb was read serially and every selected package re-parsed every installed dependency token as an atom.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/b:="
+        },
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "SLOT": "0/1"
+        },
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/a"
+        }
+      },
+      "installed": {
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/b:0/1=",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "args": [
+        "-pq",
+        "app-misc/c"
+      ]
+    }
+  },
+  {
+    "thread": "T485",
+    "root_cause": "On a real host, `emerge --pretend <pkg>` blew the time budget because the port resolved the request twice (run() resolved it only for an exit status that the pretend dispatch already returns, and dispatch resolved again), and each resolve rebuilt the whole-tree resolver dbs twice (autounmask_use_changes built them even with nothing unsatisfied) by re-inserting every ebuild entry; on top of that the vardb was read serially and every selected package re-parsed every installed dependency token as an atom.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/b:="
+        },
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "SLOT": "0/1"
+        },
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/a"
+        }
+      },
+      "installed": {
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/b:0/1=",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "args": [
+        "app-misc/c"
+      ]
+    }
+  },
+  {
+    "thread": "T485",
+    "root_cause": "On a real host, `emerge --pretend <pkg>` blew the time budget because the port resolved the request twice (run() resolved it only for an exit status that the pretend dispatch already returns, and dispatch resolved again), and each resolve rebuilt the whole-tree resolver dbs twice (autounmask_use_changes built them even with nothing unsatisfied) by re-inserting every ebuild entry; on top of that the vardb was read serially and every selected package re-parsed every installed dependency token as an atom.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/b[foo]"
+        },
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-pq",
+        "app-misc/a"
+      ]
+    }
+  }
+]

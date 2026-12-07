@@ -183,17 +183,28 @@ where
         return Ok(1);
     }
 
-    let resolution_failed = request.action == cli::EmergeAction::Merge
-        && !request.options.resume
-        && session.resolve(&request).error.is_some();
+    let resolution_failed = || {
+        request.action == cli::EmergeAction::Merge
+            && !request.options.resume
+            && session.resolve(&request).error.is_some()
+    };
+    // The resolution only matters when dispatch leaves the status to the
+    // caller. A --pretend dispatch changes nothing on disk, so it can be
+    // resolved afterwards, only then; a real merge is resolved before it
+    // changes the tree.
+    let resolved_first = (!request.options.pretend).then(resolution_failed);
     let (output, problems, status) = session.dispatch_streams_status(&request);
+    print!("{output}");
+    eprint!("{problems}");
+    if let Some(status) = status {
+        return Ok(status);
+    }
     let dispatch_failed = output
         .lines()
         .chain(problems.lines())
         .any(|line| line.starts_with("!!!"));
-    print!("{output}");
-    eprint!("{problems}");
-    Ok(status.unwrap_or(i32::from(resolution_failed || dispatch_failed)))
+    let resolution_failed = resolved_first.unwrap_or_else(resolution_failed);
+    Ok(i32::from(resolution_failed || dispatch_failed))
 }
 
 /// `emerge --search` without a term: `_emerge.actions.action_search` prints

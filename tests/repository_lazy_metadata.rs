@@ -128,3 +128,118 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
     assert_eq!(db.cpv_all(), ["x11-misc/omega-1"]);
     assert_eq!(db.len(), 1);
 }
+
+/// A lazy db of `net-misc/kappa` versions whose loads are counted.
+fn counted_db() -> (
+    diverge::dbapi::PackageDb,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use diverge::dbapi::{
+        DbKind,
+        LazyCandidate,
+        PackageCandidate,
+        PackageDb,
+        PackageIdentity,
+        PackageMetadata,
+        RootRole,
+    };
+
+    let loads = Arc::new(AtomicUsize::new(0));
+    let identity = |cpv: &str| PackageIdentity::new(cpv, "main", RootRole::Running, DbKind::Ebuild);
+    let mut db = PackageDb::new();
+    for (cpv, slot) in [
+        ("net-misc/kappa-1", "0"),
+        ("net-misc/kappa-2", "2"),
+        ("net-misc/kappa-3", "2"),
+        ("net-misc/lambda-1", "0"),
+    ] {
+        let loaded = identity(cpv);
+        let loads = Arc::clone(&loads);
+        db.insert_lazy(LazyCandidate::new(identity(cpv), move || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            let metadata = PackageMetadata {
+                slot: Some(slot.to_string()),
+                ..PackageMetadata::default()
+            };
+            Some(PackageCandidate::new(loaded.clone(), metadata, 0))
+        }));
+    }
+    (db, loads)
+}
+
+// fakedbapi.match semantics (portage/dbapi/virtual.py): testing one cpv
+// against an atom gives the answer match() would, reading that cpv alone.
+#[test]
+fn testing_one_cpv_against_an_atom_reads_only_that_cpv() {
+    use std::sync::atomic::Ordering;
+
+    let (db, loads) = counted_db();
+    let cases = [
+        ("net-misc/kappa-2", "net-misc/kappa:2"),
+        ("net-misc/kappa-1", "net-misc/kappa:2"),
+        ("net-misc/kappa-3", ">=net-misc/kappa-3"),
+        ("net-misc/kappa-2", "=net-misc/kappa-2"),
+        ("net-misc/kappa-2", "net-misc/lambda"),
+        ("net-misc/kappa-9", "net-misc/kappa"),
+    ];
+    for (cpv, atom) in cases {
+        let parsed = diverge::atom::Atom::parse(atom).unwrap();
+        let before = loads.load(Ordering::SeqCst);
+        let direct = db.cpv_matches_atom(cpv, &parsed);
+        assert!(
+            loads.load(Ordering::SeqCst) - before <= 1,
+            "{cpv} against {atom} read other versions"
+        );
+        let (full, _) = counted_db();
+        assert_eq!(
+            direct,
+            full.match_atom(&parsed)
+                .iter()
+                .any(|matched| matched == cpv),
+            "{cpv} against {atom}"
+        );
+    }
+    assert!(db.is_pending("net-misc/lambda-1"));
+}
+
+#[test]
+fn preloading_reads_exactly_the_named_packages() {
+    use std::sync::atomic::Ordering;
+
+    let (db, loads) = counted_db();
+    db.preload(["net-misc/kappa-1", "net-misc/kappa-3", "net-misc/absent-1"]);
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert!(!db.is_pending("net-misc/kappa-1"));
+    assert!(db.is_pending("net-misc/kappa-2"));
+    assert!(!db.is_pending("net-misc/kappa-3"));
+    // Loaded entries answer as before and are not read again.
+    assert_eq!(
+        db.match_str("net-misc/kappa:2").unwrap(),
+        ["net-misc/kappa-2", "net-misc/kappa-3"]
+    );
+    db.preload(["net-misc/kappa-1", "net-misc/kappa-2"]);
+    assert_eq!(loads.load(Ordering::SeqCst), 3);
+}
+
+// depgraph._validate_blockers matches a blocker against the packages in the
+// graph; deciding whether a merged package is blocked reads that package,
+// not every version of the blocked package.
+#[test]
+fn a_blocker_on_a_merge_does_not_read_the_blocked_packages_other_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(dir.path());
+    write(
+        &dir.path()
+            .join("var/db/repos/main/sys-apps/epsilon/epsilon-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"sys-libs/beta !sys-libs/gamma\"\n",
+    );
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let (stdout, stderr) =
+        session.pretend_streams(&EmergeRequest::parse(["--pretend", "sys-apps/epsilon"]).unwrap());
+    assert!(stdout.contains("sys-apps/epsilon-1"), "{stdout}{stderr}");
+    assert!(stdout.contains("sys-libs/beta-1"), "{stdout}{stderr}");
+    assert!(session.available.is_pending("sys-libs/gamma-3"));
+}

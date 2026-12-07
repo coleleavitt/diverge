@@ -186,7 +186,7 @@ impl Repository {
         // the walk where the sequential loader stopped), evaluate the
         // packages in parallel, then insert them in listing order so the
         // result and the first reported error do not depend on scheduling.
-        let mut work: Vec<Result<(String, String), RepositoryError>> = Vec::new();
+        let mut listed: Vec<Result<(String, String), RepositoryError>> = Vec::new();
         for category in read_dir_sorted(root)? {
             let cat_path = root.join(&category);
             if !cat_path.is_dir() || is_reserved_top_dir(&category) {
@@ -194,18 +194,29 @@ impl Repository {
             }
             match read_dir_sorted(&cat_path) {
                 Ok(packages) => {
-                    for package in packages {
-                        if cat_path.join(&package).is_dir() {
-                            work.push(Ok((category.clone(), package)));
-                        }
-                    }
+                    listed.extend(
+                        packages
+                            .into_iter()
+                            .map(|package| Ok((category.clone(), package))),
+                    );
                 }
                 Err(error) => {
-                    work.push(Err(error));
+                    listed.push(Err(error));
                     break;
                 }
             }
         }
+        // Only directories are packages; the checks run in parallel and keep
+        // the listing order.
+        let is_package = crate::parallel::parallel_map(&listed, |item| match item {
+            Ok((category, package)) => root.join(category).join(package).is_dir(),
+            Err(_) => true,
+        });
+        let work: Vec<Result<(String, String), RepositoryError>> = listed
+            .into_iter()
+            .zip(is_package)
+            .filter_map(|(item, keep)| keep.then_some(item))
+            .collect();
         if tolerate_metadata_errors && backend == MetadataBackend::Bounded {
             // Best-effort loads list every ebuild now and evaluate its
             // metadata on first use, like portdbapi's cp_list/aux_get: a run

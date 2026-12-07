@@ -3430,7 +3430,15 @@ impl<'a> Resolver<'a> {
                 continue;
             };
             for dep_str in meta.deps.values() {
+                // An atom's text holds its cp verbatim, so a token (or a
+                // whole dependency string) without `dep_cp` binds nothing.
+                if !dep_str.contains(dep_cp) {
+                    continue;
+                }
                 for token in dep_str.split_whitespace() {
+                    if !token.contains(dep_cp) {
+                        continue;
+                    }
                     if let Some((slot, sub_slot)) = slot_op_binding(token, dep_cp) {
                         bindings.push((inst_cpv.clone(), slot, sub_slot));
                     }
@@ -7980,13 +7988,23 @@ impl GraphBuilder<'_> {
     /// packages, whose USE is the configured one (`_pkg_use_enabled`), so
     /// the blocker's USE deps are judged against that, not the ebuild's IUSE
     /// defaults.
+    /// Tests `cpv` alone, the answer matching_available would give for it,
+    /// without reading the other versions of the blocked package.
     fn merge_matches_blocker(&self, cpv: &str, blocker: &Atom) -> bool {
+        let mut structural = blocker.clone();
+        structural.blocker = None;
+        structural.use_deps = None;
+        if !self.resolver.available.cpv_matches_atom(cpv, &structural) {
+            return false;
+        }
+        if blocker.use_deps.is_none() {
+            return true;
+        }
         let mut bare = blocker.clone();
         bare.blocker = None;
         self.resolver
-            .matching_available(&bare)
-            .iter()
-            .any(|matched| matched == cpv)
+            .selected_use(cpv)
+            .is_some_and(|use_enabled| self.resolver.matches_with_use(cpv, &bare, &use_enabled))
     }
 
     /// Every package selected for merge that the blocker leaves unresolved
@@ -8024,7 +8042,16 @@ impl GraphBuilder<'_> {
     fn collect_installed_blockers(&mut self) {
         self.blockers
             .retain(|(_, _, owner_installed)| !owner_installed);
-        for cpv in self.resolver.installed.cpv_all() {
+        let installed_cpvs = self.resolver.installed.cpv_all();
+        if self.resolver.params.dynamic_deps {
+            // installed_dependency_metadata reads each installed package's
+            // ebuild (dynamic deps); load those ebuilds' metadata in parallel
+            // first instead of one at a time in the loop below.
+            self.resolver
+                .available
+                .preload(installed_cpvs.iter().map(String::as_str));
+        }
+        for cpv in installed_cpvs {
             let Some(metadata) = self.resolver.installed_dependency_metadata(&cpv) else {
                 continue;
             };
@@ -9398,7 +9425,7 @@ fn parse_dep_token(token: &str) -> Result<(Atom, Option<bool>), ResolveFailure> 
 fn package_matches_atom(db: &PackageDb, cpv: &str, atom: &Atom) -> bool {
     let mut bare = atom.clone();
     bare.blocker = None;
-    db.match_atom(&bare).iter().any(|m| m == cpv)
+    db.cpv_matches_atom(cpv, &bare)
 }
 
 /// Renders an atom back to its request string (for error messages), stripping

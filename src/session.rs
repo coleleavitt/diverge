@@ -1565,9 +1565,9 @@ impl Session {
             .map_err(|error| error.to_string())
     }
 
-    fn available_without_excludes(&self, excludes: &[String]) -> PackageDb {
+    fn available_without_excludes(&self, excludes: &[String]) -> std::borrow::Cow<'_, PackageDb> {
         if excludes.is_empty() {
-            return self.available.clone();
+            return std::borrow::Cow::Borrowed(&self.available);
         }
         let mut available = self.available.clone();
         for cpv in self.available.cpv_all() {
@@ -1575,13 +1575,18 @@ impl Session {
                 available.remove(&cpv);
             }
         }
-        available
+        std::borrow::Cow::Owned(available)
     }
 
     fn resolver_available(&self, request: &EmergeRequest) -> PackageDb {
         let available = self.available_without_excludes(&request.options.exclude);
-        let running = self.installed_for_root(RootRole::Running);
         let has_target_root = self.has_target_root();
+        // Only a target root reads the running root's packages.
+        let running = if has_target_root {
+            self.installed_for_root(RootRole::Running)
+        } else {
+            PackageDb::new()
+        };
         let runtime_root_deps = request.options.root_deps == Some(crate::cli::RootDeps::Runtime);
         let mut normalized = available.map_metadata(std::sync::Arc::new(move |metadata| {
             let eapi = metadata
@@ -1655,13 +1660,14 @@ impl Session {
                 continue;
             }
             let cpv = candidate.identity.cpv.as_str();
-            let source = self.available.metadata(cpv);
+            // The ebuild's metadata is read only when an option compares it.
+            let source = || self.available.metadata(cpv);
             let reinstall =
                 self.package_matches_option_atoms(cpv, &request.options.reinstall_atoms);
             let changed_repo = request.options.newrepo
-                && source.is_some_and(|source| source.repo != candidate.metadata.repo);
+                && source().is_some_and(|source| source.repo != candidate.metadata.repo);
             let changed_slot = request.options.changed_slot.is_yes()
-                && source.is_some_and(|source| {
+                && source().is_some_and(|source| {
                     source.slot != candidate.metadata.slot
                         || source.sub_slot != candidate.metadata.sub_slot
                 });
@@ -1808,6 +1814,10 @@ impl Session {
     }
 
     fn package_matches_option_atoms(&self, cpv: &str, values: &[String]) -> bool {
+        // No option atom can match: skip reading the package's metadata.
+        if values.iter().all(|value| value.trim().is_empty()) {
+            return false;
+        }
         let Some(metadata) = self
             .available
             .metadata(cpv)
@@ -2512,8 +2522,9 @@ impl Session {
         {
             return (needed, overrides);
         }
-        let available = self.resolver_available(request);
-        let installed = self.resolver_installed(request);
+        // The resolver's databases are built once, and only when a run is
+        // left with an unsatisfied atom: building them walks the whole tree.
+        let mut dbs: Option<(PackageDb, PackageDb)> = None;
         for _ in 0..MAX_AUTOUNMASK_USE_ROUNDS {
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.outcome.error.as_ref() else {
                 break;
@@ -2521,8 +2532,14 @@ impl Session {
             let Ok(parsed) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS) else {
                 break;
             };
+            let (available, installed) = &*dbs.get_or_insert_with(|| {
+                (
+                    self.resolver_available(request),
+                    self.resolver_installed(request),
+                )
+            });
             let params = self.resolve_params(request).with_use_overrides(&overrides);
-            let resolver = Resolver::new(&available, &installed, params);
+            let resolver = Resolver::new(available, installed, params);
             // An argument whose installed match Portage selects at every
             // autounmask level and then refuses stays unsatisfied: the USE
             // change is never applied (see refused_installed_argument_change).
@@ -8951,20 +8968,24 @@ fn fake_vartree_view<'a>(
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
+    let slot_atom = |c: &crate::dbapi::PackageCandidate| {
+        (
+            c.identity.root,
+            crate::version::split_cpv(&c.identity.cpv).0,
+            c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
+        )
+    };
     let mut kept: Vec<&crate::dbapi::PackageCandidate> = Vec::new();
+    // Position in `kept` of each slot atom, so each candidate finds the one
+    // it competes with without comparing against every kept package.
+    let mut positions = HashMap::new();
     for candidate in candidates {
-        let slot_atom = |c: &crate::dbapi::PackageCandidate| {
-            (
-                c.identity.root,
-                crate::version::split_cpv(&c.identity.cpv).0,
-                c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
-            )
-        };
-        match kept
-            .iter()
-            .position(|other| slot_atom(other) == slot_atom(candidate))
-        {
-            None => kept.push(candidate),
+        let key = slot_atom(candidate);
+        match positions.get(&key).copied() {
+            None => {
+                positions.insert(key, kept.len());
+                kept.push(candidate);
+            }
             Some(index) => {
                 let other = kept[index];
                 let wins = counter(candidate)
@@ -10108,7 +10129,7 @@ fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<Packag
 
     let mut combined = PackageDb::new();
     for database in loaded.into_iter().flatten() {
-        combined.merge_from(&database);
+        combined.merge_owned(database);
     }
     Ok(combined)
 }
