@@ -7378,6 +7378,21 @@ impl Session {
         let mut out = String::new();
         let mut err = String::new();
         let options = &request.options;
+        // A real depclean refuses the host root and aborts, before removing
+        // anything, on installed dependency metadata it cannot parse.
+        if !options.pretend && request.action == EmergeAction::Depclean {
+            if !self.mutation_allowed() {
+                return (
+                    out,
+                    "!!! refusing to depclean ROOT=/ (set DIVERGE_ALLOW_ROOT to override)\n"
+                        .to_string(),
+                    1,
+                );
+            }
+            if let Err(error) = self.depclean_list(request) {
+                return (out, format!("!!! {error}\n"), 1);
+            }
+        }
         let quiet = options.quiet.is_yes();
         let prune = request.action == EmergeAction::Prune;
         let action = if prune { "prune" } else { "depclean" };

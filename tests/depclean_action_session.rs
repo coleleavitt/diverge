@@ -52,7 +52,7 @@ fn depclean_without_pretend_unmerges_unreferenced_packages() {
     let report = session.dispatch(&request);
 
     assert!(
-        report.contains(">>> Unmerging dev-libs/orphan-1"),
+        report.contains(">>> Unmerging (1 of 1) dev-libs/orphan-1..."),
         "{report}"
     );
     assert!(!root.join("usr/lib/liborphan.so").exists());

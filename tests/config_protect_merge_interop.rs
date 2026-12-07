@@ -42,10 +42,11 @@ fn matching_pending_config_update_is_reused() {
         fs::read(root.path().join("etc/app.conf")).unwrap(),
         b"local\n"
     );
-    assert!(result.contents.contains(&ContentEntry::File {
-        path: "etc/._cfg0000_app.conf".to_string(),
-        protected: true,
-    }));
+    // CONTENTS names the config itself (dblink), not the reused ._cfg file.
+    assert!(result.contents.iter().any(|entry| matches!(
+        entry,
+        ContentEntry::RecordedFile { path, .. } if path == "etc/app.conf"
+    )));
 }
 
 #[test]

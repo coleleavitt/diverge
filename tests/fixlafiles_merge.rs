@@ -129,10 +129,17 @@ fn protected_lafile_writes_rewritten_cfg_update() {
         fs::read(root.path().join("etc/._cfg0000_libfoo.la")).unwrap(),
         FIXED
     );
-    assert!(result.contents.contains(&ContentEntry::File {
-        path: "etc/._cfg0000_libfoo.la".to_string(),
-        protected: true,
-    }));
+    // dblink records the config under its real name with the rewritten
+    // file's md5, never the ._cfg name.
+    assert!(result.contents.iter().any(|entry| matches!(
+        entry,
+        ContentEntry::RecordedFile { path, digest, .. }
+            if path == "etc/libfoo.la" && digest.len() == 32
+    )));
+    assert!(!result.contents.iter().any(|entry| matches!(
+        entry,
+        ContentEntry::File { path, .. } if path.contains("._cfg")
+    )));
 }
 
 #[cfg(unix)]

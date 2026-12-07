@@ -56,12 +56,8 @@ fn merge_protected_config_increments_existing_counter() {
         .unwrap();
     // The next protected name is ._cfg0001_.
     assert!(root.join("etc/._cfg0001_app.conf").exists());
-    assert!(
-        result
-            .installed_paths()
-            .iter()
-            .any(|p| p.contains("._cfg0001_app.conf"))
-    );
+    // CONTENTS records the config under its real name, as dblink does.
+    assert!(result.installed_paths().iter().any(|p| p == "etc/app.conf"));
 }
 
 #[test]
