@@ -1,0 +1,62 @@
+[
+  {
+    "thread": "T160",
+    "root_cause": "emerge -s/-S printed a stub listing (or 'No packages found.') instead of search.py's header, per-package details, masked marking, set matches and application count, and treated '@' search keys as sets.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1.0": {
+          "EAPI": "5",
+          "IUSE": "zz"
+        },
+        "net-misc/qq-2.0": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        },
+        "dev-util/qqtool-1": {}
+      },
+      "installed": {
+        "net-misc/qq-1.0": {
+          "EAPI": "5",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-s",
+        "qq"
+      ]
+    }
+  },
+  {
+    "thread": "T160",
+    "root_cause": "emerge -s/-S printed a stub listing (or 'No packages found.') instead of search.py's header, per-package details, masked marking, set matches and application count, and treated '@' search keys as sets.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1.0": {
+          "EAPI": "5",
+          "IUSE": "zz",
+          "SRC_URI": "zz? ( http://x/a-1.tar.gz ) http://x/b.tar.gz"
+        },
+        "dev-util/qqx-1": {
+          "KEYWORDS": "-*"
+        }
+      },
+      "installed": {
+        "sys-apps/qqgone-3": {
+          "DESCRIPTION": "d"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-s",
+        "@net",
+        "qqx",
+        "qqgone"
+      ]
+    }
+  }
+]

@@ -47,6 +47,9 @@ const RAW_METADATA_KEYS: &[&str] = &[
     "REQUIRED_USE",
     "CHOST",
     "LICENSE",
+    // Read by the search output (`_aux_get` of DESCRIPTION and HOMEPAGE).
+    "DESCRIPTION",
+    "HOMEPAGE",
     "PROPERTIES",
     "RESTRICT",
     "PROVIDES",

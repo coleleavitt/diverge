@@ -86,7 +86,8 @@ fn session_search_empty_terms_lists_all() {
         "ARCH=\"amd64\"\n",
     );
     let s = Session::load(dir.path(), dir.path()).unwrap();
-    let all = s.search(&[]);
+    // An empty key: re.escape("") matches every package name (search.py).
+    let all = s.search(&[String::new()]);
     assert!(all.contains("app-misc/hello"));
 }
 

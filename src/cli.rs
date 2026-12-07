@@ -2518,6 +2518,13 @@ fn finish(
     sets: Vec<String>,
     raw_args: Vec<String>,
 ) -> Result<EmergeRequest, CliError> {
+    // action_search takes every positional argument as a search key: an
+    // '@' key is a category search (search._iter_search), not a set.
+    let (raw_targets, sets) = if action == EmergeAction::Search {
+        (raw_args.clone(), Vec::new())
+    } else {
+        (raw_targets, sets)
+    };
     if action == EmergeAction::Search && raw_targets.is_empty() {
         return Err(CliError::MissingSearchTerm);
     }
