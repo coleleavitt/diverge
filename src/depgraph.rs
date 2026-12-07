@@ -1727,6 +1727,15 @@ struct SearchTrace {
     choices: Vec<ChoicePoint>,
     versions: Vec<VersionChoice>,
     forced_rebuild_missing: bool,
+    /// The new child (slot key and cpv) whose sub-slot an installed parent's
+    /// built slot-operator dependency cannot follow because the parent has
+    /// no selectable rebuild: in Portage that parent keeps the installed
+    /// child in the graph, a slot conflict with the new one.
+    slot_operator_conflict: Option<(SlotKey, String)>,
+    /// Installed parents a _slot_operator_update_probe chose to rebuild in
+    /// this pass (_slot_operator_update_backtrack adds them to the backtrack
+    /// parameter slot_operator_replace_installed).
+    replace_installed: Vec<String>,
     forced_soname_rebuild_missing: bool,
     forced_rebuild_required_use: bool,
     /// The selected package whose dependency failed first (innermost).
@@ -1813,6 +1822,10 @@ struct GraphBuilder<'a> {
     /// OR branches and package versions already rejected by earlier passes.
     rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>>,
     rejected_versions: BTreeMap<SlotKey, BTreeSet<String>>,
+    /// Portage's BacktrackParameter.slot_operator_replace_installed: the
+    /// installed parents earlier passes' probes chose to rebuild. The
+    /// backtracker copies it into every later run, which rebuilds them too.
+    replace_installed: BTreeSet<String>,
     /// Package and SONAME constraints grouped by the selected provider slot.
     constraints_by_slot: BTreeMap<SlotKey, Vec<ProviderConstraint>>,
     /// Deferred SONAME requirements, resolved after package atoms so provider
@@ -3084,6 +3097,18 @@ impl<'a> Resolver<'a> {
             return false;
         }
 
+        // Portage's _select_pkg_highest_available_imp only keeps an installed
+        // package under --update while _equiv_ebuild_visible holds for it (an
+        // ebuild of the same cpv is visible). An installed package whose
+        // ebuild was removed, masked or keyworded away gives way to the best
+        // visible ebuild, even a lower version or one in another slot.
+        if self.params.update
+            && !installed.is_empty()
+            && !installed.iter().any(|cpv| self.equiv_ebuild_visible(cpv))
+        {
+            return true;
+        }
+
         if self.params.update {
             let (_, avail_ver) = crate::version::split_cpv(&available_cpv);
             let higher = installed.iter().all(|inst| {
@@ -3110,6 +3135,43 @@ impl<'a> Resolver<'a> {
 
         // --deep alone recurses but only reinstalls when update/newuse fire.
         false
+    }
+
+    /// Portage's `depgraph._equiv_ebuild_visible`: the ebuild with the
+    /// installed package's cpv from the installed package's repository
+    /// (`self._pkg(pkg.cpv, "ebuild", myrepo=pkg.repo)`) must pass
+    /// _pkg_visibility_check; only when that repository has no such ebuild
+    /// (PackageNotFound) does an ebuild of the cpv from any repository count.
+    /// The visibility check is the keyword, package.mask and metadata check
+    /// of this resolver's params, which include ~arch in the relaxed
+    /// resolver try_autounmask runs (the unstable autounmask level).
+    fn equiv_ebuild_visible(&self, installed_cpv: &str) -> bool {
+        let repo = self
+            .installed
+            .metadata(installed_cpv)
+            .and_then(|metadata| metadata.repo.clone());
+        let ebuilds: Vec<&PackageMetadata> = self
+            .available
+            .candidates_for_cpv(installed_cpv)
+            .into_iter()
+            .map(|candidate| &candidate.metadata)
+            .filter(|metadata| !is_binary_metadata(metadata))
+            .collect();
+        let visible = |metadata: &PackageMetadata| {
+            self.params.keyword_visible(installed_cpv, metadata)
+                && !self.metadata_is_masked(installed_cpv, metadata)
+                && self.policy_rejection(installed_cpv).is_none()
+        };
+        let in_repo: Vec<&PackageMetadata> = ebuilds
+            .iter()
+            .copied()
+            .filter(|metadata| repo.is_some() && metadata.repo == repo)
+            .collect();
+        if in_repo.is_empty() {
+            ebuilds.into_iter().any(visible)
+        } else {
+            in_repo.into_iter().any(visible)
+        }
     }
 
     /// Mirrors `depgraph._reinstall_for_flags`: only flags inside IUSE count.
@@ -3414,6 +3476,9 @@ impl<'a> Resolver<'a> {
         let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
         let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
+        // BacktrackParameter.slot_operator_replace_installed, accumulated
+        // from every pass that has run (_slot_operator_update_backtrack).
+        let mut replace_installed: BTreeSet<String> = BTreeSet::new();
         // Portage runs a single depgraph per backtrack step, so the parent it
         // masks is the one whose dependency failed first, before this
         // resolver's own version retries.
@@ -3455,9 +3520,16 @@ impl<'a> Resolver<'a> {
             !recorded_use_change(trace) && attempt < self.params.backtrack_limit
         };
         for attempt in 0..=self.params.backtrack_limit {
-            match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
+            match self.resolve_pass(
+                &parsed,
+                &pins,
+                &rejected_choices,
+                &rejected_versions,
+                &replace_installed,
+            ) {
                 PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
                 PassResult::Failed { failure, trace } => {
+                    replace_installed.extend(trace.replace_installed.iter().cloned());
                     if missing_parent.is_none() {
                         missing_parent.clone_from(&trace.missing_parent);
                     }
@@ -3526,6 +3598,18 @@ impl<'a> Resolver<'a> {
                         pins.clear();
                         continue;
                     }
+                    if may_backtrack(attempt, &trace)
+                        && self.mask_slot_operator_conflict_child(
+                            &trace,
+                            &mut pins,
+                            &mut rejected_versions,
+                            &mut rejected_choices,
+                        )
+                    {
+                        // _feedback_slot_conflict: a terminal step.
+                        terminal_step = true;
+                        continue;
+                    }
                     // Portage's _add_dep does not record "missing dependency"
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
@@ -3570,6 +3654,7 @@ impl<'a> Resolver<'a> {
                     constraints,
                     trace,
                 } => {
+                    replace_installed.extend(trace.replace_installed.iter().cloned());
                     // Compute one version in this slot satisfying every package
                     // and SONAME constraint, then re-resolve with that pin.
                     match self.shared_version(&slot_key, &constraints, &rejected_versions) {
@@ -3709,6 +3794,7 @@ impl<'a> Resolver<'a> {
         pins: &BTreeMap<SlotKey, String>,
         rejected_choices: &BTreeMap<ChoiceKey, BTreeSet<usize>>,
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
+        replace_installed: &BTreeSet<String>,
     ) -> PassResult {
         let mut builder = GraphBuilder {
             resolver: self,
@@ -3724,6 +3810,7 @@ impl<'a> Resolver<'a> {
             pins: pins.clone(),
             rejected_choices: rejected_choices.clone(),
             rejected_versions: rejected_versions.clone(),
+            replace_installed: replace_installed.clone(),
             constraints_by_slot: BTreeMap::new(),
             soname_requirements: Vec::new(),
             installed_constraints: Vec::new(),
@@ -3757,19 +3844,51 @@ impl<'a> Resolver<'a> {
                 && atom.version.is_none()
                 && atom.slot.is_none()
             {
+                // Portage's depgraph._greedy_slots: a slot atom is added for
+                // each other installed slot only when _select_package finds a
+                // package for it that is lower than the highest package for
+                // the plain atom (under --emptytree the installed package is
+                // no candidate, so such a slot is dropped).
+                let select_package = |atom: &Atom| -> Option<(String, String)> {
+                    if let Some(cpv) = builder.select_available(atom) {
+                        let slot = package_slot_key(self.available, &cpv).1;
+                        return Some((cpv, slot));
+                    }
+                    if self.params.emptytree {
+                        return None;
+                    }
+                    let cpv = self.installed.match_atom(atom).pop()?;
+                    let slot = package_slot_key(self.installed, &cpv).1;
+                    Some((cpv, slot))
+                };
+                let Some((highest, highest_slot)) = select_package(atom) else {
+                    continue;
+                };
                 let slots: BTreeSet<String> = self
                     .installed
                     .match_atom(atom)
                     .into_iter()
                     .map(|cpv| package_slot_key(self.installed, &cpv).1)
+                    .filter(|slot| *slot != highest_slot)
                     .collect();
-                for slot in slots {
-                    let mut slot_atom = atom.clone();
-                    slot_atom.slot = Some(SlotDependency {
-                        slot: Some(slot),
-                        sub_slot: None,
-                        operator: None,
-                    });
+                let greedy_atoms: Vec<Atom> = slots
+                    .into_iter()
+                    .map(|slot| {
+                        let mut slot_atom = atom.clone();
+                        slot_atom.slot = Some(SlotDependency {
+                            slot: Some(slot),
+                            sub_slot: None,
+                            operator: None,
+                        });
+                        slot_atom
+                    })
+                    .filter(|slot_atom| {
+                        select_package(slot_atom).is_some_and(|(cpv, _)| {
+                            crate::version::cpv_cmp(&cpv, &highest) == std::cmp::Ordering::Less
+                        })
+                    })
+                    .collect();
+                for slot_atom in greedy_atoms {
                     if let Err(failure) =
                         builder.expand_atom(&slot_atom, &BTreeSet::new(), true, None, 0)
                     {
@@ -4014,6 +4133,55 @@ impl<'a> Resolver<'a> {
         }
         atom.use_deps = None;
         !self.matching_visible(&atom).is_empty() || !self.installed.match_atom(&atom).is_empty()
+    }
+
+    /// Portage's _feedback_slot_conflict for the slot conflict that
+    /// SearchTrace::slot_operator_conflict records: the installed parent that
+    /// cannot be rebuilt keeps the installed child in the slot, and the
+    /// backtracker masks the new child (runtime_pkg_mask). The rerun's
+    /// _select_pkg_highest_available_imp then picks the next package for
+    /// the slot: another visible ebuild, or the installed child itself, even
+    /// one --update passed over because _equiv_ebuild_visible failed for it
+    /// (never under --emptytree, where installed packages are no candidates).
+    /// Returns false, masking nothing, when the slot has no such package.
+    fn mask_slot_operator_conflict_child(
+        &self,
+        trace: &SearchTrace,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    ) -> bool {
+        let Some((slot_key, child)) = &trace.slot_operator_conflict else {
+            return false;
+        };
+        let rejected = rejected_versions.get(slot_key).cloned().unwrap_or_default();
+        let other = |cpv: &String| cpv != child && !rejected.contains(cpv);
+        let installed_alternative = !self.params.emptytree
+            && self
+                .installed
+                .cpv_all()
+                .iter()
+                .any(|cpv| package_slot_key(self.installed, cpv) == *slot_key && other(cpv));
+        let available_alternative = self.available.cpv_all().iter().any(|cpv| {
+            package_slot_key(self.available, cpv) == *slot_key
+                && other(cpv)
+                && self
+                    .available
+                    .metadata(cpv)
+                    .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
+                && self.policy_rejection(cpv).is_none()
+                && !self.is_masked(cpv)
+        });
+        if !(installed_alternative || available_alternative) {
+            return false;
+        }
+        rejected_versions
+            .entry(slot_key.clone())
+            .or_default()
+            .insert(child.clone());
+        pins.remove(slot_key);
+        rejected_choices.clear();
+        true
     }
 
     fn retry_parent_version(
@@ -5136,6 +5304,49 @@ impl GraphBuilder<'_> {
             }
         }
         Ok(Some(rebuild_cpv))
+    }
+
+    /// Portage's `depgraph._slot_operator_check_reverse_dependencies`: the
+    /// replacement child must match every other parent's atom on its cp,
+    /// those of selected parents (constraints_by_slot) and of installed
+    /// ones (installed_constraints). A built slot-operator atom's sub-slot is
+    /// not checked, since that parent can be rebuilt as well.
+    fn probe_child_meets_reverse_deps(&self, child: &str) -> bool {
+        let (child_cp, _) = crate::version::split_cpv(child);
+        let selected_atoms = self
+            .constraints_by_slot
+            .get(&package_slot_key(self.resolver.available, child))
+            .into_iter()
+            .flatten()
+            .filter_map(|constraint| match constraint {
+                ProviderConstraint::Package { atom, .. } => Some(atom),
+                ProviderConstraint::Soname(_) => None,
+            });
+        let installed_atoms = self
+            .installed_constraints
+            .iter()
+            .map(|constraint| &constraint.atom);
+        selected_atoms
+            .chain(installed_atoms)
+            .filter(|atom| atom.blocker.is_none() && atom.cp() == child_cp)
+            .all(|atom| {
+                let mut atom = atom.clone();
+                if atom.slot_operator() == Some("=") {
+                    atom.slot = atom
+                        .slot
+                        .take()
+                        .and_then(|slot| slot.slot)
+                        .map(|slot| SlotDependency {
+                            slot: Some(slot),
+                            sub_slot: None,
+                            operator: None,
+                        });
+                }
+                self.resolver
+                    .matching_available_for(&atom, &BTreeSet::new())
+                    .iter()
+                    .any(|cpv| cpv == child)
+            })
     }
 
     fn record_constraint(&mut self, cpv: &str, constraint: ProviderConstraint) {
@@ -6833,42 +7044,87 @@ impl GraphBuilder<'_> {
                         }
                     }
 
-                    let parent_slot_key =
-                        package_slot_key(self.resolver.available, &replacement_parent);
-                    let parent_constraint = ProviderConstraint::Package {
-                        atom: parent_atom.clone(),
-                        required_iuse: BTreeSet::new(),
-                    };
-                    if self
-                        .constraints_by_slot
-                        .get(&parent_slot_key)
-                        .is_none_or(|constraints| !constraints.contains(&parent_constraint))
-                    {
-                        self.trace.versions.push(VersionChoice {
-                            atom: parent_atom.clone(),
-                            required_iuse: BTreeSet::new(),
-                            slot_key: parent_slot_key,
-                            selected: replacement_parent.clone(),
-                            is_target: false,
-                        });
-                        self.record_constraint(&replacement_parent, parent_constraint);
-                    }
-                    if let Some(failure) = self.resolver.required_use_failure(&replacement_parent) {
-                        self.trace.forced_rebuild_required_use = true;
-                        return Err(failure);
-                    }
-                    self.expand_cpv(&replacement_parent, false, 0)?;
-                    self.add_edge(
-                        replacement_parent.clone(),
-                        child,
-                        DependencyPriority {
-                            kind: DependencyKind::Rdepend,
-                            satisfied: false,
-                            slot_operator: true,
-                        },
-                    );
+                    self.rebuild_probe_parent(
+                        &installed_parent,
+                        &parent_atom,
+                        &replacement_parent,
+                        Some(child),
+                    )?;
                 }
             }
+            // A parent in slot_operator_replace_installed is rebuilt in every
+            // later run, whatever child this run's probe would pick (e.g. the
+            // installed one, after the new child was masked).
+            if self.replace_installed.contains(&installed_parent)
+                && !self.selected.contains(&replacement_parent)
+            {
+                self.rebuild_probe_parent(&installed_parent, &parent_atom, &replacement_parent, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuilds an installed parent that _slot_operator_update_probe chose
+    /// to replace, ordered after the new child when there is one.
+    fn rebuild_probe_parent(
+        &mut self,
+        installed_parent: &str,
+        parent_atom: &Atom,
+        replacement_parent: &str,
+        child: Option<String>,
+    ) -> Result<(), ResolveFailure> {
+        // _slot_operator_update_backtrack records the parent in
+        // slot_operator_replace_installed for the runs after this one. The
+        // probe only gets there when the new child passes
+        // _slot_operator_check_reverse_dependencies; the port's probe also
+        // rebuilds for a child that fails it (a later slot conflict pins the
+        // slot instead), but such a rebuild is not carried into later runs.
+        let recorded = child
+            .as_deref()
+            .is_none_or(|child| self.probe_child_meets_reverse_deps(child));
+        if recorded
+            && !self
+                .trace
+                .replace_installed
+                .iter()
+                .any(|parent| parent == installed_parent)
+        {
+            self.trace.replace_installed.push(installed_parent.to_string());
+        }
+        let parent_slot_key = package_slot_key(self.resolver.available, replacement_parent);
+        let parent_constraint = ProviderConstraint::Package {
+            atom: parent_atom.clone(),
+            required_iuse: BTreeSet::new(),
+        };
+        if self
+            .constraints_by_slot
+            .get(&parent_slot_key)
+            .is_none_or(|constraints| !constraints.contains(&parent_constraint))
+        {
+            self.trace.versions.push(VersionChoice {
+                atom: parent_atom.clone(),
+                required_iuse: BTreeSet::new(),
+                slot_key: parent_slot_key,
+                selected: replacement_parent.to_string(),
+                is_target: false,
+            });
+            self.record_constraint(replacement_parent, parent_constraint);
+        }
+        if let Some(failure) = self.resolver.required_use_failure(replacement_parent) {
+            self.trace.forced_rebuild_required_use = true;
+            return Err(failure);
+        }
+        self.expand_cpv(replacement_parent, false, 0)?;
+        if let Some(child) = child {
+            self.add_edge(
+                replacement_parent.to_string(),
+                child,
+                DependencyPriority {
+                    kind: DependencyKind::Rdepend,
+                    satisfied: false,
+                    slot_operator: true,
+                },
+            );
         }
         Ok(())
     }
@@ -6946,6 +7202,10 @@ impl GraphBuilder<'_> {
                         continue;
                     }
                     self.trace.forced_rebuild_missing = true;
+                    self.trace.slot_operator_conflict = Some((
+                        package_slot_key(self.resolver.available, &dep_cpv),
+                        dep_cpv.clone(),
+                    ));
                     return Err(ResolveFailure::Unsatisfied(inst_cp));
                 };
 

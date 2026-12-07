@@ -307,5 +307,64 @@
         "@world"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Under --update the port kept an installed package whose own ebuild was gone, masked or keyworded away (and then failed on its deps), where Portage's _select_pkg_highest_available_imp passes over it when _equiv_ebuild_visible fails and selects the best visible ebuild, even a lower one or one in another slot; and for an --update argument the port added a slot atom for every other installed slot, so under --emptytree it failed with 'no ebuilds to satisfy cat/pkg:0' where Portage's _greedy_slots drops a slot _select_package finds nothing (or nothing lower) for.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "KEYWORDS": "x86",
+          "RDEPEND": ">=dev-libs/D-1 dev-libs/C:*"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Under --update the port kept an installed package whose own ebuild was gone, masked or keyworded away (and then failed on its deps), where Portage's _select_pkg_highest_available_imp passes over it when _equiv_ebuild_visible fails and selects the best visible ebuild, even a lower one or one in another slot; and for an --update argument the port added a slot atom for every other installed slot, so under --emptytree it failed with 'no ebuilds to satisfy cat/pkg:0' where Portage's _greedy_slots drops a slot _select_package finds nothing (or nothing lower) for.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "SLOT": "2"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ],
+        "package.accept_keywords": [
+          "dev-libs/D ~x86"
+        ]
+      },
+      "args": [
+        "--update",
+        "--emptytree",
+        "dev-libs/C"
+      ]
+    }
   }
 ]
