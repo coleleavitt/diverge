@@ -571,3 +571,92 @@ fn config_protect_complex_scenario() {
     // /usr/local/config is not under any protect entry
     assert!(!cp.is_protected("/usr/local/config"));
 }
+
+/// argparse's `ArgumentParser.error` exits 2 (upstream `_emerge/main.py`
+/// `parse_opts` builds an `argparse.ArgumentParser`); errors Portage raises
+/// itself after parsing, like multiple actions, still exit 1.
+#[test]
+fn argparse_errors_exit_two() {
+    for args in [
+        &["-pZ", "dev-libs/foo"][..],
+        &["-p", "--bogus", "dev-libs/foo"],
+        &["-p", "--usepkg-ex=x", "dev-libs/foo"],
+        &["-p", "dev-libs/foo", "--exclude"],
+        &["-p", "--color=maybe", "dev-libs/foo"],
+        &["-p", "--jobs=abc", "dev-libs/foo"],
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("argparse error");
+        assert_eq!(error.exit_code(), 2, "{args:?}");
+        assert!(error.stderr_text().starts_with("usage: "), "{args:?}");
+        assert!(error.stderr_text().contains(": error: "), "{args:?}");
+    }
+    let error = diverge::run(["-p", "--info", "--version"]).expect_err("multiple actions");
+    assert_eq!(error.exit_code(), 1);
+}
+
+/// argparse prints the full usage of the parser `_emerge/main.py`
+/// `parse_opts` builds (every option in registration order, wrapped at 78
+/// columns, positionals on their own line), then `emerge: error: ...`; a
+/// rejected choice is reported by argparse's `_check_value`.
+#[test]
+fn argparse_usage_lists_every_option() {
+    let text = diverge::run(["-pZ", "dev-libs/foo"])
+        .expect_err("argparse error")
+        .stderr_text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("usage: "), "{text}");
+    assert!(
+        lines[0].ends_with(" [--config] [--list-sets] [--regen] [--moo] [--depclean]"),
+        "{text}"
+    );
+    assert_eq!(lines[0].len(), 69);
+    assert_eq!(lines[lines.len() - 2], "              [positional_args ...]");
+    assert!(
+        lines[lines.len() - 1].ends_with(": error: unrecognized arguments: -Z"),
+        "{text}"
+    );
+    assert!(lines.iter().all(|line| line.len() <= 78), "{text}");
+    assert!(text.contains(" [--deep DEEP]\n"), "{text}");
+    assert_eq!(text.len(), 4638);
+
+    let text = diverge::run(["-p", "--color=x", "dev-libs/foo"])
+        .expect_err("invalid choice")
+        .stderr_text();
+    assert!(
+        text.ends_with(": error: argument --color: invalid choice: 'x' (choose from 'y', 'n')\n"),
+        "{text}"
+    );
+}
+
+/// Option values `_emerge/main.py` `parse_opts` rejects after argparse go
+/// through `parser.error` with Portage's own messages (each ending in a
+/// newline of its own); store_true flags reject `--flag=value` in argparse.
+#[test]
+fn parse_opts_value_errors_use_portage_messages() {
+    for (args, message) in [
+        (&["-p", "--jobs=abc", "x/y"][..], "Invalid --jobs parameter: 'abc'\n"),
+        (&["-p", "--load-average=-1", "x/y"], "Invalid --load-average parameter: '-1'\n"),
+        (
+            &["-p", "--search-similarity=200", "x/y"],
+            "Invalid --search-similarity parameter (not between 0 and 100): '200'\n",
+        ),
+        (
+            &["-p", "--search-similarity=x", "x/y"],
+            "Invalid --search-similarity parameter (not a number): 'x'\n",
+        ),
+        (
+            &["-p", "--exclude=>=a/b-1 =c/d-1 e/f", "x/y"],
+            "Invalid Atom(s) in --exclude parameter: '>=a/b-1,=c/d-1' (only package names and slot atoms (with wildcards) allowed)\n",
+        ),
+        (
+            &["-p", "--buildpkg-exclude=!a/b", "x/y"],
+            "Invalid Atom(s) in --buildpkg-exclude parameter: '!a/b'\n",
+        ),
+        (&["-p", "--update=x", "x/y"], "argument --update: ignored explicit argument 'x'"),
+    ] {
+        let error = diverge::run(args.iter().copied()).expect_err("usage error");
+        assert_eq!(error.exit_code(), 2, "{args:?}");
+        let text = error.stderr_text();
+        assert!(text.ends_with(&format!(": error: {message}\n")), "{args:?}: {text}");
+    }
+}

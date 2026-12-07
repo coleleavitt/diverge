@@ -557,6 +557,7 @@ impl Session {
         } else {
             params.dep_keys.push("IDEPEND".to_string());
             if request.options.onlydeps {
+                params = params.with_onlydeps(true);
                 if request.options.onlydeps_with_rdeps == crate::cli::YesNo::No {
                     params
                         .dep_keys
@@ -782,6 +783,16 @@ impl Session {
         outcome.mergelist = resolver_plan_legacy_mergelist(&plan);
         if let Some(mergelist) = failed_mergelist {
             outcome.mergelist = mergelist;
+            // Portage never adds --onlydeps argument packages to the merge
+            // list, failed or not.
+            if request.options.onlydeps {
+                crate::session_targets::remove_requested_targets(
+                    request,
+                    &available,
+                    &params,
+                    &mut outcome,
+                );
+            }
         }
         SessionResolveOutcome {
             outcome,

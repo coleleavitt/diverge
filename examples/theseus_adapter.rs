@@ -349,8 +349,8 @@ fn emerge_main(args: Vec<String>) -> ! {
     match diverge::run(args) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("diverge: {error}");
-            std::process::exit(1);
+            eprint!("{}", error.stderr_text());
+            std::process::exit(error.exit_code());
         }
     }
 }
