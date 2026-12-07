@@ -1,15 +1,5 @@
 [
   {
-    "thread": "T22",
-    "family": "stdout / stdout / port_shorter",
-    "stratum": [
-      "iuse",
-      "kind_emerge"
-    ],
-    "reason": "emerge --version prints `Portage <portage.VERSION> (python <sys.version_info>, <profile>, <gcc-config>, <libc>, <uname -r> <uname -m>)`. In this repro that is 'Portage 3.0.79.dev6+g8b4aa64b8 (python 3.13.14-final-0, default/linux/x86/test_profile, gcc-15, unavailable, 7.3.0-rc7-... x86_64)'. Diverge prints 'diverge 0.1.0 (emerge-compatible)'. The first two fields describe the legacy implementation itself: the setuptools-scm dev version of the Portage checkout, including its git hash, and the version of the Python interpreter that runs it. Diverge is not Portage and does not run on Python. To match those bytes it would have to hardcode a fake Portage git describe string and a Python version. That is a name/version shortcut. It would also break the next time the reference checkout or the interpreter changes. The banner identifies the program, so this difference is deliberate. The other fields (profile, gcc, libc, kernel) could be emulated, but the line still can't match while its first fields name a different program. The same header starts --info output (fingerprint 009f0f05cc, same shape), so it should be covered by the same decision.",
-    "approved_by": "auto-approve (--auto-approve)"
-  },
-  {
     "thread": "T23",
     "family": "stdout / stdout / port_shorter",
     "stratum": [
@@ -18,5 +8,25 @@
     ],
     "reason": "emerge --info stdout cannot be matched byte for byte, because Portage's own output changes from one run to the next. action_info (_emerge/actions.py) prints live host state. Recovered legacy output for a 1-ebuild tree:\n\"Portage 3.0.79.dev6+g8b4aa64b8 (python 3.13.14-final-0, default/linux/x86/test_profile, gcc-15, unavailable, <uname -r> x86_64)\\n=====...\\nSystem uname: Linux-<release>-x86_64-12th_Gen_Intel-R-_Core-TM-_i9-12900HX-with-glibc2.43\\nKiB Mem:   131274664 total,  70416832 free\\nKiB Swap:  144703480 total, 142263072 free\\nsh sh\\nld GNU ld (Gentoo 2.45.1 p1) 2.45.1\\nccache version 4.13.5 [disabled]\\nRepositories:\\n\\ntest_repo\\n    location: ${EPREFIX}/var/repositories/test_repo\\n    priority: -1000\\n    volatile ...\", then the config variables.\nIn six consecutive local_check runs the 'KiB Mem ... free' value (and the Swap free value) was different every time (70416832, 65926056, ...), so the first difference stayed at about byte 245 whatever the port printed. The port reads /proc/meminfo at a different moment, so it cannot reproduce those bytes. The header and uname lines also include the Python interpreter version, the Portage git-describe version, the gcc profile, the CPU model, the glibc version and the host's sh/ld/ccache versions; these come from the machine running the legacy, not from the case. Production's legacy_len (1492) equals the sandbox length only by coincidence: any memory figure with a different digit count shifts it.\nSuggested: exempt stdout for cmd_info cases, or have the harness normalize the host-dependent lines (header, System uname, KiB Mem/Swap, tool versions) before comparing. If it normalizes, I can then port the deterministic rest of action_info: the Repositories block and the sorted variable dump.",
     "approved_by": "engineer"
+  },
+  {
+    "thread": "T22",
+    "family": "stdout / stdout / port_shorter",
+    "stratum": [
+      "cmd_version",
+      "kind_emerge"
+    ],
+    "reason": "emerge --version prints `Portage <portage.VERSION> (python <sys.version_info>, <profile>, <gcc-config>, <libc>, <uname -r> <uname -m>)`. In this repro that is 'Portage 3.0.79.dev6+g8b4aa64b8 (python 3.13.14-final-0, default/linux/x86/test_profile, gcc-15, unavailable, 7.3.0-rc7-... x86_64)'. Diverge prints 'diverge 0.1.0 (emerge-compatible)'. The first two fields describe the legacy implementation itself: the setuptools-scm dev version of the Portage checkout, including its git hash, and the version of the Python interpreter that runs it. Diverge is not Portage and does not run on Python. To match those bytes it would have to hardcode a fake Portage git describe string and a Python version. That is a name/version shortcut. It would also break the next time the reference checkout or the interpreter changes. The banner identifies the program, so this difference is deliberate. The other fields (profile, gcc, libc, kernel) could be emulated, but the line still can't match while its first fields name a different program. The same header starts --info output (fingerprint 009f0f05cc, same shape), so it should be covered by the same decision.",
+    "approved_by": "auto-approve (--auto-approve); stratum narrowed by engineer"
+  },
+  {
+    "thread": "T22",
+    "family": "stdout / stdout / port_shorter",
+    "stratum": [
+      "cmd_V",
+      "kind_emerge"
+    ],
+    "reason": "emerge --version prints `Portage <portage.VERSION> (python <sys.version_info>, <profile>, <gcc-config>, <libc>, <uname -r> <uname -m>)`. In this repro that is 'Portage 3.0.79.dev6+g8b4aa64b8 (python 3.13.14-final-0, default/linux/x86/test_profile, gcc-15, unavailable, 7.3.0-rc7-... x86_64)'. Diverge prints 'diverge 0.1.0 (emerge-compatible)'. The first two fields describe the legacy implementation itself: the setuptools-scm dev version of the Portage checkout, including its git hash, and the version of the Python interpreter that runs it. Diverge is not Portage and does not run on Python. To match those bytes it would have to hardcode a fake Portage git describe string and a Python version. That is a name/version shortcut. It would also break the next time the reference checkout or the interpreter changes. The banner identifies the program, so this difference is deliberate. The other fields (profile, gcc, libc, kernel) could be emulated, but the line still can't match while its first fields name a different program. The same header starts --info output (fingerprint 009f0f05cc, same shape), so it should be covered by the same decision.",
+    "approved_by": "auto-approve (--auto-approve); stratum narrowed by engineer"
   }
 ]
