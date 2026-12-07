@@ -2903,7 +2903,7 @@ impl<'a> Resolver<'a> {
     /// live dependency strings (`find_built_slot_operator_atoms`); when the
     /// live EAPI has no slot operators, or either EAPI is unsupported, the
     /// installed metadata is kept.
-    fn installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
+    pub(crate) fn installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
         let installed = self.installed.metadata(cpv)?;
         if !self.params.dynamic_deps {
             return Some(installed.clone());

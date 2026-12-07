@@ -17,6 +17,7 @@ pub mod news;
 mod parallel;
 pub mod preserved_libs;
 pub mod profile;
+pub mod pyset;
 pub mod quickpkg;
 pub mod repository;
 mod repository_bash;
@@ -166,14 +167,14 @@ where
     let resolution_failed = request.action == cli::EmergeAction::Merge
         && !request.options.resume
         && session.resolve(&request).error.is_some();
-    let (output, problems) = session.dispatch_streams(&request);
+    let (output, problems, status) = session.dispatch_streams_status(&request);
     let dispatch_failed = output
         .lines()
         .chain(problems.lines())
         .any(|line| line.starts_with("!!!"));
     print!("{output}");
     eprint!("{problems}");
-    Ok(i32::from(resolution_failed || dispatch_failed))
+    Ok(status.unwrap_or(i32::from(resolution_failed || dispatch_failed)))
 }
 
 /// The config root and install root (EROOT) a run uses.

@@ -3612,6 +3612,28 @@ impl Session {
     /// Dispatches a request, returning what emerge writes to stdout and to
     /// stderr separately.
     pub fn dispatch_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let (stdout, stderr, _) = self.dispatch_streams_status(request);
+        (stdout, stderr)
+    }
+
+    /// Like `dispatch_streams`, plus the exit status when the action decides
+    /// it itself (`None`: the caller derives it from the output).
+    pub fn dispatch_streams_status(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
+        if request.action == EmergeAction::Depclean
+            && request.options.pretend
+            && request.options.sync_submodule.is_empty()
+        {
+            if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
+                return (String::new(), problem, Some(1));
+            }
+            let (stdout, stderr, status) = self.depclean_pretend_streams(request);
+            return (stdout, stderr, Some(status));
+        }
+        let (stdout, stderr) = self.dispatch_streams_unchecked(request);
+        (stdout, stderr, None)
+    }
+
+    fn dispatch_streams_unchecked(&self, request: &EmergeRequest) -> (String, String) {
         if !request.options.pretend
             && request.options.package_moves != crate::cli::YesNo::No
             && !matches!(
@@ -6285,6 +6307,628 @@ impl Session {
         out
     }
 
+    /// Port of `action_depclean` (_emerge/actions.py) under --pretend,
+    /// returning stdout, stderr and the exit status: the warning banner (a
+    /// bare depclean without --quiet), `_calc_depclean` (the set checks, the
+    /// remove-mode graph, the unresolved-dependency report, the clean list and
+    /// its removal order), the `unmerge` preview of what it selected
+    /// (_emerge/unmerge.py `_unmerge_display`) and the package counts.
+    fn depclean_pretend_streams(&self, request: &EmergeRequest) -> (String, String, i32) {
+        let mut out = String::new();
+        let mut err = String::new();
+        let options = &request.options;
+        let quiet = options.quiet.is_yes();
+        let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
+        if !quiet && !has_args {
+            out.push('\n');
+            let prog = crate::cli::program_name();
+            for line in DEPCLEAN_BANNER {
+                out.push_str(" * ");
+                out.push_str(&line.replace("{prog}", &prog));
+                out.push('\n');
+            }
+        }
+
+        // action_depclean: an argument no installed package matches is
+        // reported, and with no match at all nothing is selected.
+        if !request.raw_targets.is_empty() && request.sets.is_empty() {
+            let mut seen: Vec<&String> = Vec::new();
+            let mut matched = false;
+            for target in &request.raw_targets {
+                if seen.contains(&target) {
+                    continue;
+                }
+                seen.push(target);
+                let found = Atom::parse_with_options(target, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    .is_ok_and(|atom| !self.installed.match_atom(&atom).is_empty())
+                    || request
+                        .targets
+                        .iter()
+                        .any(|atom| atom.cp() == *target && !self.installed.match_atom(atom).is_empty());
+                if found {
+                    matched = true;
+                } else {
+                    err.push_str(&format!("--- Couldn't find '{target}' to depclean.\n"));
+                }
+            }
+            if !matched {
+                if !quiet {
+                    out.push_str(">>> No packages selected for removal by depclean\n");
+                }
+                return (out, err, 1);
+            }
+        }
+
+        // _calc_depclean: the set checks before any dependency work.
+        let (system_atoms, profile_atoms) = self.profile.as_ref().map_or((0, 0), |profile| {
+            (profile.system_set.len(), profile.profile_set.len())
+        });
+        let selected_atoms = self.world_atoms();
+        let selected_sets = std::fs::read_to_string(self.world_sets_path()).unwrap_or_default();
+        let selected_empty =
+            selected_atoms.is_empty() && selected_sets.lines().all(|line| line.trim().is_empty());
+        if system_atoms == 0 && profile_atoms == 0 {
+            err.push_str("!!! You have no system list.\n");
+        }
+        if selected_empty {
+            err.push_str("!!! You have no world file.\n");
+        }
+        // @world is @selected plus @system (and @profile).
+        if selected_empty && system_atoms == 0 && profile_atoms == 0 {
+            err.push_str("!!! Your @world set is empty.\n");
+            err.push_str("!!! Aborting due to set configuration errors displayed above.\n");
+            return (out, err, 1);
+        }
+
+        if !quiet {
+            out.push_str("\nCalculating dependencies  ");
+        }
+        let params = self.resolve_params(request);
+        let resolver = Resolver::new(&self.available, &self.installed, params);
+        let graph = self.depclean_graph(request, &resolver);
+        if !quiet {
+            out.push_str("\u{8}\u{8}... done!\n");
+        }
+
+        // unresolved_deps(): missing runtime dependencies abort a global
+        // depclean (allow_missing_deps is bool(args_set)).
+        if !graph.unresolved.is_empty() && !has_args {
+            let mut set = crate::pyset::PySet::new();
+            for (atom, parent) in &graph.unresolved {
+                let hash = crate::pyset::tuple_hash(&[
+                    crate::pyset::str_hash(atom),
+                    crate::pyset::str_hash(parent),
+                ]);
+                set.add(hash, (atom.clone(), parent.clone()));
+            }
+            let prog = crate::cli::program_name();
+            let mut msg = vec![
+                "Dependencies could not be completely resolved due to".to_string(),
+                "the following required packages not being installed:".to_string(),
+                String::new(),
+            ];
+            for (atom, parent) in set.iter() {
+                msg.push(format!("  {atom} pulled in by:"));
+                msg.push(format!("    {parent}"));
+                msg.push(String::new());
+            }
+            msg.extend(python_textwrap(
+                "Have you forgotten to do a complete update prior to depclean? The most comprehensive command for this purpose is as follows:",
+                65,
+            ));
+            msg.push(String::new());
+            msg.push(format!("  {prog} --update --newuse --deep --with-bdeps=y @world"));
+            msg.push(String::new());
+            msg.extend(python_textwrap(
+                &format!(
+                    "Note that the --with-bdeps=y option is not required in many situations. Refer to the {prog} manual page (run `man {prog}`) for more information about --with-bdeps."
+                ),
+                65,
+            ));
+            msg.push(String::new());
+            msg.extend(python_textwrap(
+                "Also, note that it may be necessary to manually uninstall packages that no longer exist in the repository, since it may not be possible to satisfy their dependencies.",
+                65,
+            ));
+            for line in msg {
+                err.push_str(" * ");
+                err.push_str(&line);
+                err.push('\n');
+            }
+            return (out, err, 1);
+        }
+
+        // create_cleanlist(): installed packages (the FakeVartree's) sorted by
+        // cpv string, the ones the graph did not pull in (with arguments,
+        // only those an argument matches).
+        let installed_count = self.installed.cpv_all().len();
+        let installed = self.depclean_fake_vardb();
+        let arg_matches: HashSet<String> = request
+            .targets
+            .iter()
+            .flat_map(|atom| self.installed.match_atom(atom))
+            .collect();
+        let mut cleanlist = Vec::new();
+        for cpv in installed
+            .iter()
+            .filter(|cpv| !has_args || arg_matches.contains(*cpv))
+        {
+            if !graph.required.contains(cpv) {
+                cleanlist.push(cpv.clone());
+            } else if options.verbose {
+                out.push_str(&graph.show_parents(cpv));
+            }
+        }
+        if !cleanlist.is_empty() && options.depclean_lib_check != crate::cli::YesNo::No {
+            if let Ok(providers) = self.depclean_required_lib_providers(&cleanlist)
+                && !providers.is_empty()
+            {
+                cleanlist.retain(|cpv| !providers.contains(cpv));
+            }
+        }
+        if cleanlist.is_empty() {
+            if !quiet {
+                out.push_str(">>> No packages selected for removal by depclean\n");
+                if !options.verbose {
+                    out.push_str(">>> To see reverse dependencies, use --verbose\n");
+                }
+            }
+        } else {
+            if !quiet {
+                out.push_str(">>> Calculating removal order...\n");
+            }
+            let (order, ordered) = self.depclean_removal_order(&cleanlist, &resolver);
+            let (preview, problems) = self.unmerge_preview(&order, ordered, quiet);
+            out.push_str(&preview);
+            err.push_str(&problems);
+            cleanlist = order;
+        }
+        if cleanlist.is_empty() && quiet {
+            return (out, err, 0);
+        }
+        out.push_str(&format!("Packages installed:   {installed_count}\n"));
+        out.push_str(&format!("Packages in world:    {}\n", selected_atoms.len()));
+        out.push_str(&format!(
+            "Packages in system:   {}\n",
+            system_atoms + profile_atoms
+        ));
+        out.push_str(&format!("Required packages:    {}\n", graph.required.len()));
+        out.push_str(&format!("Number to remove:     {}\n", cleanlist.len()));
+        (out, err, 0)
+    }
+
+    /// The remove-mode graph `_calc_depclean` completes
+    /// (`resolver._complete_graph(required_sets=...)`): the installed packages
+    /// the world, system and protected sets pull in through their
+    /// dependencies (dynamic deps, the installed USE), and the runtime
+    /// dependencies nothing installed satisfies (`_initially_unsatisfied_deps`
+    /// with a priority above `UnmergeDepPriority.SOFT`, i.e. not DEPEND or
+    /// BDEPEND).
+    fn depclean_graph(&self, request: &EmergeRequest, resolver: &Resolver<'_>) -> DepcleanGraph {
+        // (atom, parent set name; None for the internal protected set).
+        let mut roots: Vec<(String, Option<&str>)> = Vec::new();
+        let has_args = !request.raw_targets.is_empty() || !request.sets.is_empty();
+        let deselect = request.options.deselect != crate::cli::YesNo::No;
+        let sorted = |mut atoms: Vec<String>| {
+            atoms.sort();
+            atoms.dedup();
+            atoms
+        };
+        if !(has_args && deselect) {
+            roots.extend(
+                sorted(self.world_atoms())
+                    .into_iter()
+                    .map(|atom| (atom, Some("@selected"))),
+            );
+        }
+        if let Some(profile) = &self.profile {
+            roots.extend(
+                sorted(profile.system_set.clone())
+                    .into_iter()
+                    .map(|atom| (atom, Some("@system"))),
+            );
+            roots.extend(
+                sorted(profile.profile_set.clone())
+                    .into_iter()
+                    .map(|atom| (atom, Some("@profile"))),
+            );
+        }
+        let fake = self.depclean_fake_vardb();
+        if has_args {
+            // Everything installed that no argument matches is protected.
+            for cpv in &fake {
+                if !request
+                    .targets
+                    .iter()
+                    .any(|atom| self.installed.match_atom(atom).contains(cpv))
+                {
+                    roots.push((format!("={cpv}"), None));
+                }
+            }
+        }
+        for cpv in &fake {
+            if self.package_matches_option_atoms(cpv, &request.options.exclude) {
+                roots.push((format!("={cpv}"), Some("@__excluded__")));
+            }
+        }
+        let best_match = |atom: &Atom| -> Option<String> {
+            self.installed
+                .match_atom(atom)
+                .into_iter()
+                .filter(|cpv| fake.contains(cpv))
+                .max_by(|left, right| crate::version::cpv_cmp(left, right))
+        };
+        let with_bdeps = request.options.with_bdeps != crate::cli::YesNo::No;
+        let mut graph = DepcleanGraph::default();
+        // _complete_graph pushes every set argument's atoms (sorted) onto
+        // _dep_stack and _create_graph pops it last in, first out. A selected
+        // package joins the graph at once and is pushed to be expanded later,
+        // so its dependencies are added depth first.
+        enum Pending<'a> {
+            Root(&'a str, Option<&'a str>),
+            Package(String),
+        }
+        let mut stack: Vec<Pending<'_>> = roots
+            .iter()
+            .map(|(atom, set)| Pending::Root(atom.as_str(), *set))
+            .collect();
+        while let Some(pending) = stack.pop() {
+            let cpv = match pending {
+                Pending::Root(root, set) => {
+                    let Ok(atom) = Atom::parse_with_options(root, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    else {
+                        continue;
+                    };
+                    let selected = self
+                        .best_retainable_installed(&atom)
+                        .filter(|cpv| fake.contains(cpv))
+                        .or_else(|| best_match(&atom));
+                    if let Some(cpv) = selected {
+                        if let Some(set) = set {
+                            graph.add_parent_atom(&cpv, set, root);
+                        }
+                        if graph.required.insert(cpv.clone()) {
+                            stack.push(Pending::Package(cpv));
+                        }
+                    }
+                    continue;
+                }
+                Pending::Package(cpv) => cpv,
+            };
+            let Some(metadata) = resolver.installed_dependency_metadata(&cpv) else {
+                continue;
+            };
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let reduce_options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in DEPCLEAN_DEP_KEYS {
+                let buildtime = matches!(key, "DEPEND" | "BDEPEND");
+                if buildtime && !with_bdeps {
+                    continue;
+                }
+                let Some(value) = metadata.raw(key) else {
+                    continue;
+                };
+                let Ok(nodes) = use_reduce(value, &reduce_options) else {
+                    continue;
+                };
+                // dep_zapdeps, for each || ( ) group as it is reached: a
+                // choice whose packages are all in the graph (the parent
+                // itself included), then one whose packages are all
+                // installed, else the first.
+                let mut tokens = Vec::new();
+                select_depclean_choice_atoms(&nodes, &mut tokens, &|token, in_graph| {
+                    match Atom::parse_with_options(token, SESSION_DEPENDENCY_ATOM_OPTIONS) {
+                        Ok(atom) if atom.blocker.is_none() => best_match(&atom)
+                            .is_some_and(|child| !in_graph || graph.required.contains(&child)),
+                        _ => true,
+                    }
+                });
+                for token in tokens {
+                    let Ok(atom) = Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    else {
+                        continue;
+                    };
+                    if atom.blocker.is_some() {
+                        continue;
+                    }
+                    match best_match(&atom) {
+                        // A package satisfying its own dependency records no
+                        // parent.
+                        Some(child) if child == cpv => {}
+                        Some(child) => {
+                            graph.add_parent_atom(&child, &cpv, &token);
+                            if graph.required.insert(child.clone()) {
+                                stack.push(Pending::Package(child));
+                            }
+                        }
+                        None if !buildtime => graph.unresolved.push((token, cpv.clone())),
+                        None => {}
+                    }
+                }
+            }
+        }
+        graph
+    }
+
+    /// The installed packages depclean's FakeVartree holds: one per slot,
+    /// a later cpv replacing an earlier one in the same slot
+    /// (`PackageVirtualDbapi.cpv_inject`).
+    fn depclean_fake_vardb(&self) -> Vec<String> {
+        let mut installed = self.installed.cpv_all();
+        installed.sort();
+        let mut by_slot: BTreeMap<(String, String), String> = BTreeMap::new();
+        for cpv in &installed {
+            let slot = self
+                .installed
+                .metadata(cpv)
+                .and_then(|metadata| metadata.slot.as_deref())
+                .unwrap_or("0");
+            let slot = slot.split('/').next().unwrap_or(slot).to_string();
+            by_slot.insert((crate::version::split_cpv(cpv).0, slot), cpv.clone());
+        }
+        let kept: HashSet<String> = by_slot.into_values().collect();
+        installed.retain(|cpv| kept.contains(cpv));
+        installed
+    }
+
+    /// `_calc_depclean`'s removal order: a digraph of the dependencies
+    /// between the packages being removed. With no edge, `unmerge` groups
+    /// them by cat/pn (`ordered = False`); otherwise nodes are sorted by
+    /// their parent count and popped as root nodes over the ignore levels
+    /// `[None] + range(UnmergeDepPriority.MIN, MAX + 1)`, one node at a
+    /// time once a level was ignored.
+    ///
+    /// The order the graph starts from (Portage iterates `clean_set`) and
+    /// how ties between root nodes are broken are not ported here: they
+    /// belong to the removal-order thread (T58). This walks the clean list
+    /// in the order `create_cleanlist` built it.
+    fn depclean_removal_order(
+        &self,
+        cleanlist: &[String],
+        resolver: &Resolver<'_>,
+    ) -> (Vec<String>, bool) {
+        let clean: HashSet<&str> = cleanlist.iter().map(String::as_str).collect();
+        let mut order: Vec<String> = Vec::new();
+        // child -> parent -> highest priority of the edges between them.
+        let mut parents: HashMap<String, BTreeMap<String, Vec<i32>>> = HashMap::new();
+        for node in cleanlist {
+            if !order.contains(node) {
+                order.push(node.clone());
+            }
+            let Some(metadata) = resolver.installed_dependency_metadata(node) else {
+                continue;
+            };
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let reduce_options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"] {
+                let Some(value) = metadata.raw(key) else {
+                    continue;
+                };
+                let Ok(nodes) = use_reduce(value, &reduce_options) else {
+                    continue;
+                };
+                let mut tokens = Vec::new();
+                select_depclean_choice_atoms(&nodes, &mut tokens, &|token, _| {
+                    dependency_token_satisfied(token, &self.installed)
+                });
+                for token in tokens {
+                    let Ok(atom) = Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    else {
+                        continue;
+                    };
+                    if atom.blocker.is_some() {
+                        continue;
+                    }
+                    let built = atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
+                    // UnmergeDepPriority.__int__.
+                    let priority = match key {
+                        "IDEPEND" => 0,
+                        "RDEPEND" if built => 0,
+                        "RDEPEND" => -1,
+                        "PDEPEND" => -2,
+                        _ => -3,
+                    };
+                    for child in self.installed.match_atom(&atom) {
+                        // A package's dependency on itself adds no edge.
+                        if !clean.contains(child.as_str()) || child == *node {
+                            continue;
+                        }
+                        if !order.contains(&child) {
+                            order.push(child.clone());
+                        }
+                        parents
+                            .entry(child)
+                            .or_default()
+                            .entry(node.clone())
+                            .or_default()
+                            .push(priority);
+                    }
+                }
+            }
+        }
+        if parents.values().all(BTreeMap::is_empty) {
+            return (order, false);
+        }
+        let refcount = |node: &String| parents.get(node).map_or(0, BTreeMap::len);
+        order.sort_by_key(|node| refcount(node));
+        let mut remaining = order;
+        let mut result = Vec::new();
+        while !remaining.is_empty() {
+            let mut picked = Vec::new();
+            let mut ignored = false;
+            for level in [None, Some(-3), Some(-2), Some(-1), Some(0)] {
+                picked = remaining
+                    .iter()
+                    .filter(|node| {
+                        !parents.get(*node).is_some_and(|edges| {
+                            edges.iter().any(|(parent, priorities)| {
+                                remaining.contains(parent)
+                                    && priorities
+                                        .iter()
+                                        .any(|priority| level.is_none_or(|ignore| *priority > ignore))
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !picked.is_empty() {
+                    ignored = level.is_some();
+                    break;
+                }
+            }
+            // calc_depclean raises AssertionError("no root nodes") when every
+            // level leaves none, which cannot happen: at the last level (MAX,
+            // 0) every UnmergeDepPriority, all of them <= 0, is ignored.
+            if picked.is_empty() {
+                unreachable!("no root nodes at UnmergeDepPriority.MAX");
+            }
+            if ignored {
+                picked.truncate(1);
+            }
+            remaining.retain(|node| !picked.contains(node));
+            result.extend(picked);
+        }
+        (result, true)
+    }
+
+    /// The preview `unmerge` prints under --pretend (_emerge/unmerge.py
+    /// `_unmerge_display`), for the "=cpv" arguments depclean passes it.
+    fn unmerge_preview(&self, cpvs: &[String], ordered: bool, quiet: bool) -> (String, String) {
+        let mut out = String::new();
+        let mut err = String::new();
+        if !quiet {
+            out.push_str("\n>>> These are the packages that would be unmerged:\n");
+        }
+        let mut all_selected = crate::pyset::str_set_order(cpvs);
+        // _unmerge_display: with `unmerge_action != "clean" and
+        // root_config.root == "/"` (RootConfig.root is settings["EROOT"], so
+        // under PORTAGE_OVERRIDE_EPREFIX=<tree> it is the tree path and
+        // nothing is protected; checked against the legacy with an unneeded
+        // installed sys-apps/portage, which it selects for removal), a
+        // package matching PORTAGE_PACKAGE_ATOM
+        // (sys-apps/portage) is moved from "selected" to "protected" (and
+        // out of all_selected) after an eerror saying Portage won't unmerge
+        // itself. That is the only way protected fills for depclean's
+        // "=cpv" arguments. (The same block also protects the package that
+        // owns the running Python interpreter, which diverge does not have.)
+        let live_root = self.eroot == Path::new("/");
+        let protected: Vec<String> = if live_root {
+            cpvs.iter()
+                .filter(|cpv| crate::version::split_cpv(cpv).0 == "sys-apps/portage")
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for cpv in &protected {
+            let message = format!(
+                "Not unmerging package {cpv} since there is no valid reason for Portage to unmerge itself."
+            );
+            for line in python_textwrap(&message, 75) {
+                err.push_str(&format!(" * {line}\n"));
+            }
+        }
+        all_selected.retain(|cpv| !protected.contains(cpv));
+        if all_selected.is_empty() {
+            out.push_str("\n>>> No packages selected for removal by unmerge\n");
+            return (out, err);
+        }
+        // pkgmap: one entry per argument; unordered, merged per cp in sorted
+        // order.
+        let mut pkgmap: Vec<(String, Vec<String>)> = Vec::new();
+        if ordered {
+            for cpv in cpvs {
+                pkgmap.push((crate::version::split_cpv(cpv).0, vec![cpv.clone()]));
+            }
+        } else {
+            let mut by_cp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for cpv in cpvs {
+                by_cp
+                    .entry(crate::version::split_cpv(cpv).0)
+                    .or_default()
+                    .push(cpv.clone());
+            }
+            pkgmap.extend(by_cp);
+        }
+        let version_of = |cpv: &str| -> String {
+            let version = crate::version::split_cpv(cpv).1.unwrap_or_default();
+            version.strip_suffix("-r0").map(str::to_string).unwrap_or(version)
+        };
+        for (cp, selected) in &pkgmap {
+            let mut selected = selected.clone();
+            selected.retain(|cpv| !protected.contains(cpv));
+            if selected.is_empty() {
+                continue;
+            }
+            selected.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+            let mut entry_protected: Vec<String> = protected
+                .iter()
+                .filter(|cpv| crate::version::split_cpv(cpv).0 == *cp)
+                .cloned()
+                .collect();
+            entry_protected.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+            let mut omitted: Vec<String> = self
+                .installed
+                .cpv_all()
+                .into_iter()
+                .filter(|cpv| crate::version::split_cpv(cpv).0 == *cp)
+                .filter(|cpv| {
+                    !selected.contains(cpv)
+                        && !entry_protected.contains(cpv)
+                        && !all_selected.contains(cpv)
+                })
+                .collect();
+            omitted.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+            if quiet {
+                out.push_str(&format!("{cp}: "));
+            } else {
+                out.push_str(&format!("\n {cp}\n"));
+            }
+            for (kind, list) in [
+                ("selected", &selected),
+                ("protected", &entry_protected),
+                ("omitted", &omitted),
+            ] {
+                if !quiet {
+                    out.push_str(&format!("{:>14}", format!("{kind}: ")));
+                }
+                if list.is_empty() {
+                    out.push_str("none ");
+                } else {
+                    for cpv in list {
+                        out.push_str(&version_of(cpv));
+                        out.push(' ');
+                    }
+                }
+                if !quiet {
+                    out.push('\n');
+                }
+            }
+            if quiet {
+                out.push('\n');
+            }
+        }
+        out.push_str(&format!(
+            "\nAll selected packages: {}\n",
+            all_selected
+                .iter()
+                .map(|cpv| format!("={cpv}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        if !quiet {
+            out.push_str("\n>>> 'Selected' packages are slated for removal.\n");
+            out.push_str(">>> 'Protected' and 'omitted' packages will not be removed.\n\n");
+        }
+        (out, err)
+    }
+
     /// Reports unsatisfied dependency atoms recorded by installed packages.
     pub fn broken_dependencies(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut broken = BTreeMap::new();
@@ -8323,6 +8967,122 @@ fn render_plan_with_missing_targets(
         None,
     );
     stdout + &stderr
+}
+
+/// The lines of `action_depclean`'s warning message (_emerge/actions.py),
+/// each printed after a " * " prefix.
+/// `{prog}` stands for the program name (`cli::program_name`).
+const DEPCLEAN_BANNER: [&str; 11] = [
+    "Always study the list of packages to be cleaned for any obvious",
+    "mistakes. Packages that are part of the world set will always",
+    "be kept.  They can be manually added to this set with",
+    "`{prog} --noreplace <atom>`.  Packages that are listed in",
+    "package.provided (see portage(5)) will be removed by",
+    "depclean, even if they are part of the world set.",
+    "",
+    "As a safety measure, depclean will not remove any packages",
+    "unless *all* required dependencies have been resolved.  As a",
+    "consequence of this, it often becomes necessary to run ",
+    "`{prog} --update --newuse --deep @world` prior to depclean.",
+];
+
+/// The dependency keys `_calc_depclean`'s remove-mode graph follows
+/// (`_add_pkg_deps`; DEPEND and BDEPEND are dropped by --with-bdeps=n).
+const DEPCLEAN_DEP_KEYS: [&str; 5] = ["RDEPEND", "PDEPEND", "IDEPEND", "DEPEND", "BDEPEND"];
+
+/// What `_calc_depclean`'s graph leaves behind: the installed packages it
+/// pulled in and the runtime dependencies nothing installed satisfies, as
+/// (atom, parent cpv) in the order they were met.
+#[derive(Debug, Default)]
+struct DepcleanGraph {
+    required: BTreeSet<String>,
+    unresolved: Vec<(String, String)>,
+    /// `_parent_atoms`: for each package, the (parent, atom) pairs that
+    /// pulled it in, a parent being a cpv or a set argument ("@selected").
+    /// The internal protected set is never recorded.
+    parent_atoms: HashMap<String, Vec<(String, String)>>,
+}
+
+impl DepcleanGraph {
+    fn add_parent_atom(&mut self, child: &str, parent: &str, atom: &str) {
+        let entry = self.parent_atoms.entry(child.to_string()).or_default();
+        let pair = (parent.to_string(), atom.to_string());
+        if !entry.contains(&pair) {
+            entry.push(pair);
+        }
+    }
+
+    /// `_calc_depclean`'s `show_parents` (--verbose): "<parent> requires
+    /// <atoms>" per parent, sorted.
+    fn show_parents(&self, child: &str) -> String {
+        let Some(parent_atoms) = self.parent_atoms.get(child).filter(|atoms| !atoms.is_empty())
+        else {
+            return String::new();
+        };
+        let mut by_parent: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (parent, atom) in parent_atoms {
+            match by_parent.iter_mut().find(|(name, _)| name == parent) {
+                Some((_, atoms)) => atoms.push(atom),
+                None => by_parent.push((parent, vec![atom])),
+            }
+        }
+        let mut lines: Vec<String> = by_parent
+            .into_iter()
+            .map(|(parent, atoms)| format!("{parent} requires {}", atoms.join(", ")))
+            .collect();
+        lines.sort();
+        let mut out = format!("  {child} pulled in by:\n");
+        for line in lines {
+            out.push_str(&format!("    {line}\n"));
+        }
+        out.push('\n');
+        out
+    }
+}
+
+/// The atoms an installed package's reduced dependency tree contributes in
+/// remove mode: every plain atom, and for each `|| ( )` group the choice
+/// `dep_zapdeps` picks against the vardb: the first whose atoms are all
+/// satisfied by packages in the graph, else the first whose atoms are all
+/// installed, else the first. `satisfied(token, in_graph)` tests one atom.
+fn select_depclean_choice_atoms(
+    nodes: &[Dep],
+    out: &mut Vec<String>,
+    satisfied: &dyn Fn(&str, bool) -> bool,
+) {
+    fn all_satisfied(choice: &Dep, in_graph: bool, satisfied: &dyn Fn(&str, bool) -> bool) -> bool {
+        let mut tokens = Vec::new();
+        select_depclean_choice_atoms(std::slice::from_ref(choice), &mut tokens, satisfied);
+        tokens.iter().all(|token| satisfied(token, in_graph))
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        match (&nodes[index], nodes.get(index + 1)) {
+            (Dep::Token(token), Some(Dep::Group(choices))) if token == "||" => {
+                let chosen = choices
+                    .iter()
+                    .find(|choice| all_satisfied(choice, true, satisfied))
+                    .or_else(|| {
+                        choices
+                            .iter()
+                            .find(|choice| all_satisfied(choice, false, satisfied))
+                    })
+                    .or_else(|| choices.first());
+                if let Some(choice) = chosen {
+                    select_depclean_choice_atoms(std::slice::from_ref(choice), out, satisfied);
+                }
+                index += 2;
+            }
+            (Dep::Token(token), _) => {
+                out.push(token.clone());
+                index += 1;
+            }
+            (Dep::Group(inner), _) => {
+                select_depclean_choice_atoms(inner, out, satisfied);
+                index += 1;
+            }
+        }
+    }
 }
 
 /// Whether emerge shows the "Calculating dependencies" spinner and its
