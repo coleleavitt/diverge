@@ -4711,16 +4711,20 @@ impl GraphBuilder<'_> {
         }) {
             return (selected, branch.clone());
         }
+        // Portage dep_zapdeps promotes a choice in front of an earlier one
+        // when it upgrades a package they share (e.g. `|| ( B:1 B:2 )`).
+        let ordered = self.promote_upgrades(candidates().collect());
         // 4. Avoid replacing an unmasked installed package with an older one
         // when another available branch does not require a downgrade.
-        if let Some((selected, branch)) =
-            candidates().find(|(_, b)| !self.branch_downgrades_unmasked(b))
+        if let Some((selected, branch)) = ordered
+            .iter()
+            .find(|(_, b)| !self.branch_downgrades_unmasked(b))
         {
-            return (selected, branch.clone());
+            return (*selected, (*branch).clone());
         }
         // 5. The first branch whose atoms are all available.
-        if let Some((selected, branch)) = candidates().next() {
-            return (selected, branch.clone());
+        if let Some((selected, branch)) = ordered.first() {
+            return (*selected, (*branch).clone());
         }
         // 6. Reuse a previously tried viable branch before selecting an
         // unavailable branch merely to manufacture a different failure.
@@ -4737,6 +4741,59 @@ impl GraphBuilder<'_> {
             })
             .map(|(selected, branch)| (selected, branch.clone()))
             .unwrap_or_default()
+    }
+
+    /// Portage `dep_zapdeps`: within a bin of satisfiable choices, each
+    /// choice (in order) is moved in front of the first earlier choice it
+    /// shares a package with when its selected versions of the shared
+    /// packages only upgrade (vercmp > 0) and never downgrade.
+    fn promote_upgrades<'b>(
+        &self,
+        mut choices: Vec<(usize, &'b Vec<DependencyAtom>)>,
+    ) -> Vec<(usize, &'b Vec<DependencyAtom>)> {
+        let cp_map = |branch: &[DependencyAtom]| -> BTreeMap<String, String> {
+            let mut map = BTreeMap::new();
+            for dependency in branch {
+                if dependency.blocker.is_some() {
+                    continue;
+                }
+                if let Some(cpv) = self.select_dependency(dependency) {
+                    map.insert(dependency.atom.cp(), cpv);
+                }
+            }
+            map
+        };
+        let originals: Vec<usize> = choices.iter().skip(1).map(|(index, _)| *index).collect();
+        for choice_1 in originals {
+            let position_1 = choices
+                .iter()
+                .position(|(index, _)| *index == choice_1)
+                .expect("choice present");
+            let map_1 = cp_map(choices[position_1].1);
+            for position_2 in 0..choices.len() {
+                if choices[position_2].0 == choice_1 {
+                    break;
+                }
+                let map_2 = cp_map(choices[position_2].1);
+                let mut has_upgrade = false;
+                let mut has_downgrade = false;
+                for (cp, version_1) in &map_1 {
+                    if let Some(version_2) = map_2.get(cp) {
+                        match crate::version::cpv_cmp(version_1, version_2) {
+                            std::cmp::Ordering::Greater => has_upgrade = true,
+                            std::cmp::Ordering::Less => has_downgrade = true,
+                            std::cmp::Ordering::Equal => {}
+                        }
+                    }
+                }
+                if has_upgrade && !has_downgrade {
+                    let moved = choices.remove(position_1);
+                    choices.insert(position_2, moved);
+                    break;
+                }
+            }
+        }
+        choices
     }
 
     fn viable_branch_indices(&self, branches: &[Vec<DependencyAtom>]) -> BTreeSet<usize> {

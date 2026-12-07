@@ -200,3 +200,33 @@ fn rebuilt_installed_package_drops_its_old_blockers() {
         ["dev-libs/C-2", "dev-libs/X-1", "app-misc/Q-1"]
     );
 }
+
+/// Portage `dep_zapdeps` promotes an any-of choice that upgrades a package
+/// shared with an earlier choice, so `|| ( B:1 B:2 )` pulls B:2; a blocker
+/// against B:2 is then left unsolved rather than avoided with B:1.
+#[test]
+fn any_of_prefers_upgraded_slot_even_when_it_is_blocked() {
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg(&[("RDEPEND", "|| ( dev-libs/B:1 dev-libs/B:2 ) app-misc/D")]),
+        ),
+        ("app-misc/D-1", pkg(&[("RDEPEND", "!dev-libs/B:2")])),
+        ("dev-libs/B-1", pkg_slot("1", &[])),
+        ("dev-libs/B-2", pkg_slot("2", &[])),
+    ]);
+    let installed = db(&[]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert!(matches!(outcome.error, Some(ResolveFailure::Blocked { .. })));
+
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[("RDEPEND", "|| ( dev-libs/B:1 dev-libs/B:2 )")])),
+        ("dev-libs/B-1", pkg_slot("1", &[])),
+        ("dev-libs/B-2", pkg_slot("2", &[])),
+    ]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/B-2", "app-misc/A-1"]);
+}
