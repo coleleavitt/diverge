@@ -1,0 +1,85 @@
+[
+  {
+    "thread": "T04",
+    "root_cause": "When a dependency cycle contained an unsatisfied build-time edge, topological_order reported a circular dependency before trying to break the cycle at a build-time edge an installed package already satisfies (soft in Portage's DepPrioritySatisfiedRange), so a resolution that failed on an unsolvable blocker had no merge list (and a blocker-free one failed outright).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "DEPEND": "dev-libs/B",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "DEPEND": "dev-libs/A",
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "When a dependency cycle contained an unsatisfied build-time edge, topological_order reported a circular dependency before trying to break the cycle at a build-time edge an installed package already satisfies (soft in Portage's DepPrioritySatisfiedRange), so a resolution that failed on an unsolvable blocker had no merge list (and a blocker-free one failed outright).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "DEPEND": "dev-libs/B",
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "DEPEND": "dev-libs/A",
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "When a dependency cycle contained an unsatisfied build-time edge, topological_order reported a circular dependency before trying to break the cycle at a build-time edge an installed package already satisfies (soft in Portage's DepPrioritySatisfiedRange), so a resolution that failed on an unsolvable blocker had no merge list (and a blocker-free one failed outright).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-2": {
+          "DEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "DEPEND": "dev-libs/A"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

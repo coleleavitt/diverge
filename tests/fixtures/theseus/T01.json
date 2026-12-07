@@ -96,5 +96,81 @@
         "@world"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port keyed an installed package's blockers by its cpv, so when a slot-operator rebuild (or --emptytree/--newuse) selected the same version for merge, the old installed blockers still blocked merges, and a weak blocker matching its owner's own slot blocked it; Portage's _validate_blockers drops a replaced installed package's blockers and skips matches in the owner's slot (pkg.slot_atom == parent.slot_atom) for !atom blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/X-1": {},
+        "app-misc/Q-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/C:="
+        },
+        "dev-libs/C-2": {
+          "EAPI": "5",
+          "SLOT": "0/2"
+        }
+      },
+      "installed": {
+        "app-misc/Q-1": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/X dev-libs/C:0/1="
+        },
+        "dev-libs/C-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        }
+      },
+      "world": [
+        "app-misc/Q"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world",
+        "dev-libs/X"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port keyed an installed package's blockers by its cpv, so when a slot-operator rebuild (or --emptytree/--newuse) selected the same version for merge, the old installed blockers still blocked merges, and a weak blocker matching its owner's own slot blocked it; Portage's _validate_blockers drops a replaced installed package's blockers and skips matches in the owner's slot (pkg.slot_atom == parent.slot_atom) for !atom blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-2": {
+          "RDEPEND": "!<app-misc/A-3"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port keyed an installed package's blockers by its cpv, so when a slot-operator rebuild (or --emptytree/--newuse) selected the same version for merge, the old installed blockers still blocked merges, and a weak blocker matching its owner's own slot blocked it; Portage's _validate_blockers drops a replaced installed package's blockers and skips matches in the owner's slot (pkg.slot_atom == parent.slot_atom) for !atom blockers.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-2": {
+          "RDEPEND": "!app-misc/A"
+        }
+      },
+      "installed": {
+        "app-misc/A-1": {}
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/A"
+      ]
+    }
   }
 ]
