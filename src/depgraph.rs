@@ -2127,13 +2127,7 @@ impl<'a> Resolver<'a> {
 
     fn matching_visible_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
         let mut matches = self.matching_available_for(atom, required_iuse);
-        matches.retain(|cpv| {
-            self.available
-                .metadata(cpv)
-                .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
-                && self.policy_rejection(cpv).is_none()
-                && !self.is_masked(cpv)
-        });
+        matches.retain(|cpv| self.ebuild_visible(cpv));
         match self.params.binary.ebuild_visibility {
             EbuildVisibility::Ignore => {}
             EbuildVisibility::Enforce => matches.retain(|cpv| {
@@ -2653,18 +2647,7 @@ impl<'a> Resolver<'a> {
             cpv,
             metadata,
         );
-        let accept_license = package_acceptance(
-            self.params.accept_license.as_deref(),
-            &self.params.profile_policy.package_license,
-            cpv,
-            metadata,
-        )
-        .map(|tokens| {
-            self.params
-                .profile_policy
-                .expand_license_tokens(tokens.iter())
-                .unwrap_or(tokens)
-        });
+        let accept_license = self.accepted_licenses(cpv, metadata);
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         let invalid = self.params.invalid_metadata_for(metadata, built);
         if !SUPPORTED_EAPIS.contains(&eapi) {
@@ -2694,6 +2677,52 @@ impl<'a> Resolver<'a> {
             license_policy_rejection(metadata, accept_license.as_deref(), use_flags)
                 .map(PolicyRejection::Other)
         }
+    }
+
+    /// The ACCEPT_LICENSE tokens (package.license applied, groups
+    /// expanded) that apply to `cpv`.
+    fn accepted_licenses(&self, cpv: &str, metadata: &PackageMetadata) -> Option<Vec<String>> {
+        package_acceptance(
+            self.params.accept_license.as_deref(),
+            &self.params.profile_policy.package_license,
+            cpv,
+            metadata,
+        )
+        .map(|tokens| {
+            self.params
+                .profile_policy
+                .expand_license_tokens(tokens.iter())
+                .unwrap_or(tokens)
+        })
+    }
+
+    /// `Package.visible` for an ebuild of the available db: accepted
+    /// keywords, no policy rejection (EAPI, invalid metadata, CHOST,
+    /// PROPERTIES, RESTRICT, LICENSE) and not package.mask'ed.
+    pub(crate) fn ebuild_visible(&self, cpv: &str) -> bool {
+        self.available
+            .metadata(cpv)
+            .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
+            && self.policy_rejection(cpv).is_none()
+            && !self.is_masked(cpv)
+    }
+
+    /// `Package.visible` for an installed package. `Package._eval_visiblity`
+    /// ignores the CHOST, EAPI.deprecated, KEYWORDS, PROPERTIES and RESTRICT
+    /// masks of an installed package, so only an unsupported EAPI, invalid
+    /// metadata, package.mask and LICENSE hide it.
+    pub(crate) fn installed_visible(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
+        let use_flags: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+        SUPPORTED_EAPIS.contains(&eapi)
+            && self.params.invalid_metadata_for(metadata, true).is_empty()
+            && !self.metadata_is_masked(cpv, metadata)
+            && license_policy_rejection(
+                metadata,
+                self.accepted_licenses(cpv, metadata).as_deref(),
+                &use_flags,
+            )
+            .is_none()
     }
 
     fn rejected_candidate(

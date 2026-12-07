@@ -500,7 +500,7 @@ pub fn paren_enclose(mylist: &[Dep]) -> String {
 /// `excludeall`, `subset`, `is_valid_flag`, and EAPI empty-group handling.
 ///
 /// `token_class` is a validation hook (the token itself is kept as a
-/// string); the `opconvert`, `flat` and `is_src_uri` modes are not yet
+/// string); the `opconvert` and `flat` modes are not yet
 /// ported. Constructing this struct keeps the supported surface explicit.
 pub struct UseReduceOptions<'a> {
     pub uselist: &'a [&'a str],
@@ -515,6 +515,17 @@ pub struct UseReduceOptions<'a> {
     /// conditional's flag is checked at its closing paren.
     pub token_class: Option<&'a dyn Fn(&str) -> Result<(), InvalidAtomError>>,
     pub empty_groups_always_true: bool,
+    /// Portage's `is_src_uri`: `->` rename arrows are allowed (if the
+    /// EAPI has `src_uri_arrows`) and `||` groups are not.
+    pub is_src_uri: bool,
+    /// The `eapi` argument, so far only read for `src_uri_arrows`
+    /// (`None` is `_get_eapi_attrs(None)`: every feature on).
+    pub eapi: Option<&'a str>,
+}
+
+/// Portage eapi.py `eapi_has_src_uri_arrows`: every EAPI but 0 and 1.
+pub fn eapi_has_src_uri_arrows(eapi: &str) -> bool {
+    !matches!(eapi, "0" | "1")
 }
 
 /// Matches Portage's permissive `_get_eapi_attrs(None)` default: empty
@@ -531,6 +542,8 @@ impl Default for UseReduceOptions<'_> {
             is_valid_flag: None,
             token_class: None,
             empty_groups_always_true: false,
+            is_src_uri: false,
+            eapi: None,
         }
     }
 }
@@ -545,6 +558,8 @@ struct UseReduceCtx<'a> {
     is_valid_flag: Option<&'a dyn Fn(&str) -> bool>,
     token_class: Option<&'a dyn Fn(&str) -> Result<(), InvalidAtomError>>,
     empty_groups_always_true: bool,
+    is_src_uri: bool,
+    eapi: Option<&'a str>,
 }
 
 fn valid_use_flag(flag: &str) -> bool {
@@ -651,6 +666,8 @@ fn use_reduce_ctx<'a>(options: &UseReduceOptions<'a>) -> UseReduceCtx<'a> {
         is_valid_flag: options.is_valid_flag,
         token_class: options.token_class,
         empty_groups_always_true: options.empty_groups_always_true,
+        is_src_uri: options.is_src_uri,
+        eapi: options.eapi,
     }
 }
 
@@ -670,9 +687,17 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
     let mut stack: Vec<Vec<Dep>> = vec![Vec::new()];
     let mut level = 0usize;
     let mut need_bracket = false;
+    // Set after a SRC_URI arrow: the next token must be a simple file name.
+    let mut need_simple_token = false;
+    let file_name_expected = |token: &str, pos: usize| {
+        InvalidDependString::plain(format!("expected: file name, got: '{token}', token {}", pos + 1))
+    };
 
     for (pos, &token) in mysplit.iter().enumerate() {
         if token == "(" {
+            if need_simple_token {
+                return Err(file_name_expected(token, pos));
+            }
             if mysplit.get(pos + 1) == Some(&")") {
                 return Err(InvalidDependString::plain(format!(
                     "expected: dependency string, got: ')', token {}",
@@ -688,6 +713,9 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
                     "expected: '(', got: ')', token {}",
                     pos + 1
                 )));
+            }
+            if need_simple_token {
+                return Err(file_name_expected(token, pos));
             }
             if level == 0 {
                 return Err(InvalidDependString::plain(format!(
@@ -739,6 +767,12 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
                 }
             }
         } else if token == "||" {
+            if ctx.is_src_uri {
+                return Err(InvalidDependString::plain(format!(
+                    "any-of dependencies are not allowed in SRC_URI: token {}",
+                    pos + 1
+                )));
+            }
             if need_bracket {
                 return Err(InvalidDependString::plain(format!(
                     "expected: '(', got: '||', token {}",
@@ -748,12 +782,25 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
             need_bracket = true;
             stack[level].push(Dep::token(token));
         } else if token == "->" {
-            // SRC_URI arrow handling is intentionally out of scope for the
-            // dependency-string reducer; reject it as a malformed token.
-            return Err(InvalidDependString::plain(format!(
-                "SRC_URI arrow are only allowed in SRC_URI: token {}",
-                pos + 1
-            )));
+            if need_simple_token {
+                return Err(file_name_expected(token, pos));
+            }
+            if !ctx.is_src_uri {
+                return Err(InvalidDependString::plain(format!(
+                    "SRC_URI arrow are only allowed in SRC_URI: token {}",
+                    pos + 1
+                )));
+            }
+            if let Some(eapi) = ctx.eapi
+                && !eapi_has_src_uri_arrows(eapi)
+            {
+                return Err(InvalidDependString::plain(format!(
+                    "SRC_URI arrow not allowed in EAPI {eapi}: token {}",
+                    pos + 1
+                )));
+            }
+            need_simple_token = true;
+            stack[level].push(Dep::token(token));
         } else {
             if need_bracket {
                 return Err(InvalidDependString::plain(format!(
@@ -761,8 +808,14 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
                     pos + 1
                 )));
             }
+            if need_simple_token && token.contains('/') {
+                // The last token was a SRC_URI arrow: a simple file name.
+                return Err(file_name_expected(token, pos));
+            }
             if token.ends_with('?') {
                 need_bracket = true;
+            } else if ctx.is_src_uri {
+                need_simple_token = false;
             } else if let Some(token_class) = ctx.token_class {
                 // use_reduce: `token = token_class(token, eapi=eapi,
                 // is_valid_flag=is_valid_flag)`; an InvalidAtom is re-raised as
@@ -787,6 +840,9 @@ fn reduce_tokens(ctx: &UseReduceCtx<'_>, depstr: &str) -> Result<Vec<Dep>, Inval
     }
     if need_bracket {
         return Err(InvalidDependString::plain("Missing '(' at end of string".to_string()));
+    }
+    if need_simple_token {
+        return Err(InvalidDependString::plain("Missing file name at end of string".to_string()));
     }
 
     Ok(stack.pop().expect("base level present"))

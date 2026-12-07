@@ -3649,7 +3649,9 @@ impl Session {
                 return (String::new(), problem);
             }
         }
-        if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
+        if request.action == EmergeAction::Search && request.options.sync_submodule.is_empty() {
+            self.search_streams(request)
+        } else if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
             self.merge_action_streams(request)
         } else {
             (self.dispatch_action(request), String::new())
@@ -3765,7 +3767,10 @@ impl Session {
                 let (stdout, stderr) = self.merge_action_streams(request);
                 stdout + &stderr
             }
-            EmergeAction::Search => self.search(&request.raw_targets),
+            EmergeAction::Search => {
+                let (stdout, stderr) = self.search_streams(request);
+                stdout + &stderr
+            }
             EmergeAction::Depclean if request.options.pretend => self.depclean_report(request),
             EmergeAction::Depclean => render_removal(self.depclean_action(request), "removed"),
             EmergeAction::Deselect => self.deselect_action(request),
@@ -6222,41 +6227,6 @@ impl Session {
         out
     }
 
-    /// Port of `emerge --search`/`-s`: lists available packages whose name
-    /// contains any search term (case-insensitive substring on the cp).
-    pub fn search(&self, terms: &[String]) -> String {
-        let mut seen_cps: BTreeSet<String> = BTreeSet::new();
-        let mut out = String::new();
-        for (cpv, _meta) in self.available.iter() {
-            let cp = crate::version::split_cpv(cpv).0;
-            if !seen_cps.insert(cp.clone()) {
-                continue;
-            }
-            let matches = terms.is_empty()
-                || terms
-                    .iter()
-                    .any(|t| cp.to_lowercase().contains(&t.to_lowercase()));
-            if matches {
-                let installed = !self.installed.match_str(&cp).unwrap_or_default().is_empty();
-                let latest = self
-                    .available
-                    .match_str(&cp)
-                    .ok()
-                    .and_then(|v| v.last().cloned())
-                    .unwrap_or_else(|| cp.clone());
-                out.push_str(&format!(
-                    "*  {cp}\n      Latest version available: {}\n      Installed: {}\n",
-                    crate::version::split_cpv(&latest).1.unwrap_or_default(),
-                    if installed { "yes" } else { "no" }
-                ));
-            }
-        }
-        if out.is_empty() {
-            out.push_str("No packages found.\n");
-        }
-        out
-    }
-
     /// Computes the depclean removal list from the world+system protected set
     /// and renders it (preview only — does not unmerge).
     pub fn depclean_report(&self, request: &EmergeRequest) -> String {
@@ -8209,6 +8179,15 @@ fn profile_paths(config_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
     Ok(Vec::new())
 }
 
+impl Session {
+    /// The profile Portage names in the descriptions of the @system and
+    /// @profile sets: the last profile of the stack, /etc/portage/profile
+    /// left out (`PackagesSystemSet`'s `desc_profile`).
+    pub(crate) fn profile_location(&self) -> Option<PathBuf> {
+        profile_paths(&self.config_root).ok()?.last().cloned()
+    }
+}
+
 fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
     ["etc/portage/make.profile", "etc/make.profile"]
         .into_iter()
@@ -9351,7 +9330,7 @@ fn close_matches<'a>(word: &str, possibilities: impl Iterator<Item = &'a str>) -
 /// The total size of `SequenceMatcher(None, a, b).get_matching_blocks()`
 /// (no junk; autojunk only applies to sequences of 200+ items, which
 /// package names never reach).
-fn matching_characters(a: &[char], b: &[char]) -> usize {
+pub(crate) fn matching_characters(a: &[char], b: &[char]) -> usize {
     let mut b2j: HashMap<char, Vec<usize>> = HashMap::new();
     for (j, ch) in b.iter().enumerate() {
         b2j.entry(*ch).or_default().push(j);

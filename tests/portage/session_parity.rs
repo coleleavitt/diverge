@@ -251,9 +251,28 @@ fn search_action_lists_matching_packages() {
         report.contains("Latest version available"),
         "search: {report}"
     );
-    // A non-matching term yields no packages.
+    // A non-matching term yields no packages. search.py output() has no
+    // "No packages found" text: it prints the header, Searching... and a
+    // zero count.
     let empty = session.search(&["zzznotreal".to_string()]);
+    assert!(empty.contains("[ Results for search key : zzznotreal ]"), "empty search: {empty}");
+    assert!(empty.contains("[ Applications found : 0 ]"), "empty search: {empty}");
+    assert!(!empty.contains("*  "), "empty search: {empty}");
+    // The verbose entry prints the package's DESCRIPTION (search.output()'s
+    // "Description:" line), here a text that reads like a stub message.
+    write(
+        &dir.path().join("var/db/repos/gentoo/app-text/hintpkg/hintpkg-1.ebuild"),
+        &ebuild(&[
+            ("EAPI", "7"),
+            ("SLOT", "0"),
+            ("KEYWORDS", "amd64"),
+            ("DESCRIPTION", "No packages found here"),
+        ]),
+    );
+    let session = Session::load(dir.path(), dir.path()).expect("session");
+    let empty = session.search(&["hintpkg".to_string()]);
     assert!(empty.contains("No packages found"), "empty search: {empty}");
+    assert!(empty.contains("      Description:   No packages found here\n"), "{empty}");
 }
 
 #[test]
