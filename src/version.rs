@@ -26,6 +26,22 @@ pub fn vercmp(left: &str, right: &str) -> Ordering {
     Version::parse(left).cmp(&Version::parse(right))
 }
 
+/// Portage's `vercmp` with its `None` answer: identical strings compare
+/// equal before any parsing, then both sides must match `ver_regexp`
+/// (whose trailing `$` also accepts one final newline), else `None`.
+/// See `portage.versions.vercmp`.
+pub fn vercmp_checked(left: &str, right: &str) -> Option<Ordering> {
+    if left == right {
+        return Some(Ordering::Equal);
+    }
+    let left = left.strip_suffix('\n').unwrap_or(left);
+    let right = right.strip_suffix('\n').unwrap_or(right);
+    if !is_version(left) || !is_version(right) {
+        return None;
+    }
+    Some(vercmp(left, right))
+}
+
 impl<'a> Version<'a> {
     pub fn parse(input: &'a str) -> Self {
         let (without_revision, revision) = strip_revision(input);
@@ -201,25 +217,32 @@ fn compare_suffixes(left: &[Suffix], right: &[Suffix]) -> Ordering {
     Ordering::Equal
 }
 
-/// Returns true when `input` looks like a Portage version string
-/// (starts with a digit, optional `_suffix`/`-rN`). Used by `dep` helpers
-/// and cpv sorting. Wildcard atom tokens are intentionally rejected here;
-/// see `atom.rs` for the wildcard-aware variant used during atom parsing.
+/// Returns true when `input` is a Portage version string, i.e. it matches
+/// `ver_regexp` in `portage.versions`:
+/// `(\d+)((\.\d+)*)([a-z]?)((_(pre|p|beta|alpha|rc)\d*)*)(-r(\d+))?`.
+/// Used by `dep` helpers and cpv sorting. Wildcard atom tokens are
+/// intentionally rejected here; see `atom.rs` for the wildcard-aware variant
+/// used during atom parsing.
 pub fn is_version(input: &str) -> bool {
-    if input.is_empty() {
-        return false;
-    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let without_revision = match input.rsplit_once("-r") {
-        Some((base, rev)) if !base.is_empty() && rev.chars().all(|c| c.is_ascii_digit()) => base,
+        Some((base, rev)) if digits(rev) => base,
         _ => input,
     };
-    without_revision
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
-        && without_revision
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    let mut parts = without_revision.split('_');
+    let base = parts.next().unwrap_or_default();
+    let base = match base.as_bytes().last() {
+        Some(b) if b.is_ascii_lowercase() => &base[..base.len() - 1],
+        _ => base,
+    };
+    base.split('.').all(digits)
+        && parts.all(|token| {
+            ["alpha", "beta", "pre", "rc", "p"].iter().any(|name| {
+                token
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
 }
 
 /// Splits a `category/package-version` string into its `cp` and optional
