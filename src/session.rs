@@ -469,17 +469,19 @@ impl Session {
             .with_use_tokens(use_tokens)
             .with_update(request.options.update)
             .with_update_if_installed(request.options.update_if_installed)
-            // Portage create_depgraph_params: --noreplace and --reinstall
-            // imply selective; --selective=n removes it again.
+            // Portage create_depgraph_params: --newrepo, --reinstall,
+            // --noreplace, --changed-deps and --changed-slot imply selective
+            // (--update and --newuse are carried by their own params);
+            // --reinstall-atoms is not in that list. The pops for --emptytree
+            // and --selective=n live in with_selective_dropped below, the one
+            // place that removes selective.
             .with_selective(
-                request.options.selective_value != crate::cli::YesNo::No
-                    && (request.options.selective
-                        || request.options.noreplace
-                        || request.options.reinstall.is_some()
-                        || request.options.newrepo
+                request.options.selective
+                    || request.options.noreplace
+                    || request.options.reinstall.is_some()
+                    || request.options.newrepo
                     || request.options.changed_deps.is_yes()
-                    || request.options.changed_slot.is_yes()
-                        || !request.options.reinstall_atoms.is_empty()),
+                    || request.options.changed_slot.is_yes(),
             )
             .with_newuse(
                 request.options.newuse
@@ -494,7 +496,18 @@ impl Session {
             .with_dynamic_deps(
                 request.options.dynamic_deps != crate::cli::YesNo::No && !request.options.nodeps,
             )
+            .with_built_build_deps(built_build_deps(&request.options))
             .with_emptytree(request.options.emptytree)
+            // create_depgraph_params pops 'selective' for --emptytree
+            // (`if "--emptytree" in myopts: ... myparams.pop("selective", None)`)
+            // and, last of all, for --selective=n
+            // (`if myopts.get("--selective") == "n": myparams.pop("selective", None)`),
+            // whatever implied it: --update, --newuse, --noreplace, ... The
+            // resolver reads that through its selective_target().
+            .with_selective_dropped(
+                request.options.emptytree
+                    || request.options.selective_value == crate::cli::YesNo::No,
+            )
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
             .with_complete_graph(request.options.complete_graph)
@@ -7576,6 +7589,27 @@ fn version_without_revision(cpv: &str) -> String {
             }
         },
     )
+}
+
+/// Portage's create_depgraph_params: `bdeps` is the --with-bdeps value when
+/// given, else "auto" unless --with-bdeps-auto=n or --usepkg is in myopts
+/// (emerge_main adds --usepkg for --usepkgonly, --getbinpkg and
+/// --getbinpkgonly). The non-removal resolver traverses a built package's
+/// build-time deps only for "y" and "auto" (depgraph._add_pkg_deps).
+fn built_build_deps(options: &EmergeOptions) -> bool {
+    match options.with_bdeps {
+        crate::cli::YesNo::Yes => true,
+        crate::cli::YesNo::No => false,
+        crate::cli::YesNo::Unset => {
+            // EmergeRequest::parse already folds --usepkgonly into usepkg
+            // (cli::normalize_options); it is listed here as emerge_main does.
+            let usepkg = options.usepkg
+                || options.usepkgonly
+                || options.getbinpkg.is_yes()
+                || options.getbinpkgonly.is_yes();
+            options.with_bdeps_auto != crate::cli::YesNo::No && !usepkg
+        }
+    }
 }
 
 fn autounmask_enabled(options: &EmergeOptions) -> bool {

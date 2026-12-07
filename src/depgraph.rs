@@ -288,6 +288,10 @@ pub struct ResolveParams {
     /// `--selective`: only merge requested targets when another resolver
     /// control, such as update or newuse, makes replacement necessary.
     pub selective: bool,
+    /// Portage's create_depgraph_params pops 'selective' for --emptytree and
+    /// --selective=n after every option that implies it (--update, --newuse,
+    /// --noreplace, ...), so arguments are reinstalled even with --update.
+    pub selective_dropped: bool,
     /// When true, propose keyword changes (accept `~arch`) for packages that
     /// are only available unstable, instead of failing (`--autounmask`).
     pub autounmask: bool,
@@ -318,6 +322,11 @@ pub struct ResolveParams {
     pub changed_deps: bool,
     /// Use current source dependency metadata while traversing installed nodes.
     pub dynamic_deps: bool,
+    /// Whether create_depgraph_params put "bdeps" ("y" or "auto") into the
+    /// depgraph params. Without it, depgraph._add_pkg_deps sets
+    /// `ignore_build_time_deps` for a built package, so the DEPEND/BDEPEND of
+    /// an installed package go to `_ignored_deps` and are never traversed.
+    pub built_build_deps: bool,
     /// `--emptytree`: resolve as if no installed package satisfies dependencies.
     pub emptytree: bool,
     /// `--with-test-deps`: include `test?` dependencies for packages matched by
@@ -395,6 +404,7 @@ impl Default for ResolveParams {
             use_mask: BTreeSet::new(),
             noreplace: false,
             selective: false,
+            selective_dropped: false,
             autounmask: false,
             autounmask_keep_keywords: false,
             update: false,
@@ -405,6 +415,7 @@ impl Default for ResolveParams {
             changed_use_only: false,
             changed_deps: false,
             dynamic_deps: false,
+            built_build_deps: true,
             emptytree: false,
             with_test_deps: false,
             soname_deps: false,
@@ -572,7 +583,19 @@ impl ResolveParams {
     }
 
     pub fn with_selective(mut self, enabled: bool) -> Self {
-        self.selective = enabled;
+        // A popped "selective" stays popped whatever the builder order.
+        self.selective = enabled && !self.selective_dropped;
+        self
+    }
+
+    /// Drops selective mode whatever other option implies it (Portage's
+    /// create_depgraph_params: `myparams.pop("selective")` for --emptytree
+    /// and --selective=n).
+    pub fn with_selective_dropped(mut self, dropped: bool) -> Self {
+        self.selective_dropped = dropped;
+        if dropped {
+            self.selective = false;
+        }
         self
     }
 
@@ -600,6 +623,13 @@ impl ResolveParams {
 
     pub fn with_changed_deps(mut self, enabled: bool) -> Self {
         self.changed_deps = enabled;
+        self
+    }
+
+    /// Sets whether the build-time deps of built (installed) packages are
+    /// traversed (create_depgraph_params' "bdeps" param is "y" or "auto").
+    pub fn with_built_build_deps(mut self, enabled: bool) -> Self {
+        self.built_build_deps = enabled;
         self
     }
 
@@ -2590,6 +2620,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn selective_target(&self) -> bool {
+        if self.params.selective_dropped {
+            return false;
+        }
         self.params.update
             || self.params.selective
             || self.params.noreplace
@@ -4619,7 +4652,14 @@ impl GraphBuilder<'_> {
                 // `collect_installed_blockers`, traversed or not.
                 continue;
             } else {
-                // Portage's _add_pkg_deps gives a built package's build-time
+                // Portage's _add_pkg_deps sets ignore_build_time_deps for a
+                // built package unless the "bdeps" param is "y" or "auto";
+                // those deps get `ignored=True` and _add_pkg_dep_string puts
+                // them in _ignored_deps instead of adding them.
+                if dependency.kind.is_build() && !self.resolver.params.built_build_deps {
+                    continue;
+                }
+                // Otherwise _add_pkg_deps gives a built package's build-time
                 // dependencies an optional priority, and _add_dep drops an
                 // optional dependency nothing can satisfy ("This is an
                 // unnecessary build-time dep") instead of failing on it.

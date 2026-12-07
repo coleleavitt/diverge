@@ -344,3 +344,107 @@ fn write_world(root: &Path, atoms: &[&str]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, atoms.join("\n") + "\n").unwrap();
 }
+
+/// Portage's `create_depgraph_params`: "bdeps" is the --with-bdeps value,
+/// else "auto" unless --with-bdeps-auto=n or --usepkg (which emerge_main adds
+/// for --getbinpkg too). `depgraph._add_pkg_deps` only traverses an installed
+/// package's DEPEND/BDEPEND (optional priority) for "y" and "auto"; otherwise
+/// they are ignored deps, so --deep does not update them.
+#[test]
+fn installed_build_deps_follow_the_bdeps_param() {
+    let root = tempfile::tempdir().unwrap();
+    let available = db(&[
+        ("dev-util/host-1", metadata("gentoo", "0", &[("BDEPEND", "dev-util/maker")])),
+        ("dev-util/maker-1", metadata("gentoo", "0", &[])),
+        ("dev-util/maker-2", metadata("gentoo", "0", &[])),
+    ]);
+    let installed = db(&[
+        ("dev-util/host-1", metadata("gentoo", "0", &[("BDEPEND", "dev-util/maker")])),
+        ("dev-util/maker-1", metadata("gentoo", "0", &[])),
+    ]);
+    let session = session(root.path(), available, installed);
+
+    for extra in [None, Some("--with-bdeps=y"), Some("--with-bdeps-auto=n")]
+        .into_iter()
+        .chain([
+            Some("--with-bdeps=n"),
+            Some("--usepkg"),
+            Some("--usepkgonly"),
+            Some("--getbinpkg"),
+        ])
+    {
+        let mut args = vec!["--update", "--deep"];
+        args.extend(extra);
+        args.push("dev-util/host");
+        let request = EmergeRequest::parse(args).unwrap();
+        let params = session.resolve_params(&request);
+        let traversed = matches!(extra, None | Some("--with-bdeps=y"));
+        assert_eq!(params.built_build_deps, traversed, "{extra:?}");
+        let outcome = session.resolve(&request);
+        assert_eq!(outcome.error, None, "{extra:?}: {outcome:?}");
+        let expected: &[&str] = if traversed { &["dev-util/maker-2"] } else { &[] };
+        assert_eq!(outcome.mergelist, expected, "{extra:?}: {outcome:?}");
+    }
+}
+
+/// Portage's `create_depgraph_params` sets "selective" for --update,
+/// --newrepo, --newuse, --reinstall, --noreplace, --changed-deps,
+/// --changed-slot and --selective; --reinstall-atoms is not among them, so an
+/// installed argument is still reinstalled with it.
+#[test]
+fn reinstall_atoms_do_not_imply_selective() {
+    let root = tempfile::tempdir().unwrap();
+    let available = db(&[
+        ("dev-util/host-1", metadata("gentoo", "0", &[])),
+        ("dev-util/other-1", metadata("gentoo", "0", &[])),
+    ]);
+    let installed = db(&[("dev-util/host-1", metadata("gentoo", "0", &[]))]);
+    let session = session(root.path(), available, installed);
+
+    let request =
+        EmergeRequest::parse(["--reinstall-atoms=dev-util/other", "dev-util/host"]).unwrap();
+    assert!(!session.resolve_params(&request).selective);
+    let outcome = session.resolve(&request);
+    assert_eq!(outcome.error, None, "{outcome:?}");
+    assert_eq!(outcome.mergelist, ["dev-util/host-1"], "{outcome:?}");
+
+    for option in ["--newrepo", "--changed-deps=y", "--changed-slot=y", "--noreplace"] {
+        let request = EmergeRequest::parse([option, "dev-util/host"]).unwrap();
+        assert!(session.resolve_params(&request).selective, "{option}");
+    }
+}
+
+/// Portage's `create_depgraph_params` pops "selective" for --emptytree
+/// (`if "--emptytree" in myopts: ... myparams.pop("selective", None)`) and,
+/// last of all, for --selective=n (`if myopts.get("--selective") == "n":
+/// myparams.pop("selective", None)`), whatever implied it. Without
+/// "selective" an argument installed at its best version is reinstalled.
+#[test]
+fn popped_selective_reinstalls_an_installed_argument() {
+    let root = tempfile::tempdir().unwrap();
+    let available = db(&[("dev-util/kept-1", metadata("gentoo", "0", &[]))]);
+    let installed = db(&[("dev-util/kept-1", metadata("gentoo", "0", &[]))]);
+    let session = session(root.path(), available, installed);
+
+    for args in [
+        ["--update", "--selective=n", "dev-util/kept"],
+        ["--newuse", "--selective=n", "dev-util/kept"],
+        ["--noreplace", "--selective=n", "dev-util/kept"],
+        ["--emptytree", "--noreplace", "dev-util/kept"],
+    ] {
+        let request = EmergeRequest::parse(args).unwrap();
+        let params = session.resolve_params(&request);
+        assert!(params.selective_dropped, "{args:?}");
+        assert!(!params.selective, "{args:?}");
+        let outcome = session.resolve(&request);
+        assert_eq!(outcome.error, None, "{args:?}: {outcome:?}");
+        assert_eq!(outcome.mergelist, ["dev-util/kept-1"], "{args:?}: {outcome:?}");
+    }
+
+    // The control: --update alone keeps "selective" and merges nothing.
+    let request = EmergeRequest::parse(["--update", "dev-util/kept"]).unwrap();
+    assert!(!session.resolve_params(&request).selective_dropped);
+    let outcome = session.resolve(&request);
+    assert_eq!(outcome.error, None, "{outcome:?}");
+    assert!(outcome.mergelist.is_empty(), "{outcome:?}");
+}

@@ -1,0 +1,296 @@
+[
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5"
+        },
+        "app-misc/tool-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/top"
+      ],
+      "user_config": {},
+      "args": [
+        "-uD",
+        "--with-bdeps=n",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5"
+        },
+        "app-misc/tool-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/top"
+      ],
+      "user_config": {},
+      "args": [
+        "-uDk",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5"
+        },
+        "app-misc/tool-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/top"
+      ],
+      "user_config": {},
+      "args": [
+        "-uDK",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5"
+        },
+        "app-misc/tool-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/top"
+      ],
+      "user_config": {},
+      "args": [
+        "-uD",
+        "--with-bdeps-auto=n",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5"
+        },
+        "app-misc/tool-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/top-1": {
+          "EAPI": "5",
+          "DEPEND": "app-misc/tool",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/tool-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/top"
+      ],
+      "user_config": {},
+      "args": [
+        "-uDg",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5"
+        },
+        "app-misc/b-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--reinstall-atoms=app-misc/b",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-u",
+        "--selective=n",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-e",
+        "--noreplace",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T140",
+    "root_cause": "The port always traversed installed packages' build-time deps under --deep (Portage's create_depgraph_params leaves bdeps unset for --with-bdeps=n, --with-bdeps-auto=n and --usepkg/-K/-g, so _add_pkg_deps ignores them), made --reinstall-atoms imply selective, and kept selective under --emptytree or --selective=n combined with --update/--newuse/--noreplace, where create_depgraph_params pops it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-N",
+        "--selective=n",
+        "app-misc/a"
+      ]
+    }
+  }
+]
