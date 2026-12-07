@@ -606,3 +606,75 @@ fn every_owner_of_a_blocker_resolved_by_an_uninstall_waits() {
         );
     }
 }
+
+fn with_iuse(
+    mut meta: diverge::dbapi::PackageMetadata,
+    iuse: &[&str],
+    used: &[&str],
+) -> diverge::dbapi::PackageMetadata {
+    meta.eapi = Some("5".to_string());
+    meta.iuse = iuse.iter().map(|flag| flag.to_string()).collect();
+    meta.use_enabled = used.iter().map(|flag| flag.to_string()).collect();
+    meta
+}
+
+/// `_validate_blockers` reads an installed package's blockers through
+/// `portage.dep_check(..., myuse=self._pkg_use_enabled(pkg))`, whose
+/// `_expand_new_virtuals` evaluates conditional USE deps against the built
+/// USE: `flag?` binds to `flag` or drops it, `!flag?` to `-flag` or
+/// nothing, `flag=`/`!flag=` to `flag`/`-flag` (defaults kept). The
+/// blocker is matched and listed in that evaluated form (checked against
+/// emerge with local_check).
+#[test]
+fn installed_owner_blocker_use_conditionals_follow_its_built_use() {
+    let available = db(&[("x/b-1", with_iuse(pkg(&[]), &["foo", "bar"], &[]))]);
+    // (dependency, owner's built USE, expected blocker line or none)
+    for (dep, built, expected) in [
+        ("!x/b[foo?]", &["foo"][..], Some("!x/b[foo]")),
+        ("!x/b[foo?]", &[][..], Some("!x/b")),
+        ("!x/b[!foo?]", &["foo"][..], Some("!x/b")),
+        ("!x/b[!foo=]", &[][..], Some("!x/b[foo]")),
+        ("!x/b[!bar(-)?]", &["foo"][..], Some("!x/b[-bar(-)]")),
+        (
+            "!x/b[foo(-)?,bar(+)=]",
+            &["foo"][..],
+            Some("!x/b[foo(-),-bar(+)]"),
+        ),
+        // Evaluated to `!x/b[-foo]`, which the merged x/b (foo on) does not match.
+        ("!x/b[!foo?]", &[][..], None),
+    ] {
+        let installed = db(&[(
+            "x/a-1",
+            with_iuse(pkg(&[("RDEPEND", dep)]), &["foo", "bar"], built),
+        )]);
+        let params = ResolveParams::default()
+            .with_use(["foo"])
+            .with_protected_atoms(["x/a"]);
+        let outcome = Resolver::new(&available, &installed, params).resolve(&["x/b"]);
+        let mut want = vec!["x/b-1".to_string()];
+        want.extend(expected.map(str::to_string));
+        assert_eq!(outcome.mergelist, want, "{dep} with USE {built:?}");
+    }
+}
+
+/// A blocker of a package selected for merge is matched against the other
+/// merges' configured USE (`_pkg_use_enabled`), not their IUSE defaults
+/// (checked against emerge with local_check).
+#[test]
+fn merge_blocker_use_deps_match_configured_use() {
+    for (dep, blocked) in [("!x/b[foo]", true), ("!x/b[-foo]", false)] {
+        let available = db(&[
+            ("x/a-1", with_iuse(pkg(&[("RDEPEND", dep)]), &["foo"], &[])),
+            ("x/b-1", with_iuse(pkg(&[]), &["foo"], &[])),
+        ]);
+        let installed = db(&[]);
+        let params = ResolveParams::default().with_use(["foo"]);
+        let outcome = Resolver::new(&available, &installed, params).resolve(&["x/a", "x/b"]);
+        let mut want = vec!["x/a-1".to_string(), "x/b-1".to_string()];
+        if blocked {
+            want.push(dep.to_string());
+        }
+        assert_eq!(outcome.mergelist, want, "{dep}");
+        assert_eq!(outcome.error.is_some(), blocked, "{dep}");
+    }
+}

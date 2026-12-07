@@ -7968,6 +7968,20 @@ impl GraphBuilder<'_> {
             .next()
     }
 
+    /// Whether package `cpv` selected for merge matches `blocker`.
+    /// _validate_blockers matches a blocker atom against the graph's
+    /// packages, whose USE is the configured one (`_pkg_use_enabled`), so
+    /// the blocker's USE deps are judged against that, not the ebuild's IUSE
+    /// defaults.
+    fn merge_matches_blocker(&self, cpv: &str, blocker: &Atom) -> bool {
+        let mut bare = blocker.clone();
+        bare.blocker = None;
+        self.resolver
+            .matching_available(&bare)
+            .iter()
+            .any(|matched| matched == cpv)
+    }
+
     /// Every package selected for merge that the blocker leaves unresolved
     /// (see `blocked_merge`).
     fn blocked_merges(&self, blocker: &Atom, owner: &str, owner_installed: bool) -> Vec<&String> {
@@ -7988,7 +8002,7 @@ impl GraphBuilder<'_> {
         self.selected
             .iter()
             .filter(|cpv| {
-                package_matches_atom(self.resolver.available, cpv, blocker)
+                self.merge_matches_blocker(cpv, blocker)
                     && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
             })
             .collect()
@@ -8023,7 +8037,18 @@ impl GraphBuilder<'_> {
                 };
                 let mut atoms = Vec::new();
                 collect_blocker_atoms(&reduced, &mut atoms);
-                for atom in atoms {
+                // _validate_blockers reads them through portage.dep_check with
+                // myuse=self._pkg_use_enabled(pkg), and _expand_new_virtuals
+                // evaluates each atom's conditional USE deps (`flag?`,
+                // `!flag=`, ...) against those flags, so the blocker matches
+                // and is listed in its evaluated form.
+                let mut bound: Vec<(Atom, Option<bool>)> =
+                    atoms.into_iter().map(|atom| (atom, None)).collect();
+                let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+                if bind_parent_use_deps(&mut bound, &use_enabled).is_err() {
+                    continue;
+                }
+                for (atom, _) in bound {
                     let entry = (atom, cpv.clone(), true);
                     if !self.blockers.contains(&entry) {
                         self.blockers.push(entry);

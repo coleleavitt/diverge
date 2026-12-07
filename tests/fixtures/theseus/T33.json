@@ -1,0 +1,121 @@
+[
+  {
+    "thread": "T33",
+    "root_cause": "Blockers of installed packages kept their conditional USE deps unevaluated (e.g. !x/b[foo?]) and blockers were matched against a merge's IUSE defaults instead of its configured USE, while Portage's _validate_blockers evaluates installed blockers with the built USE through dep_check and matches against _pkg_use_enabled, so the port dropped, kept or misrendered blocker and [uninstall] entries in the merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "x/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar"
+        }
+      },
+      "installed": {
+        "x/a-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar",
+          "USE": "foo",
+          "RDEPEND": "!x/b[foo?]"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "x/b"
+      ]
+    }
+  },
+  {
+    "thread": "T33",
+    "root_cause": "Blockers of installed packages kept their conditional USE deps unevaluated (e.g. !x/b[foo?]) and blockers were matched against a merge's IUSE defaults instead of its configured USE, while Portage's _validate_blockers evaluates installed blockers with the built USE through dep_check and matches against _pkg_use_enabled, so the port dropped, kept or misrendered blocker and [uninstall] entries in the merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "x/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar"
+        }
+      },
+      "installed": {
+        "x/a-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar",
+          "USE": "",
+          "RDEPEND": "!x/b[!foo=]"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "x/b"
+      ]
+    }
+  },
+  {
+    "thread": "T33",
+    "root_cause": "Blockers of installed packages kept their conditional USE deps unevaluated (e.g. !x/b[foo?]) and blockers were matched against a merge's IUSE defaults instead of its configured USE, while Portage's _validate_blockers evaluates installed blockers with the built USE through dep_check and matches against _pkg_use_enabled, so the port dropped, kept or misrendered blocker and [uninstall] entries in the merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "x/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar"
+        }
+      },
+      "installed": {
+        "x/a-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar",
+          "USE": "foo",
+          "RDEPEND": "!x/b[foo(+)?,bar(-)=]"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "x/b"
+      ]
+    }
+  },
+  {
+    "thread": "T33",
+    "root_cause": "Blockers of installed packages kept their conditional USE deps unevaluated (e.g. !x/b[foo?]) and blockers were matched against a merge's IUSE defaults instead of its configured USE, while Portage's _validate_blockers evaluates installed blockers with the built USE through dep_check and matches against _pkg_use_enabled, so the port dropped, kept or misrendered blocker and [uninstall] entries in the merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "x/a-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "RDEPEND": "!x/b[foo]"
+        },
+        "x/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "x/a",
+        "x/b"
+      ]
+    }
+  }
+]
