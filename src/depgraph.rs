@@ -422,6 +422,10 @@ pub struct ResolveParams {
     /// autounmask change, backtracking stops unless --autounmask-backtrack=y.
     /// Set on the reruns that apply the needed USE changes.
     pub autounmask_halts_backtrack: bool,
+    /// `--autounmask-backtrack=y`: `_backtrack_depgraph` keeps backtracking
+    /// after a run recorded an autounmask change (need_config_change is
+    /// ignored).
+    pub autounmask_backtrack: bool,
     /// Whether Portage's autounmask levels may change USE
     /// (`_autounmask_levels` with allow_use_changes): off for
     /// --autounmask=n or --autounmask-use=n.
@@ -486,6 +490,7 @@ impl Default for ResolveParams {
             onlydeps: false,
             argument_cps: BTreeSet::new(),
             autounmask_halts_backtrack: false,
+            autounmask_backtrack: false,
             autounmask_use_changes: true,
             use_overrides: BTreeMap::new(),
         }
@@ -532,6 +537,11 @@ impl ResolveParams {
 
     pub fn with_autounmask_keep_keywords(mut self, keep: bool) -> Self {
         self.autounmask_keep_keywords = keep;
+        self
+    }
+
+    pub fn with_autounmask_backtrack(mut self, enabled: bool) -> Self {
+        self.autounmask_backtrack = enabled;
         self
     }
 
@@ -1462,28 +1472,6 @@ impl ResolvePlanOutcome {
             _ => None,
         };
         self
-    }
-
-    fn from_outcome(outcome: ResolveOutcome) -> Self {
-        let plan = outcome
-            .mergelist
-            .iter()
-            .filter(|item| !item.starts_with('!') && !item.starts_with("[uninstall]"))
-            .map(|cpv| {
-                ResolverPlanItem::Merge(MergeItem {
-                    cpv: cpv.clone(),
-                    already_installed: false,
-                })
-            })
-            .collect();
-        Self {
-            outcome,
-            plan,
-            missing_parent: None,
-            missing_chain: MissingChain::default(),
-            unsatisfied_chain: None,
-            selected_before_failure: Vec::new(),
-        }
     }
 }
 
@@ -3609,24 +3597,46 @@ impl<'a> Resolver<'a> {
         // (SearchTrace::use_changes_recorded). A pass that fails before that
         // (an earlier backtrack step in Portage), or that pulls an overridden
         // package only through atoms its configured USE satisfies, recorded
-        // nothing and still backtracks. Keyword, package.mask and license changes need no gate
-        // here: Portage reaches those autounmask levels only after
-        // backtracking without them has failed, which try_autounmask models
-        // by running after every retry.
+        // nothing and still backtracks. On the keyword-relaxed resolver
+        // try_autounmask runs, a pass recorded a keyword change
+        // (_needed_unstable_keywords) when it selected a package only the
+        // added ~arch makes visible.
         let recorded_use_change = |trace: &SearchTrace| {
             self.params.autounmask_halts_backtrack && !trace.use_changes_recorded.is_empty()
         };
+        let recorded_autounmask_change = |trace: &SearchTrace| {
+            recorded_use_change(trace)
+                || (!self.params.autounmask_backtrack && self.recorded_keyword_change(trace))
+        };
         let may_backtrack = |attempt: usize, trace: &SearchTrace| {
-            !recorded_use_change(trace) && attempt < self.params.backtrack_limit
+            !recorded_autounmask_change(trace) && attempt < self.params.backtrack_limit
         };
         for attempt in 0..=self.params.backtrack_limit {
-            match self.resolve_pass(
+            let result = self.resolve_pass(
                 &parsed,
                 &pins,
                 &rejected_choices,
                 &rejected_versions,
                 &replace_installed,
-            ) {
+            );
+            // Portage's first run already has the autounmask levels
+            // (_select_pkg_highest_available_imp tries allow_unstable_keywords
+            // whenever nothing visible matches an atom), records each keyword
+            // change in _needed_unstable_keywords as soon as it selects the
+            // package, and need_config_change stops _backtrack_depgraph after
+            // that run. So once the plain first pass fails, the
+            // keyword-relaxed resolution (whose passes halt on a recorded
+            // keyword change) decides before any backtracking without ~arch.
+            // When it records no keyword change it resolves exactly like this
+            // resolver, so the backtracking below goes on as Portage's.
+            if attempt == 0
+                && !matches!(result, PassResult::Resolved(_))
+                && self.params.autounmask
+                && let Some(outcome) = self.try_autounmask(&parsed)
+            {
+                return outcome;
+            }
+            match result {
                 PassResult::Resolved(plan) => return ResolvePlanOutcome::success(plan),
                 PassResult::Failed { failure, trace } => {
                     replace_installed.extend(trace.replace_installed.iter().cloned());
@@ -3645,28 +3655,17 @@ impl<'a> Resolver<'a> {
                                 .with_unsatisfied_chain(&trace),
                         );
                     }
-                    if trace.forced_soname_rebuild_missing {
-                        if may_backtrack(attempt, &trace)
-                            && self.retry_parent_version(
-                                &trace,
-                                &mut pins,
-                                &mut rejected_versions,
-                                &mut rejected_choices,
-                                false,
-                            )
-                        {
-                            continue;
-                        }
-                        if self.params.autounmask
-                            && let Some(outcome) = self.try_autounmask(&parsed)
-                        {
-                            return ResolvePlanOutcome::from_outcome(outcome);
-                        }
-                    } else if trace.forced_rebuild_missing
-                        && self.params.autounmask
-                        && let Some(outcome) = self.try_autounmask(&parsed)
+                    if trace.forced_soname_rebuild_missing
+                        && may_backtrack(attempt, &trace)
+                        && self.retry_parent_version(
+                            &trace,
+                            &mut pins,
+                            &mut rejected_versions,
+                            &mut rejected_choices,
+                            false,
+                        )
                     {
-                        return ResolvePlanOutcome::from_outcome(outcome);
+                        continue;
                     }
                     if trace.forced_rebuild_required_use
                         && matches!(&failure, ResolveFailure::RequiredUseUnsatisfied { .. })
@@ -3680,7 +3679,7 @@ impl<'a> Resolver<'a> {
                         // A blocker met only after backtracking on a missing
                         // dependency: the first run's problems are shown.
                         if !terminal_step
-                            && !recorded_use_change(&trace)
+                            && !recorded_autounmask_change(&trace)
                             && let Some(first) = first_missing_failure
                         {
                             return first;
@@ -3725,20 +3724,13 @@ impl<'a> Resolver<'a> {
                     {
                         continue;
                     }
-                    // Try keyword changes only after ordinary branch/version
-                    // alternatives have been exhausted.
-                    if self.params.autounmask
-                        && let Some(outcome) = self.try_autounmask(&parsed)
-                    {
-                        return ResolvePlanOutcome::from_outcome(outcome);
-                    }
                     // Every attempt failed: with only missing-dependency
                     // steps behind it, get_best_run picks the root run, so
                     // its failure is the one displayed. A run that stopped
                     // because need_config_change() holds is returned by
                     // _backtrack_depgraph as it is, without get_best_run.
                     if !terminal_step
-                        && !recorded_use_change(&trace)
+                        && !recorded_autounmask_change(&trace)
                         && let Some(first) = first_missing_failure
                     {
                         return first;
@@ -3758,8 +3750,17 @@ impl<'a> Resolver<'a> {
                     // Compute one version in this slot satisfying every package
                     // and SONAME constraint, then re-resolve with that pin.
                     match self.shared_version(&slot_key, &constraints, &rejected_versions) {
+                        // Only the keyword term of the need_config_change gate
+                        // is left out here: when the keyword-relaxed run's
+                        // conflict has a version every parent accepts,
+                        // Portage still ends with that version for every
+                        // parent and the keyword change recorded (legacy
+                        // reports backtrack: 0/20 for it), so a recorded
+                        // keyword change must not leave the conflict
+                        // unsolved. The USE-change gate stays as it was.
                         Some(cpv)
-                            if may_backtrack(attempt, &trace)
+                            if !recorded_use_change(&trace)
+                                && attempt < self.params.backtrack_limit
                                 && pins.get(&slot_key) != Some(&cpv) =>
                         {
                             // _feedback_slot_conflict: mask the conflicting
@@ -3804,11 +3805,33 @@ impl<'a> Resolver<'a> {
         ))
     }
 
+    /// Whether a pass of the keyword-relaxed resolver recorded a keyword
+    /// change: it selected a package that only the added `~arch` makes
+    /// visible (Portage's `_needed_unstable_keywords`, filled as soon as
+    /// autounmask selects the package). Always false outside that resolver.
+    fn recorded_keyword_change(&self, trace: &SearchTrace) -> bool {
+        let Some(strict) = &self.params.autounmask_strict_accept_keywords else {
+            return false;
+        };
+        trace.selected.iter().any(|cpv| {
+            self.available.metadata(cpv).is_some_and(|metadata| {
+                !self.params.keyword_visible_with(cpv, metadata, strict)
+                    && self.params.keyword_visible(cpv, metadata)
+            })
+        })
+    }
+
     /// Attempts to resolve `targets` by also accepting the unstable arch. On
     /// success, returns an outcome whose `unstable_keywords` lists the cpvs that
     /// require a keyword change, with `error` still set (the caller must approve
     /// the change), mirroring emerge's `--autounmask` reporting.
-    fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolveOutcome> {
+    ///
+    /// The relaxed run's own plan is kept as it is: Portage records the keyword
+    /// change in `_needed_unstable_keywords` when the package is selected and
+    /// keeps resolving, so the graph it serializes is the relaxed run's whole
+    /// graph, including the `[uninstall]` tasks and unsolved blockers that
+    /// `_validate_blockers` added (`_serialize_tasks`).
+    fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolvePlanOutcome> {
         if self.params.autounmask_keep_keywords {
             return None;
         }
@@ -3829,7 +3852,7 @@ impl<'a> Resolver<'a> {
 
         let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();
         let target_refs: Vec<&str> = target_strings.iter().map(String::as_str).collect();
-        let relaxed_outcome = relaxed.resolve_core(&target_refs);
+        let mut relaxed_outcome = relaxed.resolve_core(&target_refs);
         // Flag the cpvs that are only visible because of the unstable arch.
         let unstable_only = |cpvs: &[String]| -> Vec<String> {
             let mut seen = BTreeSet::new();
@@ -3847,44 +3870,31 @@ impl<'a> Resolver<'a> {
                 .cloned()
                 .collect()
         };
-        match relaxed_outcome.outcome {
-            ResolveOutcome {
-                mergelist,
-                error: None,
-                ..
-            } => {
-                let unstable_keywords = unstable_only(&mergelist);
-                if unstable_keywords.is_empty() {
-                    return None;
-                }
-                Some(ResolveOutcome {
-                    mergelist,
-                    error: Some(ResolveFailure::AutounmaskRequired),
-                    unstable_keywords,
+        let unstable_keywords = if relaxed_outcome.outcome.error.is_none() {
+            let merged: Vec<String> = relaxed_outcome
+                .plan
+                .iter()
+                .filter_map(|item| match item {
+                    ResolverPlanItem::Merge(item) => Some(item.cpv.clone()),
+                    ResolverPlanItem::Uninstall { .. } => None,
                 })
-            }
-            ResolveOutcome {
-                mergelist,
-                error: Some(error),
-                ..
-            } => {
-                // Portage records a keyword change in _needed_unstable_keywords
-                // as soon as autounmask selects the package, so the change is
-                // still reported when the resolution then fails on something
-                // else (a missing dependency, say): keep that failure and
-                // list the keyword changes the final pass had made.
-                let unstable_keywords =
-                    unstable_only(&relaxed_outcome.selected_before_failure);
-                if unstable_keywords.is_empty() {
-                    return None;
-                }
-                Some(ResolveOutcome {
-                    mergelist,
-                    error: Some(error),
-                    unstable_keywords,
-                })
-            }
+                .collect();
+            relaxed_outcome.outcome.error = Some(ResolveFailure::AutounmaskRequired);
+            unstable_only(&merged)
+        } else {
+            // Portage records a keyword change in _needed_unstable_keywords
+            // as soon as autounmask selects the package, so the change is
+            // still reported when the resolution then fails on something
+            // else (a missing dependency or an unsolved blocker, say): keep
+            // that failure and list the keyword changes the final pass had
+            // made.
+            unstable_only(&relaxed_outcome.selected_before_failure)
+        };
+        if unstable_keywords.is_empty() {
+            return None;
         }
+        relaxed_outcome.outcome.unstable_keywords = unstable_keywords;
+        Some(relaxed_outcome)
     }
 
     /// Runs a single resolution pass with the given pins.

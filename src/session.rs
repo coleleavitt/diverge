@@ -514,6 +514,7 @@ impl Session {
             .with_complete_graph(request.options.complete_graph)
             .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
             .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
+            .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
             .with_autounmask_use_changes(
                 request.options.autounmask != crate::cli::YesNo::No
                     && request.options.autounmask_use != crate::cli::YesNo::No,
@@ -668,7 +669,17 @@ impl Session {
     /// backtrack steps taken.
     fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
         let mut resolved = self.resolve_with_runtime_masks(request, &[]);
-        if resolved.outcome.error.is_some() && !resolved.outcome.needs_autounmask() {
+        // need_config_change: a run that recorded a keyword change
+        // (_needed_unstable_keywords) ends _backtrack_depgraph unless
+        // --autounmask-backtrack=y, also when it failed on something else.
+        // An outcome that already needs autounmask (needs_autounmask) never
+        // backtracks here, as before.
+        let keyword_change_halts = !resolved.outcome.unstable_keywords.is_empty()
+            && !request.options.autounmask_backtrack.is_yes();
+        if resolved.outcome.error.is_some()
+            && !resolved.outcome.needs_autounmask()
+            && !keyword_change_halts
+        {
             let (backtracked, rerun) = self.portage_backtrack(
                 request,
                 resolved.outcome.error.as_ref(),

@@ -318,3 +318,77 @@ fn write(path: &Path, content: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
 }
+
+
+/// Portage's _backtrack_depgraph stops when need_config_change finds the
+/// keyword change the run recorded (_needed_unstable_keywords), also when that
+/// run failed on a missing dependency: the session must not mask the parent
+/// and rerun, so the change and the failure stay reported.
+#[test]
+fn recorded_keyword_change_stops_the_session_backtrack() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = unstable_session(root.path());
+    let meta = |keywords: &str, rdepend: Option<&str>| PackageMetadata {
+        slot: Some("0".to_string()),
+        repo: Some("gentoo".to_string()),
+        eapi: Some("8".to_string()),
+        keywords: vec![keywords.to_string()],
+        deps: rdepend
+            .map(|atom| [("RDEPEND".to_string(), atom.to_string())].into_iter().collect())
+            .unwrap_or_default(),
+        ..PackageMetadata::default()
+    };
+    session.available.insert("app-misc/top-1", meta("amd64", None));
+    session
+        .available
+        .insert("app-misc/top-2", meta("amd64", Some("app-misc/unstable")));
+    session
+        .available
+        .insert("app-misc/unstable-1", meta("~amd64", Some("app-misc/missing")));
+    let request = diverge::parse(["--pretend", "--autounmask=y", "app-misc/top"]).unwrap();
+
+    let outcome = session.resolve(&request);
+
+    assert!(!outcome.is_success(), "outcome: {outcome:?}");
+    assert_eq!(outcome.unstable_keywords, ["app-misc/unstable-1"]);
+    assert!(
+        !outcome.mergelist.contains(&"app-misc/top-1".to_string()),
+        "outcome: {outcome:?}"
+    );
+}
+
+
+/// A USE-only autounmask run is not sent through the session's
+/// portage_backtrack: Portage's need_config_change (_have_autounmask_changes
+/// counts _needed_use_config_changes) stops _backtrack_depgraph after the run
+/// that recorded the change, so the newest parent stays in the graph, the USE
+/// change is listed and no backtrack step is counted.
+#[test]
+fn use_only_autounmask_change_does_not_backtrack_in_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = unstable_session(root.path());
+    let meta = |rdepend: Option<&str>, iuse: &[&str]| PackageMetadata {
+        slot: Some("0".to_string()),
+        repo: Some("gentoo".to_string()),
+        eapi: Some("8".to_string()),
+        keywords: vec!["amd64".to_string()],
+        iuse: iuse.iter().map(|flag| flag.to_string()).collect(),
+        deps: rdepend
+            .map(|atom| [("RDEPEND".to_string(), atom.to_string())].into_iter().collect())
+            .unwrap_or_default(),
+        ..PackageMetadata::default()
+    };
+    session.available.insert("app-misc/top-1", meta(None, &[]));
+    session
+        .available
+        .insert("app-misc/top-2", meta(Some("app-misc/lib[foo]"), &[]));
+    session.available.insert("app-misc/lib-1", meta(None, &["foo"]));
+    let request = diverge::parse(["--pretend", "app-misc/top"]).unwrap();
+
+    let output = session.dispatch(&request);
+
+    assert!(output.contains("backtrack: 0/20"), "{output}");
+    assert!(output.contains("The following USE changes are necessary"), "{output}");
+    assert!(output.contains("app-misc/lib-1 foo"), "{output}");
+    assert!(!output.contains("app-misc/top-1"), "{output}");
+}

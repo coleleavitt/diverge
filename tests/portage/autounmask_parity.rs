@@ -130,3 +130,130 @@ fn autounmask_reports_keyword_change_when_resolution_still_fails() {
     assert_eq!(outcome.unstable_keywords, vec!["app-misc/B-1"]);
     assert!(!outcome.needs_autounmask());
 }
+
+
+/// Portage's first run already has the allow_unstable_keywords autounmask
+/// level (_select_pkg_highest_available_imp tries it when nothing visible
+/// matches), records the change in _needed_unstable_keywords when it selects
+/// the package, and need_config_change stops _backtrack_depgraph after that
+/// run. So the newest parent is kept with the keyword change; Portage never
+/// backtracks to the older parent that needs none.
+#[test]
+fn keyword_change_in_the_first_run_is_not_backtracked_away() {
+    let available = db(&[
+        ("app-misc/A-1", pkg_kw(&["x86"], &[])),
+        (
+            "app-misc/A-2",
+            pkg_kw(&["x86"], &[("RDEPEND", "app-misc/B")]),
+        ),
+        ("app-misc/B-1", pkg_kw(&["~x86"], &[])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_autounmask(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+
+    assert_eq!(outcome.error, Some(ResolveFailure::AutounmaskRequired));
+    assert_eq!(outcome.mergelist, ["app-misc/B-1", "app-misc/A-2"]);
+    assert_eq!(outcome.unstable_keywords, ["app-misc/B-1"]);
+
+    // Without the keyword level (--autounmask-keep-keywords) the run records
+    // nothing and backtracking masks A-2 as usual.
+    let keep = ResolveParams::default()
+        .with_autounmask(true)
+        .with_autounmask_keep_keywords(true);
+    let kept = Resolver::new(&available, &installed, keep).resolve(&["app-misc/A"]);
+    assert_eq!(kept.error, None);
+    assert_eq!(kept.mergelist, ["app-misc/A-1"]);
+}
+
+/// The keyword change stays reported when the run that recorded it then fails
+/// on a missing dependency: need_config_change still stops _backtrack_depgraph,
+/// so the older parent is not tried.
+#[test]
+fn keyword_change_is_reported_when_the_same_run_fails_on_a_missing_dependency() {
+    let available = db(&[
+        ("app-misc/A-1", pkg_kw(&["x86"], &[])),
+        (
+            "app-misc/A-2",
+            pkg_kw(&["x86"], &[("RDEPEND", "app-misc/B")]),
+        ),
+        (
+            "app-misc/B-1",
+            pkg_kw(&["~x86"], &[("RDEPEND", "app-misc/D")]),
+        ),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_autounmask(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+
+    assert_eq!(
+        outcome.error,
+        Some(ResolveFailure::Unsatisfied("app-misc/D".to_string()))
+    );
+    assert_eq!(outcome.unstable_keywords, ["app-misc/B-1"]);
+}
+
+/// The keyword-relaxed run keeps its whole serialized graph
+/// (_serialize_tasks): a weak blocker of the unmasked package schedules the
+/// [uninstall] task _validate_blockers adds.
+#[test]
+fn keyword_change_keeps_the_uninstall_task_of_the_relaxed_run() {
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg_kw(&["x86"], &[("RDEPEND", "app-misc/B")]),
+        ),
+        (
+            "app-misc/B-1",
+            pkg_kw(&["~x86"], &[("RDEPEND", "!app-misc/C")]),
+        ),
+        ("app-misc/C-1", pkg_kw(&["x86"], &[])),
+    ]);
+    let installed = db(&[("app-misc/C-1", pkg_kw(&["x86"], &[]))]);
+    let params = ResolveParams::default().with_autounmask(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+
+    assert_eq!(outcome.error, Some(ResolveFailure::AutounmaskRequired));
+    assert_eq!(outcome.unstable_keywords, ["app-misc/B-1"]);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "app-misc/B-1",
+            "[uninstall]app-misc/C-1",
+            "!app-misc/C",
+            "app-misc/A-1",
+        ]
+    );
+}
+
+/// A slot conflict that one version settles for every parent is solved inside
+/// the run (_solve_non_slot_operator_slot_conflicts, backtrack: 0), so a
+/// keyword change recorded in that run does not stop it: every parent gets
+/// the unmasked version.
+#[test]
+fn keyword_change_does_not_stop_an_in_run_slot_conflict_solution() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg_kw(&["x86"], &[])),
+        ("dev-libs/A-2", pkg_kw(&["~x86"], &[])),
+        ("dev-libs/B-1", pkg_kw(&["x86"], &[("DEPEND", "dev-libs/A")])),
+        (
+            "dev-libs/C-1",
+            pkg_kw(&["x86"], &[("DEPEND", ">=dev-libs/A-2")]),
+        ),
+        ("dev-libs/D-1", pkg_kw(&["x86"], &[("DEPEND", "dev-libs/A")])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_autounmask(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&[
+        "dev-libs/B",
+        "dev-libs/C",
+        "dev-libs/D",
+    ]);
+
+    assert_eq!(outcome.error, Some(ResolveFailure::AutounmaskRequired));
+    assert_eq!(outcome.unstable_keywords, ["dev-libs/A-2"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/A-2", "dev-libs/B-1", "dev-libs/C-1", "dev-libs/D-1"]
+    );
+}
