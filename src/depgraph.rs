@@ -329,6 +329,9 @@ pub struct ResolveParams {
     pub built_build_deps: bool,
     /// `--emptytree`: resolve as if no installed package satisfies dependencies.
     pub emptytree: bool,
+    /// `--tree`: `_serialize_tasks` pops one ready package at a time instead
+    /// of every ready package at once.
+    pub tree_mode: bool,
     /// `--with-test-deps`: include `test?` dependencies for packages matched by
     /// command-line arguments, without globally enabling the `test` USE flag.
     pub with_test_deps: bool,
@@ -417,6 +420,7 @@ impl Default for ResolveParams {
             dynamic_deps: false,
             built_build_deps: true,
             emptytree: false,
+            tree_mode: false,
             with_test_deps: false,
             soname_deps: false,
             soname_provided: BTreeSet::new(),
@@ -635,6 +639,11 @@ impl ResolveParams {
 
     pub fn with_dynamic_deps(mut self, enabled: bool) -> Self {
         self.dynamic_deps = enabled;
+        self
+    }
+
+    pub fn with_tree_mode(mut self, enabled: bool) -> Self {
+        self.tree_mode = enabled;
         self
     }
 
@@ -1508,6 +1517,10 @@ struct DependencyAtom {
     blocker: Option<bool>,
     kind: DependencyKind,
     required_iuse: BTreeSet<String>,
+    /// The atom came from a `|| ( )` group or names a `virtual/` package:
+    /// `depgraph._queue_disjunctive_deps` defers those to
+    /// `_dep_disjunctive_stack`.
+    disjunctive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1515,22 +1528,6 @@ struct DependencyPriority {
     kind: DependencyKind,
     satisfied: bool,
     slot_operator: bool,
-}
-
-impl DependencyPriority {
-    fn hard_build(self) -> bool {
-        self.kind.is_build() && !self.satisfied
-    }
-
-    fn break_rank(self) -> u8 {
-        match (self.kind, self.slot_operator) {
-            (DependencyKind::Pdepend, _) => 0,
-            (DependencyKind::Rdepend, false) => 1,
-            (DependencyKind::Rdepend, true) => 2,
-            (DependencyKind::Bdepend | DependencyKind::Depend, false) => 3,
-            (DependencyKind::Bdepend | DependencyKind::Depend, true) => 4,
-        }
-    }
 }
 
 type DependencyEdges = BTreeMap<String, BTreeMap<String, BTreeSet<DependencyPriority>>>;
@@ -1624,10 +1621,23 @@ struct GraphBuilder<'a> {
     /// the graph as root nodes, so the installed packages they reach stay
     /// in the final graph like those of the required sets.
     argument_atoms: Vec<Atom>,
+    /// The packages the argument atoms select under this pass's pins, which
+    /// depgraph._resolve adds to the graph before _create_graph expands any
+    /// dependency; computed once per pass, on the first || ( ) group.
+    argument_packages: Option<Vec<String>>,
     /// cpv -> dependency cpv -> every relationship between the pair.
     edges: DependencyEdges,
     /// cpvs selected for merge (available packages chosen).
     selected: BTreeSet<String>,
+    /// The packages the arguments selected, in argument order: Portage adds
+    /// them to its digraph before it processes any dependency.
+    roots: Vec<String>,
+    /// owner -> every dependency edge recorded from it, in the order the
+    /// dependencies were met (with the dependency kind).
+    children: BTreeMap<String, Vec<(DependencyKind, String)>>,
+    /// The (owner, kind, child) entries of `children` that came from a
+    /// disjunctive atom (see `DependencyAtom::disjunctive`).
+    disjunctive_children: BTreeSet<(String, DependencyKind, String)>,
     /// Shallowest depth at which each selected package's deps were expanded.
     expanded_selected: BTreeMap<String, usize>,
     /// Blockers collected as (blocker atom, owning cpv, whether the owner is
@@ -3482,8 +3492,12 @@ impl<'a> Resolver<'a> {
         let mut builder = GraphBuilder {
             resolver: self,
             argument_atoms: targets.to_vec(),
+            argument_packages: None,
             edges: BTreeMap::new(),
             selected: BTreeSet::new(),
+            roots: Vec::new(),
+            children: BTreeMap::new(),
+            disjunctive_children: BTreeSet::new(),
             expanded_selected: BTreeMap::new(),
             blockers: Vec::new(),
             pins: pins.clone(),
@@ -3759,8 +3773,22 @@ impl<'a> Resolver<'a> {
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
         include_targets: bool,
     ) -> bool {
+        // Portage's Backtracker._feedback_missing_dep masks the parent whose
+        // dependency is missing (runtime_pkg_mask "missing dependency"); a
+        // parent masked that way leaves its own parent's dependency
+        // unsatisfied, so the masks walk up the dependency path. Packages
+        // selected beside that path (a sibling dependency) are never
+        // masked, so only the failure path's version choices are retried.
+        let failure_path: Option<Vec<&String>> =
+            (!trace.missing_chain.is_empty() && !trace.missing_chain_broken)
+                .then(|| trace.missing_chain.iter().collect());
         for choice in trace.versions.iter().rev() {
             if !include_targets && choice.is_target {
+                continue;
+            }
+            if let Some(path) = &failure_path
+                && !path.contains(&&choice.selected)
+            {
                 continue;
             }
             let rejected = rejected_versions
@@ -4223,13 +4251,56 @@ impl GraphBuilder<'_> {
         )
     }
 
+    /// Appends `child` to `owner`'s ordering children, once per dependency
+    /// kind: a package in both DEPEND and RDEPEND enters the digraph at its
+    /// RDEPEND position (`_add_pkg_deps` adds RDEPEND first).
+    fn push_ordering_child(&mut self, owner: &str, kind: DependencyKind, child: &str) {
+        let children = self.children.entry(owner.to_string()).or_default();
+        if !children
+            .iter()
+            .any(|(existing_kind, existing)| *existing_kind == kind && existing == child)
+        {
+            children.push((kind, child.to_string()));
+        }
+    }
+
     fn add_edge(&mut self, owner: String, dependency: String, priority: DependencyPriority) {
+        self.push_ordering_child(&owner, priority.kind, &dependency);
         self.edges
             .entry(owner)
             .or_default()
             .entry(dependency)
             .or_default()
             .insert(priority);
+    }
+
+    /// Records, for merge ordering only, the package an expanded dependency
+    /// ended on: the selected package that satisfies it or else the installed
+    /// one. Portage keeps such an installed (nomerge) package in its digraph
+    /// while it has a parent, so it still orders its parent after its own
+    /// dependencies.
+    fn record_ordering_child(
+        &mut self,
+        owner: &str,
+        kind: DependencyKind,
+        atom: &Atom,
+    ) -> Option<String> {
+        let mut bare = atom.clone();
+        bare.blocker = None;
+        let child = self
+            .resolver
+            .available
+            .match_atom(&bare)
+            .into_iter()
+            .filter(|candidate| self.selected.contains(candidate))
+            .max_by(|left, right| crate::version::cpv_cmp(left, right))
+            .or_else(|| self.resolver.installed.match_atom(&bare).pop());
+        let child = child?;
+        if child == owner {
+            return None;
+        }
+        self.push_ordering_child(owner, kind, &child);
+        Some(child)
     }
 
     fn remove_edge_kind(&mut self, owner: &str, dependency: &str, kind: DependencyKind) {
@@ -4293,6 +4364,16 @@ impl GraphBuilder<'_> {
                     &self.rejected_versions,
                 ))
         {
+            // Portage's _resolve adds an argument's installed (nomerge)
+            // package to the digraph like any other argument package, so its
+            // dependencies enter the digraph (and leaf_nodes order) in
+            // _add_pkg_deps order, in argument order with the other roots.
+            if is_target
+                && let Some(installed_cpv) = self.resolver.installed.match_atom(atom).pop()
+                && !self.roots.contains(&installed_cpv)
+            {
+                self.roots.push(installed_cpv);
+            }
             let transitive_virtual = !is_target && atom.category == "virtual";
             let child_depth = if transitive_virtual {
                 depth
@@ -4398,6 +4479,9 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> Result<(), ResolveFailure> {
+        if is_target && !self.roots.iter().any(|root| root == cpv) {
+            self.roots.push(cpv.to_string());
+        }
         if self
             .expanded_selected
             .get(cpv)
@@ -4492,6 +4576,12 @@ impl GraphBuilder<'_> {
                         .push((cpv.to_string(), atom_to_request(&dependency.atom)));
                 }
                 return Err(failure);
+            }
+            if let Some(child) = self.record_ordering_child(cpv, dependency.kind, &dependency.atom)
+                && dependency.disjunctive
+            {
+                self.disjunctive_children
+                    .insert((cpv.to_string(), dependency.kind, child));
             }
         }
 
@@ -4676,6 +4766,7 @@ impl GraphBuilder<'_> {
                     self.trace.missing_chain_broken = true;
                     return Err(failure);
                 }
+                let _ = self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom);
             }
         }
         Ok(())
@@ -5126,6 +5217,7 @@ impl GraphBuilder<'_> {
             bind_parent_use_deps(&mut key_atoms, &selected_use)?;
             atoms.extend(key_atoms.into_iter().zip(key_required_iuse).map(
                 |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
+                    disjunctive: atom.category == "virtual",
                     atom,
                     unevaluated,
                     blocker,
@@ -5151,6 +5243,7 @@ impl GraphBuilder<'_> {
                                 blocker,
                                 kind,
                                 required_iuse,
+                                disjunctive: true,
                             })
                             .collect(),
                     );
@@ -5217,6 +5310,33 @@ impl GraphBuilder<'_> {
     /// an installed-satisfied branch, a branch already chosen by an earlier
     /// choice, a branch overlapping another unresolved choice (minimize the
     /// number of providers), then the first available branch.
+    /// The packages the arguments select in this pass (see
+    /// `argument_packages`); pins and rejections are fixed for a pass, so
+    /// the selection is computed once.
+    fn argument_packages(&mut self) -> Vec<String> {
+        if let Some(packages) = &self.argument_packages {
+            return packages.clone();
+        }
+        let packages: Vec<String> = self
+            .argument_atoms
+            .iter()
+            .filter(|atom| {
+                !self.resolver.params.update_if_installed
+                    || !self.resolver.installed.match_atom(atom).is_empty()
+            })
+            .filter_map(|atom| {
+                self.resolver.select_available_search_for(
+                    atom,
+                    &BTreeSet::new(),
+                    &self.pins,
+                    &self.rejected_versions,
+                )
+            })
+            .collect();
+        self.argument_packages = Some(packages.clone());
+        packages
+    }
+
     fn resolve_or_choices(
         &mut self,
         owner: &str,
@@ -5229,6 +5349,11 @@ impl GraphBuilder<'_> {
             .filter(|cpv| cpv.as_str() != owner)
             .cloned()
             .collect();
+        // depgraph._resolve adds every argument's package to the graph before
+        // _create_graph expands any dependency, so dep_zapdeps already finds
+        // a later argument's package in the graph.
+        let argument_packages = self.argument_packages();
+        committed.extend(argument_packages.into_iter().filter(|cpv| cpv != owner));
         for (index, branches) in or_choices.iter().enumerate() {
             let key = (owner.to_string(), index);
             let viable = self.viable_branch_indices(branches);
@@ -5516,13 +5641,35 @@ impl GraphBuilder<'_> {
         let (mut uninstalls, mut unsolved) = self
             .blocker_uninstalls(&order)
             .map_err(|failure| (failure, None))?;
-        // Portage serializes a package whose blocker is resolved by an
-        // uninstall after every other ready package, so the uninstall that
-        // follows it comes as late as its dependents allow.
-        let deferred: BTreeSet<String> = uninstalls
+        // _validate_blockers records each uninstall in _blocker_uninstalls
+        // with the blocker as its parent, and _serialize_tasks selects an
+        // uninstall only when no other node is selectable ("if not
+        // selected_nodes and myblocker_uninstalls: An Uninstall task needs
+        // to be executed in order to avoid conflict if possible"). So every
+        // selected package whose blocker one of these uninstalls resolves
+        // waits for the other ready packages, and the uninstall comes as
+        // late as its dependents allow.
+        let uninstalled: Vec<&String> = uninstalls
+            .iter()
+            .filter_map(|(_, _, item)| match item {
+                ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv),
+                _ => None,
+            })
+            .collect();
+        let mut deferred: BTreeSet<String> = uninstalls
             .iter()
             .map(|(owner, _, _)| owner.clone())
             .collect();
+        for (blocker, owner, owner_installed) in &self.blockers {
+            if !*owner_installed
+                && self.selected.contains(owner)
+                && uninstalled
+                    .iter()
+                    .any(|cpv| package_matches_atom(self.resolver.installed, cpv, blocker))
+            {
+                deferred.insert(owner.clone());
+            }
+        }
         if !deferred.is_empty() {
             order = self
                 .merge_order(&deferred)
@@ -5563,7 +5710,24 @@ impl GraphBuilder<'_> {
     }
 
     fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, ResolveFailure> {
-        match topological_order(&self.selected, &self.edges, deferred) {
+        let (nomerge, edges) = self.ordering_graph();
+        let insertion = self.serialization_order(&nomerge);
+        let mut nodes = self.selected.clone();
+        nodes.extend(nomerge.iter().cloned());
+        let ordered = topological_order(
+            &nodes,
+            &edges,
+            deferred,
+            &insertion,
+            self.resolver.params.tree_mode,
+        )
+        .map(|order| {
+            order
+                .into_iter()
+                .filter(|cpv| !nomerge.contains(cpv))
+                .collect::<Vec<_>>()
+        });
+        match ordered {
             Err(ResolveFailure::CircularDependency(cycle))
                 if !self.slot_operator_conflicts.is_empty() =>
             {
@@ -5573,6 +5737,188 @@ impl GraphBuilder<'_> {
             }
             result => result,
         }
+    }
+
+    /// The order in which Portage's digraph first meets each package, which
+    /// is the order `digraph.leaf_nodes` (and so `_serialize_tasks`) lists
+    /// ready packages in. `depgraph._resolve` adds every argument's package
+    /// first and pushes it on `_dep_stack`; `_create_graph` then pops the
+    /// stack (last in, first out) and `_add_pkg_deps` adds the popped
+    /// package's dependencies in RDEPEND, PDEPEND, DEPEND, BDEPEND order,
+    /// pushing each package it meets for the first time.
+    fn digraph_insertion_order(&self) -> BTreeMap<String, usize> {
+        fn kind_rank(kind: DependencyKind) -> u8 {
+            match kind {
+                DependencyKind::Rdepend => 0,
+                DependencyKind::Pdepend => 1,
+                DependencyKind::Depend => 2,
+                DependencyKind::Bdepend => 3,
+            }
+        }
+        let mut order: BTreeMap<String, usize> = BTreeMap::new();
+        let mut stack: Vec<String> = Vec::new();
+        for root in &self.roots {
+            if !order.contains_key(root) {
+                order.insert(root.clone(), order.len());
+                stack.push(root.clone());
+            }
+        }
+        // _create_graph drains _dep_stack, then pops one queued disjunction
+        // (_pop_disjunction: _dep_disjunctive_stack.pop(), last in, first
+        // out) and drains _dep_stack again; _add_pkg_deps queued each
+        // package's || ( ) groups and virtual/ atoms there
+        // (_queue_disjunctive_deps) instead of adding them right away.
+        let mut disjunctions: Vec<&String> = Vec::new();
+        loop {
+            while let Some(node) = stack.pop() {
+                let mut children: Vec<&(DependencyKind, String)> =
+                    self.children.get(&node).into_iter().flatten().collect();
+                children.sort_by_key(|(kind, _)| kind_rank(*kind));
+                for (kind, child) in children {
+                    if self
+                        .disjunctive_children
+                        .contains(&(node.clone(), *kind, child.clone()))
+                    {
+                        disjunctions.push(child);
+                    } else if !order.contains_key(child) {
+                        order.insert(child.clone(), order.len());
+                        stack.push(child.clone());
+                    }
+                }
+            }
+            let Some(child) = disjunctions.pop() else {
+                break;
+            };
+            if !order.contains_key(child) {
+                order.insert(child.clone(), order.len());
+                stack.push(child.clone());
+            }
+        }
+        // Packages added outside dependency expansion (rebuilds and the
+        // like) follow, in the order they were selected.
+        for cpv in &self.trace.selected {
+            if !order.contains_key(cpv) {
+                order.insert(cpv.clone(), order.len());
+            }
+        }
+        order
+    }
+
+    /// The installed (nomerge) packages Portage's digraph keeps for merge
+    /// ordering: those a selected package's dependencies ended on, and the
+    /// ones their own traversed dependencies did. `_add_dep` adds the
+    /// installed package that satisfies a dependency to the digraph as a
+    /// nomerge node, and `_serialize_tasks` ("Prune any root nodes that are
+    /// irrelevant") removes only nomerge nodes that are root nodes, so those
+    /// with a parent stay and order that parent after their own
+    /// dependencies. The edges to and from them are added here (as
+    /// satisfied, so cycle breaking may drop them).
+    fn ordering_graph(&self) -> (BTreeSet<String>, DependencyEdges) {
+        // An installed package a selected package replaces in its slot, or
+        // that a selected package blocks, is not kept as a nomerge node.
+        let selected_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let keeps = |cpv: &String| {
+            !self.selected.contains(cpv)
+                && self.resolver.installed.metadata(cpv).is_some()
+                && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+                && !self.blockers.iter().any(|(blocker, owner, owner_installed)| {
+                    !*owner_installed
+                        && self.selected.contains(owner)
+                        && package_matches_atom(self.resolver.installed, cpv, blocker)
+                })
+        };
+        let mut nomerge: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<&String> = Vec::new();
+        for owner in &self.selected {
+            for (_, child) in self.children.get(owner).into_iter().flatten() {
+                if keeps(child) && nomerge.insert(child.clone()) {
+                    stack.push(child);
+                }
+            }
+        }
+        while let Some(node) = stack.pop() {
+            for (_, child) in self.children.get(node).into_iter().flatten() {
+                if keeps(child) && nomerge.insert(child.clone()) {
+                    stack.push(child);
+                }
+            }
+        }
+        let mut edges = self.edges.clone();
+        for (owner, children) in &self.children {
+            let owner_in_graph = self.selected.contains(owner) || nomerge.contains(owner);
+            if !owner_in_graph {
+                continue;
+            }
+            for (kind, child) in children {
+                let touches_nomerge = nomerge.contains(owner) || nomerge.contains(child);
+                if !touches_nomerge || child == owner {
+                    continue;
+                }
+                edges
+                    .entry(owner.clone())
+                    .or_default()
+                    .entry(child.clone())
+                    .or_default()
+                    .insert(DependencyPriority {
+                        kind: *kind,
+                        satisfied: true,
+                        slot_operator: false,
+                    });
+            }
+        }
+        (nomerge, edges)
+    }
+
+    /// The order `_serialize_tasks` lists ready packages in: before
+    /// serializing it sorts `mygraph.order` (the digraph's insertion order,
+    /// see `digraph_insertion_order`) stably with
+    /// `cmp_sort_key(cmp_merge_preference)`, whose final rule puts the node
+    /// with more `parent_nodes` first; `leaf_nodes` then yields leaves in
+    /// that order.
+    fn serialization_order(&self, nomerge: &BTreeSet<String>) -> BTreeMap<String, usize> {
+        let insertion = self.digraph_insertion_order();
+        // Parents in the graph: the selected packages that depend on it and
+        // the installed (nomerge) packages that do (argument nodes are pruned
+        // as root nodes before the count).
+        let mut parents: BTreeMap<&str, usize> = BTreeMap::new();
+        for (owner, dependencies) in &self.edges {
+            if !self.selected.contains(owner) {
+                continue;
+            }
+            for dependency in dependencies.keys() {
+                if dependency != owner {
+                    *parents.entry(dependency.as_str()).or_default() += 1;
+                }
+            }
+        }
+        for (owner, children) in &self.children {
+            if !nomerge.contains(owner) {
+                continue;
+            }
+            let mut counted: BTreeSet<&str> = BTreeSet::new();
+            for (_, child) in children {
+                if child != owner && counted.insert(child.as_str()) {
+                    *parents.entry(child.as_str()).or_default() += 1;
+                }
+            }
+        }
+        let mut nodes: Vec<(&String, usize)> =
+            insertion.iter().map(|(cpv, index)| (cpv, *index)).collect();
+        nodes.sort_by_key(|(cpv, index)| {
+            (
+                std::cmp::Reverse(parents.get(cpv.as_str()).copied().unwrap_or(0)),
+                *index,
+            )
+        });
+        nodes
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (cpv, _))| (cpv.clone(), rank))
+            .collect()
     }
 
     /// Returns the uninstall operations and the unsolvable blockers (with the
@@ -7024,248 +7370,495 @@ fn package_matches_atom_set(db: &PackageDb, atom: &Atom) -> bool {
     !db.match_atom(&bare).is_empty()
 }
 
-/// Produces a deterministic topological ordering: dependencies before
-/// dependents, ties broken by cpv order. `deferred` nodes (packages whose
-/// blockers are resolved by an uninstall) wait while any other node is ready.
-/// Returns a circular-dependency error if the graph has a cycle that was not
-/// already reported.
+/// The dependency priority ranges `_serialize_tasks` retries leaf
+/// selection with (research/portage/lib/_emerge/DepPriorityNormalRange.py
+/// and DepPrioritySatisfiedRange.py). Each level names the priorities it
+/// ignores; `digraph.child_nodes(node, ignore_priority)` keeps an edge when
+/// any of its priorities is not ignored. diverge never records an
+/// `optional` priority, so the `_ignore_optional` levels ignore nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorityRange {
+    Normal,
+    Satisfied,
+}
+
+/// One entry of a range's `ignore_priority` tuple; `None` ignores nothing.
+type IgnoreLevel = Option<(PriorityRange, usize)>;
+
+impl PriorityRange {
+    /// Index of `SOFT` in the range's `ignore_priority` tuple.
+    fn soft(self) -> usize {
+        match self {
+            Self::Normal => 1,
+            Self::Satisfied => 5,
+        }
+    }
+
+    /// Index of `MEDIUM_SOFT` (`ignore_medium_soft`).
+    fn medium_soft(self) -> usize {
+        match self {
+            Self::Normal => 2,
+            Self::Satisfied => 6,
+        }
+    }
+
+    /// Index of `MEDIUM` (`ignore_medium`).
+    fn medium(self) -> usize {
+        match self {
+            Self::Normal => 3,
+            Self::Satisfied => 7,
+        }
+    }
+
+    fn level(self, index: usize) -> IgnoreLevel {
+        (index > 0).then_some((self, index))
+    }
+
+    /// `ignore_priority[level](priority)`. `buildtime` is the priority's
+    /// buildtime flag (see `OrderGraph::buildtime`).
+    fn ignores(self, level: usize, priority: &DependencyPriority, buildtime: bool) -> bool {
+        let runtime_post = priority.kind == DependencyKind::Pdepend;
+        match (self, level) {
+            // None and _ignore_optional.
+            (_, 0) | (_, 1) => false,
+            // DepPriorityNormalRange._ignore_runtime_post: optional or
+            // runtime_post.
+            (Self::Normal, 2) => runtime_post,
+            // DepPriorityNormalRange._ignore_runtime: optional or not
+            // buildtime.
+            (Self::Normal, _) => !buildtime,
+            // _ignore_satisfied_runtime_post.
+            (Self::Satisfied, 2) => priority.satisfied && runtime_post,
+            // _ignore_satisfied_runtime.
+            (Self::Satisfied, 3) => priority.satisfied && !buildtime,
+            // _ignore_satisfied_buildtime: a satisfied buildtime_slot_op
+            // edge is still kept.
+            (Self::Satisfied, 4) => priority.satisfied && !(buildtime && priority.slot_operator),
+            // _ignore_satisfied_buildtime_slot_op (ignore_soft).
+            (Self::Satisfied, 5) => priority.satisfied,
+            // _ignore_runtime_post (ignore_medium_soft).
+            (Self::Satisfied, 6) => priority.satisfied || runtime_post,
+            // _ignore_runtime (ignore_medium).
+            (Self::Satisfied, _) => priority.satisfied || !buildtime,
+        }
+    }
+}
+
+/// The part of the merge graph `_serialize_tasks` still has to pop.
+struct OrderGraph<'a> {
+    edges: &'a DependencyEdges,
+    remaining: BTreeSet<String>,
+    /// Unsatisfied RDEPEND edges that close a cycle through an unsatisfied
+    /// build-time edge: the dependency has to be installed before the
+    /// cycle's build can run, so the edge counts as buildtime and no level
+    /// ignores it. Measured with local_check: emerge reports a circular
+    /// dependency for "C DEPEND A, A RDEPEND C" (and for a longer runtime
+    /// path back to C), but merges A first when an installed A satisfies
+    /// C's DEPEND.
+    hard_runtime: BTreeSet<(String, String)>,
+}
+
+impl OrderGraph<'_> {
+    fn buildtime(&self, owner: &str, dependency: &str, priority: &DependencyPriority) -> bool {
+        priority.kind.is_build()
+            || (priority.kind == DependencyKind::Rdepend
+                && !priority.satisfied
+                && self
+                    .hard_runtime
+                    .contains(&(owner.to_string(), dependency.to_string())))
+    }
+
+    fn kept(&self, owner: &str, dependency: &str, ignore: IgnoreLevel) -> bool {
+        self.edges
+            .get(owner)
+            .and_then(|dependencies| dependencies.get(dependency))
+            .is_some_and(|priorities| {
+                priorities.iter().any(|priority| {
+                    ignore.is_none_or(|(range, level)| {
+                        !range.ignores(level, priority, self.buildtime(owner, dependency, priority))
+                    })
+                })
+            })
+    }
+
+    /// `mygraph.child_nodes(node, ignore_priority)` among `within` (a
+    /// self edge, as in a virtual's own cycle, included).
+    fn children(&self, cpv: &str, ignore: IgnoreLevel, within: &BTreeSet<String>) -> Vec<String> {
+        self.edges
+            .get(cpv)
+            .into_iter()
+            .flatten()
+            .map(|(dependency, _)| dependency)
+            .filter(|dependency| within.contains(*dependency) && self.kept(cpv, dependency, ignore))
+            .cloned()
+            .collect()
+    }
+
+    /// `mygraph.parent_nodes(node, ignore_priority)`.
+    fn has_parent(&self, cpv: &str, ignore: IgnoreLevel) -> bool {
+        self.remaining
+            .iter()
+            .any(|owner| self.kept(owner, cpv, ignore))
+    }
+
+    /// Recomputes `hard_runtime`: an unsatisfied RDEPEND edge owner -> dep
+    /// is hard when dep reaches owner (through edges that are not PDEPEND
+    /// only) along a path with an unsatisfied build-time edge.
+    fn mark_hard_runtime(&mut self) {
+        let edge_on_path = |owner: &String, dependency: &String| {
+            self.edges[owner][dependency]
+                .iter()
+                .any(|priority| priority.kind != DependencyKind::Pdepend)
+        };
+        let hard_build = |owner: &String, dependency: &String| {
+            self.edges[owner][dependency]
+                .iter()
+                .any(|priority| priority.kind.is_build() && !priority.satisfied)
+        };
+        let mut hard = BTreeSet::new();
+        for owner in &self.remaining {
+            for (dependency, priorities) in self.edges.get(owner).into_iter().flatten() {
+                if !self.remaining.contains(dependency)
+                    || !priorities.iter().any(|priority| {
+                        priority.kind == DependencyKind::Rdepend && !priority.satisfied
+                    })
+                {
+                    continue;
+                }
+                // Search (node, met an unsatisfied build edge) from the
+                // dependency back to the owner.
+                let mut seen = BTreeSet::new();
+                let mut stack = vec![(dependency.clone(), false)];
+                let mut found = false;
+                while let Some((node, built)) = stack.pop() {
+                    if node == *owner && built {
+                        found = true;
+                        break;
+                    }
+                    if !seen.insert((node.clone(), built)) {
+                        continue;
+                    }
+                    for next in self.edges.get(&node).into_iter().flatten().map(|(next, _)| next) {
+                        if self.remaining.contains(next) && edge_on_path(&node, next) {
+                            stack.push((next.clone(), built || hard_build(&node, next)));
+                        }
+                    }
+                }
+                if found {
+                    hard.insert((owner.clone(), dependency.clone()));
+                }
+            }
+        }
+        self.hard_runtime = hard;
+    }
+}
+
+/// Orders the merge graph the way `depgraph._serialize_tasks` pops it.
+/// `insertion` is the order `leaf_nodes` lists nodes in (see
+/// `serialization_order`). `deferred` nodes (packages whose blockers are
+/// resolved by an uninstall) wait while any other node is ready. Returns a
+/// circular-dependency error when no priority level frees a node.
+///
+/// The selection follows _serialize_tasks: while asap nodes are pending
+/// (prefer_asap), one of them that is a leaf at DepPrioritySatisfiedRange
+/// SOFT..MEDIUM_SOFT; otherwise the leaves at DepPriorityNormalRange's
+/// levels NONE through MEDIUM_SOFT, then the runtime cycle search at
+/// ignore_medium. When that finds nothing it sets drop_satisfied and retries
+/// with DepPrioritySatisfiedRange (runtime cycle search first, then the leaf
+/// levels; see the comments below for what was measured with local_check)
+/// before reporting a circular dependency.
 fn topological_order(
     nodes: &BTreeSet<String>,
     edges: &DependencyEdges,
     deferred: &BTreeSet<String>,
+    insertion: &BTreeMap<String, usize>,
+    tree_mode: bool,
 ) -> Result<Vec<String>, ResolveFailure> {
-    let mut emitted = Vec::new();
-    let mut remaining: BTreeSet<String> = nodes.clone();
-    let mut edges = edges.clone();
-    let mut preferred: BTreeSet<String> = edges
-        .values()
-        .flat_map(|dependencies| {
-            dependencies.iter().filter_map(|(dependency, priorities)| {
-                priorities
-                    .iter()
-                    .any(|priority| priority.kind == DependencyKind::Pdepend)
-                    .then_some(dependency.clone())
-            })
-        })
-        .collect();
-    let mut frontier: Vec<String> = preferred.iter().cloned().collect();
-    while let Some(cpv) = frontier.pop() {
-        for dependency in edges.get(&cpv).into_iter().flat_map(BTreeMap::keys) {
-            if nodes.contains(dependency) && preferred.insert(dependency.clone()) {
-                frontier.push(dependency.clone());
-            }
-        }
-    }
-
-    while !remaining.is_empty() {
-        let mut ready: Vec<String> = remaining
+    let rank = |cpv: &String| insertion.get(cpv).copied().unwrap_or(usize::MAX);
+    let sort_by_rank = |nodes: &mut Vec<String>| {
+        nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+    };
+    let mut graph = OrderGraph {
+        edges,
+        remaining: nodes.clone(),
+        hard_runtime: BTreeSet::new(),
+    };
+    // get_nodes: mygraph.leaf_nodes(ignore_priority) in digraph order. The
+    // owners of blockers an uninstall resolves wait while another node is
+    // ready.
+    let get_nodes = |graph: &OrderGraph, ignore: IgnoreLevel| {
+        let mut leaves: Vec<String> = graph
+            .remaining
             .iter()
-            .filter(|cpv| {
-                edges
-                    .get(*cpv)
-                    .map(|deps| deps.keys().all(|dep| !remaining.contains(dep)))
-                    .unwrap_or(true)
-            })
+            .filter(|cpv| graph.children(cpv, ignore, &graph.remaining).is_empty())
             .cloned()
             .collect();
-        if ready.iter().any(|cpv| preferred.contains(cpv)) {
-            ready.retain(|cpv| preferred.contains(cpv));
+        if leaves.iter().any(|cpv| !deferred.contains(cpv)) {
+            leaves.retain(|cpv| !deferred.contains(cpv));
         }
-        if ready.iter().any(|cpv| !deferred.contains(cpv)) {
-            ready.retain(|cpv| !deferred.contains(cpv));
-        }
+        sort_by_rank(&mut leaves);
+        leaves
+    };
+    let soft = PriorityRange::Satisfied.level(PriorityRange::Satisfied.soft());
 
-        if !ready.is_empty() {
-            for cpv in ready {
-                remaining.remove(&cpv);
-                preferred.remove(&cpv);
-                emitted.push(cpv);
-            }
-            continue;
-        }
+    let mut emitted = Vec::new();
+    // asap_nodes is a list; prefer_asap and drop_satisfied are reset after
+    // every successful selection.
+    let mut asap_nodes: Vec<String> = Vec::new();
+    let mut prefer_asap = true;
+    let mut drop_satisfied = false;
 
-        let cycle = shortest_cycle(&remaining, &edges)
-            .expect("a finite dependency graph without leaves contains a cycle");
-        let cycle_nodes: BTreeSet<String> = cycle[..cycle.len() - 1].iter().cloned().collect();
-        if cycle_nodes
-            .iter()
-            .all(|cpv| crate::version::split_cpv(cpv).0.starts_with("virtual/"))
-        {
-            return Err(ResolveFailure::CircularDependency(cycle));
-        }
+    while !graph.remaining.is_empty() {
+        asap_nodes.retain(|cpv| graph.remaining.contains(cpv));
+        let asap_pending = prefer_asap && !asap_nodes.is_empty();
+        let range = if drop_satisfied || asap_pending {
+            PriorityRange::Satisfied
+        } else {
+            PriorityRange::Normal
+        };
+        let mut selected: Vec<String> = Vec::new();
+        let mut ignore_priority: IgnoreLevel = None;
 
-        let cycle_edges: Vec<(String, String, BTreeSet<DependencyPriority>)> = cycle
-            .windows(2)
-            .map(|pair| {
-                let priorities = edges[&pair[0]][&pair[1]].clone();
-                (pair[0].clone(), pair[1].clone(), priorities)
-            })
-            .collect();
-
-        // PDEPEND is explicitly allowed to lose to a dependency in the other
-        // direction, even when that dependency is required at build time.
-        if let Some((owner, dependency, _)) = cycle_edges
-            .iter()
-            .filter(|(_, _, priorities)| {
-                priorities
+        let strict = get_nodes(&graph, None);
+        if strict.is_empty() {
+            // diverge reports a cycle made only of virtual packages as a
+            // circular dependency instead of ordering through it.
+            if let Some(cycle) = shortest_cycle(&graph.remaining, edges)
+                && cycle
                     .iter()
-                    .all(|priority| priority.kind == DependencyKind::Pdepend)
-            })
-            .max_by_key(|(owner, dependency, _)| (owner, dependency))
-        {
-            preferred.extend(cycle_nodes);
-            edges.get_mut(owner).unwrap().remove(dependency);
-            continue;
+                    .all(|cpv| crate::version::split_cpv(cpv).0.starts_with("virtual/"))
+            {
+                return Err(ResolveFailure::CircularDependency(cycle));
+            }
+            graph.mark_hard_runtime();
         }
 
-        // Portage's DepPrioritySatisfiedRange ranks a build-time dependency
-        // that an installed package already satisfies as soft: a node whose
-        // remaining dependencies are all soft is merged first, even when the
-        // cycle also holds an unsatisfied (hard) build-time edge.
-        if cycle_edges.iter().any(|(_, _, priorities)| {
-            priorities
-                .iter()
-                .any(|priority| priority.kind.is_build() && priority.satisfied)
-        }) && let Some(cpv) = satisfied_cycle_candidate(&remaining, &cycle_nodes, &edges)
-        {
-            remaining.remove(&cpv);
-            emitted.push(cpv);
-            continue;
+        // "if prefer_asap and asap_nodes": the first asap node with no
+        // child_nodes at ignore levels SOFT..MEDIUM_SOFT.
+        if asap_pending {
+            'levels: for index in range.soft()..=range.medium_soft() {
+                for (position, cpv) in asap_nodes.iter().enumerate() {
+                    if graph
+                        .children(cpv, range.level(index), &graph.remaining)
+                        .is_empty()
+                    {
+                        selected = vec![asap_nodes.remove(position)];
+                        ignore_priority = range.level(index);
+                        break 'levels;
+                    }
+                }
+            }
         }
 
-        // A cycle holding an unsatisfied build-time edge can still be broken
-        // at a dependency an installed package already satisfies (soft in
-        // DepPrioritySatisfiedRange), e.g. a runtime dependency back on the
-        // package being rebuilt. Unsatisfied runtime edges in such a cycle
-        // are needed at build time as well, so they cannot break it.
-        let has_hard_build = cycle_edges
-            .iter()
-            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()));
-        let cycle_edges: Vec<_> = cycle_edges
-            .into_iter()
-            .filter(|(_, _, priorities)| {
-                !has_hard_build
-                    || priorities.iter().all(|priority| {
-                        priority.satisfied || priority.kind == DependencyKind::Pdepend
+        // The leaf levels NONE..MEDIUM_SOFT of `range`, in digraph order
+        // (`by_name` false) or in cpv order.
+        let leaf_levels = |graph: &OrderGraph, by_name: bool| -> Option<(Vec<String>, IgnoreLevel)> {
+            for index in 0..=range.medium_soft() {
+                let mut nodes = if index == 0 {
+                    strict.clone()
+                } else {
+                    get_nodes(graph, range.level(index))
+                };
+                if nodes.is_empty() {
+                    continue;
+                }
+                if by_name {
+                    nodes.sort();
+                }
+                // "Greedily pop all of these nodes since no relationship has
+                // been ignored" (not in --tree mode, and, as measured with
+                // local_check, not while asap nodes are pending: with one
+                // asap node pending at ignore_priority None emerge pops a
+                // single node).
+                if index == 0 && asap_nodes.is_empty() && !tree_mode {
+                    return Some((nodes, None));
+                }
+                // "For optimal merge order: Only pop one node. Removing a
+                // root node (node without a parent) will not produce a leaf
+                // node, so avoid it": first a node with an asap parent
+                // (parent_nodes ignoring DepPrioritySatisfiedRange.ignore_soft,
+                // i.e. through an unsatisfied edge), then one with any
+                // parent (mygraph.parent_nodes(node)), else nodes[0].
+                // Measured with local_check: under drop_satisfied a level
+                // whose nodes all lack a parent selects nothing (emerge
+                // leaves an argument whose satisfied runtime dependency is
+                // in a build cycle for last), and the next level is tried.
+                let chosen = nodes
+                    .iter()
+                    .find(|cpv| {
+                        graph
+                            .remaining
+                            .iter()
+                            .any(|owner| asap_nodes.contains(owner) && graph.kept(owner, cpv, soft))
                     })
-            })
-            .collect();
-        if cycle_edges.is_empty() {
+                    .or_else(|| nodes.iter().find(|cpv| graph.has_parent(cpv, None)))
+                    .or_else(|| (range == PriorityRange::Normal).then(|| &nodes[0]));
+                if let Some(chosen) = chosen {
+                    return Some((vec![chosen.clone()], range.level(index)));
+                }
+            }
+            None
+        };
+
+        // DepPriorityNormalRange: the leaf levels come before the runtime
+        // cycle search.
+        if selected.is_empty() && !asap_pending && range == PriorityRange::Normal {
+            if let Some((nodes, ignore)) = leaf_levels(&graph, false) {
+                selected = nodes;
+                ignore_priority = ignore;
+            }
+        }
+
+        if selected.is_empty() {
+            // The runtime cycle search: among the nodes that are leaves at
+            // ignore_medium, gather_deps collects a group that depends on
+            // one another, and the smallest group (first found on ties) is
+            // selected; only nodes with a parent start a search. Measured
+            // with local_check: the search follows every edge but
+            // DepPriorityNormalRange.ignore_medium_soft's (so a cycle of
+            // satisfied build-time dependencies stays one group), and when
+            // that finds no group it is repeated at ignore_medium.
+            let nodes = get_nodes(&graph, range.level(range.medium()));
+            if !nodes.is_empty() {
+                let mergeable: BTreeSet<String> = nodes.iter().cloned().collect();
+                let starts = if asap_pending { asap_nodes.clone() } else { nodes };
+                let gather = |start: &String, ignore: IgnoreLevel| {
+                    let mut group = BTreeSet::new();
+                    let mut stack = vec![start.clone()];
+                    while let Some(node) = stack.pop() {
+                        if group.contains(&node) {
+                            continue;
+                        }
+                        if !mergeable.contains(&node) {
+                            return None;
+                        }
+                        stack.extend(graph.children(&node, ignore, &graph.remaining));
+                        group.insert(node);
+                    }
+                    Some(group)
+                };
+                let mut smallest: Option<BTreeSet<String>> = None;
+                for index in [PriorityRange::Normal.medium_soft(), PriorityRange::Normal.medium()] {
+                    let gather_ignore = PriorityRange::Normal.level(index);
+                    ignore_priority = gather_ignore;
+                    for start in &starts {
+                        if !graph.has_parent(start, None) {
+                            continue;
+                        }
+                        if let Some(group) = gather(start, gather_ignore)
+                            && smallest.as_ref().is_none_or(|best| group.len() < best.len())
+                        {
+                            smallest = Some(group);
+                        }
+                    }
+                    if smallest.is_some() {
+                        break;
+                    }
+                }
+                if let Some(group) = smallest {
+                    selected = order_runtime_cycle(&graph, group, sort_by_rank);
+                }
+                if asap_pending && selected.is_empty() {
+                    // "We failed to find any asap nodes to merge, so ignore
+                    // them for the next iteration."
+                    prefer_asap = false;
+                    continue;
+                }
+            }
+        }
+
+        // drop_satisfied (DepPrioritySatisfiedRange): measured with
+        // local_check, emerge looks for a runtime cycle first and only then
+        // pops a single leaf, taking the ready nodes in cpv order (renaming
+        // the packages of one cycle changes which one emerge merges first).
+        if selected.is_empty() && !asap_pending && range == PriorityRange::Satisfied {
+            if let Some((nodes, ignore)) = leaf_levels(&graph, true) {
+                selected = nodes;
+                ignore_priority = ignore;
+            }
+        }
+
+        // "Try to merge ignored medium_soft deps as soon as possible if
+        // they're not satisfied by installed packages" (Merge PDEPEND asap
+        // for bug #180045): children dropped by
+        // DepPrioritySatisfiedRange.ignore_medium_soft but kept by its
+        // ignore_soft.
+        if !selected.is_empty() && ignore_priority.is_some() {
+            let medium_soft = PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
+            for node in &selected {
+                for child in graph.children(node, None, &graph.remaining) {
+                    if graph.kept(node, &child, soft)
+                        && !graph.kept(node, &child, medium_soft)
+                        && !selected.contains(&child)
+                        && !asap_nodes.contains(&child)
+                    {
+                        asap_nodes.push(child);
+                    }
+                }
+            }
+        }
+
+        if selected.is_empty() {
+            if !drop_satisfied {
+                drop_satisfied = true;
+                continue;
+            }
+            let cycle = shortest_cycle(&graph.remaining, edges)
+                .expect("a finite dependency graph without leaves contains a cycle");
             return Err(ResolveFailure::CircularDependency(cycle));
         }
 
-        let (owner, dependency, _) = cycle_edges
-            .into_iter()
-            .min_by_key(|(owner, dependency, priorities)| {
-                (
-                    priorities
-                        .iter()
-                        .map(|priority| priority.break_rank())
-                        .max()
-                        .unwrap_or_default(),
-                    owner.clone(),
-                    dependency.clone(),
-                )
-            })
-            .expect("a cycle contains an edge");
-        edges.get_mut(&owner).unwrap().remove(&dependency);
+        prefer_asap = true;
+        drop_satisfied = false;
+        for cpv in selected {
+            graph.remaining.remove(&cpv);
+            emitted.push(cpv);
+        }
     }
 
     Ok(emitted)
 }
 
-fn satisfied_cycle_candidate(
-    remaining: &BTreeSet<String>,
-    cycle: &BTreeSet<String>,
-    edges: &DependencyEdges,
-) -> Option<String> {
-    remaining
+/// The nodes of a gathered runtime cycle, in merge order. A leaf of the
+/// cycle's own subgraph is merged alone ("runtime cycle leaf"). Otherwise
+/// the whole group is merged; measured with local_check, emerge lists it by
+/// repeatedly taking, in digraph order, the first member that is a leaf of
+/// the remaining group at the lowest DepPriorityNormalRange level, then
+/// DepPrioritySatisfiedRange level.
+fn order_runtime_cycle(
+    graph: &OrderGraph,
+    group: BTreeSet<String>,
+    sort_by_rank: impl Fn(&mut Vec<String>),
+) -> Vec<String> {
+    let mut members: Vec<String> = group.iter().cloned().collect();
+    sort_by_rank(&mut members);
+    if let Some(leaf) = members
         .iter()
-        .filter(|cpv| reaches_cycle_through_satisfied(cpv, remaining, cycle, edges))
-        .filter(|cpv| {
-            cycle.contains(*cpv)
-                || remaining.iter().any(|owner| {
-                    edges
-                        .get(owner)
-                        .and_then(|dependencies| dependencies.get(*cpv))
-                        .is_some_and(|priorities| {
-                            priorities.iter().any(|priority| !priority.satisfied)
-                        })
-                })
-        })
-        .filter(|cpv| {
-            edges.get(*cpv).is_none_or(|dependencies| {
-                dependencies.iter().all(|(dependency, priorities)| {
-                    !remaining.contains(dependency)
-                        || priorities.iter().all(|priority| {
-                            priority.satisfied || priority.kind == DependencyKind::Pdepend
-                        })
-                })
-            })
-        })
-        .filter(|cpv| {
-            edges.get(*cpv).is_some_and(|dependencies| {
-                dependencies.iter().any(|(dependency, priorities)| {
-                    remaining.contains(dependency)
-                        && priorities
-                            .iter()
-                            .any(|priority| priority.satisfied && priority.kind.is_build())
-                })
-            })
-        })
-        .min_by_key(|cpv| {
-            let rank = edges
-                .get(*cpv)
-                .into_iter()
-                .flat_map(|dependencies| dependencies.iter())
-                .filter(|(dependency, _)| remaining.contains(*dependency))
-                .flat_map(|(_, priorities)| priorities)
-                .map(|priority| priority.break_rank())
-                .max()
-                .unwrap_or_default();
-            let points_to_slot_provider = edges.get(*cpv).is_some_and(|dependencies| {
-                dependencies.keys().any(|dependency| {
-                    remaining.iter().any(|owner| {
-                        edges
-                            .get(owner)
-                            .and_then(|owner_deps| owner_deps.get(dependency))
-                            .is_some_and(|priorities| {
-                                priorities.iter().any(|priority| priority.slot_operator)
-                            })
-                    })
-                })
-            });
-            (rank, !points_to_slot_provider, *cpv)
-        })
-        .cloned()
-}
-
-fn reaches_cycle_through_satisfied(
-    start: &str,
-    remaining: &BTreeSet<String>,
-    cycle: &BTreeSet<String>,
-    edges: &DependencyEdges,
-) -> bool {
-    let mut queue = VecDeque::from([start.to_string()]);
-    let mut seen = BTreeSet::new();
-    while let Some(node) = queue.pop_front() {
-        if !seen.insert(node.clone()) {
-            continue;
-        }
-        if cycle.contains(&node) {
-            return true;
-        }
-        for (dependency, priorities) in edges.get(&node).into_iter().flatten() {
-            if remaining.contains(dependency)
-                && priorities
-                    .iter()
-                    .all(|priority| priority.satisfied || priority.kind == DependencyKind::Pdepend)
-            {
-                queue.push_back(dependency.clone());
-            }
-        }
+        .find(|cpv| graph.children(cpv, None, &group).is_empty())
+    {
+        return vec![leaf.clone()];
     }
-    false
+    let levels: Vec<IgnoreLevel> = (0..=PriorityRange::Normal.medium())
+        .map(|index| PriorityRange::Normal.level(index))
+        .chain((1..=PriorityRange::Satisfied.medium()).map(|index| PriorityRange::Satisfied.level(index)))
+        .collect();
+    let mut pending = group;
+    let mut ordered = Vec::new();
+    while !pending.is_empty() {
+        let next = levels
+            .iter()
+            .find_map(|ignore| {
+                members.iter().find(|cpv| {
+                    pending.contains(*cpv) && graph.children(cpv, *ignore, &pending).is_empty()
+                })
+            })
+            .or_else(|| members.iter().find(|cpv| pending.contains(*cpv)))
+            .cloned()
+            .expect("the group has pending members");
+        pending.remove(&next);
+        ordered.push(next);
+    }
+    ordered
 }
 
 fn shortest_cycle(remaining: &BTreeSet<String>, edges: &DependencyEdges) -> Option<Vec<String>> {

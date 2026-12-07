@@ -198,6 +198,29 @@ fn an_unsatisfied_dependency_names_its_parents_and_the_argument_as_typed() {
     );
 }
 
+/// Portage's Backtracker._feedback_missing_dep masks only the parent whose
+/// dependency is missing (runtime_pkg_mask "missing dependency"), never a
+/// package selected beside it, so after top-2 is masked the sibling argument
+/// keeps its newest version (the "missing dependency" cases of
+/// portage/tests/resolver/test_backtracking.py).
+#[test]
+fn a_missing_dependency_masks_its_parent_not_a_sibling_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-misc/top-1", "");
+    add_ebuild(dir.path(), "app-misc/top-2", "alpha/omega >=app-misc/absent-2");
+    add_ebuild(dir.path(), "app-misc/absent-1", "");
+    add_ebuild(dir.path(), "alpha/omega-1", "");
+    add_ebuild(dir.path(), "alpha/omega-2", "");
+
+    let (stdout, _) = streams(dir.path(), &["-p", "app-misc/top", "alpha/omega"]);
+    let top = stdout.find("app-misc/top-1").expect(&stdout);
+    let omega = stdout.find("alpha/omega-2").expect(&stdout);
+    assert!(top < omega, "{stdout}");
+    assert!(!stdout.contains("alpha/omega-1"), "{stdout}");
+    assert!(!stdout.contains("app-misc/top-2"), "{stdout}");
+}
+
 #[test]
 fn every_parent_version_missing_a_dependency_reports_the_first_run() {
     let dir = tempfile::tempdir().unwrap();

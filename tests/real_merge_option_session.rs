@@ -106,7 +106,7 @@ fn seed_failed_resume(root: &Path) {
     let good_image = root.join("image-good");
     write(&better_image.join("usr/bin/better"), "better\n");
     write(&good_image.join("usr/bin/good"), "good\n");
-    let request = diverge::parse(["--buildpkgonly", "app-misc/good", "app-misc/better"]).unwrap();
+    let request = diverge::parse(["--buildpkgonly", "app-misc/better", "app-misc/good"]).unwrap();
     let mut ok = GoodSpawner;
     session
         .merge_action(&request, &mut ok, |cpv| {
@@ -120,7 +120,7 @@ fn seed_failed_resume(root: &Path) {
         })
         .unwrap();
 
-    let request = diverge::parse(["app-misc/bad", "app-misc/good", "app-misc/better"]).unwrap();
+    let request = diverge::parse(["app-misc/bad", "app-misc/better", "app-misc/good"]).unwrap();
     let mut spawner = BadCompileFails;
 
     let report = session
@@ -150,8 +150,8 @@ fn seed_failed_usepkgonly_resume(root: &Path) {
     let request = diverge::parse([
         "--buildpkgonly",
         "app-misc/bad",
-        "app-misc/good",
         "app-misc/better",
+        "app-misc/good",
     ])
     .unwrap();
     let mut ok = GoodSpawner;
@@ -167,8 +167,8 @@ fn seed_failed_usepkgonly_resume(root: &Path) {
     let request = diverge::parse([
         "--usepkgonly",
         "app-misc/bad",
-        "app-misc/good",
         "app-misc/better",
+        "app-misc/good",
     ])
     .unwrap();
     let mut spawner = BadPreinstFails;
@@ -180,6 +180,85 @@ fn seed_failed_usepkgonly_resume(root: &Path) {
     assert_eq!(
         report.remaining,
         vec!["app-misc/better-1", "app-misc/good-1"]
+    );
+}
+
+/// Independent arguments merge in argument order: depgraph._resolve adds
+/// each argument's package to the digraph in order, and _serialize_tasks
+/// takes leaf nodes in digraph order, so with "good" given before "better"
+/// the packages left after "bad" fails are good, then better.
+#[test]
+fn failed_merge_leaves_independent_arguments_in_argument_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = write_base(root);
+    for cpv in ["app-misc/bad-1", "app-misc/good-1", "app-misc/better-1"] {
+        write_package(&repo, cpv, "");
+    }
+    let session = diverge::session::Session::load(root, root).unwrap();
+
+    let request = diverge::parse(["app-misc/bad", "app-misc/good", "app-misc/better"]).unwrap();
+    let mut spawner = BadCompileFails;
+    let report = session
+        .merge_action(&request, &mut spawner, |_| None)
+        .unwrap();
+    assert_eq!(report.failed.as_deref(), Some("app-misc/bad-1"));
+    assert_eq!(
+        report.remaining,
+        vec!["app-misc/good-1", "app-misc/better-1"]
+    );
+}
+
+/// The same argument order holds for a --usepkgonly merge of built packages.
+#[test]
+fn failed_usepkgonly_merge_leaves_independent_arguments_in_argument_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = write_base(root);
+    for cpv in ["app-misc/bad-1", "app-misc/good-1", "app-misc/better-1"] {
+        write_package(&repo, cpv, "");
+    }
+    let session = diverge::session::Session::load(root, root).unwrap();
+    let images: Vec<(&str, std::path::PathBuf)> = ["bad", "good", "better"]
+        .into_iter()
+        .map(|name| {
+            let image = root.join(format!("image-{name}"));
+            write(&image.join(format!("usr/bin/{name}")), &format!("{name}\n"));
+            (name, image)
+        })
+        .collect();
+    let image_for = |cpv: &str| {
+        images
+            .iter()
+            .find(|(name, _)| cpv == format!("app-misc/{name}-1"))
+            .map(|(_, image)| image.clone())
+    };
+
+    let request = diverge::parse([
+        "--buildpkgonly",
+        "app-misc/bad",
+        "app-misc/good",
+        "app-misc/better",
+    ])
+    .unwrap();
+    let mut ok = GoodSpawner;
+    session.merge_action(&request, &mut ok, image_for).unwrap();
+
+    let request = diverge::parse([
+        "--usepkgonly",
+        "app-misc/bad",
+        "app-misc/good",
+        "app-misc/better",
+    ])
+    .unwrap();
+    let mut spawner = BadPreinstFails;
+    let report = session
+        .merge_action(&request, &mut spawner, |_| None)
+        .unwrap();
+    assert_eq!(report.failed.as_deref(), Some("app-misc/bad-1"));
+    assert_eq!(
+        report.remaining,
+        vec!["app-misc/good-1", "app-misc/better-1"]
     );
 }
 

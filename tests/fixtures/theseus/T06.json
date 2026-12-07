@@ -1,0 +1,33 @@
+[
+  {
+    "thread": "T06",
+    "root_cause": "With dependency cycles (runtime cycles, satisfied build cycles, PDEPEND) or || ( )/virtual deps, the port broke one guessed cycle edge at a time and added disjunctive deps right away, so it ordered the merge list differently from _serialize_tasks' priority-range leaf selection, runtime-cycle gathering and _dep_disjunctive_stack.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/x"
+        },
+        "dev-libs/x-1": {
+          "EAPI": "7",
+          "RDEPEND": "sys-apps/y"
+        },
+        "sys-apps/y-1": {
+          "EAPI": "7",
+          "RDEPEND": "net-misc/z"
+        },
+        "net-misc/z-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/x"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/c"
+      ]
+    }
+  }
+]

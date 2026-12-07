@@ -438,10 +438,12 @@ fn installkernel_post_dependency_cycle_keeps_both_prerequisites_before_kernel() 
         "sys-kernel/installkernel-systemd-boot-1",
         "sys-kernel/gentoo-kernel-bin-5.15.23",
     );
+    // Both PDEPEND each other: the argument comes first in the digraph and
+    // is merged first, its PDEPEND right after (checked against emerge).
     assert_before(
         &outcome.mergelist,
-        "virtual/dist-kernel-5.15.23",
         "sys-kernel/gentoo-kernel-bin-5.15.23",
+        "virtual/dist-kernel-5.15.23",
     );
 }
 

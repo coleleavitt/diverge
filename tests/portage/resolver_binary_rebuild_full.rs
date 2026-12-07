@@ -453,13 +453,15 @@ fn installed_build_cycle_is_broken_without_losing_slot_rebuild_order() {
             pkg(&[("RDEPEND", "dev-lang/perl:0/5.34=")]),
         ),
         ("sys-devel/automake-1.16.4", pkg(&[])),
-        ("sys-libs/zlib-1.2.11-r4", pkg(&[])),
     ]);
     let params = ResolveParams::default()
         .with_update(true)
         .with_deep(true)
         .with_dynamic_deps(true);
 
+    // Without an installed zlib, perl's build-time dependency on it is
+    // unsatisfied, so the cycle is broken at automake (checked against
+    // emerge with local_check).
     let outcome = Resolver::new(&available, &installed, params).resolve(&["sys-apps/help2man"]);
 
     assert!(outcome.is_success(), "{:?}", outcome.error);
@@ -473,6 +475,67 @@ fn installed_build_cycle_is_broken_without_losing_slot_rebuild_order() {
     assert!(position("sys-devel/automake-1.16.5") < position("sys-libs/zlib-1.2.13-r1"));
     assert!(position("sys-libs/zlib-1.2.13-r1") < position("dev-lang/perl-5.36.0-r2"));
     assert!(position("dev-lang/perl-5.36.0-r2") < position("dev-perl/Locale-gettext-1.70.0-r1"));
+}
+
+#[test]
+fn installed_build_cycle_with_every_build_dependency_installed_merges_as_one_group() {
+    // With zlib installed, every edge of the perl -> zlib -> automake -> perl
+    // cycle is a satisfied build-time dependency. _serialize_tasks then
+    // gathers the cycle as one group (gather_deps) and merges it, starting
+    // with perl, before the Locale-gettext rebuild (checked against emerge
+    // with local_check).
+    let available = db(&[
+        (
+            "dev-lang/perl-5.36.0-r2",
+            pkg_slot(
+                "0/5.36",
+                &[("DEPEND", "sys-libs/zlib"), ("RDEPEND", "sys-libs/zlib")],
+            ),
+        ),
+        (
+            "dev-perl/Locale-gettext-1.70.0-r1",
+            pkg(&[("DEPEND", "dev-lang/perl"), ("RDEPEND", "dev-lang/perl:=")]),
+        ),
+        (
+            "sys-apps/help2man-1.49.3",
+            pkg(&[("DEPEND", "dev-lang/perl dev-perl/Locale-gettext")]),
+        ),
+        (
+            "sys-devel/automake-1.16.5",
+            pkg(&[("DEPEND", "dev-lang/perl")]),
+        ),
+        (
+            "sys-libs/zlib-1.2.13-r1",
+            pkg(&[("DEPEND", "sys-devel/automake")]),
+        ),
+    ]);
+    let installed = db(&[
+        ("dev-lang/perl-5.34.0-r3", pkg_slot("0/5.34", &[])),
+        (
+            "dev-perl/Locale-gettext-1.70.0-r1",
+            pkg(&[("RDEPEND", "dev-lang/perl:0/5.34=")]),
+        ),
+        ("sys-devel/automake-1.16.4", pkg(&[])),
+        ("sys-libs/zlib-1.2.11-r4", pkg(&[])),
+    ]);
+    let params = ResolveParams::default()
+        .with_update(true)
+        .with_deep(true)
+        .with_dynamic_deps(true);
+
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["sys-apps/help2man"]);
+
+    assert!(outcome.is_success(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-lang/perl-5.36.0-r2",
+            "sys-devel/automake-1.16.5",
+            "sys-libs/zlib-1.2.13-r1",
+            "dev-perl/Locale-gettext-1.70.0-r1",
+            "sys-apps/help2man-1.49.3",
+        ]
+    );
 }
 
 #[test]

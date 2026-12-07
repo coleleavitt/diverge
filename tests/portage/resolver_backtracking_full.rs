@@ -155,7 +155,7 @@ fn slot_conflict_reconsiders_the_parent_version() {
     ]);
 
     let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
-        .resolve(&["app-misc/parent", "app-misc/constraint"]);
+        .resolve(&["app-misc/constraint", "app-misc/parent"]);
 
     assert_eq!(
         outcome.mergelist,
@@ -163,6 +163,20 @@ fn slot_conflict_reconsiders_the_parent_version() {
             "dev-libs/provider-1",
             "app-misc/constraint-1",
             "app-misc/parent-1",
+        ]
+    );
+    assert_eq!(outcome.error, None);
+
+    // Ready packages keep the arguments' order (`_serialize_tasks` lists
+    // `digraph.leaf_nodes` in insertion order), checked against emerge.
+    let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
+        .resolve(&["app-misc/parent", "app-misc/constraint"]);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/provider-1",
+            "app-misc/parent-1",
+            "app-misc/constraint-1",
         ]
     );
     assert_eq!(outcome.error, None);

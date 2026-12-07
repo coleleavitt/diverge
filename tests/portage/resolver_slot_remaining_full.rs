@@ -702,9 +702,12 @@ fn missed_qt_update_xfail_material_expectation_is_solved() {
         [
             "dev-qt/qtbase-6.10.1",
             "dev-qt/qttools-6.10.1",
+            // qtbase's PDEPEND is merged as soon as its own dependency
+            // (qttools) is, as emerge orders the same graph without the
+            // slot-operator rebuild.
             "dev-qt/qttranslations-6.10.1",
-            "dev-qt/qtconnectivity-6.10.1",
             "dev-qt/qtsvg-6.10.1",
+            "dev-qt/qtconnectivity-6.10.1",
             "dev-python/pyside-6.10.1",
             "media-gfx/freecad-1.0.1-r2",
         ]

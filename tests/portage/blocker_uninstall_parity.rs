@@ -367,3 +367,36 @@ fn failure_merge_list_keeps_installed_owners_strong_blocker() {
     blockers.sort();
     assert_eq!(blockers, ["!!dev-libs/C", "!dev-libs/B"]);
 }
+
+/// Every selected owner of a blocker that an uninstall resolves waits while
+/// an unblocked package is ready, not only the owner the uninstall follows
+/// (checked against emerge with local_check, in both argument orders).
+/// _serialize_tasks merges the blocker owners after the independent package
+/// and schedules the uninstall after the last of them.
+#[test]
+fn every_owner_of_a_blocker_resolved_by_an_uninstall_waits() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "!dev-libs/X")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "!dev-libs/X")])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/X-1", pkg(&[]))]);
+    for (targets, owners) in [
+        (["dev-libs/A", "dev-libs/B", "dev-libs/C"], ["dev-libs/A-1", "dev-libs/B-1"]),
+        (["dev-libs/C", "dev-libs/B", "dev-libs/A"], ["dev-libs/B-1", "dev-libs/A-1"]),
+    ] {
+        let outcome =
+            Resolver::new(&available, &installed, ResolveParams::default()).resolve(&targets);
+        assert_eq!(outcome.error, None);
+        assert_eq!(
+            outcome.mergelist,
+            [
+                "dev-libs/C-1",
+                owners[0],
+                owners[1],
+                "[uninstall]dev-libs/X-1",
+                "!dev-libs/X",
+            ]
+        );
+    }
+}

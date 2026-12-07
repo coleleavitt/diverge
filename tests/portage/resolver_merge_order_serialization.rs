@@ -1,0 +1,397 @@
+//! Order of ready packages in the merge list.
+//!
+//! References:
+//! - `research/portage/lib/_emerge/depgraph.py` (`_resolve` adds every
+//!   argument's package before `_create_graph` pops `_dep_stack` last in,
+//!   first out; `_add_pkg_deps` meets RDEPEND, PDEPEND, DEPEND, BDEPEND in
+//!   that order; `_serialize_tasks` sorts the digraph by
+//!   `cmp_merge_preference` (more parents first), keeps non-root nomerge
+//!   nodes and lists `leaf_nodes` in digraph order, popping all of them
+//!   at once except in --tree mode)
+//! - `research/portage/lib/_emerge/digraph.py` (`leaf_nodes` follows
+//!   insertion order)
+//! - `research/portage/lib/_emerge/DepPriorityNormalRange.py` and
+//!   `DepPrioritySatisfiedRange.py` (the ignore levels `_serialize_tasks`
+//!   retries leaf selection with)
+//!
+//! Every expectation below was checked against emerge.
+
+use diverge::dbapi::PackageDb;
+use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
+
+use crate::resolver_fixture::{db, pkg};
+
+fn mergelist(available: &PackageDb, targets: &[&str], params: ResolveParams) -> Vec<String> {
+    let outcome = Resolver::new(available, &PackageDb::new(), params).resolve(targets);
+    assert_eq!(outcome.error, None);
+    outcome.mergelist
+}
+
+#[test]
+fn ready_packages_follow_argument_order() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(
+            &available,
+            &["dev-libs/C", "dev-libs/A", "dev-libs/B"],
+            ResolveParams::default()
+        ),
+        ["dev-libs/C-1", "dev-libs/A-1", "dev-libs/B-1"]
+    );
+}
+
+#[test]
+fn dependencies_follow_atom_order_and_dependency_kind_order() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/C dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/A"], ResolveParams::default()),
+        ["dev-libs/C-1", "dev-libs/B-1", "dev-libs/A-1"]
+    );
+
+    let available = db(&[
+        (
+            "dev-libs/A-1",
+            pkg(&[
+                ("BDEPEND", "dev-libs/E"),
+                ("DEPEND", "dev-libs/C"),
+                ("RDEPEND", "dev-libs/B"),
+                ("PDEPEND", "dev-libs/D"),
+            ]),
+        ),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[])),
+        ("dev-libs/D-1", pkg(&[])),
+        ("dev-libs/E-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/A"], ResolveParams::default()),
+        [
+            "dev-libs/B-1",
+            "dev-libs/D-1",
+            "dev-libs/C-1",
+            "dev-libs/E-1",
+            "dev-libs/A-1",
+        ]
+    );
+}
+
+#[test]
+fn the_dependency_stack_is_last_in_first_out() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B dev-libs/C")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/D")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "dev-libs/E")])),
+        ("dev-libs/D-1", pkg(&[])),
+        ("dev-libs/E-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/A"], ResolveParams::default()),
+        [
+            "dev-libs/E-1",
+            "dev-libs/D-1",
+            "dev-libs/B-1",
+            "dev-libs/C-1",
+            "dev-libs/A-1",
+        ]
+    );
+
+    let available = db(&[
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/X")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "dev-libs/Y")])),
+        ("dev-libs/X-1", pkg(&[])),
+        ("dev-libs/Y-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/B", "dev-libs/C"], ResolveParams::default()),
+        ["dev-libs/Y-1", "dev-libs/X-1", "dev-libs/B-1", "dev-libs/C-1"]
+    );
+}
+
+#[test]
+fn packages_with_more_parents_come_first() {
+    let available = db(&[
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/X")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "dev-libs/X")])),
+        ("dev-libs/D-1", pkg(&[("RDEPEND", "dev-libs/Y")])),
+        ("dev-libs/X-1", pkg(&[])),
+        ("dev-libs/Y-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(
+            &available,
+            &["dev-libs/B", "dev-libs/C", "dev-libs/D"],
+            ResolveParams::default()
+        ),
+        [
+            "dev-libs/X-1",
+            "dev-libs/Y-1",
+            "dev-libs/B-1",
+            "dev-libs/C-1",
+            "dev-libs/D-1",
+        ]
+    );
+
+    // A package that is also an argument has no extra parent for it.
+    let available = db(&[
+        ("dev-libs/Q-1", pkg(&[("RDEPEND", "dev-libs/C")])),
+        ("dev-libs/C-1", pkg(&[])),
+        ("dev-libs/X-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/X", "dev-libs/Q"], ResolveParams::default()),
+        ["dev-libs/C-1", "dev-libs/X-1", "dev-libs/Q-1"]
+    );
+}
+
+#[test]
+fn an_argument_that_is_also_a_dependency_keeps_its_argument_position() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "app-misc/A dev-libs/C")])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/B", "dev-libs/C"], ResolveParams::default()),
+        ["dev-libs/C-1", "app-misc/A-1", "dev-libs/B-1"]
+    );
+}
+
+#[test]
+fn an_installed_argument_orders_its_dependencies_by_dependency_kind() {
+    // The argument's installed package is a digraph root too: its RDEPEND
+    // child enters the digraph before its DEPEND child, even when the
+    // RDEPEND child is in DEPEND too (checked against
+    // emerge --pretend --update --deep @world).
+    let deps = [("DEPEND", "dev-libs/B sys-libs/D"), ("RDEPEND", "sys-libs/D")];
+    let available = db(&[
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&deps)),
+        ("sys-libs/D-1", pkg(&[])),
+        ("sys-libs/D-2", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/C-1", pkg(&deps)), ("sys-libs/D-1", pkg(&[]))]);
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_update(true)
+            .with_deep(true)
+            .with_dynamic_deps(true),
+    )
+    .resolve(&["dev-libs/C"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["sys-libs/D-2", "dev-libs/B-1"]);
+}
+
+#[test]
+fn tree_mode_pops_one_package_with_a_parent_at_a_time() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B dev-libs/C")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/D")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "dev-libs/E")])),
+        ("dev-libs/D-1", pkg(&[])),
+        ("dev-libs/E-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(
+            &available,
+            &["dev-libs/A"],
+            ResolveParams::default().with_tree_mode(true)
+        ),
+        [
+            "dev-libs/E-1",
+            "dev-libs/C-1",
+            "dev-libs/D-1",
+            "dev-libs/B-1",
+            "dev-libs/A-1",
+        ]
+    );
+}
+
+fn mergelist_with(
+    available: &PackageDb,
+    installed: &PackageDb,
+    targets: &[&str],
+    params: ResolveParams,
+) -> Vec<String> {
+    let outcome = Resolver::new(available, installed, params).resolve(targets);
+    assert_eq!(outcome.error, None);
+    outcome.mergelist
+}
+
+#[test]
+fn one_pending_asap_node_makes_the_ready_leaves_pop_one_at_a_time() {
+    // _serialize_tasks: after A is popped by ignoring its PDEPEND on B,
+    // B is an asap node ("Merge PDEPEND asap for bug #180045"). The leaves
+    // C, D and E are ready with nothing ignored, but while an asap node is
+    // pending only one node is popped, the one with an asap parent (C, which
+    // B needs at build time); once B is merged, D and E are popped together
+    // in digraph order.
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("PDEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[("BDEPEND", "dev-libs/C")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+        ("dev-libs/D-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+        ("dev-libs/E-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+    ]);
+    assert_eq!(
+        mergelist(
+            &available,
+            &["dev-libs/D", "dev-libs/E", "dev-libs/C", "dev-libs/B"],
+            ResolveParams::default()
+        ),
+        [
+            "dev-libs/A-1",
+            "dev-libs/C-1",
+            "dev-libs/B-1",
+            "dev-libs/D-1",
+            "dev-libs/E-1",
+        ]
+    );
+}
+
+#[test]
+fn a_parentless_leaf_is_popped_when_it_is_the_only_one_at_the_runtime_post_level() {
+    // _serialize_tasks "Only pop one node": with no node that has a parent,
+    // nodes[0] is popped, here the argument B whose PDEPEND leads into the
+    // E <-> D runtime cycle.
+    let available = db(&[
+        ("dev-libs/B-1", pkg(&[("PDEPEND", "dev-libs/E")])),
+        ("dev-libs/E-1", pkg(&[("RDEPEND", "dev-libs/D")])),
+        ("dev-libs/D-1", pkg(&[("RDEPEND", "dev-libs/E")])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/B"], ResolveParams::default()),
+        ["dev-libs/B-1", "dev-libs/E-1", "dev-libs/D-1"]
+    );
+}
+
+#[test]
+fn a_runtime_cycle_is_merged_as_one_group() {
+    // _serialize_tasks gathers the runtime cycle X -> Y -> Z -> X with
+    // gather_deps and merges the whole group before T, which only needs X.
+    let available = db(&[
+        ("dev-libs/T-1", pkg(&[("RDEPEND", "dev-libs/X")])),
+        ("dev-libs/X-1", pkg(&[("RDEPEND", "dev-libs/Y")])),
+        ("dev-libs/Y-1", pkg(&[("RDEPEND", "dev-libs/Z")])),
+        ("dev-libs/Z-1", pkg(&[("RDEPEND", "dev-libs/X")])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["dev-libs/T"], ResolveParams::default()),
+        ["dev-libs/X-1", "dev-libs/Z-1", "dev-libs/Y-1", "dev-libs/T-1"]
+    );
+}
+
+#[test]
+fn a_runtime_edge_back_into_a_satisfied_build_dependency_is_ignored() {
+    // C builds against the installed A, so A's runtime dependency on C is
+    // the edge _serialize_tasks ignores (ignore_medium): A merges first.
+    let available = db(&[
+        ("dev-libs/C-1", pkg(&[("DEPEND", "dev-libs/A")])),
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/C")])),
+    ]);
+    let installed = db(&[("dev-libs/A-1", pkg(&[]))]);
+    assert_eq!(
+        mergelist_with(
+            &available,
+            &installed,
+            &["dev-libs/C"],
+            ResolveParams::default().with_emptytree(true)
+        ),
+        ["dev-libs/A-1", "dev-libs/C-1"]
+    );
+}
+
+#[test]
+fn a_runtime_edge_back_into_an_unsatisfied_build_dependency_is_a_circular_dependency() {
+    // Without an installed A, C needs A (with its runtime dependencies) at
+    // build time, so no priority level frees a node and emerge reports a
+    // circular dependency.
+    let available = db(&[
+        ("dev-libs/C-1", pkg(&[("DEPEND", "dev-libs/A")])),
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/C")])),
+    ]);
+    let outcome =
+        Resolver::new(&available, &PackageDb::new(), ResolveParams::default()).resolve(&["dev-libs/C"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome.error
+    );
+}
+
+#[test]
+fn drop_satisfied_pops_the_ready_nodes_in_cpv_order() {
+    // P needs Z at build time (unsatisfied); Z and A build against the
+    // installed A and P. Under drop_satisfied (DepPrioritySatisfiedRange)
+    // both Z and A are ready, and emerge takes them in cpv order.
+    let installed_names = |a: &str, p: &str| db(&[(a, pkg(&[])), (p, pkg(&[]))]);
+    let available = db(&[
+        ("dev-libs/P-1", pkg(&[("DEPEND", "dev-libs/Z")])),
+        ("dev-libs/Z-1", pkg(&[("DEPEND", "dev-libs/A")])),
+        ("dev-libs/A-1", pkg(&[("DEPEND", "dev-libs/P")])),
+    ]);
+    assert_eq!(
+        mergelist_with(
+            &available,
+            &installed_names("dev-libs/A-1", "dev-libs/P-1"),
+            &["dev-libs/P"],
+            ResolveParams::default().with_emptytree(true)
+        ),
+        ["dev-libs/A-1", "dev-libs/Z-1", "dev-libs/P-1"]
+    );
+
+    // The same graph with the names swapped: C needs D, D builds against
+    // the installed E, E against the installed C.
+    let available = db(&[
+        ("dev-libs/C-1", pkg(&[("DEPEND", "dev-libs/D")])),
+        ("dev-libs/D-1", pkg(&[("DEPEND", "dev-libs/E")])),
+        ("dev-libs/E-1", pkg(&[("DEPEND", "dev-libs/C")])),
+    ]);
+    assert_eq!(
+        mergelist_with(
+            &available,
+            &installed_names("dev-libs/E-1", "dev-libs/C-1"),
+            &["dev-libs/C"],
+            ResolveParams::default().with_emptytree(true)
+        ),
+        ["dev-libs/D-1", "dev-libs/C-1", "dev-libs/E-1"]
+    );
+}
+
+#[test]
+fn any_of_groups_and_virtuals_enter_the_digraph_after_plain_dependencies() {
+    // _add_pkg_deps queues || ( ) groups and virtual/ atoms on
+    // _dep_disjunctive_stack (_queue_disjunctive_deps); _create_graph pops
+    // them only once _dep_stack is empty, so B's DEPEND package E enters the
+    // digraph (and merges) before its RDEPEND choice.
+    for rdepend in ["|| ( dev-libs/G dev-libs/H )", "virtual/V"] {
+        let available = db(&[
+            (
+                "dev-libs/B-1",
+                pkg(&[("RDEPEND", rdepend), ("DEPEND", "dev-libs/E")]),
+            ),
+            ("dev-libs/G-1", pkg(&[])),
+            ("virtual/V-1", pkg(&[])),
+            ("dev-libs/E-1", pkg(&[])),
+        ]);
+        let chosen = if rdepend.starts_with("||") {
+            "dev-libs/G-1"
+        } else {
+            "virtual/V-1"
+        };
+        assert_eq!(
+            mergelist(&available, &["dev-libs/B"], ResolveParams::default()),
+            ["dev-libs/E-1", chosen, "dev-libs/B-1"],
+            "{rdepend}"
+        );
+    }
+}

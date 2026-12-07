@@ -498,6 +498,7 @@ impl Session {
             )
             .with_built_build_deps(built_build_deps(&request.options))
             .with_emptytree(request.options.emptytree)
+            .with_tree_mode(request.options.tree)
             // create_depgraph_params pops 'selective' for --emptytree
             // (`if "--emptytree" in myopts: ... myparams.pop("selective", None)`)
             // and, last of all, for --selective=n

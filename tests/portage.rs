@@ -96,6 +96,8 @@ mod resolver_binary_rebuild_full;
 mod resolver_existing_behavior_full;
 #[path = "portage/resolver_order_cycles_full.rs"]
 mod resolver_order_cycles_full;
+#[path = "portage/resolver_merge_order_serialization.rs"]
+mod resolver_merge_order_serialization;
 #[path = "portage/resolver_session_remaining_full.rs"]
 mod resolver_session_remaining_full;
 #[path = "portage/resolver_simple_parity.rs"]

@@ -262,10 +262,20 @@ fn update_refreshes_all_installed_slots_in_stable_order() {
     ]);
     let params = ResolveParams::default().with_update(true);
 
-    let outcome = Resolver::new(&available, &installed, params.clone()).resolve(&["virtual/jre"]);
+    let outcome = Resolver::new(&available, &installed, params.clone())
+        .resolve(&["virtual/jre:1.5", "virtual/jre:1.6"]);
     assert_eq!(
         outcome.mergelist,
         ["virtual/jre-1.5.0-r1", "virtual/jre-1.6.0-r1"]
+    );
+    assert_eq!(outcome.error, None);
+
+    // The argument's best match comes first, then the other installed slot
+    // (the digraph insertion order emerge serializes ready packages in).
+    let outcome = Resolver::new(&available, &installed, params.clone()).resolve(&["virtual/jre"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["virtual/jre-1.6.0-r1", "virtual/jre-1.5.0-r1"]
     );
     assert_eq!(outcome.error, None);
 

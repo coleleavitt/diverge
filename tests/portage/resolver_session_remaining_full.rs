@@ -434,17 +434,17 @@ fn targetroot_identity_plan_applies_root_deps_without_changing_single_root() {
         (
             vec!["dev-libs/A"],
             vec![
-                ("dev-libs/B-1", RootRole::Running),
                 ("dev-libs/C-1", RootRole::Target),
+                ("dev-libs/B-1", RootRole::Running),
                 ("dev-libs/A-1", RootRole::Target),
             ],
         ),
         (
             vec!["--root-deps", "dev-libs/A"],
             vec![
+                ("dev-libs/C-1", RootRole::Target),
                 ("dev-libs/B-1", RootRole::Running),
                 ("dev-libs/B-1", RootRole::Target),
-                ("dev-libs/C-1", RootRole::Target),
                 ("dev-libs/A-1", RootRole::Target),
             ],
         ),
