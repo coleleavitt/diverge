@@ -209,6 +209,16 @@ fn session_pretend_renders_plan() {
     // The pretend report lists the package as a new (N) ebuild merge.
     assert!(report.contains("app-misc/hello-1"), "report: {report}");
     assert!(report.contains("[ebuild"), "emerge-style line: {report}");
+    // resolver/output.py `Display`: the attribute columns, then the cpv and
+    // its (empty) old-version list; no counters without --verbose.
+    assert!(
+        report.contains("[ebuild  N     ] app-misc/hello-1 \n"),
+        "emerge-style line: {report}"
+    );
+    assert!(!report.contains("Total:"), "total line: {report}");
+
+    // At verbosity 3 the counters follow the list.
+    let report = session.pretend(&EmergeRequest::parse(["-pv", "app-misc/hello"]).unwrap());
     assert!(report.contains("Total: 1 package"), "total line: {report}");
 }
 

@@ -968,6 +968,31 @@ impl ResolveParams {
         keyword_tokens_visible(keywords, &accepted)
     }
 
+    /// The keyword column emerge's merge list shows for an ebuild (`~` for a
+    /// testing keyword, `*` for a missing one) when the global
+    /// `ACCEPT_KEYWORDS` alone would not accept it, so only a
+    /// package.accept_keywords entry made it visible.
+    pub(crate) fn keyword_mask_display(&self, metadata: &crate::dbapi::PackageMetadata) -> Option<char> {
+        let mut accepted = BTreeSet::from([self.arch.clone()]);
+        apply_incremental_tokens(
+            &mut accepted,
+            self.accept_keywords.iter().map(String::as_str),
+        );
+        if keyword_tokens_visible(&metadata.keywords, &accepted) {
+            return None;
+        }
+        let unstable = self.unstable_arch();
+        if metadata
+            .keywords
+            .iter()
+            .any(|keyword| keyword == &unstable || keyword == "~*")
+        {
+            Some('~')
+        } else {
+            Some('*')
+        }
+    }
+
     /// True when `keywords` are visible if we also accept the unstable arch
     /// (used by autounmask to find packages reachable via a keyword change).
     fn keyword_visible_with_unstable(
