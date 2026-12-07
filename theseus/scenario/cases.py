@@ -13,8 +13,39 @@ packages, slots and sub-slots, keywords, IUSE defaults, USE-conditional and
 """
 
 import json
+import os
 import random
 import sys
+
+
+def coverage_boosts():
+    """Weights from the coverage loop's hints (THESEUS_HINTS): more of the cases
+    that reach the source files the last cases reached least."""
+    path = os.environ.get("THESEUS_HINTS", "")
+    boosts = {}
+    if not path or not os.path.exists(path):
+        return boosts
+    areas = {
+        "atom.rs": ["atom"], "version.rs": ["vercmp"], "matching.rs": ["use_dep"], "dep.rs": ["dep_syntax"],
+        "depgraph.rs": ["resolve"], "resolver.rs": ["resolve"], "cli.rs": ["emerge"], "session.rs": ["emerge"],
+        "session_targets.rs": ["world"], "sets.rs": ["world", "sets"], "profile.rs": ["config"], "config.rs": ["config"],
+        "vardb.rs": ["installed"], "dbapi.rs": ["installed"], "repository.rs": ["ebuilds"],
+    }
+    for line in open(path):
+        parts = line.split()
+        if len(parts) < 2 or not parts[1].endswith("%"):
+            continue
+        name, pct = os.path.basename(parts[0]), float(parts[1].rstrip("%"))
+        for area in areas.get(name, []):
+            boosts[area] = max(boosts.get(area, 1.0), 1.0 + (100.0 - pct) / 100.0)
+    return boosts
+
+
+BOOST = coverage_boosts()
+
+
+def boost(area, p):
+    return min(0.95, p * BOOST.get(area, 1.0))
 
 CATS = ["app-misc", "dev-libs", "sys-apps", "media-libs"]
 NAMES = ["foo", "bar", "baz", "qux", "zlib", "ncurses", "glib", "libpng", "util", "core"]
@@ -164,17 +195,17 @@ def resolve_case(r):
     targets = r.sample(pkgs, r.choice([1, 1, 1, 2]))
     if r.random() < 0.2:
         targets = [">=" + targets[0] + "-2"] + targets[1:]
-    if world and r.random() < 0.2:
+    if world and r.random() < boost("world", 0.2):
         targets = ["@world"]
         feats["world"] = True
     user_config = {}
-    if r.random() < 0.2:
+    if r.random() < boost("config", 0.2):
         user_config["make.conf"] = ['USE="' + " ".join(r.sample(FLAGS, 2)) + '"']
         feats["make_conf_use"] = True
-    if r.random() < 0.1:
+    if r.random() < boost("config", 0.1):
         user_config["package.accept_keywords"] = [pkgs[0] + " ~x86"]
         feats["accept_keywords"] = True
-    if r.random() < 0.1:
+    if r.random() < boost("config", 0.1):
         user_config["package.mask"] = [">=" + pkgs[-1] + "-2"]
         feats["package_mask"] = True
     case = {"kind": "resolve", "ebuilds": ebuilds, "installed": installed, "world": world,
@@ -203,7 +234,8 @@ def emerge_case(r):
     tree, feats = resolve_case(r)
     feats = {k: v for k, v in feats.items() if not k.startswith("opt_") and k != "kind_resolve"}
     feats["kind_emerge"] = True
-    head, targets = r.choice(EMERGE_COMMANDS)
+    weights = [boost("sets", 1.0) if (t == "world" or "--list-sets" in h) else 1.0 for h, t in EMERGE_COMMANDS]
+    head, targets = r.choices(EMERGE_COMMANDS, weights=weights)[0]
     args = list(head)
     pkgs = sorted({cpv.rsplit("-", 1)[0] if not cpv.split("-")[-1].startswith("r") else cpv.rsplit("-", 2)[0]
                    for cpv in tree["ebuilds"]})
@@ -225,10 +257,12 @@ def emerge_case(r):
 
 
 def make_case(r):
-    k = r.random()
-    if k < 0.35:
+    shares = [("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
+              ("atom", 0.1 * BOOST.get("atom", 1.0)), ("resolve", 0.45 * BOOST.get("resolve", 1.0))]
+    pick = r.choices([s for s, _ in shares], weights=[w for _, w in shares])[0]
+    if pick == "emerge":
         return emerge_case(r)
-    k = (k - 0.35) / 0.65
+    k = {"vercmp": 0.0, "atom": 0.2, "resolve": 0.5}[pick]
     if k < 0.15:
         return {"kind": "vercmp", "a": version(r, 0.08), "b": version(r, 0.08)}, {"kind_vercmp": True}
     if k < 0.3:

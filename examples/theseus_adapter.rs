@@ -293,6 +293,8 @@ fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value
         .current_dir(&tree.eprefix)
         .env_clear()
         .envs(tree.env.iter().map(|(k, v)| (k, v)))
+        // An instrumented build (the coverage loop) keeps the child's counts.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("spawn diverge: {e}"))?;

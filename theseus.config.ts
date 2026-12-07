@@ -60,5 +60,17 @@ export default commandTarget({
   },
   test: { command: ["bash", "theseus/run_tests.sh"], env: cargoEnv },
   cases: { command: ["python3", "theseus/scenario/cases.py"] },
+  // The scale check: diverge on this machine's real repositories and installed
+  // packages, read-only (--pretend), within the time emerge itself needs
+  // (about 30 s here). Generated cases have a handful of packages; this is
+  // what catches a diverge that is right but cannot start on a real system.
+  scale: {
+    command: ["{artifact}", "--emerge", "--pretend", "--nodeps", "app-editors/nano"],
+    timeoutMs: 90_000,
+    env: { NOCOLOR: "true", TERM: "dumb", PORTAGE_CONFIGROOT: "/", ROOT: "/" },
+  },
+  // The coverage check: least-covered source files after a sample of cases,
+  // fed back to the case generator through THESEUS_HINTS.
+  coverage: { command: ["bash", "theseus/coverage.sh"], timeoutMs: 1_800_000 },
   timeoutMs: 60_000,
 });
