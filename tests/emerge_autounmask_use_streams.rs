@@ -354,3 +354,34 @@ fn a_plain_atom_on_an_overridden_package_does_not_stop_backtracking() {
     );
     assert!(!err.contains(BACKTRACK_NOTE), "{err}");
 }
+
+/// An autounmask USE change overrides the user's /etc/portage/package.use:
+/// `depgraph._pkg_use_enabled` starts from `pkg.use.enabled` (package.use
+/// already applied) and adds `_needed_use_config_changes` on top, so the
+/// package is selected with the change and the merge list is shown, as in
+/// `portage/tests/resolver/test_autounmask.py`, instead of failing with the
+/// 'built with USE flags' report.
+#[test]
+fn a_use_change_overrides_the_users_package_use() {
+    for (package_use, wanted, change) in [("dev-libs/B -foo\n", "dev-libs/B[foo]", "foo")] {
+        let dir = tempfile::tempdir().unwrap();
+        base(dir.path());
+        write(&dir.path().join("etc/portage/package.use"), package_use);
+        add_ebuild(dir.path(), "dev-libs/A-1", "", wanted);
+        add_ebuild(dir.path(), "dev-libs/B-1", "foo", "");
+
+        let session = Session::load(dir.path(), dir.path()).unwrap();
+        let (out, err) =
+            session.pretend_streams(&EmergeRequest::parse(["-p", "dev-libs/A"]).unwrap());
+        assert!(out.contains("dev-libs/B-1"), "{out}");
+        assert!(out.contains("dev-libs/A-1"), "{out}");
+        assert_eq!(
+            err,
+            format!(
+                "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+                 # required by dev-libs/A (argument)\n\
+                 >=dev-libs/B-1 {change}\n"
+            )
+        );
+    }
+}

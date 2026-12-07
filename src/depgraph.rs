@@ -897,6 +897,13 @@ impl ResolveParams {
                 .filter(|flag| declared.is_empty() || declared.contains(flag.as_str()))
                 .cloned(),
         );
+        let (force, masked) = self.use_force_mask_layers(&mut flags, cpv, metadata);
+        // Autounmask USE changes go on top of the configured USE, package.use
+        // included: Portage's depgraph._pkg_use_enabled starts from
+        // pkg.use.enabled (make.conf, profile and /etc/portage/package.use
+        // already applied) and adds _needed_use_config_changes' enabled
+        // flags, removing its disabled ones. Only use.force/use.mask, which
+        // the autounmask path refuses to change, still win over them.
         if let Some(changes) = self.use_overrides.get(cpv) {
             for (flag, enabled) in changes {
                 if *enabled {
@@ -906,7 +913,6 @@ impl ResolveParams {
                 }
             }
         }
-        let (force, masked) = self.use_force_mask_layers(&mut flags, cpv, metadata);
         flags.extend(force);
         flags.retain(|flag| !masked.contains(flag));
         if !declared.is_empty() {

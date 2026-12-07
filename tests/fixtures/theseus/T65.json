@@ -1,0 +1,54 @@
+[
+  {
+    "thread": "T65",
+    "root_cause": "When /etc/portage/package.use disabled a flag that a dependency's USE dep needed, the port applied the autounmask USE override before package.use, which turned the flag back off, so it failed with the 'built with USE flags' report instead of selecting the package with the change and printing the merge list like Portage.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/b[foo]"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.use": [
+          "dev-libs/b -foo"
+        ]
+      },
+      "args": [
+        "-p",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "When /etc/portage/package.use disabled a flag that a dependency's USE dep needed, the port applied the autounmask USE override before package.use, which turned the flag back off, so it failed with the 'built with USE flags' report instead of selecting the package with the change and printing the merge list like Portage.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.use": [
+          "dev-libs/b -foo"
+        ]
+      },
+      "args": [
+        "-p",
+        "dev-libs/b[foo]"
+      ]
+    }
+  }
+]
