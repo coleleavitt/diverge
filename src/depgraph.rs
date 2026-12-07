@@ -3141,6 +3141,18 @@ impl<'a> Resolver<'a> {
         // when the later runs fail too it reruns with the backtracker's best
         // parameters, which display the first run's problems.
         let mut first_missing_failure: Option<ResolvePlanOutcome> = None;
+        // Backtracker.get_best_run reruns the deepest terminal attempt, or the
+        // root run when there is none. _feedback_missing_dep steps are
+        // non-terminal; slot conflict feedback (_feedback_slot_conflict) is
+        // terminal. Which one a port retry stands for depends on the failure
+        // it answers, not on the retry helper: after an unsatisfied atom
+        // (PassResult::Failed) the parent-version and || ( ) retries stand for
+        // the "missing dependency" runtime_pkg_mask of the package that pulled
+        // the atom, so they stay non-terminal; every retry taken for a
+        // PassResult::Conflict (the slot pin, and the || ( ) or parent-version
+        // retry when no shared version exists) answers a slot conflict, so it
+        // is a terminal _feedback_slot_conflict step.
+        let mut terminal_step = false;
         // Portage's `_backtrack_depgraph` checks `need_config_change()` after
         // each run: unless --autounmask-backtrack=y, it stops backtracking
         // when `_have_autounmask_changes()` finds an autounmask change that
@@ -3154,10 +3166,11 @@ impl<'a> Resolver<'a> {
         // here: Portage reaches those autounmask levels only after
         // backtracking without them has failed, which try_autounmask models
         // by running after every retry.
+        let recorded_use_change = |trace: &SearchTrace| {
+            self.params.autounmask_halts_backtrack && !trace.use_changes_recorded.is_empty()
+        };
         let may_backtrack = |attempt: usize, trace: &SearchTrace| {
-            let recorded_use_change = self.params.autounmask_halts_backtrack
-                && !trace.use_changes_recorded.is_empty();
-            !recorded_use_change && attempt < self.params.backtrack_limit
+            !recorded_use_change(trace) && attempt < self.params.backtrack_limit
         };
         for attempt in 0..=self.params.backtrack_limit {
             match self.resolve_pass(&parsed, &pins, &rejected_choices, &rejected_versions) {
@@ -3212,7 +3225,10 @@ impl<'a> Resolver<'a> {
                     if matches!(&failure, ResolveFailure::Blocked { .. }) {
                         // A blocker met only after backtracking on a missing
                         // dependency: the first run's problems are shown.
-                        if let Some(first) = first_missing_failure {
+                        if !terminal_step
+                            && !recorded_use_change(&trace)
+                            && let Some(first) = first_missing_failure
+                        {
                             return first;
                         }
                         let mut outcome = ResolvePlanOutcome::failure(failure)
@@ -3250,6 +3266,17 @@ impl<'a> Resolver<'a> {
                     {
                         return ResolvePlanOutcome::from_outcome(outcome);
                     }
+                    // Every attempt failed: with only missing-dependency
+                    // steps behind it, get_best_run picks the root run, so
+                    // its failure is the one displayed. A run that stopped
+                    // because need_config_change() holds is returned by
+                    // _backtrack_depgraph as it is, without get_best_run.
+                    if !terminal_step
+                        && !recorded_use_change(&trace)
+                        && let Some(first) = first_missing_failure
+                    {
+                        return first;
+                    }
                     let chain = trace.chain_for(&failure);
                     return ResolvePlanOutcome::failure(failure)
                         .with_missing_parent(missing_parent)
@@ -3268,12 +3295,18 @@ impl<'a> Resolver<'a> {
                             if may_backtrack(attempt, &trace)
                                 && pins.get(&slot_key) != Some(&cpv) =>
                         {
+                            // _feedback_slot_conflict: mask the conflicting
+                            // packages so the shared version is chosen.
+                            terminal_step = true;
                             pins.insert(slot_key, cpv);
                         }
                         _ => {
                             if may_backtrack(attempt, &trace)
                                 && retry_or_choice(&trace, &mut rejected_choices)
                             {
+                                // _feedback_slot_conflict: the conflict, not a
+                                // missing atom, rejects this || ( ) choice.
+                                terminal_step = true;
                                 pins.clear();
                                 continue;
                             }
@@ -3286,6 +3319,9 @@ impl<'a> Resolver<'a> {
                                     true,
                                 )
                             {
+                                // _feedback_slot_conflict: the conflict, not a
+                                // missing atom, masks this parent version.
+                                terminal_step = true;
                                 continue;
                             }
                             return ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
@@ -4266,6 +4302,17 @@ impl GraphBuilder<'_> {
                     .rejected_candidate(atom, required_iuse, &self.pins)
             {
                 return Err(ResolveFailure::PolicyRejected { cpv, reason });
+            }
+            // _select_pkg_highest_available_imp: when only a USE change makes
+            // a visible ebuild satisfy the atom, autounmask selects it and puts
+            // the change in _needed_use_config_changes at this point. This
+            // pass stops here instead (the session reruns with the change as
+            // an override), but the change counts as recorded by this run for
+            // need_config_change.
+            if let Some((cpv, _)) = self.resolver.use_change_candidate(atom)
+                && !self.trace.use_changes_recorded.contains(&cpv)
+            {
+                self.trace.use_changes_recorded.push(cpv);
             }
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };

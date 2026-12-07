@@ -1,0 +1,62 @@
+[
+  {
+    "thread": "T138",
+    "root_cause": "When every missing-dependency backtrack step failed, the port reported the last run's failure (an older parent version or a later choice), while Portage's Backtracker.get_best_run reruns the deepest terminal node, which is the root run when only non-terminal _feedback_missing_dep steps were taken, or the slot-conflict run when a _feedback_slot_conflict step came first.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "x11-misc/panel-1": {
+          "EAPI": "7",
+          "RDEPEND": "x11-libs/old-missing"
+        },
+        "x11-misc/panel-2": {
+          "EAPI": "7",
+          "RDEPEND": "x11-libs/new-missing"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "x11-misc/panel"
+      ]
+    }
+  },
+  {
+    "thread": "T138",
+    "root_cause": "When every missing-dependency backtrack step failed, the port reported the last run's failure (an older parent version or a later choice), while Portage's Backtracker.get_best_run reruns the deepest terminal node, which is the root run when only non-terminal _feedback_missing_dep steps were taken, or the slot-conflict run when a _feedback_slot_conflict step came first.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/top-1": {
+          "EAPI": "7",
+          "RDEPEND": "net-misc/right net-misc/left"
+        },
+        "net-misc/left-1": {
+          "EAPI": "7",
+          "RDEPEND": "=net-misc/lib-1"
+        },
+        "net-misc/right-1": {
+          "EAPI": "7",
+          "RDEPEND": "net-misc/lib"
+        },
+        "net-misc/lib-1": {
+          "EAPI": "7",
+          "RDEPEND": "net-misc/absent"
+        },
+        "net-misc/lib-2": {
+          "EAPI": "7",
+          "RDEPEND": ""
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "net-misc/top"
+      ]
+    }
+  }
+]

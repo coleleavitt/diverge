@@ -197,3 +197,146 @@ fn an_unsatisfied_dependency_names_its_parents_and_the_argument_as_typed() {
          (dependency required by \"top\" [argument])\n"
     );
 }
+
+#[test]
+fn every_parent_version_missing_a_dependency_reports_the_first_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-util/tool-1", "sys-libs/old-gone");
+    add_ebuild(dir.path(), "dev-util/tool-2", "sys-libs/new-gone");
+
+    // Each run masks the version whose dependency is missing
+    // (_feedback_missing_dep, a non-terminal step). When the last run fails
+    // too, Backtracker.get_best_run has no terminal attempt and reruns the
+    // root parameters, so the newest version's dependency is reported.
+    let (_, stderr) = streams(dir.path(), &["-p", "dev-util/tool"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"sys-libs/new-gone\".\n\
+         (dependency required by \"dev-util/tool-2::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-util/tool\" [argument])\n"
+    );
+}
+
+#[test]
+fn every_any_of_choice_missing_a_dependency_reports_the_first_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-util/tool-1", "|| ( dev-libs/first dev-libs/second )");
+    add_ebuild(dir.path(), "dev-libs/first-1", "sys-libs/first-gone");
+    add_ebuild(dir.path(), "dev-libs/second-1", "sys-libs/second-gone");
+
+    // Masking the first choice's package for its missing dependency lets the
+    // next run take the second choice; that run fails as well, so the root
+    // run's problem (the first choice's dependency) is displayed.
+    let (_, stderr) = streams(dir.path(), &["-p", "dev-util/tool"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"sys-libs/first-gone\".\n\
+         (dependency required by \"dev-libs/first-1::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-util/tool-1::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-util/tool\" [argument])\n"
+    );
+}
+
+#[test]
+fn a_deeper_missing_dependency_after_backtracking_reports_the_first_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-util/tool-1", "dev-libs/helper");
+    add_ebuild(dir.path(), "dev-util/tool-2", "sys-libs/new-gone");
+    add_ebuild(dir.path(), "dev-libs/helper-1", "sys-libs/deep-gone");
+
+    // The older version fails one level deeper; Portage still shows the
+    // root run's shorter chain.
+    let (_, stderr) = streams(dir.path(), &["-p", "dev-util/tool"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"sys-libs/new-gone\".\n\
+         (dependency required by \"dev-util/tool-2::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-util/tool\" [argument])\n"
+    );
+}
+
+#[test]
+fn a_missing_dependency_after_a_slot_conflict_reports_the_slot_conflict_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-misc/root-1", "app-misc/wide app-misc/pin");
+    add_ebuild(dir.path(), "app-misc/pin-1", "=app-misc/core-1");
+    add_ebuild(dir.path(), "app-misc/wide-1", "app-misc/core");
+    add_ebuild(dir.path(), "app-misc/core-1", "app-misc/lost");
+    add_ebuild(dir.path(), "app-misc/core-2", "");
+
+    // The root run pulls core-2 for wide and meets pin's =core-1: a slot
+    // conflict, so _feedback_slot_conflict masks core-2 in a terminal node.
+    // That run fails on core-1's missing dependency (_feedback_missing_dep, a
+    // non-terminal node), and so does the next. Backtracker.get_best_run
+    // reruns the deepest terminal node, the slot-conflict run, so its problem
+    // is shown, not the root run's slot conflict.
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/root"]);
+    assert!(stdout.starts_with(HEADER), "{stdout}");
+    let (_, report) = stderr.split_once(": there are no ebuilds").unwrap();
+    assert_eq!(
+        report,
+        " to satisfy \"app-misc/lost\".\n\
+         (dependency required by \"app-misc/core-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/pin-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/root-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/root\" [argument])\n"
+    );
+}
+
+#[test]
+fn a_root_run_failing_on_a_blocker_keeps_that_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-misc/host-1", "app-misc/guest app-misc/rival");
+    add_ebuild(dir.path(), "app-misc/guest-1", "");
+    add_ebuild(dir.path(), "app-misc/rival-1", "");
+    add_ebuild(dir.path(), "app-misc/rival-2", "!!app-misc/guest");
+
+    // _backtrack_depgraph: the root run fails on an unsolvable blocker, which
+    // records no backtrack info, so there is no first missing-dependency run
+    // to show and no older rival is tried: the blocker itself is reported
+    // after zero backtracks.
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/host"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies  ... done!\n\
+             Dependency resolution took ? s (backtrack: 0/20).\n\n"
+        )
+    );
+    assert!(stderr.contains("app-misc/guest-1 (from app-misc/rival-2)"), "{stderr}");
+    assert!(!stderr.contains("no ebuilds to satisfy"), "{stderr}");
+}
+
+#[test]
+fn an_older_parent_run_needing_a_use_change_is_shown_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-office/suite-1", "dev-libs/engine[foo]");
+    add_ebuild(dir.path(), "app-office/suite-2", "app-office/gone-dep");
+    write(
+        &dir.path().join("var/db/repos/gentoo/dev-libs/engine/engine-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nIUSE=\"foo\"\n",
+    );
+
+    // The root run masks suite-2 for its missing dependency
+    // (_feedback_missing_dep). The next run selects suite-1 and records the
+    // USE change engine[foo] needs, so need_config_change() stops
+    // _backtrack_depgraph and that run is displayed as it is, without
+    // Backtracker.get_best_run going back to the root run.
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-office/suite"]);
+    assert!(stdout.contains("app-office/suite-1"), "{stdout}");
+    assert!(!stderr.contains("app-office/gone-dep"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "# required by app-office/suite-1::gentoo\n\
+             # required by app-office/suite (argument)\n\
+             >=dev-libs/engine-1 foo\n"
+        ),
+        "{stderr}"
+    );
+}
