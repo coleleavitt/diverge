@@ -320,9 +320,57 @@ impl std::fmt::Display for CliError {
             Self::InvalidOptionValue { option, value } if value.is_empty() => {
                 write!(f, "argument {option}: expected one argument")
             }
-            Self::InvalidOptionValue { option, value } => {
-                write!(f, "invalid value {value:?} for {option}")
-            }
+            Self::InvalidOptionValue { option, value } => match usage_choices(option) {
+                // argparse's _check_value: "argument <option strings>: invalid
+                // choice: <repr> (choose from <repr>, ...)".
+                Some(choices) => write!(
+                    f,
+                    "argument {}: invalid choice: {} (choose from {})",
+                    argument_label(option),
+                    python_str_repr(value),
+                    choices
+                        .map(python_str_repr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                // Checks `_emerge.main.parse_opts` makes after argparse, each
+                // reported through parser.error with a trailing newline.
+                None => match option.as_str() {
+                    "--search-similarity" => {
+                        let reason = if parse_float(value).is_some() {
+                            "not between 0 and 100"
+                        } else {
+                            "not a number"
+                        };
+                        writeln!(f, "Invalid {option} parameter ({reason}): '{value}'")
+                    }
+                    "--backtrack"
+                    | "--deep"
+                    | "--jobs"
+                    | "--jobs-tmpdir-require-free-gb"
+                    | "--load-average"
+                    | "--rebuilt-binaries-timestamp" => {
+                        writeln!(f, "Invalid {option} parameter: '{value}'")
+                    }
+                    // An atom-list option's value is its rejected atoms, joined
+                    // by ",", as `_find_bad_atoms` reports them.
+                    "--buildpkg-exclude" => {
+                        writeln!(f, "Invalid Atom(s) in {option} parameter: '{value}'")
+                    }
+                    _ if STRICT_ATOM_LIST_OPTIONS.contains(&option.as_str()) => writeln!(
+                        f,
+                        "Invalid Atom(s) in {option} parameter: '{value}' (only package names and slot atoms (with wildcards) allowed)"
+                    ),
+                    // argparse's store_true actions reject `--flag=value`.
+                    _ if action_for(option).is_some() || is_switch(option) => write!(
+                        f,
+                        "argument {}: ignored explicit argument {}",
+                        argument_label(option),
+                        python_str_repr(value)
+                    ),
+                    _ => write!(f, "invalid value {value:?} for {option}"),
+                },
+            },
             Self::MultipleActions { first, second } => {
                 write!(f, "multiple actions requested: {first:?} and {second:?}")
             }
@@ -493,6 +541,252 @@ const LONG_OPTIONS: &[&str] = &[
     "--verbose-slot-rebuilds",
     "--with-test-deps",
 ];
+
+/// The optional actions of the argparse parser built by Portage's
+/// `_emerge.main.parse_opts`, in `parser._actions` order: the `actions`
+/// frozenset (iterated in CPython's order under PYTHONHASHSEED=0), the
+/// `options` list, `shortmapping`, `longopt_aliases` and
+/// `argument_options`. Each entry is the first option string and the
+/// metavar argparse shows after it (empty for store_true flags).
+const USAGE_ACTIONS: &[(&str, &str)] = &[
+    ("--config", ""),
+    ("--list-sets", ""),
+    ("--regen", ""),
+    ("--moo", ""),
+    ("--depclean", ""),
+    ("--rage-clean", ""),
+    ("--help", ""),
+    ("--metadata", ""),
+    ("--version", ""),
+    ("--unmerge", ""),
+    ("--check-news", ""),
+    ("--clean", ""),
+    ("--sync", ""),
+    ("--search", ""),
+    ("--prune", ""),
+    ("--info", ""),
+    ("--alphabetical", ""),
+    ("--ask-enter-invalid", ""),
+    ("--buildpkgonly", ""),
+    ("--changed-use", ""),
+    ("--columns", ""),
+    ("--debug", ""),
+    ("--digest", ""),
+    ("--emptytree", ""),
+    ("--verbose-conflicts", ""),
+    ("--fetchonly", ""),
+    ("--fetch-all-uri", ""),
+    ("--ignore-default-opts", ""),
+    ("--noconfmem", ""),
+    ("--newrepo", ""),
+    ("--newuse", ""),
+    ("--nobindeps", ""),
+    ("--nodeps", ""),
+    ("--noreplace", ""),
+    ("--nospinner", ""),
+    ("--oneshot", ""),
+    ("--onlydeps", ""),
+    ("--pretend", ""),
+    ("--quiet-repo-display", ""),
+    ("--quiet-unmerge-warn", ""),
+    ("--resume", ""),
+    ("--searchdesc", ""),
+    ("--skipfirst", ""),
+    ("--tree", ""),
+    ("--unordered-display", ""),
+    ("--update", ""),
+    ("--update-if-installed", ""),
+    ("-1", ""),
+    ("-B", ""),
+    ("-c", ""),
+    ("-C", ""),
+    ("-d", ""),
+    ("-e", ""),
+    ("-f", ""),
+    ("-F", ""),
+    ("-h", ""),
+    ("-n", ""),
+    ("-N", ""),
+    ("-o", ""),
+    ("-O", ""),
+    ("-p", ""),
+    ("-P", ""),
+    ("-r", ""),
+    ("-s", ""),
+    ("-S", ""),
+    ("-t", ""),
+    ("-u", ""),
+    ("-U", ""),
+    ("-V", ""),
+    ("--cols", ""),
+    ("--skip-first", ""),
+    ("--alert", "{True,y,n}"),
+    ("--ask", "{True,y,n}"),
+    ("--autounmask", "{True,y,n}"),
+    ("--autounmask-backtrack", "{y,n}"),
+    ("--autounmask-continue", "{True,y,n}"),
+    ("--autounmask-only", "{True,y,n}"),
+    ("--autounmask-license", "{y,n}"),
+    ("--autounmask-unrestricted-atoms", "{True,y,n}"),
+    ("--autounmask-use", "{y,n}"),
+    ("--autounmask-keep-keywords", "{True,y,n}"),
+    ("--autounmask-keep-masks", "{True,y,n}"),
+    ("--autounmask-write", "{True,y,n}"),
+    ("--accept-properties", "ACCEPT_PROPERTIES"),
+    ("--accept-restrict", "ACCEPT_RESTRICT"),
+    ("--backtrack", "BACKTRACK"),
+    ("--binpkg-changed-deps", "{True,y,n}"),
+    ("--buildpkg", "{True,y,n}"),
+    ("--buildpkg-exclude", "BUILDPKG_EXCLUDE"),
+    ("--changed-deps", "{True,y,n}"),
+    ("--changed-deps-report", "{True,y,n}"),
+    ("--changed-slot", "{True,y,n}"),
+    ("--config-root", "CONFIG_ROOT"),
+    ("--color", "{y,n}"),
+    ("--complete-graph", "{True,y,n}"),
+    ("--complete-graph-if-new-use", "{y,n}"),
+    ("--complete-graph-if-new-ver", "{y,n}"),
+    ("--deep", "DEEP"),
+    ("--depclean-lib-check", "{True,y,n}"),
+    ("--deselect", "{True,y,n}"),
+    ("--dynamic-deps", "{y,n}"),
+    ("--exclude", "EXCLUDE"),
+    ("--fail-clean", "{True,y,n}"),
+    ("--fuzzy-search", "{True,y,n}"),
+    ("--ignore-built-slot-operator-deps", "{y,n}"),
+    ("--ignore-soname-deps", "{y,n}"),
+    ("--ignore-world", "{True,y,n}"),
+    ("--implicit-system-deps", "{y,n}"),
+    ("--jobs", "JOBS"),
+    ("--jobs-tmpdir-require-free-gb", "JOBS_TMPDIR_REQUIRE_FREE_GB"),
+    ("--keep-going", "{True,y,n}"),
+    ("--load-average", "LOAD_AVERAGE"),
+    ("--misspell-suggestions", "{y,n}"),
+    ("--with-bdeps", "{y,n}"),
+    ("--with-bdeps-auto", "{y,n}"),
+    ("--reinstall", "{changed-use}"),
+    ("--reinstall-atoms", "REINSTALL_ATOMS"),
+    ("--binpkg-respect-use", "{True,y,n}"),
+    ("--getbinpkg", "{True,y,n}"),
+    ("--getbinpkgonly", "{True,y,n}"),
+    ("--getbinpkg-exclude", "GETBINPKG_EXCLUDE"),
+    ("--getbinpkg-include", "GETBINPKG_INCLUDE"),
+    ("--usepkg-exclude", "USEPKG_EXCLUDE"),
+    ("--usepkg-include", "USEPKG_INCLUDE"),
+    ("--onlydeps-with-ideps", "{True,y,n}"),
+    ("--onlydeps-with-rdeps", "{True,y,n}"),
+    ("--rebuild-exclude", "REBUILD_EXCLUDE"),
+    ("--rebuild-ignore", "REBUILD_IGNORE"),
+    ("--package-moves", "{True,y,n}"),
+    ("--prefix", "PREFIX"),
+    ("--pkg-format", "PKG_FORMAT"),
+    ("--quickpkg-direct", "{y,n}"),
+    ("--quickpkg-direct-root", "QUICKPKG_DIRECT_ROOT"),
+    ("--quiet", "{True,y,n}"),
+    ("--quiet-build", "{True,y,n}"),
+    ("--quiet-fail", "{True,y,n}"),
+    ("--read-news", "{True,y,n}"),
+    ("--rebuild-if-new-slot", "{True,y,n}"),
+    ("--rebuild-if-new-rev", "{True,y,n}"),
+    ("--rebuild-if-new-ver", "{True,y,n}"),
+    ("--rebuild-if-unbuilt", "{True,y,n}"),
+    ("--rebuilt-binaries", "{True,y,n}"),
+    ("--rebuilt-binaries-timestamp", "REBUILT_BINARIES_TIMESTAMP"),
+    ("--regex-search-auto", "{y,n}"),
+    ("--root", "ROOT"),
+    ("--root-deps", "{True,rdeps}"),
+    ("--search-index", "{y,n}"),
+    ("--search-similarity", "SEARCH_SIMILARITY"),
+    ("--select", "{True,y,n}"),
+    ("--selective", "{True,y,n}"),
+    ("--sync-submodule", "{glsa,news,profiles}"),
+    ("--sysroot", "SYSROOT"),
+    ("--use-ebuild-visibility", "{True,y,n}"),
+    ("--useoldpkg-atoms", "USEOLDPKG_ATOMS"),
+    ("--usepkg", "{True,y,n}"),
+    ("--usepkgonly", "{True,y,n}"),
+    ("--usepkg-exclude-live", "{True,y,n}"),
+    ("--verbose", "{True,y,n}"),
+    ("--verbose-missing-ebuilds", "{True,y,n}"),
+    ("--verbose-slot-rebuilds", "{True,y,n}"),
+    ("--with-test-deps", "{True,y,n}"),
+];
+
+/// argparse's usage text width: `COLUMNS` is unset and stderr is not a
+/// terminal, so `shutil.get_terminal_size()` falls back to 80 columns, minus 2.
+const USAGE_TEXT_WIDTH: usize = 78;
+
+/// The option and positional parts of the usage line argparse prints for
+/// emerge's parser, wrapped the way `HelpFormatter._format_usage` wraps a
+/// usage that does not fit on one line. `indent` is the width of
+/// `usage: <prog> `; the first line continues right after it, the following
+/// lines are indented by it, and the positional part starts on its own line.
+pub fn usage_parts(indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    let options = USAGE_ACTIONS.iter().map(|(option, metavar)| {
+        if metavar.is_empty() {
+            format!("[{option}]")
+        } else {
+            format!("[{option} {metavar}]")
+        }
+    });
+    let mut lines = wrap_usage(options, indent);
+    lines.extend(wrap_usage(std::iter::once("[positional_args ...]".to_string()), indent));
+    lines.join(&format!("\n{pad}"))
+}
+
+/// The `choices` of an argparse option, read back from its `{a,b}` metavar.
+fn usage_choices(option: &str) -> Option<impl Iterator<Item = &'static str>> {
+    let (_, metavar) = USAGE_ACTIONS.iter().find(|(name, _)| *name == option)?;
+    let choices = metavar.strip_prefix('{')?.strip_suffix('}')?;
+    Some(choices.split(','))
+}
+
+/// Python's `repr()` of a str: single quotes unless the text contains a
+/// single quote and no double quote; backslashes and the chosen quote escaped.
+fn python_str_repr(value: &str) -> String {
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote);
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn wrap_usage(parts: impl Iterator<Item = String>, indent: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line: Vec<String> = Vec::new();
+    let mut line_len = indent - 1;
+    for part in parts {
+        if line_len + 1 + part.len() > USAGE_TEXT_WIDTH && !line.is_empty() {
+            lines.push(line.join(" "));
+            line.clear();
+            line_len = indent - 1;
+        }
+        line_len += part.len() + 1;
+        line.push(part);
+    }
+    if !line.is_empty() {
+        lines.push(line.join(" "));
+    }
+    lines
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ResolvedLongOption {
@@ -1245,6 +1539,13 @@ impl Parser {
     }
 }
 
+/// The program name argparse reports as `prog` (the basename of
+/// `sys.argv[0]`), as the help banner spells it before its first colon.
+pub fn program_name() -> String {
+    let banner = usage_banner(false);
+    banner.split(':').next().unwrap_or_default().to_string()
+}
+
 /// Renders emerge's usage/help banner, colorized exactly like upstream's
 /// `_emerge.help.emerge_help()`: `emerge:`/`Usage:`/`Options:`/`Actions:` in
 /// bold, the `emerge` command and value placeholders in turquoise, and option
@@ -1528,6 +1829,20 @@ fn is_switch(name: &str) -> bool {
     )
 }
 
+/// Atom-list options `_emerge/main.py` checks with `_find_bad_atoms` and
+/// `less_strict=False` (only package names and slot atoms, with wildcards).
+const STRICT_ATOM_LIST_OPTIONS: &[&str] = &[
+    "--exclude",
+    "--getbinpkg-exclude",
+    "--getbinpkg-include",
+    "--reinstall-atoms",
+    "--rebuild-exclude",
+    "--rebuild-ignore",
+    "--usepkg-exclude",
+    "--usepkg-include",
+    "--useoldpkg-atoms",
+];
+
 fn atom_list_value(
     option: &str,
     value: Option<&str>,
@@ -1538,62 +1853,66 @@ fn atom_list_value(
         value: String::new(),
     })?;
 
-    for token in value.split_whitespace() {
-        let atom_text = if token
-            .split(':')
-            .next()
-            .is_some_and(|part| part.contains('/'))
-        {
-            token.to_string()
-        } else if let Some((index, _)) = token
-            .char_indices()
-            .find(|(_, ch)| *ch == '*' || ch.is_ascii_alphanumeric() || *ch == '_')
-        {
-            format!("{}dummy-category/{}", &token[..index], &token[index..])
-        } else {
-            return Err(CliError::InvalidOptionValue {
-                option: option.to_string(),
-                value: token.to_string(),
-            });
-        };
-
-        let options = AtomParseOptions {
-            allow_wildcard: true,
-            allow_repo: less_strict,
-        };
-        let atom = Atom::parse_with_options(&atom_text, options)
-            .or_else(|error| {
-                let mut wildcard_atom = String::with_capacity(atom_text.len() + 1);
-                let mut follows_hyphen = false;
-                for ch in atom_text.chars() {
-                    if follows_hyphen && (ch.is_ascii_digit() || ch == '*') {
-                        wildcard_atom.push('x');
-                    }
-                    wildcard_atom.push(ch);
-                    follows_hyphen = ch == '-';
-                }
-                if wildcard_atom != atom_text && atom_text.contains('*') {
-                    Atom::parse_with_options(&wildcard_atom, options)
-                } else {
-                    Err(error)
-                }
-            })
-            .map_err(|_| CliError::InvalidOptionValue {
-                option: option.to_string(),
-                value: token.to_string(),
-            })?;
-        if atom.blocker.is_some()
-            || atom.use_deps.is_some()
-            || (!less_strict && atom.operator.is_some())
-        {
-            return Err(CliError::InvalidOptionValue {
-                option: option.to_string(),
-                value: token.to_string(),
-            });
-        }
+    let bad_atoms: Vec<String> = value
+        .split_whitespace()
+        .filter(|token| !is_valid_atom_list_token(token, less_strict))
+        .map(str::to_string)
+        .collect();
+    if !bad_atoms.is_empty() {
+        return Err(CliError::InvalidOptionValue {
+            option: option.to_string(),
+            value: bad_atoms.join(","),
+        });
     }
 
     Ok(value.to_string())
+}
+
+/// One token of an atom-list option, checked like Portage's
+/// `_emerge.main._find_bad_atoms`.
+fn is_valid_atom_list_token(token: &str, less_strict: bool) -> bool {
+    let atom_text = if token
+        .split(':')
+        .next()
+        .is_some_and(|part| part.contains('/'))
+    {
+        token.to_string()
+    } else if let Some((index, _)) = token
+        .char_indices()
+        .find(|(_, ch)| *ch == '*' || ch.is_ascii_alphanumeric() || *ch == '_')
+    {
+        format!("{}dummy-category/{}", &token[..index], &token[index..])
+    } else {
+        return false;
+    };
+
+    let options = AtomParseOptions {
+        allow_wildcard: true,
+        allow_repo: less_strict,
+    };
+    let Ok(atom) = Atom::parse_with_options(&atom_text, options)
+        .or_else(|error| {
+            let mut wildcard_atom = String::with_capacity(atom_text.len() + 1);
+            let mut follows_hyphen = false;
+            for ch in atom_text.chars() {
+                if follows_hyphen && (ch.is_ascii_digit() || ch == '*') {
+                    wildcard_atom.push('x');
+                }
+                wildcard_atom.push(ch);
+                follows_hyphen = ch == '-';
+            }
+            if wildcard_atom != atom_text && atom_text.contains('*') {
+                Atom::parse_with_options(&wildcard_atom, options)
+            } else {
+                Err(error)
+            }
+        })
+    else {
+        return false;
+    };
+    atom.blocker.is_none()
+        && atom.use_deps.is_none()
+        && (less_strict || atom.operator.is_none())
 }
 
 /// Pops the next argument as the option's value, but only when it plausibly is

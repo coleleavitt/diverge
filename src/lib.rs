@@ -67,13 +67,17 @@ impl RunError {
 
     /// The text written to stderr for this error. Argparse usage errors use
     /// argparse's `usage: ...` / `<prog>: error: <message>` shape.
-    // ponytail: upstream's usage line lists the action options from a
-    // frozenset, so its order follows Python's per-process string hash seed
-    // and cannot be reproduced byte for byte; only the shape is matched.
+    // The usage line lists emerge's options in argparse registration order;
+    // the action options come from a frozenset, whose order is fixed by the
+    // PYTHONHASHSEED=0 the harness sets.
     pub fn stderr_text(&self) -> String {
         match self {
             Self::Cli(e) if e.is_usage_error() => {
-                format!("usage: emerge [options] [targets]\nemerge: error: {e}\n")
+                // argparse's print_usage, then "<prog>: error: <message>".
+                let prog = cli::program_name();
+                let indent = "usage: ".len() + prog.len() + 1;
+                let parts = cli::usage_parts(indent);
+                format!("usage: {prog} {parts}\n{prog}: error: {e}\n")
             }
             _ => format!("diverge: {self}\n"),
         }
