@@ -387,6 +387,21 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 impl CliError {
+    /// The stderr text emerge writes for this error, when it rejects the
+    /// command after parsing its options. `actions.run_action` checks every
+    /// target with `is_valid_package_atom(x, allow_repo=True)` and, for one
+    /// that is neither a set nor a valid atom, writes two `!!!` lines with
+    /// `writemsg_level` and returns 1.
+    pub fn portage_stderr(&self) -> Option<String> {
+        match self {
+            Self::InvalidTarget { target, .. } => Some(format!(
+                "!!! '{target}' is not a valid package atom.\n!!! Please check {}(5) for full details.\n",
+                INVALID_ATOM_MAN_PAGE
+            )),
+            _ => None,
+        }
+    }
+
     /// Whether upstream reports this error through `argparse.ArgumentParser.error`
     /// (unknown or ambiguous options, a missing or rejected option value),
     /// which prints the usage plus `emerge: error: <message>` to stderr and
@@ -402,6 +417,9 @@ impl CliError {
         )
     }
 }
+
+/// The man page `run_action` points to for atom syntax.
+const INVALID_ATOM_MAN_PAGE: &str = "ebuild";
 
 /// Long option strings registered by Portage's `argparse.ArgumentParser`, in
 /// registration order. Exact matches win; otherwise argparse accepts only a
@@ -1971,8 +1989,33 @@ fn action_for(name: &str) -> Option<EmergeAction> {
 }
 
 impl EmergeRequest {
-    /// Parses an emerge-style argument list (excluding argv[0]).
+    /// Parses an emerge-style argument list (excluding argv[0]). It rejects a
+    /// qualified target that is not a valid atom, since `targets` is built
+    /// from those; a name without a category is resolved later, so it is left
+    /// to `validate_targets`, which `run` applies after merging
+    /// `EMERGE_DEFAULT_OPTS`.
     pub fn parse<I, S>(args: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let request = Self::parse_options(args)?;
+        if request.action.takes_targets() {
+            for target in &request.raw_targets {
+                if !is_deferred_package_name(target) {
+                    check_target(target)?;
+                }
+            }
+        }
+        Ok(request)
+    }
+
+    /// Parses an argument list the way `_emerge.main.parse_opts` does, without
+    /// the target check: emerge checks targets only in `actions.run_action`,
+    /// after `EMERGE_DEFAULT_OPTS` is merged and the options are validated.
+    /// A target that is not a valid atom is left out of `targets` (it stays in
+    /// `raw_targets`); call `validate_targets` before acting on the request.
+    pub fn parse_options<I, S>(args: I) -> Result<Self, CliError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -1982,7 +2025,8 @@ impl EmergeRequest {
 
     /// Parses command-line arguments with an explicit `EMERGE_DEFAULT_OPTS`
     /// value. Defaults are shell-split and prepended, unless the command line
-    /// enables `--ignore-default-opts` (including via an abbreviation).
+    /// enables `--ignore-default-opts` (including via an abbreviation). Like
+    /// `parse_options`, this leaves the target check to `validate_targets`.
     pub fn parse_with_default_opts<I, S>(args: I, default_opts: &str) -> Result<Self, CliError>
     where
         I: IntoIterator<Item = S>,
@@ -2131,13 +2175,11 @@ fn finish(
     }
 
     let targets = if action.takes_targets() {
-        let mut atoms = Vec::new();
-        for target in &raw_targets {
-            if let Some(atom) = parse_target_atom(target)? {
-                atoms.push(atom);
-            }
-        }
-        atoms
+        // Invalid targets are reported by `validate_targets` alone.
+        raw_targets
+            .iter()
+            .filter_map(|target| parse_target_atom(target).ok().flatten())
+            .collect()
     } else {
         Vec::new()
     };
@@ -2153,16 +2195,81 @@ fn finish(
 }
 
 fn parse_target_atom(target: &str) -> Result<Option<Atom>, CliError> {
+    let invalid = |reason: String| CliError::InvalidTarget {
+        target: target.to_string(),
+        reason,
+    };
     if is_deferred_package_name(target) {
         return Ok(None);
     }
 
-    Atom::parse_with_options(target, DEPENDENCY_ATOM_OPTIONS)
-        .map(Some)
-        .map_err(|err| CliError::InvalidTarget {
-            target: target.to_string(),
-            reason: err.to_string(),
-        })
+    let atom = Atom::parse_with_options(target, DEPENDENCY_ATOM_OPTIONS)
+        .map_err(|err| invalid(err.to_string()))?;
+    // `is_valid_package_atom` calls `isvalidatom(allow_blockers=False)`.
+    if atom.blocker.is_some() {
+        return Err(invalid("blocker atoms are not package targets".to_string()));
+    }
+    Ok(Some(atom))
+}
+
+impl EmergeRequest {
+    /// `actions.run_action`'s target check, the only place diverge reports an
+    /// invalid target. It runs after option parsing, once `EMERGE_DEFAULT_OPTS`
+    /// is merged:
+    ///
+    /// ```python
+    /// for x in myfiles:
+    ///     if x.startswith(SETPREFIX) or is_valid_package_atom(x, allow_repo=True):
+    ///         continue
+    ///     if x[:1] == os.sep:
+    ///         continue
+    ///     try:
+    ///         os.lstat(x)
+    ///         continue
+    ///     except OSError:
+    ///         pass
+    /// ```
+    ///
+    /// Sets are already split off into `sets`. A target that starts with
+    /// `os.sep`, or that `os.lstat` finds as a path from the working
+    /// directory, is skipped and never reported here; both skips are ported.
+    ///
+    /// `is_valid_package_atom` checks a name without a category through
+    /// `insert_category_into_atom(x, "cat")`, which puts `cat/` before the
+    /// first word character. Checking a deferred name as `cat/<name>` is the
+    /// same thing only because deferred names never start with an operator or
+    /// `!` (see `is_deferred_package_name`), so a bare `pkg-1` is still a
+    /// versioned atom without an operator. Every other target is checked as
+    /// typed with `isvalidatom(allow_blockers=False, allow_repo=True)`.
+    pub fn validate_targets(&self) -> Result<(), CliError> {
+        if !self.action.takes_targets() {
+            return Ok(());
+        }
+        for target in &self.raw_targets {
+            let Err(error) = check_target(target) else {
+                continue;
+            };
+            if target.starts_with('/') || std::fs::symlink_metadata(target).is_ok() {
+                continue;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// `portage.dep.is_valid_package_atom(target, allow_repo=True)`, as
+/// `validate_targets` documents it.
+fn check_target(target: &str) -> Result<(), CliError> {
+    if is_deferred_package_name(target) {
+        return Atom::parse_with_options(&format!("cat/{target}"), DEPENDENCY_ATOM_OPTIONS)
+            .map(|_| ())
+            .map_err(|err| CliError::InvalidTarget {
+                target: target.to_string(),
+                reason: err.to_string(),
+            });
+    }
+    parse_target_atom(target).map(|_| ())
 }
 
 fn is_deferred_package_name(target: &str) -> bool {

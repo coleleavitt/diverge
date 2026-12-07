@@ -1,0 +1,49 @@
+[
+  {
+    "thread": "T31",
+    "root_cause": "For a target that fails is_valid_package_atom (=cat/pkg with no version, a !blocker, or a category-less pkg-1), emerge's run_action writes \"!!! '<target>' is not a valid package atom.\" plus \"!!! Please check ebuild(5) for full details.\" to stderr and exits 1, after parse_opts has merged EMERGE_DEFAULT_OPTS, while diverge printed its CliError Debug dump (and accepted blockers and pkg-1 short names).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-2": {}
+      },
+      "args": [
+        "-pvt",
+        "=net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T31",
+    "root_cause": "For a target that fails is_valid_package_atom (=cat/pkg with no version, a !blocker, or a category-less pkg-1), emerge's run_action writes \"!!! '<target>' is not a valid package atom.\" plus \"!!! Please check ebuild(5) for full details.\" to stderr and exits 1, after parse_opts has merged EMERGE_DEFAULT_OPTS, while diverge printed its CliError Debug dump (and accepted blockers and pkg-1 short names).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-2": {}
+      },
+      "args": [
+        "-pvt",
+        "qq-2"
+      ]
+    }
+  },
+  {
+    "thread": "T31",
+    "root_cause": "For a target that fails is_valid_package_atom (=cat/pkg with no version, a !blocker, or a category-less pkg-1), emerge's run_action writes \"!!! '<target>' is not a valid package atom.\" plus \"!!! Please check ebuild(5) for full details.\" to stderr and exits 1, after parse_opts has merged EMERGE_DEFAULT_OPTS, while diverge printed its CliError Debug dump (and accepted blockers and pkg-1 short names).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-2": {}
+      },
+      "user_config": {
+        "make.conf": [
+          "EMERGE_DEFAULT_OPTS=\"--jobs=x\""
+        ]
+      },
+      "args": [
+        "-p",
+        "=net-misc/qq"
+      ]
+    }
+  }
+]

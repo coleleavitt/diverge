@@ -83,3 +83,34 @@ fn binary_argparse_error_exits_two() {
     assert!(String::from_utf8_lossy(&out.stderr)
         .contains(": error: unrecognized arguments: --definitely-not-an-option"));
 }
+
+#[test]
+fn default_opts_option_error_comes_before_the_target_check() {
+    // _emerge/main.py parse_opts merges EMERGE_DEFAULT_OPTS and rejects a bad
+    // --jobs value through parser.error (exit 2); actions.run_action checks
+    // the targets with is_valid_package_atom only after that, so an invalid
+    // target is never reported.
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    write(
+        &dir.path().join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nEMERGE_DEFAULT_OPTS=\"--jobs=x\"\n",
+    );
+    let out = run(&["-p", "=app-misc/hello"], dir.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains(": error: Invalid --jobs parameter: 'x'"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("is not a valid package atom"), "stderr: {stderr}");
+
+    // Without the bad default, the same target gets run_action's report.
+    fixture(dir.path());
+    let out = run(&["-p", "=app-misc/hello"], dir.path());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "!!! '=app-misc/hello' is not a valid package atom.\n!!! Please check ebuild(5) for full details.\n"
+    );
+}

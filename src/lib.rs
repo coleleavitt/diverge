@@ -114,7 +114,13 @@ where
     S: Into<String>,
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
-    let command_line = cli::EmergeRequest::parse(argv.iter().cloned()).map_err(RunError::Cli)?;
+    // This first parse only reads the color and config options, so it leaves
+    // the target check to the full parse below (run_action checks targets
+    // after parse_opts has merged EMERGE_DEFAULT_OPTS).
+    let command_line = match cli::EmergeRequest::parse_options(argv.iter().cloned()) {
+        Ok(command_line) => command_line,
+        Err(error) => return cli_failure(error),
+    };
 
     // Resolve the `--color y|n` policy (else auto) into a single colorize flag.
     let color_mode = match command_line.options.color {
@@ -142,8 +148,12 @@ where
         .variables
         .get("EMERGE_DEFAULT_OPTS")
         .map_or("", String::as_str);
-    let request =
-        cli::EmergeRequest::parse_with_default_opts(argv, default_opts).map_err(RunError::Cli)?;
+    let request = match cli::EmergeRequest::parse_with_default_opts(argv, default_opts)
+        .and_then(|request| request.validate_targets().map(|()| request))
+    {
+        Ok(request) => request,
+        Err(error) => return cli_failure(error),
+    };
 
     let color_mode = match request.options.color {
         cli::YesNo::Yes => color::ColorMode::Always,
@@ -175,6 +185,18 @@ where
     print!("{output}");
     eprint!("{problems}");
     Ok(status.unwrap_or(i32::from(resolution_failed || dispatch_failed)))
+}
+
+/// Writes the stderr text emerge prints for a rejected command line and
+/// returns its exit code 1, or hands back errors emerge reports otherwise.
+fn cli_failure(error: cli::CliError) -> Result<i32, RunError> {
+    match error.portage_stderr() {
+        Some(text) => {
+            eprint!("{text}");
+            Ok(1)
+        }
+        None => Err(RunError::Cli(error)),
+    }
 }
 
 /// The config root and install root (EROOT) a run uses.

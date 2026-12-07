@@ -74,6 +74,27 @@ fn merge_rejects_invalid_atoms() {
 }
 
 #[test]
+fn merge_rejects_targets_is_valid_package_atom_rejects() {
+    // portage.dep.is_valid_package_atom: blockers are not targets, and a name
+    // without a category is checked as `cat/<name>`, so `pkg-1` still lacks
+    // its operator. actions.run_action reports each such target on stderr.
+    for target in ["=dev-libs/A", "!dev-libs/A", "A-1", "!A"] {
+        let error = EmergeRequest::parse(["-pvt", target])
+            .and_then(|request| request.validate_targets())
+            .unwrap_err();
+        assert!(matches!(error, CliError::InvalidTarget { .. }), "{target}");
+        let text = error.portage_stderr().unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            format!("!!! '{target}' is not a valid package atom.")
+        );
+        assert!(text.ends_with("(5) for full details.\n"));
+    }
+    let request = EmergeRequest::parse(["-pvt", "A"]).unwrap();
+    assert_eq!(request.validate_targets(), Ok(()));
+}
+
+#[test]
 fn bundled_short_flags_expand_like_emerge() {
     // -pv == --pretend --verbose; -uD == --update --deep.
     let request = EmergeRequest::parse(["-pvuD", "dev-libs/A"]).unwrap();
