@@ -2897,7 +2897,11 @@ impl<'a> Resolver<'a> {
                         pins.clear();
                         continue;
                     }
+                    // Portage's _add_dep does not record "missing dependency"
+                    // backtrack info (so no older parent is tried) when the
+                    // unsatisfied atom fails only on its USE deps.
                     if attempt < self.params.backtrack_limit
+                        && !self.fails_only_on_use_deps(&failure)
                         && self.retry_parent_version(
                             &trace,
                             &mut pins,
@@ -3300,6 +3304,29 @@ impl<'a> Resolver<'a> {
             }
         }
         atoms
+    }
+
+    /// Whether an unsatisfied dependency atom fails only on its USE deps:
+    /// `_add_dep` in Portage's depgraph.py selects `dep.atom.without_use`
+    /// and skips the "missing dependency" backtrack when that finds a
+    /// package ("Do not backtrack if only USE have to be changed").
+    fn fails_only_on_use_deps(&self, failure: &ResolveFailure) -> bool {
+        let ResolveFailure::Unsatisfied(atom) = failure else {
+            return false;
+        };
+        let Ok(mut atom) = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS) else {
+            return false;
+        };
+        if atom.blocker.is_some() || atom.use_deps.is_none() {
+            return false;
+        }
+        // A package satisfying the whole atom means this pass failed on the
+        // packages it pinned, not on the USE deps themselves.
+        if !self.matching_visible(&atom).is_empty() || self.installed_satisfies_for(&atom, &BTreeSet::new()) {
+            return false;
+        }
+        atom.use_deps = None;
+        !self.matching_visible(&atom).is_empty() || !self.installed.match_atom(&atom).is_empty()
     }
 
     fn retry_parent_version(
@@ -6271,13 +6298,10 @@ fn topological_order(
             continue;
         }
 
-        if cycle_edges
-            .iter()
-            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
-        {
-            return Err(ResolveFailure::CircularDependency(cycle));
-        }
-
+        // Portage's DepPrioritySatisfiedRange ranks a build-time dependency
+        // that an installed package already satisfies as soft: a node whose
+        // remaining dependencies are all soft is merged first, even when the
+        // cycle also holds an unsatisfied (hard) build-time edge.
         if cycle_edges.iter().any(|(_, _, priorities)| {
             priorities
                 .iter()
@@ -6287,6 +6311,13 @@ fn topological_order(
             remaining.remove(&cpv);
             emitted.push(cpv);
             continue;
+        }
+
+        if cycle_edges
+            .iter()
+            .any(|(_, _, priorities)| priorities.iter().any(|priority| priority.hard_build()))
+        {
+            return Err(ResolveFailure::CircularDependency(cycle));
         }
 
         let (owner, dependency, _) = cycle_edges

@@ -1865,6 +1865,68 @@ impl Session {
         }
     }
 
+    /// The set check emerge makes before depclean and prune: with an empty
+    /// @world set (no selected atoms or sets, and an empty system and profile
+    /// set) it reports the missing sets and aborts, since every installed
+    /// package would be removed.
+    fn removal_set_configuration_problem(&self) -> Option<String> {
+        let (system_empty, profile_empty) = self.profile.as_ref().map_or((true, true), |profile| {
+            (profile.system_set.is_empty(), profile.profile_set.is_empty())
+        });
+        let selected_sets = std::fs::read_to_string(self.world_sets_path()).unwrap_or_default();
+        let selected_empty = self.world_atoms().is_empty()
+            && selected_sets.lines().all(|line| line.trim().is_empty());
+        if !(system_empty && profile_empty && selected_empty) {
+            return None;
+        }
+        let mut out = String::from("!!! You have no system list.\n");
+        out.push_str("!!! You have no world file.\n");
+        out.push_str("!!! Your @world set is empty.\n");
+        out.push_str("!!! Aborting due to set configuration errors displayed above.\n");
+        Some(out)
+    }
+
+    /// Port of the argument check `run_action` makes for the removal actions
+    /// (`_emerge/actions.py`): each target is expanded with `dep_expand`
+    /// against the installed database, and a short name that more than one
+    /// installed category provides (`cpv_expand`'s `AmbiguousPackageName`)
+    /// aborts with the list of fully-qualified names on stderr.
+    fn ambiguous_installed_target(&self, targets: &[String]) -> Option<String> {
+        for target in targets {
+            if !is_unqualified_package_target(target) {
+                continue;
+            }
+            let matches: BTreeSet<String> = self
+                .installed
+                .cpv_all()
+                .into_iter()
+                .map(|cpv| crate::version::split_cpv(&cpv).0)
+                .filter(|cp| cp.rsplit('/').next() == Some(target.as_str()))
+                .collect();
+            if matches.len() < 2 {
+                continue;
+            }
+            // cpv_expand assumes the non-virtual is wanted when exactly one of
+            // two matches is a virtual.
+            if matches.len() == 2 && matches.iter().any(|cp| cp.starts_with("virtual/")) {
+                continue;
+            }
+            let message = format!(
+                "The short ebuild name \"{target}\" is ambiguous.  Please specify one of the following fully-qualified ebuild names instead:"
+            );
+            let mut out = String::new();
+            for line in python_textwrap(&message, 70) {
+                out.push_str(&format!("!!! {line}\n"));
+            }
+            for cp in &matches {
+                out.push_str(&format!("    {cp}\n"));
+            }
+            out.push('\n');
+            return Some(out);
+        }
+        None
+    }
+
     fn package_name_matches(&self, target: &str) -> Vec<String> {
         let (requested_name, requested_version) = crate::version::split_cpv(target);
         let mut matches = BTreeSet::new();
@@ -3456,6 +3518,26 @@ impl Session {
     }
 
     fn dispatch_action_streams(&self, request: &EmergeRequest) -> (String, String) {
+        if matches!(
+            request.action,
+            EmergeAction::Depclean
+                | EmergeAction::Prune
+                | EmergeAction::Unmerge
+                | EmergeAction::Deselect
+        ) {
+            // A bare depclean prints its warning banner before this check.
+            let checks_sets = request.action == EmergeAction::Prune
+                || (request.action == EmergeAction::Depclean
+                    && request.raw_targets.iter().chain(&request.sets).next().is_some());
+            if checks_sets
+                && let Some(problem) = self.removal_set_configuration_problem()
+            {
+                return (String::new(), problem);
+            }
+            if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
+                return (String::new(), problem);
+            }
+        }
         if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty() {
             self.merge_action_streams(request)
         } else {
@@ -8640,6 +8722,67 @@ fn misspell_suggestions(
         &package,
         !request.options.usepkgonly,
     ))
+}
+
+/// Python's `textwrap.wrap(text, width)` with its default options: words
+/// split on whitespace and after hyphens inside words, whitespace kept inside
+/// a line but dropped at line ends, and over-long words chopped.
+fn python_textwrap(text: &str, width: usize) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_space = false;
+    let chars: Vec<char> = text.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        let space = ch.is_whitespace();
+        if space != in_space && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        in_space = space;
+        current.push(if space { ' ' } else { ch });
+        let hyphen_break = ch == '-'
+            && index > 0
+            && chars[index - 1].is_alphanumeric()
+            && chars.get(index + 1).is_some_and(|next| next.is_alphanumeric());
+        if hyphen_break {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks.reverse();
+    let mut lines = Vec::new();
+    while !chunks.is_empty() {
+        let mut line: Vec<String> = Vec::new();
+        let mut length = 0;
+        if !lines.is_empty() && chunks.last().is_some_and(|chunk| chunk.trim().is_empty()) {
+            chunks.pop();
+        }
+        while let Some(chunk) = chunks.last() {
+            let size = chunk.chars().count();
+            if length + size > width {
+                break;
+            }
+            length += size;
+            line.push(chunks.pop().unwrap_or_default());
+        }
+        if let Some(chunk) = chunks.last_mut()
+            && chunk.chars().count() > width
+        {
+            let space_left = if width > length { width - length } else { 1 };
+            let head: String = chunk.chars().take(space_left).collect();
+            let tail: String = chunk.chars().skip(space_left).collect();
+            *chunk = tail;
+            line.push(head);
+        }
+        if line.last().is_some_and(|chunk| chunk.trim().is_empty()) {
+            line.pop();
+        }
+        if !line.is_empty() {
+            lines.push(line.concat());
+        }
+    }
+    lines
 }
 
 fn is_unqualified_package_target(target: &str) -> bool {
