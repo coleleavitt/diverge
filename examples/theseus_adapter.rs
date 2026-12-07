@@ -49,14 +49,11 @@ fn run_vercmp(case: &Value) -> Result<Vec<Value>, String> {
     let a = text_field(case, "a")?;
     let b = text_field(case, "b")?;
     // Portage's vercmp answers None when either side is not a version.
-    let sign = if !diverge::version::is_version(a) || !diverge::version::is_version(b) {
-        "None"
-    } else {
-        match diverge::version::vercmp(a, b) {
-            std::cmp::Ordering::Less => "-1",
-            std::cmp::Ordering::Equal => "0",
-            std::cmp::Ordering::Greater => "1",
-        }
+    let sign = match diverge::version::vercmp_checked(a, b) {
+        None => "None",
+        Some(std::cmp::Ordering::Less) => "-1",
+        Some(std::cmp::Ordering::Equal) => "0",
+        Some(std::cmp::Ordering::Greater) => "1",
     };
     Ok(vec![step("vercmp", vec![piece("sign", sign)])])
 }
@@ -352,8 +349,8 @@ fn emerge_main(args: Vec<String>) -> ! {
     match diverge::run(args) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("diverge: {error}");
-            std::process::exit(1);
+            eprint!("{}", error.stderr_text());
+            std::process::exit(error.exit_code());
         }
     }
 }
