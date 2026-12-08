@@ -944,7 +944,7 @@ impl<'a> MergeTransaction<'a> {
         };
 
         if reused {
-            contents.push(self.file_entry(rel, &final_dest, protected));
+            contents.push(self.file_entry(rel, &final_dest, protected)?);
             return Ok(());
         }
 
@@ -984,7 +984,7 @@ impl<'a> MergeTransaction<'a> {
             hardlinks.insert(identity, final_dest.clone());
         }
 
-        contents.push(self.file_entry(rel, &final_dest, protected));
+        contents.push(self.file_entry(rel, &final_dest, protected)?);
         Ok(())
     }
 
@@ -992,27 +992,34 @@ impl<'a> MergeTransaction<'a> {
     /// config under its real name (`obj /etc/foo.conf <md5> <mtime>`, the
     /// new version's digest and mtime) although it was written as
     /// `._cfgNNNN_foo.conf`.
-    fn file_entry(&self, rel: &str, final_dest: &Path, protected: bool) -> ContentEntry {
-        if protected
-            && let Some(digest) = crate::manifest::checksum_file(final_dest, "MD5")
-                .ok()
-                .flatten()
-        {
-            let mtime = std::fs::metadata(final_dest)
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_secs());
-            return ContentEntry::RecordedFile {
-                path: rel.trim_start_matches('/').to_string(),
-                digest,
-                mtime,
-            };
+    fn file_entry(
+        &self,
+        rel: &str,
+        final_dest: &Path,
+        protected: bool,
+    ) -> Result<ContentEntry, MergeError> {
+        if !protected {
+            return Ok(ContentEntry::File {
+                path: self.relative(final_dest),
+                protected,
+            });
         }
-        ContentEntry::File {
-            path: self.relative(final_dest),
-            protected,
-        }
+        let io =
+            |error: std::io::Error| MergeError::Io(format!("{}: {error}", final_dest.display()));
+        // MD5 is always a supported algorithm, so the digest is always Some.
+        let digest = crate::manifest::checksum_file(final_dest, "MD5")
+            .map_err(io)?
+            .unwrap_or_default();
+        let mtime = std::fs::metadata(final_dest)
+            .and_then(|metadata| metadata.modified())
+            .map_err(io)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        Ok(ContentEntry::RecordedFile {
+            path: rel.trim_start_matches('/').to_string(),
+            digest,
+            mtime,
+        })
     }
 
     fn rewritten_lafile(&self, src: &Path, rel: &str) -> Result<Option<Vec<u8>>, MergeError> {
