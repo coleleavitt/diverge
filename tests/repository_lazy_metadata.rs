@@ -115,7 +115,7 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
     let mut db = PackageDb::new();
     for (cpv, readable) in [("x11-misc/omega-1", true), ("x11-misc/omega-2", false)] {
         let loaded = identity(cpv);
-        db.insert_lazy(LazyCandidate::new(identity(cpv), move || {
+        db.insert_lazy(LazyCandidate::new(identity(cpv), 0, move || {
             readable
                 .then(|| {
                     let mut metadata = PackageMetadata::default();
@@ -178,7 +178,7 @@ fn counted_db() -> (
     ] {
         let loaded = identity(cpv);
         let loads = Arc::clone(&loads);
-        db.insert_lazy(LazyCandidate::new(identity(cpv), move || {
+        db.insert_lazy(LazyCandidate::new(identity(cpv), 0, move || {
             loads.fetch_add(1, Ordering::SeqCst);
             let metadata = PackageMetadata {
                 slot: Some(slot.to_string()),
@@ -288,7 +288,7 @@ fn corrupt_matches_follow_the_bare_cpv_match() {
         let identity = PackageIdentity::new(cpv, repo, RootRole::Running, DbKind::Ebuild);
         let loaded = identity.clone();
         let output = format!("{cpv}::{repo} died\n");
-        LazyCandidate::new(identity, move || {
+        LazyCandidate::new(identity, 0, move || {
             if readable {
                 let metadata = PackageMetadata {
                     slot: Some("0".to_string()),
@@ -392,7 +392,7 @@ fn a_packages_pending_versions_load_concurrently() {
     for cpv in ["x11-misc/omega-1", "x11-misc/omega-2"] {
         let loaded = identity(cpv);
         let (started, overlapped) = (Arc::clone(&started), Arc::clone(&overlapped));
-        db.insert_lazy(LazyCandidate::new(identity(cpv), move || {
+        db.insert_lazy(LazyCandidate::new(identity(cpv), 0, move || {
             started.fetch_add(1, Ordering::SeqCst);
             // Each load waits for the other to start: loads one after
             // another would each time out instead.

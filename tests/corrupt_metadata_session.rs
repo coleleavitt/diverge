@@ -8,8 +8,8 @@
 //! (`_emerge/depgraph.py`) masks it as "corruption". The depend phase prints
 //! bash's own messages and `die`'s report (`bin/isolated-functions.sh`,
 //! `bin/ebuild.sh` inherit's EXPORT_FUNCTIONS check) each time it runs:
-//! once per depgraph run in `_dynamic_deps_preload` for an installed
-//! package's ebuild, and on the first `aux_get`.
+//! once per frozen config in FakeVartree's dynamic-deps preload for an
+//! installed package's ebuild, and on the first `aux_get`.
 //!
 //! The expected texts are emerge's own output on this tree with two
 //! exceptions diverge cannot reproduce: the `ebuild.sh` line numbers of the
@@ -201,7 +201,7 @@ fn normalize(root: &Path, stderr: &str) -> String {
     normalized
 }
 
-// The argument's aux_get: `_dynamic_deps_preload` runs the installed
+// The argument's aux_get: FakeVartree's `apply_dynamic_deps` runs the installed
 // package's depend phase, then `_iter_match_pkgs_atom`'s aux_get runs it
 // again, and `get_mask_info` lists it as "corruption" without a third run
 // (`_broken_ebuilds`).
@@ -220,7 +220,7 @@ fn an_installed_corrupt_argument_reports_twice_and_is_masked_as_corruption() {
     );
 }
 
-// `_load_vdb` skips `_dynamic_deps_preload` under --nodeps, so only the
+// `_load_vdb` skips FakeVartree's `apply_dynamic_deps` under --nodeps, so only the
 // argument's aux_get runs the depend phase.
 #[test]
 fn nodeps_skips_the_dynamic_deps_preload() {
@@ -245,13 +245,14 @@ fn an_unvisited_corrupt_ebuild_prints_nothing() {
     }
     let dir = tree(false);
     assert_eq!(stderr(&dir, &["-p", "app-misc/other"]), "");
-    // Installed, only `_dynamic_deps_preload` runs it.
+    // Installed, only FakeVartree's `apply_dynamic_deps` runs it.
     let dir = tree(true);
     assert_eq!(stderr(&dir, &["-p", "app-misc/other"]), BROKEN_REPORT);
 }
 
-// broken-2 is selected; _iter_match_pkgs_atom aux_gets broken-1 too, since
-// `app-misc/broken` matches its version.
+// broken-2 is selected, so _iter_match_pkgs_atom stops before broken-1;
+// Display's check_system_world (create_world_atom's `portdb.match`) reads
+// broken-1.
 #[test]
 fn a_corrupt_lower_version_is_skipped_for_the_next_match() {
     if !sandbox_supported() {
@@ -286,7 +287,7 @@ fn the_world_atom_check_of_the_merge_list_reads_every_version() {
 
 // actions.py `_calc_depclean` builds its remove-mode depgraph and calls
 // `resolver._load_vdb()` right after the set checks, so its
-// `_dynamic_deps_preload` runs the installed package's depend phase once,
+// FakeVartree's `apply_dynamic_deps` runs the installed package's depend phase once,
 // with or without arguments (measured on the host: a depclean of an
 // installed package prints one report, a bare depclean one report before
 // the unresolved-deps one).
@@ -324,6 +325,242 @@ fn a_die_in_an_eclass_reports_its_call_stack_and_snippet() {
         format!(
             "{DIES_REPORT}{}",
             masked("=app-misc/dies-1", "app-misc/dies-1")
+        )
+    );
+}
+
+/// A tree for the order of the depend phases: each `die`ing ebuild is laid
+/// out like ResolverPlayground's (five variable lines, then the die), and
+/// app-misc/slotty-1 (SLOT 1, corrupt) is installed, so every command
+/// starts with its preload report. over_repo has the higher priority.
+fn walk_tree() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ARCH=\"x86\"\nACCEPT_KEYWORDS=\"x86\"\nPORTAGE_TMPDIR=\"{}\"\n",
+            root.join("var/tmp").display()
+        ),
+    );
+    let repo = root.join("var/repositories/test_repo");
+    let over = root.join("var/repositories/over_repo");
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!(
+            "[test_repo]\nlocation = {}\n\n[over_repo]\nlocation = {}\npriority = 1\n",
+            repo.display(),
+            over.display()
+        ),
+    );
+    write(&repo.join("profiles/repo_name"), "test_repo\n");
+    write(&over.join("profiles/repo_name"), "over_repo\n");
+    let ebuild = |slot: &str, extra: &str| {
+        format!("EAPI=\"8\"\nDEPEND=\"\"\nSLOT=\"{slot}\"\nKEYWORDS=\"x86\"\nIUSE=\"\"\n{extra}")
+    };
+    let broken = ebuild("0", "die \"this ebuild is broken\"\n");
+    let plain = ebuild("0", "");
+    let ebuilds = [
+        (&repo, "walker/walker-1", broken.clone()),
+        (&repo, "walker/walker-2", plain.clone()),
+        (&repo, "walker/walker-3", broken.clone()),
+        (&repo, "slotty/slotty-1", ebuild("1", "die \"this ebuild is broken\"\n")),
+        (&repo, "slotty/slotty-2", ebuild("2", "")),
+        (&repo, "user/user-1", ebuild("0", "RDEPEND=\"app-misc/slotty:2\"\n")),
+        (&repo, "requse/requse-1", broken.clone()),
+        (
+            &repo,
+            "requse/requse-2",
+            "EAPI=\"8\"\nIUSE=\"a b\"\nREQUIRED_USE=\"^^ ( a b )\"\nDEPEND=\"\"\nSLOT=\"0\"\nKEYWORDS=\"x86\"\n"
+                .to_string(),
+        ),
+        (&repo, "needreq/needreq-1", ebuild("0", "RDEPEND=\"app-misc/requse\"\n")),
+        (&repo, "dualed/dualed-1", plain.clone()),
+        (&over, "dualed/dualed-1", broken.clone()),
+        (&repo, "dualtwo/dualtwo-1", broken.clone()),
+        (&over, "dualtwo/dualtwo-1", plain.clone()),
+        (&repo, "bt/bt-1", plain.clone()),
+        (&repo, "bt/bt-2", ebuild("0", "RDEPEND=\"app-misc/missing\"\n")),
+    ];
+    for (tree, path, content) in ebuilds {
+        write(&tree.join(format!("app-misc/{path}.ebuild")), &content);
+    }
+    let vdb = root.join("var/db/pkg/app-misc/slotty-1");
+    write(&vdb.join("SLOT"), "1\n");
+    write(&vdb.join("EAPI"), "8\n");
+    write(&vdb.join("KEYWORDS"), "x86\n");
+    write(&vdb.join("repository"), "test_repo\n");
+    dir
+}
+
+/// One run of the depend phase of `app-misc/<pf>` (a six-letter package
+/// name, so the call stack's columns line up) in `repo`.
+fn die_report(pf: &str, repo: &str) -> String {
+    let pn = &pf[..pf.rfind('-').unwrap()];
+    format!(
+        r#"
+Messages for package app-misc/{pf}::{repo}:
+ * ERROR: app-misc/{pf}::{repo} failed (depend phase):
+ *   this ebuild is broken
+ * 
+ * Call stack:
+ *         ebuild.sh, line N:  Called source '{{root}}/var/repositories/{repo}/app-misc/{pn}/{pf}.ebuild'
+ *   {pf}.ebuild, line   6:  Called die
+ * The specific snippet of code:
+ *   die "this ebuild is broken"
+ * 
+ * If you need support, post the output of `emerge --info '=app-misc/{pf}::{repo}'`,
+ * the complete build log and the output of `emerge -pqv '=app-misc/{pf}::{repo}'`.
+ * Working directory: '/tmp'
+ * S: '{{root}}/var/tmp/portage/app-misc/{pf}/work/{pf}'
+"#
+    )
+}
+
+fn reports(pfs: &[(&str, &str)]) -> String {
+    pfs.iter().map(|(pf, repo)| die_report(pf, repo)).collect()
+}
+
+const PRELOAD: (&str, &str) = ("slotty-1", "test_repo");
+
+// The expected order of each case below is emerge's own on this tree (a
+// theseus "emerge" case with the same ebuilds, FEATURES=-strict so the
+// missing Manifests do not stop the depend phases).
+
+// depgraph._iter_match_pkgs_atom yields the reversed cp_list lazily, and
+// _wrapped_select_pkg_highest_available_imp breaks out at the first package
+// it can use: walker-3 is read before walker-2 is picked, walker-1 never.
+// Display's check_system_world (create_world_atom's
+// `portdb.match(Atom(cp))`, a "match-visible" xmatch over the ascending
+// cp_list) reads walker-1 unless --oneshot.
+#[test]
+fn package_selection_reads_the_versions_above_its_pick() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = walk_tree();
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/walker"]),
+        reports(&[PRELOAD, ("walker-3", "test_repo")])
+    );
+    assert_eq!(
+        stderr(&dir, &["-p", "app-misc/walker"]),
+        reports(&[
+            PRELOAD,
+            ("walker-3", "test_repo"),
+            ("walker-1", "test_repo")
+        ])
+    );
+    // `=app-misc/walker-2` matches neither, so only the world atom check
+    // reads them, in ascending order.
+    assert_eq!(
+        stderr(&dir, &["-p", "=app-misc/walker-2"]),
+        reports(&[
+            PRELOAD,
+            ("walker-1", "test_repo"),
+            ("walker-3", "test_repo")
+        ])
+    );
+}
+
+// portdbapi.cp_list lists each repository's ebuild of a cpv, ascending by
+// (version, repository priority): the higher-priority over_repo copy comes
+// first in the reversed walk and is read even though test_repo's copy is
+// usable; a corrupt lower-priority copy is never reached.
+#[test]
+fn package_selection_reads_a_higher_priority_corrupt_copy() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = walk_tree();
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/dualed"]),
+        reports(&[PRELOAD, ("dualed-1", "over_repo")])
+    );
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/dualtwo"]),
+        reports(&[PRELOAD])
+    );
+}
+
+// _iter_match_pkgs_atom's USE=multislot fallback: no installed package
+// matches `app-misc/slotty:2`, so it asks the porttree for the SLOT of the
+// installed slotty-1 (`portdb._pkg_str(cpv, None)`), whose first aux_get
+// runs the depend phase the preload ran already. With slotty-2 already in
+// the graph (existing_node) the selection never gets to the installed
+// packages.
+#[test]
+fn a_slot_atom_reads_the_ebuild_of_an_installed_other_slot() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = walk_tree();
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/user"]),
+        reports(&[PRELOAD, PRELOAD])
+    );
+    assert_eq!(
+        stderr(
+            &dir,
+            &["-p", "--oneshot", "=app-misc/slotty-2", "app-misc/user"]
+        ),
+        reports(&[PRELOAD])
+    );
+}
+
+// FakeVartree.apply_dynamic_deps runs once per frozen config: bt-2's
+// missing dependency backtracks once (backtrack: 1/20), and the second
+// depgraph skips the packages already applied (dynamic_deps_applied).
+#[test]
+fn backtracking_does_not_repeat_the_dynamic_deps_preload() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = walk_tree();
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/bt"]),
+        format!(
+            "{}\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
+             app-misc/bt:0\n\n  \
+             selected: (app-misc/bt-1:0/0::test_repo, ebuild scheduled for merge)\n  \
+             skipped: (app-misc/bt-2:0/0::test_repo, ebuild scheduled for merge) (see unsatisfied dependency below)\n\n\
+             emerge: there are no ebuilds to satisfy \"app-misc/missing\".\n\
+             (dependency required by \"app-misc/bt-2::test_repo\" [ebuild])\n\n",
+            reports(&[PRELOAD])
+        )
+    );
+}
+
+const REQUSE_UNMET: &str = "\n!!! The ebuild selected to satisfy \"app-misc/requse\" has unmet requirements.\n\
+- app-misc/requse-2::test_repo USE=\"-a -b\"\n\
+\n  The following REQUIRED_USE flag constraints are unsatisfied:\n    exactly-one-of ( a b )\n\n";
+
+// _show_unsatisfied_dep first hands every cpv of
+// `xmatch("match-all-cpv-only", atom)` to get_mask_info, so requse-1, below
+// the requse-2 selection picked, runs its depend phase. For a dependency it
+// runs in _apply_parent_use_changes once _create_graph failed; for an
+// argument _resolve prints its "Problem resolving" line and returns, and
+// display_problems runs it.
+#[test]
+fn an_unsatisfied_dependency_report_reads_every_version() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = walk_tree();
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/needreq"]),
+        format!(
+            "{}{REQUSE_UNMET}(dependency required by \"app-misc/needreq-1::test_repo\" [ebuild])\n\
+             (dependency required by \"app-misc/needreq\" [argument])\n",
+            reports(&[PRELOAD, ("requse-1", "test_repo")])
+        )
+    );
+    assert_eq!(
+        stderr(&dir, &["-p", "--oneshot", "app-misc/requse"]),
+        format!(
+            "{}\n\n!!! Problem resolving dependencies for app-misc/requse\n{}{REQUSE_UNMET}",
+            reports(&[PRELOAD]),
+            reports(&[("requse-1", "test_repo")])
         )
     );
 }

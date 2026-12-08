@@ -38,7 +38,7 @@ fn lazy(cpv: &str, repo: &str, readable: bool) -> LazyCandidate {
     let identity = PackageIdentity::new(cpv, repo, RootRole::Running, DbKind::Ebuild);
     let loaded = identity.clone();
     let repo = repo.to_string();
-    LazyCandidate::new(identity, move || {
+    LazyCandidate::new(identity, 0, move || {
         readable
             .then(|| PackageCandidate::new(loaded.clone(), metadata("0", &repo), 0))
             .ok_or_else(|| Arc::new(CorruptMetadata::default()))

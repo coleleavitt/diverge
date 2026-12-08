@@ -539,6 +539,17 @@ impl DependPhaseLog {
         }
     }
 
+    /// An `EbuildMetadataPhase` run outside `portdbapi` (FakeVartree's
+    /// dynamic-deps preload) on a corrupt ebuild: it prints the failure but
+    /// leaves `_broken_ebuilds` alone, so a later `aux_get` runs it again.
+    pub fn metadata_phase(&self, corrupt: &CorruptMetadata) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .output
+            .push_str(&corrupt.depend_phase_output);
+    }
+
     /// Takes what was printed since the last call.
     pub fn take_output(&self) -> String {
         std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner).output)
@@ -562,19 +573,23 @@ impl DependPhaseLog {
 /// evaluating them.
 pub struct LazyCandidate {
     identity: PackageIdentity,
+    priority: i32,
     load: Box<dyn Fn() -> Result<PackageCandidate, Arc<CorruptMetadata>> + Send + Sync>,
     cell: OnceLock<Result<PackageCandidate, Arc<CorruptMetadata>>>,
 }
 
 impl LazyCandidate {
-    /// A candidate for `identity` whose metadata `load` computes on demand.
-    /// The loaded candidate must carry the same identity.
+    /// A candidate for `identity`, from a repository of configured
+    /// `priority`, whose metadata `load` computes on demand. The loaded
+    /// candidate must carry the same identity.
     pub fn new(
         identity: PackageIdentity,
+        priority: i32,
         load: impl Fn() -> Result<PackageCandidate, Arc<CorruptMetadata>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             identity,
+            priority,
             load: Box::new(load),
             cell: OnceLock::new(),
         }
@@ -651,6 +666,13 @@ impl Entry {
         match self {
             Self::Lazy(lazy) if !lazy.is_loaded() => Some(Arc::clone(lazy)),
             _ => None,
+        }
+    }
+
+    fn priority(&self) -> i32 {
+        match self {
+            Self::Ready(candidate) => candidate.repository_priority,
+            Self::Lazy(lazy) => lazy.priority,
         }
     }
 
@@ -804,11 +826,15 @@ impl PackageDb {
                 Entry::Lazy(lazy) if !lazy.is_loaded() => {
                     let source = Arc::clone(lazy);
                     let edit = Arc::clone(&edit);
-                    mapped.insert_lazy(LazyCandidate::new(lazy.identity().clone(), move || {
-                        let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
-                        edit(&mut candidate.metadata);
-                        Ok(candidate)
-                    }));
+                    mapped.insert_lazy(LazyCandidate::new(
+                        lazy.identity().clone(),
+                        lazy.priority,
+                        move || {
+                            let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
+                            edit(&mut candidate.metadata);
+                            Ok(candidate)
+                        },
+                    ));
                 }
                 // A corrupt ebuild stays listed, with no metadata to edit.
                 Entry::Lazy(lazy) if lazy.loaded().is_err() => {
@@ -847,6 +873,7 @@ impl PackageDb {
                     let edit = Arc::clone(edit);
                     Entry::Lazy(Arc::new(LazyCandidate::new(
                         lazy.identity().clone(),
+                        lazy.priority,
                         move || {
                             let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
                             edit(&mut candidate.metadata);
@@ -1124,8 +1151,8 @@ impl PackageDb {
     }
 
     /// The corrupt ebuilds (see [`CorruptMetadata`]) whose cpv matches `atom`,
-    /// highest version first: the cpvs depgraph `_iter_match_pkgs_atom` hands
-    /// to `aux_get` (`match_from_list(atom_exp, [cpv])` on the bare cpv from
+    /// highest version first: the cpvs `_show_unsatisfied_dep` lists as
+    /// masked by "corruption" (`match_from_list` on the bare cpv from
     /// `cp_list`, so only the version and the atom's repository restrict
     /// them, never the slot or USE deps). A cpv with a usable candidate in
     /// the atom's repository scope is not listed: queries select that one.
@@ -1167,28 +1194,115 @@ impl PackageDb {
         matched
     }
 
-    /// The corrupt ebuild stored for `cpv` in `repo` (any repository when
-    /// `None`) when `cpv` has no usable candidate there: the ebuild
-    /// `portdb.findname2(cpv, myrepo=repo)` names, whose metadata phase
-    /// fails.
+    /// The corrupt ebuilds among `portdbapi.cp_list(atom.cp)` whose bare cpv
+    /// matches `atom`, with their repository priority, in `cp_list`'s order:
+    /// ascending by version, then by repository priority (`cp_list` reads
+    /// the repositories in ascending priority and `_cpv_sort_ascending` is a
+    /// stable sort by version). `match_from_list` on a cpv from `cp_list`
+    /// tests only its version and the atom's repository, never the slot or
+    /// USE deps. `cp_list` lists each repository's ebuild, so unlike
+    /// [`Self::corrupt_matches`] a corrupt copy is listed even when another
+    /// repository has a usable one. Wildcard atoms list nothing.
+    fn corrupt_cp_list(&self, atom: &Atom) -> Vec<(&PackageIdentity, &CorruptMetadata, i32)> {
+        if atom.category.contains('*') || atom.package.contains('*') {
+            return Vec::new();
+        }
+        let mut cpv_only = atom.clone();
+        cpv_only.slot = None;
+        cpv_only.use_deps = None;
+        let mut matched = Vec::new();
+        for cpv in self.by_cp.get(&atom.cp()).into_iter().flatten() {
+            for index in &self.by_cpv[cpv] {
+                let Entry::Lazy(lazy) = &self.entries[*index] else {
+                    continue;
+                };
+                let Err(corrupt) = lazy.loaded() else {
+                    continue;
+                };
+                let identity = lazy.identity();
+                let candidate = MatchCandidate {
+                    repo: identity.repository.clone(),
+                    ..MatchCandidate::new(cpv.clone())
+                };
+                if candidate_matches(&cpv_only, &candidate) {
+                    matched.push((identity, corrupt.as_ref(), lazy.priority));
+                }
+            }
+        }
+        matched.sort_by(|left, right| cp_list_cmp((left.0, left.2), (right.0, right.2)));
+        matched
+    }
+
+    /// The `aux_get`s of a walk over the reversed `cp_list(atom.cp)` (highest
+    /// version, then highest repository priority, first) that asks for the
+    /// metadata of each cpv `atom` matches and stops at the ebuild `stop`
+    /// (walks them all when `None`): each corrupt ebuild before `stop` runs
+    /// its failing metadata phase, none after it does. Depgraph
+    /// `_iter_match_pkgs_atom` and `_show_unsatisfied_dep` walk the porttree
+    /// this way.
+    pub fn record_reverse_cp_list_aux_gets(&self, atom: &Atom, stop: Option<&str>) {
+        let stop = stop
+            .and_then(|cpv| self.selected_candidate(cpv))
+            .map(|candidate| (&candidate.identity, candidate.repository_priority));
+        for (identity, corrupt, priority) in self.corrupt_cp_list(atom).into_iter().rev() {
+            if stop.is_some_and(|stop| cp_list_cmp((identity, priority), stop).is_le()) {
+                break;
+            }
+            self.depend_phase_log.aux_get(identity, corrupt);
+        }
+    }
+
+    /// The `aux_get`s at the start of depgraph `_show_unsatisfied_dep(atom)`:
+    /// before it decides what to report, it hands each porttree cpv of
+    /// `xmatch("match-all-cpv-only", atom.without_use)`, highest first, in
+    /// every repository that has it (`getRepositories(catpkg=atom.cp)`,
+    /// highest priority first), to `get_mask_info`, whose `aux_get` runs the
+    /// metadata phase. A bare cpv has no slot to test.
+    pub fn record_show_unsatisfied_dep(&self, atom: &Atom) {
+        if atom.blocker.is_some() {
+            return;
+        }
+        let mut without_use = atom.clone();
+        without_use.use_deps = None;
+        self.record_reverse_cp_list_aux_gets(&without_use, None);
+    }
+
+    /// The `aux_get`s of `portdbapi.xmatch("match-visible", atom)`: it runs
+    /// `async_aux_get` on every cpv of `cp_list` that matches `atom`, in
+    /// `cp_list`'s ascending order, before it filters on visibility.
+    pub fn record_match_visible_aux_gets(&self, atom: &Atom) {
+        for (identity, corrupt, _) in self.corrupt_cp_list(atom) {
+            self.depend_phase_log.aux_get(identity, corrupt);
+        }
+    }
+
+    /// The ebuild `portdb.findname2(cpv, myrepo=repo)` names when its
+    /// metadata phase fails: the one in `repo`, or with `None` the one in the
+    /// highest-priority repository that has `cpv` (findname2 searches the
+    /// porttrees from the highest priority down).
     pub fn corrupt_ebuild(
         &self,
         cpv: &str,
         repo: Option<&str>,
     ) -> Option<(&PackageIdentity, &CorruptMetadata)> {
-        let entries = self
+        let ebuild = |entry: &&Entry| match entry {
+            Entry::Lazy(_) => true,
+            Entry::Ready(candidate) => !crate::depgraph::is_binary_metadata(&candidate.metadata),
+        };
+        let entry = self
             .by_cpv
             .get(cpv)?
             .iter()
             .map(|index| &self.entries[*index])
+            .filter(ebuild)
             .filter(|entry| repo.is_none() || entry.identity().repository.as_deref() == repo)
-            .collect::<Vec<_>>();
-        if entries.iter().any(|entry| entry.get().is_some()) {
-            return None;
-        }
-        entries
-            .into_iter()
-            .find_map(|entry| entry.corrupt().map(|corrupt| (entry.identity(), corrupt)))
+            .max_by(|left, right| {
+                cp_list_cmp(
+                    (left.identity(), left.priority()),
+                    (right.identity(), right.priority()),
+                )
+            })?;
+        entry.corrupt().map(|corrupt| (entry.identity(), corrupt))
     }
 
     /// Loads the pending lazy entries of `cpvs` concurrently (see
@@ -1353,6 +1467,14 @@ impl PackageDb {
                 .push(cpv.clone());
         }
     }
+}
+
+/// `portdbapi.cp_list`'s order of two repository ebuilds: by version, then by
+/// repository priority, then by repository name for equal priorities.
+fn cp_list_cmp(left: (&PackageIdentity, i32), right: (&PackageIdentity, i32)) -> Ordering {
+    cpv_cmp(&left.0.cpv, &right.0.cpv)
+        .then_with(|| left.1.cmp(&right.1))
+        .then_with(|| left.0.repository.cmp(&right.0.repository))
 }
 
 fn compare_candidates(left: &PackageCandidate, right: &PackageCandidate) -> Ordering {
