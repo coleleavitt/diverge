@@ -128,8 +128,10 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
                 .ok_or_else(|| Arc::new(CorruptMetadata::default()))
         }));
     }
-    let mapped = db.map_metadata(Arc::new(|metadata: &mut PackageMetadata| {
-        metadata.deps.remove("IDEPEND");
+    let mapped = db.map_metadata(Arc::new(|metadata: &PackageMetadata| {
+        let mut edited = metadata.clone();
+        edited.deps.remove("IDEPEND")?;
+        Some(edited)
     }));
     assert!(mapped.is_pending("x11-misc/omega-1"));
     assert_eq!(
@@ -353,7 +355,7 @@ fn corrupt_matches_follow_the_bare_cpv_match() {
     for (identity, corrupt) in db.corrupt_matches(&parse("dev-lang/zeta")) {
         log.aux_get(identity, corrupt);
     }
-    let mapped = db.map_metadata(Arc::new(|_: &mut PackageMetadata| {}));
+    let mapped = db.map_metadata(Arc::new(|_: &PackageMetadata| None));
     for (identity, corrupt) in mapped.corrupt_matches(&parse("dev-lang/zeta::main")) {
         mapped.depend_phase_log().aux_get(identity, corrupt);
     }

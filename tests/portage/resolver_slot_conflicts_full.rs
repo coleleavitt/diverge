@@ -135,10 +135,10 @@ fn incompatible_same_slot_constraints_fail_deterministically() {
     let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
         .resolve(&["app-misc/X", "app-misc/Y"]);
 
-    assert_eq!(
-        outcome.error,
-        Some(ResolveFailure::Unsatisfied("app-misc/Z:0".to_string()))
-    );
+    // `_resolve` fails on the unsolved slot conflict
+    // (`_package_tracker.slot_conflicts()`); `_show_slot_collision_notice`
+    // names app-misc/Z:0 from the outcome's conflict graph.
+    assert_eq!(outcome.error, Some(ResolveFailure::SlotConflict));
 }
 
 #[test]

@@ -251,7 +251,7 @@ remain after the final file-level audit.
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_abi.py` | `tests/portage/slot_operator_parity.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_abi_downgrade.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_change_without_revbump.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
-| ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_collisions.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
+| ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_collisions.py` | `tests/portage/resolver_slot_conflicts_full.rs`, `tests/emerge_slot_conflict_streams.rs` (slot_conflict_handler report and solutions) |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_blocked_prune.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_force_rebuild.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_mask_update.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
