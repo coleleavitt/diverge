@@ -2502,6 +2502,11 @@ fn source_phases_are_skipped_only_without_anything_to_do() {
         let mut env = context.environment(Phase::SrcPrepare);
         env.insert("DEFINED_PHASES".to_string(), defined.to_string());
         env.insert("FEATURES".to_string(), features.to_string());
+        // doebuild passes A in (doebuild.py:604-624); the session computes it
+        // from SRC_URI (SessionPhaseEnvironment::configure).
+        if body.contains("SRC_URI") {
+            env.insert("A".to_string(), "a.tar".to_string());
+        }
 
         let outcome = EbuildSpawner::new().run_phase(Phase::SrcPrepare, &env);
 
