@@ -2843,12 +2843,6 @@ impl<'a> Resolver<'a> {
     ) -> Vec<String> {
         let mut structural = atom.clone();
         structural.use_deps = None;
-        // _iter_match_pkgs_atom calls _pkg -> aux_get for every cpv of the
-        // atom's package that matches its version; a corrupt one raises and
-        // is skipped (its first aux_get prints the failed depend phase).
-        for (identity, corrupt) in self.available.corrupt_matches(&structural) {
-            self.available.depend_phase_log().aux_get(identity, corrupt);
-        }
         let mut matches = self.available_matches(&structural).to_vec();
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
@@ -2969,6 +2963,7 @@ impl<'a> Resolver<'a> {
         {
             matches.retain(|cpv| self.autounmask_level_needed(cpv) == level);
         }
+        self.record_selection_aux_gets(atom, &matches);
         // match_atom already returns cpvs sorted ascending, so the best
         // (highest version) visible candidate is the last one.
         let best = matches.pop()?;
@@ -2976,6 +2971,97 @@ impl<'a> Resolver<'a> {
             return None;
         }
         Some(best)
+    }
+
+    /// The `aux_get`s `_select_pkg_highest_available_imp` makes for `atom`,
+    /// given its usable `matches` (ascending). Its first
+    /// `_wrapped_select_pkg_highest_available_imp`, without an
+    /// autounmask_level, iterates `_iter_match_pkgs_atom(atom.without_use)`
+    /// on the porttree and breaks at the first ebuild that passes
+    /// `_pkg_visibility_check` and the USE deps; a later autounmask level
+    /// iterates again but only reaches ebuilds that pass already ran.
+    fn record_selection_aux_gets(&self, atom: &Atom, matches: &[String]) {
+        let stop = matches.iter().rev().find(|cpv| {
+            self.visible_without_autounmask(cpv)
+                && self
+                    .available
+                    .metadata(cpv)
+                    .is_some_and(|metadata| !is_binary_metadata(metadata))
+        });
+        let mut without_use = atom.clone();
+        without_use.use_deps = None;
+        self.available
+            .record_reverse_cp_list_aux_gets(&without_use, stop.map(String::as_str));
+    }
+
+    /// The `aux_get`s of `_iter_match_pkgs_atom` on the installed packages
+    /// for a slot `atom` none of them matches (`not matched_something and
+    /// installed and atom.slot is not None and not
+    /// atom.slot_operator_built`). This USE=multislot fallback walks the
+    /// installed cpvs that match `atom` without its slot, highest first, and
+    /// asks the dbs of `_filtered_trees["dbs"]`, the porttree first unless
+    /// --usepkgonly, whether the cpv has the atom's slot
+    /// (`other_db._pkg_str(cpv, None)`: an `aux_get` of the ebuild
+    /// `findname2` names). It stops at the first cpv whose ebuild has it.
+    fn record_multislot_aux_gets(&self, atom: &Atom) {
+        let Some(slot) = atom.slot.as_ref() else {
+            return;
+        };
+        let built = slot.operator.as_deref() == Some("=") && slot.sub_slot.is_some();
+        if slot.slot.is_none()
+            || built
+            || self.params.binary.mode == BinarySelectionMode::Only
+            || !self.installed.match_atom(atom).is_empty()
+        {
+            return;
+        }
+        let mut without_slot = atom.clone();
+        without_slot.slot = None;
+        without_slot.use_deps = None;
+        let slot_only = Atom {
+            blocker: None,
+            operator: None,
+            category: atom.category.clone(),
+            package: atom.package.clone(),
+            version: None,
+            slot: atom.slot.clone(),
+            use_deps: None,
+            repo: None,
+            build_id: None,
+        };
+        for cpv in self.installed.match_atom(&without_slot).iter().rev() {
+            match self.available.corrupt_ebuild(cpv, None) {
+                Some((identity, corrupt)) => {
+                    self.available.depend_phase_log().aux_get(identity, corrupt);
+                }
+                None if self.available.cpv_matches_atom(cpv, &slot_only) => break,
+                None => {}
+            }
+        }
+    }
+
+    /// `_apply_parent_use_changes` after `_create_graph` failed: it runs
+    /// `_show_unsatisfied_dep` (whose start is
+    /// [`PackageDb::record_show_unsatisfied_dep`]) on the dependency the run
+    /// failed on, an unsatisfied atom or the atom that selected a package
+    /// whose REQUIRED_USE does not hold. An argument that fails in
+    /// `_resolve` returns before `_create_graph`, so only a dependency of a
+    /// package (a non-empty `missing_chain`) gets here.
+    fn record_unsatisfied_dep_aux_gets(&self, failure: &ResolveFailure, trace: &SearchTrace) {
+        if trace.missing_chain.is_empty() {
+            return;
+        }
+        let atom = match failure {
+            ResolveFailure::Unsatisfied(atom) => atom,
+            ResolveFailure::RequiredUseUnsatisfied { .. } => match &trace.missing_atom {
+                Some(atom) => atom,
+                None => return,
+            },
+            _ => return,
+        };
+        if let Ok(atom) = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS) {
+            self.available.record_show_unsatisfied_dep(&atom);
+        }
     }
 
     /// True when `cpv` is visible without the autounmask pass's changes: its
@@ -3362,11 +3448,12 @@ impl<'a> Resolver<'a> {
         let mut candidates = Vec::new();
         for cpv in cpvs {
             // get_mask_info: `db.aux_get` raises KeyError for a corrupt
-            // ebuild, so `mreasons = ["corruption"]`. corrupt_matches lists a
+            // ebuild (_show_unsatisfied_dep's start ran its metadata phase:
+            // PackageDb::record_show_unsatisfied_dep), so
+            // `mreasons = ["corruption"]`. corrupt_matches lists a
             // cpv only when the atom's repository scope has no usable
             // candidate for it.
-            for (identity, corrupt) in corrupt.iter().filter(|(identity, _)| identity.cpv == cpv) {
-                self.available.depend_phase_log().aux_get(identity, corrupt);
+            for (identity, _) in corrupt.iter().filter(|(identity, _)| identity.cpv == cpv) {
                 candidates.push(MaskedCandidate {
                     cpv: cpv.clone(),
                     repo: identity.repository.clone().unwrap_or_default(),
@@ -4684,6 +4771,12 @@ impl<'a> Resolver<'a> {
                     return outcome;
                 }
                 PassResult::Failed { failure, trace } => {
+                    // _resolve: when _create_graph fails, _apply_parent_use_changes
+                    // (with autounmask) runs _show_unsatisfied_dep on the dep
+                    // it left in _unsatisfied_deps_for_display.
+                    if self.params.autounmask {
+                        self.record_unsatisfied_dep_aux_gets(&failure, &trace);
+                    }
                     replace_installed.extend(trace.replace_installed.iter().cloned());
                     if missing_parent.is_none() {
                         missing_parent.clone_from(&trace.missing_parent);
@@ -6097,6 +6190,15 @@ impl GraphBuilder<'_> {
             &self.pins,
             &self.rejected_versions,
         );
+        // _wrapped_select_pkg_highest_available_imp's first pass goes on to
+        // the installed packages unless the porttree's pick already has a
+        // node in the graph (existing_node).
+        if !selected
+            .as_ref()
+            .is_some_and(|cpv| self.selected.contains(cpv))
+        {
+            self.resolver.record_multislot_aux_gets(atom);
+        }
         self.selections.borrow_mut().insert(key, selected.clone());
         selected
     }

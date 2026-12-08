@@ -1056,9 +1056,7 @@ impl Session {
         Vec<NeededUseChange>,
         crate::depgraph::UseChanges,
     ) {
-        // Every run of this resolution shares the per-package answers that
-        // do not change between runs (Portage's _frozen_depgraph_config).
-        let cache = ResolutionCache::default();
+        let cache = self.frozen_config(request);
         let mut resolved = self.resolve_with_target_context_cached(request, &cache);
         let (use_changes, use_overrides) =
             self.autounmask_use_changes(request, &mut resolved, &cache);
@@ -1072,7 +1070,21 @@ impl Session {
     /// is kept). Otherwise the first run's failure stays, with the number of
     /// backtrack steps taken.
     fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
-        self.resolve_with_target_context_cached(request, &ResolutionCache::default())
+        self.resolve_with_target_context_cached(request, &self.frozen_config(request))
+    }
+
+    /// Portage's `_frozen_depgraph_config` for one resolution: the
+    /// [`ResolutionCache`] its runs share, with the per-package answers that
+    /// do not change between runs. Building it runs the first
+    /// `depgraph._load_vdb`'s FakeVartree preload
+    /// ([`Self::dynamic_deps_preload`]): the FakeVartree lives in the frozen
+    /// config, so the backtracking depgraphs that share it do not run it
+    /// again, and every action that builds a depgraph gets it.
+    fn frozen_config(&self, request: &EmergeRequest) -> ResolutionCache {
+        let cache = ResolutionCache::default();
+        let (params, _) = self.cached_resolve_params(request, &cache);
+        self.dynamic_deps_preload(&params);
+        cache
     }
 
     /// [`Self::resolve_with_target_context`] whose resolvers share `cache`.
@@ -2918,21 +2930,37 @@ impl Session {
         (stdout, stderr, status)
     }
 
-    /// The pretend report's streams and whether the resolution failed, with
-    /// what the depend phases printed during the resolution first on stderr.
+    /// The pretend report's streams and whether the resolution failed. On
+    /// stderr the depend phases print in Portage's order: those of the
+    /// resolution, then those of the merge list display (check_system_world),
+    /// then the problems, which write the ones `_show_unsatisfied_dep` runs
+    /// where it runs them.
     fn pretend_streams_resolved(&self, request: &EmergeRequest) -> (String, String, bool) {
-        let (stdout, stderr, failed, runs) = self.pretend_streams_planned(request);
-        let depend_phase = self.depend_phase_output(request, runs);
-        (stdout, format!("{depend_phase}{stderr}"), failed)
+        let started = std::time::Instant::now();
+        let resolution = self.resolve_with_autounmask_use(request);
+        let log = self.available.depend_phase_log();
+        let resolution_output = log.take_output();
+        let (stdout, stderr, failed) = self.pretend_streams_planned(request, started, resolution);
+        let display_output = log.take_output();
+        (
+            stdout,
+            format!("{resolution_output}{display_output}{stderr}"),
+            failed,
+        )
     }
 
-    /// The pretend report's streams, whether the resolution failed, and how
-    /// many depgraph runs Portage made for it.
-    fn pretend_streams_planned(&self, request: &EmergeRequest) -> (String, String, bool, usize) {
-        let started = std::time::Instant::now();
-        let (resolved, use_changes, use_overrides) = self.resolve_with_autounmask_use(request);
-        let runs =
-            crate::session_depend_phase::depgraph_runs(resolved.backtracked, &resolved.outcome);
+    /// The pretend report's streams for a resolution that started at
+    /// `started`, and whether it failed.
+    fn pretend_streams_planned(
+        &self,
+        request: &EmergeRequest,
+        started: std::time::Instant,
+        (resolved, use_changes, use_overrides): (
+            SessionResolveOutcome,
+            Vec<NeededUseChange>,
+            crate::depgraph::UseChanges,
+        ),
+    ) -> (String, String, bool) {
         if !use_changes.is_empty() {
             let stats = ResolutionStats {
                 elapsed: started.elapsed(),
@@ -2955,7 +2983,7 @@ impl Session {
             let (stdout, problems) =
                 render_use_change_streams(request, &resolved, self, &params, &use_changes, stats);
             stderr.push_str(&problems);
-            return (stdout, stderr, resolved.outcome.error.is_some(), runs);
+            return (stdout, stderr, resolved.outcome.error.is_some());
         }
         let stats = ResolutionStats {
             elapsed: started.elapsed(),
@@ -2984,7 +3012,7 @@ impl Session {
                 &resolved.missed_updates,
             );
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
-            return (resolution_preamble(request, stats), stderr, false, runs);
+            return (resolution_preamble(request, stats), stderr, false);
         }
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
@@ -3012,7 +3040,7 @@ impl Session {
             stderr.insert_str(0, &missed);
         }
         stdout.push_str(&self.changed_deps_report(request));
-        (stdout, stderr, resolved.outcome.error.is_some(), runs)
+        (stdout, stderr, resolved.outcome.error.is_some())
     }
 
     /// Portage's autounmask USE path: when an atom with USE dependencies
@@ -8845,11 +8873,11 @@ impl Session {
         if !quiet {
             out.push_str("\nCalculating dependencies ...");
         }
-        // _calc_depclean: `resolver = depgraph(...)` with the "remove" params,
-        // then `resolver._load_vdb()`, whose _dynamic_deps_preload runs the
-        // depend phase of every installed package's uncached ebuild.
-        err.push_str(&self.dynamic_deps_preload_output(request));
-        let params = self.resolve_params(request);
+        // _calc_depclean: `resolver = depgraph(...)` with the "remove" params
+        // and a frozen config of its own, then `resolver._load_vdb()`.
+        let cache = self.frozen_config(request);
+        err.push_str(&self.available.depend_phase_log().take_output());
+        let (params, _) = self.cached_resolve_params(request, &cache);
         let resolver = Resolver::new(&self.available, &self.installed, params);
         let graph = self.depclean_graph(request, &resolver, &arg_atoms);
         if !quiet {
@@ -13234,7 +13262,13 @@ fn render_missed_updates(
             .unwrap_or_else(|| "0".to_string());
         format!("{}:{slot}", crate::version::split_cpv(cpv).0)
     };
-    for update in missed.iter().filter(|update| !update.backtrack_masked) {
+    for update in missed {
+        // The check_backtrack pass of _show_unsatisfied_dep runs for every
+        // update, the backtrack-masked ones included, before the report.
+        out.push_str(&session.show_unsatisfied_dep_output(&update.atom));
+        if update.backtrack_masked {
+            continue;
+        }
         out.push_str(
             "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n",
         );
@@ -13282,6 +13316,7 @@ fn render_unsatisfied_target(
     target: &str,
     unsatisfied: Option<&UnsatisfiedParents>,
 ) {
+    out.push_str(&session.show_unsatisfied_dep_output(target));
     let parent = unsatisfied.and_then(|chain| chain.packages.first().map(String::as_str));
     // `_show_unsatisfied_dep` judges each package by `_pkg_use_enabled`,
     // which includes the USE changes the run recorded: for an argument whose
@@ -13540,6 +13575,7 @@ fn render_required_use_unsatisfied(
     // display_problems: the missing set atoms come before the
     // _unsatisfied_deps_for_display entries.
     render_missing_set_targets(out, request, missing_targets);
+    out.push_str(&session.show_unsatisfied_dep_output(&xinfo));
     out.push_str(&format!(
         "\n!!! The ebuild selected to satisfy \"{xinfo}\" has unmet requirements.\n"
     ));

@@ -616,7 +616,7 @@ fn lazy_package(
             );
             let metadata_cache = std::sync::Arc::clone(metadata_cache);
             let loaded_identity = identity.clone();
-            LazyCandidate::new(identity, move || {
+            LazyCandidate::new(identity, priority, move || {
                 let metadata = read_ebuild_metadata(
                     &metadata_cache,
                     &ebuild_path,
