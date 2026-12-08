@@ -1882,6 +1882,8 @@ pub struct Resolver<'a> {
     ebuild_visibility: RefCell<HashMap<String, bool>>,
     /// `selected_use` per available cpv.
     selected_uses: RefCell<HashMap<String, Option<Rc<BTreeSet<String>>>>>,
+    /// The slot of every installed package (`installed_slot_keys`).
+    installed_slot_keys: std::cell::OnceCell<BTreeSet<SlotKey>>,
 }
 
 struct PreparedCandidateResolution {
@@ -2188,7 +2190,19 @@ impl<'a> Resolver<'a> {
             visible_matches: RefCell::new(HashMap::new()),
             ebuild_visibility: RefCell::new(HashMap::new()),
             selected_uses: RefCell::new(HashMap::new()),
+            installed_slot_keys: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The (cp, SLOT) of every installed package.
+    fn installed_slot_keys(&self) -> &BTreeSet<SlotKey> {
+        self.installed_slot_keys.get_or_init(|| {
+            self.installed
+                .cpv_all()
+                .iter()
+                .map(|cpv| package_slot_key(self.installed, cpv))
+                .collect()
+        })
     }
 
     /// `ResolveParams::effective_use_for`, with the package's USE policy
@@ -7331,13 +7345,7 @@ impl GraphBuilder<'_> {
                     cp_map.insert(cp, cpv);
                 }
             }
-            let installed_slots: BTreeSet<(String, String)> = self
-                .resolver
-                .installed
-                .cpv_all()
-                .iter()
-                .map(|cpv| package_slot_key(self.resolver.installed, cpv))
-                .collect();
+            let installed_slots = self.resolver.installed_slot_keys();
             let all_installed_slots = self.choice_all_installed(branch)
                 && slots.iter().all(|slot| installed_slots.contains(slot));
             Facts {
@@ -7538,13 +7546,12 @@ impl GraphBuilder<'_> {
             let slot_key = package_slot_key(self.resolver.available, &candidate);
             self.resolver
                 .installed
-                .cpv_all()
-                .into_iter()
+                .cp_list(&slot_key.0)
                 .any(|installed| {
-                    package_slot_key(self.resolver.installed, &installed) == slot_key
-                        && crate::version::cpv_cmp(&installed, &candidate)
+                    package_slot_key(self.resolver.installed, installed) == slot_key
+                        && crate::version::cpv_cmp(installed, &candidate)
                             == std::cmp::Ordering::Greater
-                        && !self.resolver.is_masked(&installed)
+                        && !self.resolver.is_masked(installed)
                 })
         })
     }

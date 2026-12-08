@@ -809,6 +809,17 @@ impl PackageDb {
             .collect()
     }
 
+    /// The usable cpvs stored for `cp`, in insertion order, loading only
+    /// that package's entries (`dbapi.cp_list` without its sort).
+    pub fn cp_list<'s>(&'s self, cp: &str) -> impl Iterator<Item = &'s str> {
+        self.by_cp
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .filter(|cpv| self.selected_candidate(cpv).is_some())
+            .map(String::as_str)
+    }
+
     /// All stored cpvs, sorted by category/package then version.
     pub fn cpv_all(&self) -> Vec<String> {
         self.load_all();
