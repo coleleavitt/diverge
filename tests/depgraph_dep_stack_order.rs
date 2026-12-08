@@ -124,3 +124,60 @@ fn installed_sibling_records_no_keyword_change() {
         "{outcome:?}"
     );
 }
+
+/// _pkg_visibility_check records the change before the USE deps are checked
+/// (depgraph.py:8035 before :8139-8213): at the allow_unstable_keywords level
+/// the ~arch candidate for `net-misc/core[gtk]` is recorded although it is
+/// then skipped for the missing IUSE flag, and the dependency still fails.
+#[test]
+fn a_keyword_candidate_skipped_for_its_use_deps_keeps_its_change() {
+    let packages = [
+        ("net-misc/top-1", "amd64", "net-misc/core[gtk]"),
+        ("net-misc/core-2", "~amd64", ""),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let session = session(root.path(), &packages, &[]);
+    let outcome = session.resolve(&diverge::parse(["--autounmask=y", "net-misc/top"]).unwrap());
+    assert!(!outcome.is_success(), "{outcome:?}");
+    assert_eq!(
+        outcome.unstable_keywords,
+        ["net-misc/core-2"],
+        "{outcome:?}"
+    );
+}
+
+/// Under --update, _select_files' greedy-slot passes run _greedy_slots ->
+/// _select_package for every AtomArg before _resolve (depgraph.py:5400-5442,
+/// 5911-5919), so a later ~arch argument's change is recorded although an
+/// earlier argument has no package at all; without --update _resolve stops
+/// at the missing argument first (:5541-5616).
+#[test]
+fn update_records_later_argument_changes_before_a_missing_argument() {
+    let packages = [
+        ("net-misc/first-1", "~amd64", ""),
+        ("net-misc/second-2", "~amd64", ""),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let session = session(root.path(), &packages, &[]);
+    let update = session.resolve(
+        &diverge::parse([
+            "--update",
+            "--autounmask=y",
+            ">=net-misc/first-2",
+            "net-misc/second",
+        ])
+        .unwrap(),
+    );
+    assert!(!update.is_success(), "{update:?}");
+    assert_eq!(
+        update.unstable_keywords,
+        ["net-misc/second-2"],
+        "{update:?}"
+    );
+
+    let plain = session.resolve(
+        &diverge::parse(["--autounmask=y", ">=net-misc/first-2", "net-misc/second"]).unwrap(),
+    );
+    assert!(!plain.is_success(), "{plain:?}");
+    assert!(plain.unstable_keywords.is_empty(), "{plain:?}");
+}

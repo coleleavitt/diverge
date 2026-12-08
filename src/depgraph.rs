@@ -2126,6 +2126,9 @@ pub struct Resolver<'a> {
     provided_by_cp: std::cell::OnceCell<HashMap<(String, String), Vec<String>>>,
     /// The slot of every installed package (`installed_slot_keys`).
     installed_slot_keys: std::cell::OnceCell<BTreeSet<SlotKey>>,
+    /// The autounmask pass's recorded keyword and package.mask candidates
+    /// (`record_autounmask_candidates`), in the order they were recorded.
+    autounmask_considered: RefCell<Vec<String>>,
 }
 
 struct PreparedCandidateResolution {
@@ -2543,6 +2546,7 @@ impl<'a> Resolver<'a> {
             installed_satisfied: RefCell::default(),
             provided_by_cp: std::cell::OnceCell::new(),
             installed_slot_keys: std::cell::OnceCell::new(),
+            autounmask_considered: RefCell::default(),
         }
     }
 
@@ -3208,6 +3212,104 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether autounmask can change `cpv`'s USE to satisfy `use_deps`
+    /// (`_wrapped_select_pkg_highest_available_imp`, depgraph.py:8139-8213):
+    /// an unbuilt ebuild, and every flag in IUSE, or outside it with a
+    /// default the dep accepts (a flag outside IUSE without a default is a
+    /// missing IUSE, skipped; a contradicting default sets
+    /// can_adjust_use=False).
+    fn use_adjustable(&self, cpv: &str, use_deps: &crate::matching::ParsedUseDeps) -> bool {
+        self.available.metadata(cpv).is_some_and(|metadata| {
+            let valid_iuse = self.params.valid_iuse_flags(metadata);
+            !is_binary_metadata(metadata)
+                && use_deps.tokens.iter().all(|token| {
+                    valid_iuse.contains(token.name.as_str())
+                        || match token.default {
+                            Some(crate::matching::UseDefault::Enabled) => !token.negated,
+                            Some(crate::matching::UseDefault::Disabled) => token.negated,
+                            None => false,
+                        }
+                })
+        })
+    }
+
+    /// What `_pkg_visibility_check` records while the autounmask pass looks
+    /// for a package for `atom` (depgraph.py:7590-7695, called at :8035):
+    /// `_select_pkg_highest_available_imp` tries each `_autounmask_levels`
+    /// level until one selects a package, and at each level walks the
+    /// candidates matching the atom without its USE deps, highest first; a
+    /// candidate that is visible only with that level's changes has them
+    /// recorded before its USE deps are checked, so the change stays even
+    /// when the candidate is then skipped for a missing IUSE flag or a USE
+    /// mismatch it cannot adjust. The walk stops at the first candidate that
+    /// is selected. Nothing is recorded when a candidate is selected without
+    /// any change (the first, level-less call). Runs only on the relaxed
+    /// resolver, for the atoms `_add_dep` selects (dep_zapdeps' probes of
+    /// || choices go through `_dep_check_composite_db`, whose visibility
+    /// check has no autounmask level and records nothing).
+    fn record_autounmask_candidates(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) {
+        if self.params.autounmask_strict_accept_keywords.is_none() || atom.blocker.is_some() {
+            return;
+        }
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let use_deps = atom.parsed_use_deps();
+        let full: BTreeSet<String> = self
+            .matching_visible_for(atom, required_iuse)
+            .into_iter()
+            .collect();
+        let candidates: Vec<String> = self
+            .matching_visible_for(&structural, &BTreeSet::new())
+            .into_iter()
+            .rev()
+            .filter(|cpv| {
+                let key = package_slot_key(self.available, cpv);
+                pins.get(&key).is_none_or(|pinned| cpv == pinned)
+                    && rejected
+                        .get(&key)
+                        .is_none_or(|versions| !versions.contains(cpv))
+            })
+            .collect();
+        let selectable = |cpv: &String, level: AutounmaskLevel| {
+            full.contains(cpv)
+                || (level != AutounmaskLevel::None
+                    && use_deps
+                        .as_ref()
+                        .is_some_and(|use_deps| self.use_adjustable(cpv, use_deps)))
+        };
+        // The level-less call also finds an installed package matching the
+        // atom; it is accepted while no visible ebuild matches
+        // (depgraph.py:8024-8036).
+        if !self.params.emptytree && self.installed_satisfies_for(atom, required_iuse) {
+            return;
+        }
+        let mut considered = self.autounmask_considered.borrow_mut();
+        for level in [
+            AutounmaskLevel::None,
+            AutounmaskLevel::UnstableKeywords,
+            AutounmaskLevel::UnstableKeywordsAndPackageMasks,
+        ] {
+            for cpv in &candidates {
+                let needed = self.autounmask_level_needed(cpv);
+                if needed > level {
+                    continue;
+                }
+                if needed != AutounmaskLevel::None && !considered.contains(cpv) {
+                    considered.push(cpv.clone());
+                }
+                if selectable(cpv, level) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Portage `depgraph._wrapped_select_pkg_highest_available_imp` collects
     /// every visible package matching the atom with its USE deps ignored
     /// (`matched_pkgs_ignore_use`, skipping packages missing a required flag
@@ -3246,23 +3348,7 @@ impl<'a> Resolver<'a> {
             .into_iter()
             .filter(candidate_allowed)
             .filter(|cpv| !use_matching.contains(cpv))
-            .filter(|cpv| {
-                self.available.metadata(cpv).is_some_and(|metadata| {
-                    // A flag outside IUSE cannot be adjusted: without a
-                    // default the package is skipped (missing IUSE), and a
-                    // default contradicting the dep sets can_adjust_use=False.
-                    let valid_iuse = self.params.valid_iuse_flags(metadata);
-                    !is_binary_metadata(metadata)
-                        && use_deps.tokens.iter().all(|token| {
-                            valid_iuse.contains(token.name.as_str())
-                                || match token.default {
-                                    Some(crate::matching::UseDefault::Enabled) => !token.negated,
-                                    Some(crate::matching::UseDefault::Disabled) => token.negated,
-                                    None => false,
-                                }
-                        })
-                })
-            })
+            .filter(|cpv| self.use_adjustable(cpv, &use_deps))
             .max_by(|left, right| crate::version::cpv_cmp(left, right))
         else {
             return false;
@@ -4934,7 +5020,7 @@ impl<'a> Resolver<'a> {
         if parsed.len() > 1 {
             let no_iuse = BTreeSet::new();
             let unmask_levels = self.autounmask_resolver();
-            for (target, atom) in targets.iter().zip(&parsed) {
+            for (index, (target, atom)) in targets.iter().zip(&parsed).enumerate() {
                 if atom.blocker.is_none()
                     && self.matching_visible(atom).is_empty()
                     && unmask_levels
@@ -4944,8 +5030,13 @@ impl<'a> Resolver<'a> {
                         self.argument_selection_visible(atom)
                     })
                 {
-                    let alone = self.resolve_core(&[*target]);
+                    let mut alone = self.resolve_core(&[*target]);
                     if alone.outcome.error.is_some() {
+                        if self.params.autounmask {
+                            let (unstable, masked) = self.missing_argument_changes(&parsed, index);
+                            alone.outcome.unstable_keywords = unstable;
+                            alone.outcome.p_mask_changes = masked;
+                        }
                         return alone;
                     }
                 }
@@ -5342,6 +5433,76 @@ impl<'a> Resolver<'a> {
         ))
     }
 
+    /// The keyword and package.mask changes selecting `cpvs` needs: the cpvs
+    /// only the unstable arch makes visible (`_needed_unstable_keywords`)
+    /// and those package.mask hides (`_needed_p_mask_changes`), each once,
+    /// for the levels `_autounmask_levels` enables.
+    fn autounmask_changes(&self, cpvs: &[String]) -> (Vec<String>, Vec<String>) {
+        let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
+        let allow_package_masks = !self.params.autounmask_keep_masks;
+        let mut seen_unstable = BTreeSet::new();
+        let mut seen_masked = BTreeSet::new();
+        let mut unstable = Vec::new();
+        let mut masked = Vec::new();
+        for cpv in cpvs {
+            let Some(metadata) = self.available.metadata(cpv) else {
+                continue;
+            };
+            if allow_unstable_keywords
+                && !self.params.keyword_visible(cpv, metadata)
+                && self.params.keyword_visible_with_unstable(cpv, metadata)
+                && seen_unstable.insert(cpv.clone())
+            {
+                unstable.push(cpv.clone());
+            }
+            if allow_package_masks
+                && self.package_mask_matches(cpv, metadata)
+                && seen_masked.insert(cpv.clone())
+            {
+                masked.push(cpv.clone());
+            }
+        }
+        (unstable, masked)
+    }
+
+    /// The changes Portage recorded before `_resolve` stopped on the
+    /// argument at `missing` that nothing satisfies: `_select_package`
+    /// records a change as soon as an autounmask level selects a package
+    /// (`_pkg_visibility_check`). Under --update, _select_files' greedy-slot
+    /// passes call `_greedy_slots` -> `_select_package` for every AtomArg
+    /// before `_resolve` (depgraph.py:5400-5442, 5911-5919); otherwise
+    /// `_resolve` selects the arguments in order and returns at the missing
+    /// one (depgraph.py:5541-5616).
+    fn missing_argument_changes(
+        &self,
+        parsed: &[Atom],
+        missing: usize,
+    ) -> (Vec<String>, Vec<String>) {
+        let Some(relaxed) = self.autounmask_resolver() else {
+            return (Vec::new(), Vec::new());
+        };
+        let considered = if self.params.update {
+            parsed
+        } else {
+            &parsed[..missing]
+        };
+        let no_iuse = BTreeSet::new();
+        let selected: Vec<String> = considered
+            .iter()
+            .filter(|atom| {
+                atom.blocker.is_none()
+                    && !relaxed.package_provided_satisfies(atom)
+                    && !relaxed.installed_satisfies_for(atom, &no_iuse)
+            })
+            .filter_map(|atom| {
+                relaxed
+                    .select_available_search_for(atom, &no_iuse, &BTreeMap::new(), &BTreeMap::new())
+                    .filter(|cpv| relaxed.selected_by_autounmask(cpv))
+            })
+            .collect();
+        self.autounmask_changes(&selected)
+    }
+
     /// Attempts to resolve `targets` by also accepting the unstable arch. On
     /// success, returns an outcome whose `unstable_keywords` lists the cpvs that
     /// require a keyword change, with `error` still set (the caller must approve
@@ -5358,47 +5519,13 @@ impl<'a> Resolver<'a> {
     /// `p_mask_changes` (`_needed_p_mask_changes`).
     fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolvePlanOutcome> {
         let relaxed = self.autounmask_resolver()?;
-        let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
-        let allow_package_masks = !self.params.autounmask_keep_masks;
         let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();
         let target_refs: Vec<&str> = target_strings.iter().map(String::as_str).collect();
         let mut relaxed_outcome = relaxed.resolve_core(&target_refs);
-        // Flag the cpvs that are only visible because of the unstable arch.
-        let unstable_only = |cpvs: &[String]| -> Vec<String> {
-            if !allow_unstable_keywords {
-                return Vec::new();
-            }
-            let mut seen = BTreeSet::new();
-            cpvs.iter()
-                .filter(|cpv| {
-                    self.available
-                        .metadata(cpv)
-                        .map(|m| {
-                            !self.params.keyword_visible(cpv, m)
-                                && self.params.keyword_visible_with_unstable(cpv, m)
-                        })
-                        .unwrap_or(false)
-                })
-                .filter(|cpv| seen.insert((*cpv).clone()))
-                .cloned()
-                .collect()
-        };
-        // Flag the cpvs package.mask hides (the "p_mask" unmask hint).
-        let p_masked_only = |cpvs: &[String]| -> Vec<String> {
-            if !allow_package_masks {
-                return Vec::new();
-            }
-            let mut seen = BTreeSet::new();
-            cpvs.iter()
-                .filter(|cpv| {
-                    self.available
-                        .metadata(cpv)
-                        .is_some_and(|m| self.package_mask_matches(cpv, m))
-                })
-                .filter(|cpv| seen.insert((*cpv).clone()))
-                .cloned()
-                .collect()
-        };
+        let (unstable_only, p_masked_only) = (
+            |cpvs: &[String]| self.autounmask_changes(cpvs).0,
+            |cpvs: &[String]| self.autounmask_changes(cpvs).1,
+        );
         // Portage records each change in _pkg_visibility_check as soon as
         // autounmask selects the package, so the changes are still reported
         // when the resolution then fails on something else (a missing
@@ -5416,6 +5543,12 @@ impl<'a> Resolver<'a> {
         } else {
             relaxed_outcome.selected_before_failure.clone()
         };
+        let mut selected = selected;
+        for cpv in relaxed.autounmask_considered.borrow().iter() {
+            if !selected.contains(cpv) {
+                selected.push(cpv.clone());
+            }
+        }
         let unstable_keywords = unstable_only(&selected);
         let p_mask_changes = p_masked_only(&selected);
         if unstable_keywords.is_empty() && p_mask_changes.is_empty() {
@@ -6716,6 +6849,12 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
 
+        self.resolver.record_autounmask_candidates(
+            atom,
+            required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+        );
         let Some(cpv) = self.select_with_iuse(atom, required_iuse) else {
             // If an installed package satisfies it, accept that silently,
             // unless Portage's autounmask pass would select a higher ebuild
