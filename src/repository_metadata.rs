@@ -596,8 +596,6 @@ fn evaluate_bash(
             ));
         }
     }
-    vars.entry("SLOT".to_string())
-        .or_insert_with(|| "0".to_string());
     for key in CACHE_KEYS {
         if let Some(value) = vars.get_mut(*key) {
             *value = normalize(value);
@@ -2917,9 +2915,6 @@ impl Evaluator {
 
     fn finish(mut self, ebuild_md5: String) -> Result<EvaluatedMetadata, RepositoryError> {
         self.vars.retain(|key, _| !key.starts_with('\0'));
-        self.vars
-            .entry("SLOT".to_string())
-            .or_insert_with(|| "0".to_string());
 
         if self.eapi_number <= 3 && !self.vars.contains_key("RDEPEND") {
             let depend = self.vars.get("DEPEND").cloned().unwrap_or_default();

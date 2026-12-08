@@ -1463,6 +1463,25 @@ IUSE="map_size_${#MAP[@]}"
 }
 
 #[test]
+fn an_ebuild_without_slot_records_none() {
+    // Portage's depend phase gives no default SLOT: the cache entry has no
+    // SLOT line and Package marks the package SLOT.invalid. The resolver's
+    // view still defaults the slot to 0 (PackageMetadata::slot).
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    write(
+        &dir.path().join("app-misc/demo/demo-1.ebuild"),
+        "EAPI=8\nKEYWORDS=amd64\n",
+    );
+    regen_md5_cache(dir.path()).expect("regen");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(fields.get("SLOT"), None);
+    let repo = Repository::load(dir.path()).expect("load");
+    let metadata = repo.db.metadata("app-misc/demo-1").expect("metadata");
+    assert_eq!(metadata.slot.as_deref(), Some("0"));
+}
+
+#[test]
 fn inherited_lists_each_eclass_once_it_is_sourced() {
     // ebuild.sh inherit appends each eclass to INHERITED after sourcing it;
     // dlang's dub.eclass dies unless `has dlang-single ${INHERITED}`.

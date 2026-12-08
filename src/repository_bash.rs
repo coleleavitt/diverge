@@ -1154,7 +1154,6 @@ fi
 (( __dv_eapi_number >= 7 )) || unset BDEPEND
 (( __dv_eapi_number >= 8 )) || unset IDEPEND
 (( __dv_eapi_number >= 4 )) || unset REQUIRED_USE
-SLOT=${SLOT:-0}
 
 DEFINED_PHASES=
 for phase in src_compile pkg_config src_configure pkg_info src_install pkg_nofetch pkg_postinst pkg_postrm pkg_preinst src_prepare pkg_prerm pkg_pretend pkg_setup src_test src_unpack; do

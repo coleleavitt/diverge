@@ -70,6 +70,16 @@ fn sandbox_supported() -> bool {
 }
 
 #[test]
+fn real_bash_records_no_slot_for_an_ebuild_without_one() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository("EAPI=8\nKEYWORDS=amd64\n", &[]);
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    assert_eq!(cache_fields(root.path()).get("SLOT"), None);
+}
+
+#[test]
 fn real_bash_lists_associative_arrays_in_hash_order() {
     // The bounded evaluator leaves these listings to Bash, whose order
     // (here ru before en) is what Portage's depend phase records.
