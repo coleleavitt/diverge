@@ -8954,14 +8954,7 @@ impl GraphBuilder<'_> {
                 ..
             }) = &tasks[index].item
             {
-                unsolved.push(UnsolvedBlocker {
-                    text: blocker.clone(),
-                    eapi: self.blocker_eapi(blocker_parent),
-                    failure: ResolveFailure::Blocked {
-                        blocker: blocker.clone(),
-                        blocked: format!("{cpv} (from {blocker_parent})"),
-                    },
-                });
+                unsolved.push(self.unsolved_blocker(blocker.clone(), blocker_parent, cpv));
             }
         }
         let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
@@ -9428,24 +9421,17 @@ impl GraphBuilder<'_> {
                 }
                 let essential = self.portage_essential(owner, std::slice::from_ref(owner));
                 if essential || self.installed_blocker_unsolved(blocker, owner)? {
-                    unsolved.push(UnsolvedBlocker {
-                        text: blocker.to_string(),
-                        eapi: self.blocker_eapi(owner),
-                        failure: ResolveFailure::Blocked {
-                            blocker: blocker.to_string(),
-                            blocked: format!("{first_blocked} (from {owner})"),
-                        },
-                    });
+                    unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, first_blocked));
                     let strong = blocker.blocker == Some(Blocker::Strong);
-                    if self.serialize_refuses(owner, strong, essential)
-                        && refused.insert(owner.clone())
-                    {
-                        tasks.push(UninstallTask {
-                            blocker_order,
-                            owners: waiting,
-                            item: None,
-                        });
-                    }
+                    self.push_refused_task(
+                        owner,
+                        strong,
+                        essential,
+                        blocker_order,
+                        waiting,
+                        &mut refused,
+                        &mut tasks,
+                    );
                     continue;
                 }
                 let Some(anchor) = blocked
@@ -9477,14 +9463,7 @@ impl GraphBuilder<'_> {
             // A blocker between two merges cannot be solved by an uninstall
             // (_validate_blockers adds it to _unsolvable_blockers).
             if let Some(blocked) = self.blocked_merge(blocker, owner, false) {
-                unsolved.push(UnsolvedBlocker {
-                    text: blocker.to_string(),
-                    eapi: self.blocker_eapi(owner),
-                    failure: ResolveFailure::Blocked {
-                        blocker: blocker.to_string(),
-                        blocked: format!("{blocked} (from {owner})"),
-                    },
-                });
+                unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked));
             }
             for installed in self.resolver.installed.cpv_all() {
                 if planned.contains(&installed)
@@ -9514,14 +9493,11 @@ impl GraphBuilder<'_> {
                     let Some(last_owner) = last_owner else {
                         // Portage keeps such a blocker unsolved and still
                         // checks the remaining ones.
-                        unsolved.push(UnsolvedBlocker {
-                            text: blocker.to_string(),
-                            eapi: self.blocker_eapi(owner),
-                            failure: ResolveFailure::Blocked {
-                                blocker: blocker.to_string(),
-                                blocked: format!("{installed} (from {owner})"),
-                            },
-                        });
+                        unsolved.push(self.unsolved_blocker(
+                            blocker.to_string(),
+                            owner,
+                            &installed,
+                        ));
                         let strong =
                             self.blockers
                                 .iter()
@@ -9535,15 +9511,15 @@ impl GraphBuilder<'_> {
                                             other,
                                         )
                                 });
-                        if self.serialize_refuses(&installed, strong, essential)
-                            && refused.insert(installed.clone())
-                        {
-                            tasks.push(UninstallTask {
-                                blocker_order,
-                                owners: self.blocking_owners(&installed),
-                                item: None,
-                            });
-                        }
+                        self.push_refused_task(
+                            &installed,
+                            strong,
+                            essential,
+                            blocker_order,
+                            self.blocking_owners(&installed),
+                            &mut refused,
+                            &mut tasks,
+                        );
                         continue;
                     };
                     planned.insert(installed.clone());
@@ -9574,24 +9550,17 @@ impl GraphBuilder<'_> {
                 let essential = !same_slot
                     && self.portage_essential(&installed, &self.blocking_owners(&installed));
                 if essential || (!same_slot && self.final_graph_needs(&installed)?) {
-                    unsolved.push(UnsolvedBlocker {
-                        text: blocker.to_string(),
-                        eapi: self.blocker_eapi(owner),
-                        failure: ResolveFailure::Blocked {
-                            blocker: blocker.to_string(),
-                            blocked: format!("{installed} (from {owner})"),
-                        },
-                    });
+                    unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, &installed));
                     let strong = blocker.blocker == Some(Blocker::Strong);
-                    if self.serialize_refuses(&installed, strong, essential)
-                        && refused.insert(installed.clone())
-                    {
-                        tasks.push(UninstallTask {
-                            blocker_order,
-                            owners: self.blocking_owners(&installed),
-                            item: None,
-                        });
-                    }
+                    self.push_refused_task(
+                        &installed,
+                        strong,
+                        essential,
+                        blocker_order,
+                        self.blocking_owners(&installed),
+                        &mut refused,
+                        &mut tasks,
+                    );
                     continue;
                 }
                 planned.insert(installed.clone());
@@ -9679,6 +9648,44 @@ impl GraphBuilder<'_> {
             .and_then(|metadata| metadata.eapi.as_deref().map(|eapi| eapi.trim().to_string()))
             .filter(|eapi| !eapi.is_empty())
             .unwrap_or_else(|| "0".to_string())
+    }
+
+    /// The unsolved-blocker entry for `blocker`, held by `owner`, blocking
+    /// `blocked` (`_unsolvable_blockers`, shown as "<blocked> (from <owner>)").
+    fn unsolved_blocker(&self, blocker: String, owner: &str, blocked: &str) -> UnsolvedBlocker {
+        UnsolvedBlocker {
+            eapi: self.blocker_eapi(owner),
+            failure: ResolveFailure::Blocked {
+                blocker: blocker.clone(),
+                blocked: format!("{blocked} (from {owner})"),
+            },
+            text: blocker,
+        }
+    }
+
+    /// Records the uninstall task of `installed` that `_serialize_tasks`
+    /// refuses (see [`Self::serialize_refuses`]), once per package: a task
+    /// with no item whose owners wait until it is dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn push_refused_task(
+        &self,
+        installed: &str,
+        strong: bool,
+        essential: bool,
+        blocker_order: (bool, usize),
+        owners: Vec<String>,
+        refused: &mut BTreeSet<String>,
+        tasks: &mut Vec<UninstallTask>,
+    ) {
+        if self.serialize_refuses(installed, strong, essential)
+            && refused.insert(installed.to_string())
+        {
+            tasks.push(UninstallTask {
+                blocker_order,
+                owners,
+                item: None,
+            });
+        }
     }
 
     /// Whether an unsolved blocker against `installed` still has an uninstall
