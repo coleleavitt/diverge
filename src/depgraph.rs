@@ -9498,19 +9498,7 @@ impl GraphBuilder<'_> {
                             owner,
                             &installed,
                         ));
-                        let strong =
-                            self.blockers
-                                .iter()
-                                .any(|(other, other_owner, installed_owner)| {
-                                    !*installed_owner
-                                        && self.selected.contains(other_owner)
-                                        && other.blocker == Some(Blocker::Strong)
-                                        && package_matches_atom(
-                                            self.resolver.installed,
-                                            &installed,
-                                            other,
-                                        )
-                                });
+                        let strong = self.blocked_strongly(&installed);
                         self.push_refused_task(
                             &installed,
                             strong,
@@ -9595,16 +9583,34 @@ impl GraphBuilder<'_> {
     /// priority=BlockerDepPriority.instance)` for each depends_on_order pair).
     fn blocking_owners(&self, installed: &str) -> Vec<String> {
         let mut owners: Vec<String> = Vec::new();
-        for (blocker, owner, owner_installed) in &self.blockers {
-            if !*owner_installed
-                && self.selected.contains(owner)
-                && package_matches_atom(self.resolver.installed, installed, blocker)
-                && !owners.contains(owner)
-            {
+        for (_, owner) in self.blockers_of(installed) {
+            if !owners.contains(owner) {
                 owners.push(owner.clone());
             }
         }
         owners
+    }
+
+    /// Whether a strong blocker of a selected package matches `installed`.
+    fn blocked_strongly(&self, installed: &str) -> bool {
+        self.blockers_of(installed)
+            .any(|(blocker, _)| blocker.blocker == Some(Blocker::Strong))
+    }
+
+    /// The (blocker, owner) pairs of the selected packages whose blocker
+    /// matches `installed`.
+    fn blockers_of<'s>(
+        &'s self,
+        installed: &'s str,
+    ) -> impl Iterator<Item = (&'s Atom, &'s String)> {
+        self.blockers
+            .iter()
+            .filter(move |(blocker, owner, owner_installed)| {
+                !*owner_installed
+                    && self.selected.contains(owner)
+                    && package_matches_atom(self.resolver.installed, installed, blocker)
+            })
+            .map(|(blocker, owner, _)| (blocker, owner))
     }
 
     /// The merge-list tail _serialize_tasks appends for `unsolved`:
