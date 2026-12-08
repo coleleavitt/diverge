@@ -1,0 +1,49 @@
+[
+  {
+    "thread": "T571",
+    "root_cause": "When a pass failed on an unbreakable dependency cycle or on a selected ebuild's unmet REQUIRED_USE, resolve_core's retry_parent_version masked the parent version and resolved with an older one, while Portage records no runtime_pkg_mask for either (_serialize_tasks records only circular_dependency config feedback; REQUIRED_USE goes to _unsatisfied_deps_for_display) and reports the failure.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {},
+        "app-misc/A-2": {
+          "DEPEND": "app-misc/B"
+        },
+        "app-misc/B-1": {
+          "DEPEND": "app-misc/A"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T571",
+    "root_cause": "When a pass failed on an unbreakable dependency cycle or on a selected ebuild's unmet REQUIRED_USE, resolve_core's retry_parent_version masked the parent version and resolved with an older one, while Portage records no runtime_pkg_mask for either (_serialize_tasks records only circular_dependency config feedback; REQUIRED_USE goes to _unsatisfied_deps_for_display) and reports the failure.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/X-1": {},
+        "app-misc/X-2": {
+          "EAPI": "4",
+          "DEPEND": "app-misc/A"
+        },
+        "app-misc/A-1": {
+          "EAPI": "4",
+          "IUSE": "foo",
+          "REQUIRED_USE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/X"
+      ]
+    }
+  }
+]

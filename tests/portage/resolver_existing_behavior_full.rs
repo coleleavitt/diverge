@@ -777,3 +777,74 @@ fn unrelated_failure_does_not_backtrack_into_an_unavailable_or_branch() {
         Some(ResolveFailure::Unsatisfied("app-misc/missing".to_string()))
     );
 }
+
+// _serialize_tasks records only circular_dependency config feedback for a
+// cycle it cannot break, never a runtime_pkg_mask, so emerge reports the cycle
+// through the newest parent instead of backtracking to the older version
+// without the cycle (Backtracker._feedback_missing_dep never runs).
+#[test]
+fn unbreakable_cycle_does_not_backtrack_to_an_older_parent() {
+    let available = db(&[
+        ("app-misc/A-1", pkg(&[])),
+        ("app-misc/A-2", pkg(&[("DEPEND", "app-misc/B")])),
+        ("app-misc/B-1", pkg(&[("DEPEND", "app-misc/A")])),
+    ]);
+
+    let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
+        .resolve(&["app-misc/A"]);
+
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome.error
+    );
+    assert!(!outcome.mergelist.iter().any(|cpv| cpv == "app-misc/A-1"));
+}
+
+// An unmet REQUIRED_USE goes to _unsatisfied_deps_for_display and records no
+// backtrack_infos, so emerge reports it (backtrack: 0/20) instead of masking
+// the parent and resolving with its older version.
+#[test]
+fn unmet_required_use_does_not_backtrack_to_an_older_parent() {
+    let child = with_raw(
+        with_iuse(with_eapi(pkg(&[]), "4"), &["foo"], &[]),
+        "REQUIRED_USE",
+        "foo",
+    );
+    let available = db(&[
+        ("app-misc/X-1", pkg(&[])),
+        (
+            "app-misc/X-2",
+            with_eapi(pkg(&[("DEPEND", "app-misc/A")]), "4"),
+        ),
+        ("app-misc/A-1", child),
+    ]);
+
+    let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
+        .resolve(&["app-misc/X"]);
+
+    assert!(
+        matches!(
+            &outcome.error,
+            Some(ResolveFailure::RequiredUseUnsatisfied { cpv, .. }) if cpv == "app-misc/A-1"
+        ),
+        "{:?}",
+        outcome.error
+    );
+}
+
+// The counter-case: a plain missing dependency still masks the parent
+// (_feedback_missing_dep), so the older version without it is merged.
+#[test]
+fn missing_dependency_still_backtracks_to_an_older_parent() {
+    let available = db(&[
+        ("app-misc/X-1", pkg(&[])),
+        ("app-misc/X-2", pkg(&[("DEPEND", "app-misc/missing")])),
+    ]);
+
+    let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
+        .resolve(&["app-misc/X"]);
+
+    assert!(outcome.is_success(), "{:?}", outcome.error);
+    assert_eq!(outcome.mergelist, vec!["app-misc/X-1".to_string()]);
+}
