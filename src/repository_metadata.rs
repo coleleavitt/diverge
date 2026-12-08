@@ -8,6 +8,9 @@ use std::time::UNIX_EPOCH;
 
 use super::{MetadataBackend, RepositoryError};
 
+#[path = "repository_depcache.rs"]
+mod depcache;
+
 const ALWAYS_INCREMENTAL: &[&str] = &[
     "IUSE",
     "REQUIRED_USE",
@@ -120,6 +123,9 @@ struct EclassProvenance {
     name: String,
     md5: String,
     mtime_ns: u128,
+    /// The `eclass` directory the eclass was found in (Portage's
+    /// `hashed_path.eclass_dir`).
+    dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -130,10 +136,17 @@ struct SourceProvenance {
 }
 
 impl EvaluatedMetadata {
-    pub(super) fn vars(&self) -> HashMap<String, String> {
-        self.vars
+    /// The variables a dependency cache entry of this metadata reads back
+    /// as: the non-empty cache keys and INHERITED, so a cache hit and a fresh
+    /// evaluation describe the package the same way.
+    pub(super) fn entry_vars(&self) -> HashMap<String, String> {
+        CACHE_KEYS
             .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .chain(&["INHERITED"])
+            .filter_map(|key| {
+                let value = self.vars.get(*key).filter(|value| !value.is_empty())?;
+                Some(((*key).to_string(), value.clone()))
+            })
             .collect()
     }
 
@@ -215,6 +228,15 @@ pub(super) struct MetadataCache {
     repo_root: PathBuf,
     canonical_root: Mutex<Option<PathBuf>>,
     lookup: Mutex<Option<EclassLookup>>,
+    depcache: Option<DepCaches>,
+}
+
+/// The dependency caches of one repository: the entries Portage wrote, read
+/// only, and diverge's own (see [`MetadataCache::with_depcache`]).
+#[derive(Debug)]
+struct DepCaches {
+    portage: depcache::DepCache,
+    own: depcache::DepCache,
 }
 
 impl MetadataCache {
@@ -223,6 +245,101 @@ impl MetadataCache {
             repo_root: repo_root.to_path_buf(),
             canonical_root: Mutex::new(None),
             lookup: Mutex::new(None),
+            depcache: None,
+        }
+    }
+
+    /// A cache that also reads Portage's dependency cache under `depcachedir`
+    /// (`PORTAGE_DEPCACHEDIR`) and keeps diverge's own regenerated metadata,
+    /// in the same format, in its `diverge` subdirectory.
+    ///
+    /// diverge does not write its results where emerge reads them: its
+    /// evaluator does not yet produce Portage's metadata for every ebuild
+    /// (EAPI 7 `ver_*` helpers, for one), and emerge would trust such an
+    /// entry. Moving the writes to Portage's own labels needs only the
+    /// directory changed once the two agree.
+    pub(super) fn with_depcache(repo_root: &Path, depcachedir: &Path) -> Self {
+        let mut cache = Self::new(repo_root);
+        cache.depcache = cache.canonical_root().ok().and_then(|root| {
+            Some(DepCaches {
+                portage: depcache::DepCache::new(depcachedir, depcachedir, &root)?,
+                own: depcache::DepCache::new(depcachedir, &depcachedir.join("diverge"), &root)?,
+            })
+        });
+        cache
+    }
+
+    /// `portdbapi._pull_valid_cache` after the pregenerated cache: the first
+    /// dependency cache entry of `<category>/<pf>`, Portage's then diverge's,
+    /// whose EAPI is supported and that `validate_entry` accepts (the
+    /// ebuild's md5 and the md5 of every eclass it inherited still match),
+    /// as metadata variables.
+    pub(super) fn depcache_vars(
+        &self,
+        ebuild_path: &Path,
+        category: &str,
+        pf: &str,
+    ) -> Option<HashMap<String, String>> {
+        let caches = self.depcache.as_ref()?;
+        [&caches.portage, &caches.own]
+            .into_iter()
+            .find_map(|cache| self.valid_entry(cache, ebuild_path, category, pf))
+    }
+
+    fn valid_entry(
+        &self,
+        cache: &depcache::DepCache,
+        ebuild_path: &Path,
+        category: &str,
+        pf: &str,
+    ) -> Option<HashMap<String, String>> {
+        let entry = cache.read(category, pf)?;
+        let mut values = entry.values;
+        let eapi = values.get("EAPI").map_or("", |eapi| eapi.trim());
+        let eapi = if eapi.is_empty() { "0" } else { eapi }.to_string();
+        supported_eapi_number(&eapi)?;
+        values.insert("EAPI".to_string(), eapi);
+        let canonical_root = self.canonical_root().ok()?;
+        let ebuild = read_contained(&canonical_root, ebuild_path).ok()?;
+        if md5(&ebuild.content) != entry.ebuild_md5 {
+            return None;
+        }
+        let lookup = self.lookup(canonical_root).ok()?;
+        for (name, expected) in &entry.eclasses {
+            let (root, path) = lookup.find(name).ok()??;
+            if lookup.memo.read(&root.path, &path).ok()?.md5 != *expected {
+                return None;
+            }
+        }
+        // porttree._aux_get_return: INHERITED is the cached eclasses' names.
+        values.insert(
+            "INHERITED".to_string(),
+            entry
+                .eclasses
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        Some(values)
+    }
+
+    /// `portdbapi._write_cache` after `EbuildMetadataPhase`: stores freshly
+    /// evaluated metadata in diverge's dependency cache (a no-op without one).
+    pub(super) fn store_depcache(&self, category: &str, pf: &str, metadata: &EvaluatedMetadata) {
+        let Some(caches) = &self.depcache else {
+            return;
+        };
+        let supported = metadata
+            .vars
+            .get("EAPI")
+            .is_some_and(|eapi| supported_eapi_number(eapi).is_some());
+        if supported {
+            caches.own.write(
+                category,
+                pf,
+                &depcache::entry_body(&metadata.vars, &metadata.eclasses, &metadata.ebuild_md5),
+            );
         }
     }
 
@@ -446,6 +563,7 @@ fn evaluate_bash(
             name: name.to_string(),
             md5: source.md5.clone(),
             mtime_ns: source.mtime_ns,
+            dir: root.path.join("eclass"),
         });
     }
     for name in vars
@@ -2555,6 +2673,7 @@ impl Evaluator {
             });
         };
         let source = self.lookup.memo.read(&root.path, &path)?;
+        let eclass_dir = root.path.join("eclass");
         self.account_sourced_file(&path, source.content.len())?;
         let digest = source.md5.clone();
         let content = String::from_utf8_lossy(&source.content).into_owned();
@@ -2606,6 +2725,7 @@ impl Evaluator {
                 name: name.to_string(),
                 md5: digest,
                 mtime_ns: source.mtime_ns,
+                dir: eclass_dir,
             });
         }
         Ok(())

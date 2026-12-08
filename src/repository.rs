@@ -147,17 +147,28 @@ impl Repository {
         priority: i32,
         backend: MetadataBackend,
     ) -> Result<Self, RepositoryError> {
-        Self::load_for_with_mode(root, root_role, priority, backend, false)
+        Self::load_for_with_mode(root, root_role, priority, backend, false, None)
     }
 
     /// Loads all usable candidates, retrying unsupported bounded metadata in
     /// the sandboxed Bash evaluator and isolating failures to their ebuild.
+    /// With `depcachedir` (`PORTAGE_DEPCACHEDIR`), metadata no current
+    /// md5-cache entry describes is read from and written to Portage's
+    /// dependency cache there.
     pub fn load_best_effort(
         root: impl AsRef<Path>,
         root_role: RootRole,
         priority: i32,
+        depcachedir: Option<&Path>,
     ) -> Result<Self, RepositoryError> {
-        Self::load_for_with_mode(root, root_role, priority, MetadataBackend::Bounded, true)
+        Self::load_for_with_mode(
+            root,
+            root_role,
+            priority,
+            MetadataBackend::Bounded,
+            true,
+            depcachedir,
+        )
     }
 
     fn load_for_with_mode(
@@ -166,6 +177,7 @@ impl Repository {
         priority: i32,
         backend: MetadataBackend,
         tolerate_metadata_errors: bool,
+        depcachedir: Option<&Path>,
     ) -> Result<Self, RepositoryError> {
         let root = root.as_ref();
         if !root.is_dir() {
@@ -180,7 +192,10 @@ impl Repository {
         let mut db = PackageDb::new();
         // The eclass-resolved metadata cache, if the repo ships one.
         let cache_root = root.join("metadata").join("md5-cache");
-        let metadata_cache = std::sync::Arc::new(metadata_eval::MetadataCache::new(root));
+        let metadata_cache = std::sync::Arc::new(match depcachedir {
+            Some(depcachedir) => metadata_eval::MetadataCache::with_depcache(root, depcachedir),
+            None => metadata_eval::MetadataCache::new(root),
+        });
 
         // List the package directories in order first (a listing error ends
         // the walk where the sequential loader stopped), evaluate the
@@ -475,16 +490,16 @@ fn read_ebuild_metadata(
     ) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if !tolerate_metadata_errors => Err(error),
-        Err(_) if backend == MetadataBackend::Bounded => Ok(metadata_cache
-            .evaluate(
-                ebuild_path,
-                category,
-                package,
-                version,
-                MetadataBackend::SandboxedBash,
-            )
-            .ok()
-            .map(|evaluated| metadata_from_vars(&evaluated.vars(), repo_name))),
+        Err(_) if backend == MetadataBackend::Bounded => Ok(evaluate_and_store(
+            metadata_cache,
+            ebuild_path,
+            category,
+            package,
+            version,
+            MetadataBackend::SandboxedBash,
+        )
+        .ok()
+        .map(|evaluated| metadata_from_vars(&evaluated.entry_vars(), repo_name))),
         Err(_) => Ok(None),
     }
 }
@@ -597,12 +612,38 @@ fn load_metadata(
     {
         return Ok(parse_md5_cache_entry(&cache_text, repo_name));
     }
+    let pf = format!("{package}-{version}");
+    if let Some(vars) = metadata_cache.depcache_vars(ebuild_path, category, &pf) {
+        return Ok(metadata_from_vars(&vars, repo_name));
+    }
     if let Some(eapi) = metadata_eval::unsupported_head_eapi(metadata_cache, ebuild_path) {
         let vars = HashMap::from([("EAPI".to_string(), eapi)]);
         return Ok(metadata_from_vars(&vars, repo_name));
     }
+    let evaluated = evaluate_and_store(
+        metadata_cache,
+        ebuild_path,
+        category,
+        package,
+        version,
+        backend,
+    )?;
+    Ok(metadata_from_vars(&evaluated.entry_vars(), repo_name))
+}
+
+/// Evaluates an ebuild's metadata and, like `EbuildMetadataPhase` handing
+/// its result to `portdbapi._write_cache`, stores it in the dependency cache.
+fn evaluate_and_store(
+    metadata_cache: &metadata_eval::MetadataCache,
+    ebuild_path: &Path,
+    category: &str,
+    package: &str,
+    version: &str,
+    backend: MetadataBackend,
+) -> Result<metadata_eval::EvaluatedMetadata, RepositoryError> {
     let evaluated = metadata_cache.evaluate(ebuild_path, category, package, version, backend)?;
-    Ok(metadata_from_vars(&evaluated.vars(), repo_name))
+    metadata_cache.store_depcache(category, &format!("{package}-{version}"), &evaluated);
+    Ok(evaluated)
 }
 
 /// Parses an md5-cache entry (`KEY=value` per line, eclass-resolved) into
