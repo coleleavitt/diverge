@@ -8923,19 +8923,14 @@ impl Session {
         // installed package matches is reported as
         // `x.replace("null/", "")`, and with no match at all nothing is
         // selected.
-        let arg_atoms = self.removal_argument_atoms(arguments);
+        let arg_atoms = self.removal_argument_atoms_in_set_order(arguments);
         if !arguments.is_empty() && request.sets.is_empty() {
             let mut matched = false;
-            let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
-            for target in crate::pyset::str_set_order(&atom_strings) {
-                let found = arg_atoms
-                    .iter()
-                    .filter(|atom| atom.to_string() == target)
-                    .any(|atom| !self.installed.match_atom(atom).is_empty());
-                if found {
+            for atom in &arg_atoms {
+                if !self.installed.match_atom(atom).is_empty() {
                     matched = true;
                 } else {
-                    let target = target.replace("null/", "");
+                    let target = atom.to_string().replace("null/", "");
                     err.push_str(&format!("--- Couldn't find '{target}' to {action}.\n"));
                 }
             }
@@ -9056,15 +9051,8 @@ impl Session {
         // (ascending); a package two atoms match is seen twice but
         // clean_set = set(cleanlist) keeps it once.
         let candidates: Vec<String> = if prune && has_args {
-            let atom_strings: Vec<String> = arg_atoms.iter().map(ToString::to_string).collect();
             let mut matches = Vec::new();
-            for atom_string in crate::pyset::str_set_order(&atom_strings) {
-                let Some(atom) = arg_atoms
-                    .iter()
-                    .find(|atom| atom.to_string() == atom_string)
-                else {
-                    continue;
-                };
+            for atom in &arg_atoms {
                 let mut pkgs: Vec<String> = self
                     .installed
                     .match_atom(atom)
@@ -9360,6 +9348,18 @@ impl Session {
             }
         }
         graph
+    }
+
+    /// [`Self::removal_argument_atoms`] in the order a Python set of the
+    /// atom strings iterates (action_depclean and create_cleanlist walk
+    /// args_set).
+    fn removal_argument_atoms_in_set_order(&self, arguments: &[String]) -> Vec<Atom> {
+        let atoms = self.removal_argument_atoms(arguments);
+        let strings: Vec<String> = atoms.iter().map(ToString::to_string).collect();
+        crate::pyset::str_set_order(&strings)
+            .into_iter()
+            .filter_map(|text| atoms.iter().find(|atom| atom.to_string() == text).cloned())
+            .collect()
     }
 
     /// The atoms of action_depclean's args_set: action_uninstall's
