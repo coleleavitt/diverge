@@ -33,6 +33,7 @@ mod session_binpkg_archive;
 mod session_depend_phase;
 mod session_fetch;
 mod session_phase_env;
+mod session_resume;
 mod session_targets;
 pub mod sets;
 pub mod socks5;
