@@ -262,3 +262,105 @@ fn parallel_repository_loading_preserves_configured_priority() {
     assert_eq!(selected.repo.as_deref(), Some("high"));
     assert_eq!(selected.raw("DESCRIPTION"), Some("high priority"));
 }
+
+/// A session whose profile defines `@EULA` and `@FREE`, with one ebuild per
+/// license kind, and `ACCEPT_LICENSE` stacked from the given profile and
+/// make.conf values.
+fn license_session(profile_accept: Option<&str>, conf_accept: Option<&str>) -> Session {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut available = PackageDb::new();
+    for (cpv, license) in [("app-misc/free-1", "MIT"), ("app-misc/eula-1", "ms-eula")] {
+        let mut metadata = package();
+        metadata.deps.insert("LICENSE".into(), license.into());
+        available.insert(cpv, metadata);
+    }
+    let mut variables: std::collections::HashMap<String, String> =
+        [("ARCH".to_string(), "amd64".to_string())]
+            .into_iter()
+            .collect();
+    if let Some(value) = conf_accept {
+        variables.insert("ACCEPT_LICENSE".into(), value.into());
+    }
+    let mut profile = StackedProfile {
+        license_groups: [
+            (
+                "EULA".to_string(),
+                ["ms-eula".to_string()].into_iter().collect(),
+            ),
+            (
+                "FREE".to_string(),
+                ["MIT".to_string()].into_iter().collect(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    if let Some(value) = profile_accept {
+        profile
+            .variables
+            .insert("ACCEPT_LICENSE".into(), value.into());
+    }
+    Session {
+        config_root: dir.path().to_path_buf(),
+        eroot: dir.path().to_path_buf(),
+        eprefix: String::new(),
+        variables,
+        available,
+        installed: PackageDb::new(),
+        profile: Some(profile),
+        repos: Vec::new(),
+    }
+}
+
+fn resolves(session: &Session, atom: &str) -> bool {
+    let request = EmergeRequest::parse([atom]).expect("request");
+    session.resolve(&request).is_success()
+}
+
+/// config.py:2724-2731: ACCEPT_LICENSE set nowhere is "* -@EULA", so a
+/// package under any license outside @EULA is visible.
+#[test]
+fn unset_accept_license_accepts_everything_but_eula() {
+    let session = license_session(None, None);
+    let params = session.resolve_params(&EmergeRequest::parse(["app-misc/free"]).unwrap());
+    assert_eq!(
+        params.accept_license.as_deref(),
+        Some(&["*".to_string(), "-@EULA".to_string()][..])
+    );
+    assert!(resolves(&session, "app-misc/free"));
+    assert!(!resolves(&session, "app-misc/eula"));
+}
+
+/// ACCEPT_LICENSE is a lazily evaluated incremental: prune_incremental
+/// (_config/helper.py:51-70) keeps the tokens after the last `*`/`-*`,
+/// negative ones included, so `* -@EULA` still refuses @EULA licenses.
+#[test]
+fn accept_license_keeps_negative_tokens_after_the_last_wildcard() {
+    let session = license_session(Some("-* @FREE"), Some("* -@EULA"));
+    let params = session.resolve_params(&EmergeRequest::parse(["app-misc/free"]).unwrap());
+    assert_eq!(
+        params.accept_license.as_deref(),
+        Some(&["*".to_string(), "-@EULA".to_string()][..])
+    );
+    assert!(resolves(&session, "app-misc/free"));
+    assert!(!resolves(&session, "app-misc/eula"));
+
+    let session = license_session(Some("-* @FREE"), Some("-* @EULA"));
+    assert!(!resolves(&session, "app-misc/free"));
+    assert!(resolves(&session, "app-misc/eula"));
+}
+
+/// A value that prunes to nothing falls back to the default as well
+/// (`" ".join(mysplit) or "* -@EULA"`), but a trailing `-*` is kept and
+/// accepts nothing.
+#[test]
+fn accept_license_trailing_clear_accepts_nothing() {
+    let session = license_session(None, Some("@FREE -*"));
+    let params = session.resolve_params(&EmergeRequest::parse(["app-misc/free"]).unwrap());
+    assert_eq!(
+        params.accept_license.as_deref(),
+        Some(&["-*".to_string()][..])
+    );
+    assert!(!resolves(&session, "app-misc/free"));
+}
