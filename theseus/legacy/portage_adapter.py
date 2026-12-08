@@ -25,6 +25,7 @@ very same files (the port adapter runs this mode; it never resolves here).
 """
 
 import base64
+import glob
 import grp
 import hashlib
 import json
@@ -73,7 +74,10 @@ portage.output.nocolor()
 from portage.const import PORTAGE_BIN_PATH  # noqa: E402
 
 os.environ["PATH"] = PORTAGE_BIN_PATH + ":" + os.environ.get("PATH", "")
-GPG_HOME = tempfile.mkdtemp(prefix="theseus_gpg_")
+# The owner's pid is in the name, so a later adapter can tell a home whose
+# adapter is gone (sweep_stale_gpg).
+GPG_PREFIX = "theseus_gpg_"
+GPG_HOME = tempfile.mkdtemp(prefix=f"{GPG_PREFIX}{os.getpid()}_")
 shutil.copytree(os.path.join(LIB, "portage", "tests", ".gnupg"), GPG_HOME, dirs_exist_ok=True)
 os.chmod(GPG_HOME, 0o700)
 os.environ["PORTAGE_GNUPGHOME"] = GPG_HOME
@@ -624,6 +628,7 @@ def main():
     # process, then kills it); without a handler Python skips the finally below and
     # the gpg-agent outlives it.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    sweep_stale_gpg()
     mode_materialize = "--materialize" in sys.argv[1:]
     out = sys.stdout
     sys.stdout = sys.stderr  # nothing but answers on the real stdout
@@ -656,6 +661,38 @@ def main():
     finally:
         stop_gpg()
         shutil.rmtree(GPG_HOME, ignore_errors=True)
+
+
+def sweep_stale_gpg():
+    """Stop the agents and remove the homes of adapters that are gone.
+
+    stop_gpg runs after every case and on exit, but an adapter killed with
+    SIGKILL, or dead mid-case, never gets there, and its agent runs on (each
+    also holds one of the user's 128 inotify instances). A home is stale
+    when its owner's pid is dead, or when it is this process's own from
+    before the PYTHONHASHSEED re-exec.
+    """
+    for home in glob.glob(os.path.join(tempfile.gettempdir(), GPG_PREFIX + "*")):
+        match = re.match(re.escape(GPG_PREFIX) + r"([0-9]+)_", os.path.basename(home))
+        if not match or home == GPG_HOME:
+            continue
+        owner = int(match.group(1))
+        if owner != os.getpid():
+            try:
+                os.kill(owner, 0)
+                continue
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                continue
+        subprocess.run(
+            ["gpgconf", "--homedir", home, "--kill", "all"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def stop_gpg():
