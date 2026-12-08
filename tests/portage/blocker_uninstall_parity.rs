@@ -578,6 +578,72 @@ fn required_set_atom_satisfied_by_another_slot_allows_the_uninstall() {
     );
 }
 
+/// An uninstall task makes `_serialize_tasks` retry in complete mode
+/// (depgraph.py:10400-10416), and `_complete_graph` traverses the world
+/// set's installed packages through the FakeVartree, whose
+/// `_apply_dynamic_deps` gives them their repository ebuild's deps. So a
+/// world package whose vdb RDEPEND names the blocked package, but whose
+/// ebuild no longer does, does not keep it: `[uninstall]` is scheduled. With
+/// `--dynamic-deps=n` the vdb deps keep it in the graph
+/// (`digraph.contains(inst_pkg) and digraph.parent_nodes(inst_pkg)`,
+/// depgraph.py:9262-9267), and the blocker stays unsolved.
+#[test]
+fn final_graph_needs_reads_installed_dynamic_deps() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "!dev-libs/B")])),
+    ]);
+    let installed = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[])),
+    ]);
+    let params = ResolveParams::default()
+        .with_dynamic_deps(true)
+        .with_protected_atoms(["dev-libs/A"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/C"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/C-1", "[uninstall]dev-libs/B-1", "!dev-libs/B"]
+    );
+
+    let params = ResolveParams::default()
+        .with_dynamic_deps(false)
+        .with_protected_atoms(["dev-libs/A"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/C"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(outcome.mergelist, ["dev-libs/C-1", "!dev-libs/B"]);
+}
+
+/// `--complete-graph` checks the installed packages' deps as
+/// `_complete_graph` reads them, through the FakeVartree's
+/// `_apply_dynamic_deps`: a vdb `<dev-libs/B-2` the ebuild has since dropped
+/// does not hold back the update.
+#[test]
+fn complete_graph_reads_installed_dynamic_deps() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/B-2", pkg(&[])),
+    ]);
+    let installed = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "<dev-libs/B-2")])),
+        ("dev-libs/B-1", pkg(&[])),
+    ]);
+    let params = ResolveParams::default()
+        .with_dynamic_deps(true)
+        .with_complete_graph(true)
+        .with_update(true)
+        .with_protected_atoms(["dev-libs/A"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/B"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/B-2"]);
+}
+
 /// `_validate_blockers` leaves an installed owner's strong blocker against
 /// a merge unsolved (`blocker.atom.blocker.overlap.forbid`) even when nothing
 /// needs the owner, and `_serialize_tasks` lists every unsolved blocker. So
