@@ -361,6 +361,18 @@ struct SessionResolveOutcome {
     /// over from the runs backtracking went through
     /// (`ResolvePlanOutcome::use_changes_recorded`).
     use_changes_recorded: crate::depgraph::UseChanges,
+    /// The run's "slot conflict" backtrack info
+    /// (`ResolvePlanOutcome::slot_conflict`).
+    slot_conflict: Vec<crate::depgraph::SlotConflictMask>,
+}
+
+impl SessionResolveOutcome {
+    /// `success` in `_backtrack_depgraph`: the run resolved, and did not end
+    /// its first pass on a slot conflict (which records "slot conflict"
+    /// backtrack info and needs a restart, whatever later retries found).
+    fn succeeded_without_restart(&self) -> bool {
+        self.outcome.error.is_none() && self.slot_conflict.is_empty()
+    }
 }
 
 /// A package `runtime_pkg_mask` masked for a "missing dependency" that the
@@ -387,6 +399,60 @@ struct MissedUpdate {
 struct RuntimeMask {
     cpv: String,
     installed: bool,
+}
+
+/// One `runtime_pkg_mask` entry of a backtrack node, with its mask info.
+#[derive(Debug, Clone)]
+struct BacktrackMask {
+    mask: RuntimeMask,
+    /// The unsatisfied atom of a "missing dependency" mask.
+    atom: Option<String>,
+    /// For a "slot conflict" mask: the parents of its `parent_atoms`
+    /// (`_slot_confict_backtrack`'s `conflict_atoms`).
+    conflict_parents: Option<Vec<crate::depgraph::ConflictParent>>,
+}
+
+/// A `_BacktrackNode`: its parameter's runtime_pkg_mask (one entry per mask
+/// step) and the USE changes `_feedback_config` carried into it.
+#[derive(Debug, Clone)]
+struct BacktrackNode {
+    masks: Vec<BacktrackMask>,
+    use_changes: crate::depgraph::UseChanges,
+}
+
+impl BacktrackNode {
+    /// A copy of this node with one more mask step.
+    fn with_mask(&self, mask: BacktrackMask) -> Self {
+        let mut node = self.clone();
+        node.masks.push(mask);
+        node
+    }
+
+    /// `Backtracker._check_runtime_pkg_mask`: a "slot conflict" mask stays
+    /// valid only while one of its conflict parents is not masked itself (or
+    /// when it has none); "missing dependency" masks are always valid.
+    fn runtime_pkg_mask_valid(&self) -> bool {
+        let masked = |parent: &crate::depgraph::ConflictParent| match parent {
+            crate::depgraph::ConflictParent::Argument => false,
+            crate::depgraph::ConflictParent::Package { cpv, installed } => self
+                .masks
+                .iter()
+                .any(|mask| mask.mask.cpv == *cpv && mask.mask.installed == *installed),
+        };
+        self.masks.iter().all(|mask| match &mask.conflict_parents {
+            None => true,
+            Some(parents) => parents.is_empty() || parents.iter().any(|parent| !masked(parent)),
+        })
+    }
+}
+
+/// The backtrack info of one failed run (`get_backtrack_infos`).
+struct RunFeedback<'a> {
+    failure: Option<&'a ResolveFailure>,
+    /// The "missing dependency" parent the run recorded.
+    missing_parent: Option<RuntimeMask>,
+    /// The "slot conflict" info (`ResolvePlanOutcome::slot_conflict`).
+    slot_conflict: &'a [crate::depgraph::SlotConflictMask],
 }
 
 /// One entry of Portage's `_needed_use_config_changes`: the package, its
@@ -992,7 +1058,7 @@ impl Session {
         // _backtrack_depgraph unless --autounmask-backtrack=y, also when it
         // failed on something else. An outcome that already needs autounmask
         // (needs_autounmask) never backtracks here, as before.
-        if resolved.outcome.error.is_some()
+        if !resolved.succeeded_without_restart()
             && !resolved.outcome.needs_autounmask()
             && !Self::needs_config_change(request, &resolved)
         {
@@ -1002,8 +1068,11 @@ impl Session {
             });
             let (backtracked, rerun) = self.portage_backtrack(
                 request,
-                resolved.outcome.error.as_ref(),
-                first_parent.as_ref(),
+                RunFeedback {
+                    failure: resolved.outcome.error.as_ref(),
+                    missing_parent: first_parent,
+                    slot_conflict: &resolved.slot_conflict,
+                },
                 &resolved.use_changes_recorded,
                 cache,
             );
@@ -1027,8 +1096,8 @@ impl Session {
             && (resolved.autounmask_change_recorded || resolved.outcome.has_unmask_changes())
     }
 
-    /// The run `_backtrack_depgraph` ends with after `masks`
-    /// (runtime_pkg_mask steps, one counted backtrack each): its backtrack
+    /// The run `_backtrack_depgraph` ends with after `steps` counted
+    /// backtracks, resolved with the runtime_pkg_mask `masks`: its backtrack
     /// count, and for a complete graph the updates those masks skipped
     /// (`_get_missed_updates`), then the resolver's own mask steps.
     fn finish_backtracked_run(
@@ -1036,9 +1105,10 @@ impl Session {
         request: &EmergeRequest,
         resolved: &mut SessionResolveOutcome,
         masks: &[(RuntimeMask, Option<String>)],
+        steps: usize,
     ) {
         resolved.runtime_masks = masks.to_vec();
-        resolved.backtracked = masks.len();
+        resolved.backtracked = steps;
         resolved.missed_updates = if resolved.outcome.error.is_none() && !masks.is_empty() {
             self.missed_updates(request, resolved, masks)
         } else {
@@ -1127,6 +1197,7 @@ impl Session {
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    slot_conflict: Vec::new(),
                 };
             }
         }
@@ -1159,6 +1230,7 @@ impl Session {
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    slot_conflict: Vec::new(),
                 };
             }
         };
@@ -1225,6 +1297,7 @@ impl Session {
         let missing_dep_masks = resolved.missing_dep_masks.clone();
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
+        let slot_conflict = resolved.slot_conflict.clone();
         let missing_parent_installed = resolved
             .missing_parent
             .as_ref()
@@ -1320,24 +1393,32 @@ impl Session {
             unsatisfied_chain,
             has_mergelist,
             backtracked: 0,
+            slot_conflict,
         }
     }
 
     /// The `backtrack: N` count Portage reports for a failed resolution.
     ///
-    /// `_emerge/depgraph.py` `_backtrack_depgraph`: an unsatisfied dependency
-    /// of a selected package records "missing dependency" backtrack info, the
-    /// `Backtracker` masks that parent and reruns, counting each rerun, until a
-    /// run needs no restart, `backtracked >= max_retries`, or the next node
-    /// exceeds `max_depth = max(1, (max_retries + 1) // 2)` mask steps.
+    /// `_emerge/depgraph.py` `_backtrack_depgraph` with
+    /// `resolver/backtracking.py` `Backtracker`: each failed run that needs a
+    /// restart counts one backtrack and feeds its backtrack info back. An
+    /// unsatisfied dependency of a selected package ("missing dependency",
+    /// `_feedback_missing_dep`) adds one node masking that parent; a slot
+    /// conflict (`_feedback_slot_conflict`) adds one node per conflicting
+    /// package. `_add` drops a node deeper than `max_depth = max(1,
+    /// (max_retries + 1) // 2)` mask steps or one `_check_runtime_pkg_mask`
+    /// rejects, and `get` pops the last unexplored node. Backtracking stops
+    /// when a run needs no restart, `backtracked >= max_retries`, or no node
+    /// is left.
     ///
-    /// Also returns the rerun that succeeded, if one did: Portage's
-    /// backtracker stops there and uses that depgraph.
+    /// Also returns the rerun that succeeded (or recorded a config change),
+    /// if one did: Portage's backtracker stops there and uses that depgraph.
+    /// Every node is a mask step (non-terminal), so otherwise
+    /// `get_best_run` picks the root run, which the caller keeps.
     fn portage_backtrack(
         &self,
         request: &EmergeRequest,
-        first_failure: Option<&ResolveFailure>,
-        first_missing_parent: Option<&RuntimeMask>,
+        first_run: RunFeedback<'_>,
         first_use_changes: &crate::depgraph::UseChanges,
         cache: &ResolutionCache,
     ) -> (usize, Option<SessionResolveOutcome>) {
@@ -1349,66 +1430,116 @@ impl Session {
             return (0, None);
         }
         let max_depth = max_retries.saturating_add(1).div_euclid(2).max(1);
-        let mut runtime_masks: Vec<RuntimeMask> = Vec::new();
-        let mut parent = first_missing_parent.cloned();
-        if parent.is_none() {
-            parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks, cache);
-        }
         let mut backtracked = 0;
-        let mut failure = first_failure.cloned();
+        let mut unexplored: Vec<BacktrackNode> = Vec::new();
         // Backtracker._feedback_config: each run's USE changes go into the
-        // parameters of the node the next run starts from.
-        let mut carried_use_changes = first_use_changes.clone();
-        // Each mask with the dependency it failed on (its parent_atoms).
-        let mut mask_atoms: Vec<(RuntimeMask, Option<String>)> = Vec::new();
-        while let Some(mask) = parent {
-            if backtracked >= max_retries || runtime_masks.contains(&mask) {
-                break;
-            }
-            if self.only_use_change_needed(request, failure.as_ref(), &runtime_masks, cache) {
+        // parameters of the nodes it creates.
+        let mut current = BacktrackNode {
+            masks: Vec::new(),
+            use_changes: first_use_changes.clone(),
+        };
+        let mut children = self.backtrack_feedback(request, &current, first_run, cache);
+        loop {
+            // `elif backtracked >= max_retries: break`, then `elif
+            // mydepgraph.need_restart()` (else break).
+            if backtracked >= max_retries || children.is_empty() {
                 break;
             }
             backtracked += 1;
-            if runtime_masks.len() + 1 > max_depth {
-                break;
+            for child in children {
+                if child.masks.len() <= max_depth && child.runtime_pkg_mask_valid() {
+                    unexplored.push(child);
+                }
             }
-            let atom = match failure.as_ref() {
-                Some(ResolveFailure::Unsatisfied(atom)) => Some(atom.clone()),
-                _ => None,
+            let Some(node) = unexplored.pop() else {
+                break;
             };
-            mask_atoms.push((mask.clone(), atom));
-            runtime_masks.push(mask);
+            current = node;
+            let runtime_masks: Vec<RuntimeMask> =
+                current.masks.iter().map(|mask| mask.mask.clone()).collect();
             let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks, cache);
             crate::depgraph::merge_use_changes(
-                &mut carried_use_changes,
+                &mut current.use_changes,
                 &rerun.use_changes_recorded,
             );
             // _backtrack_depgraph: `if success or mydepgraph.need_config_change():
             // break`. A rerun that recorded an autounmask change is the
             // result as it is; get_best_run never replaces it.
-            if rerun.outcome.error.is_none() || Self::needs_config_change(request, &rerun) {
-                self.finish_backtracked_run(request, &mut rerun, &mask_atoms);
-                rerun.use_changes_recorded = carried_use_changes;
+            if rerun.succeeded_without_restart() || Self::needs_config_change(request, &rerun) {
+                let mask_atoms: Vec<(RuntimeMask, Option<String>)> = current
+                    .masks
+                    .iter()
+                    .map(|mask| (mask.mask.clone(), mask.atom.clone()))
+                    .collect();
+                self.finish_backtracked_run(request, &mut rerun, &mask_atoms, backtracked);
+                rerun.use_changes_recorded = current.use_changes;
                 return (backtracked, Some(rerun));
             }
-            failure.clone_from(&rerun.outcome.error);
-            parent = rerun
-                .missing_parent
-                .clone()
-                .map(|cpv| RuntimeMask {
+            let feedback = RunFeedback {
+                failure: rerun.outcome.error.as_ref(),
+                missing_parent: rerun.missing_parent.clone().map(|cpv| RuntimeMask {
                     cpv,
                     installed: rerun.missing_parent_installed,
-                })
-                .or_else(|| {
-                    self.unrecorded_missing_parent(
-                        request,
-                        rerun.outcome.error.as_ref(),
-                        &runtime_masks,
-                        cache,
-                    )
-                });
+                }),
+                slot_conflict: &rerun.slot_conflict,
+            };
+            children = self.backtrack_feedback(request, &current, feedback, cache);
         }
         (backtracked, None)
+    }
+
+    /// The nodes `Backtracker.feedback` creates from a failed run of `node`
+    /// (empty when the run needs no restart). A slot conflict
+    /// (`_feedback_slot_conflict`) gives one node per conflicting package, in
+    /// `_slot_confict_backtrack`'s order (highest version first, so `get`
+    /// pops the lowest first). Otherwise the "missing dependency" parent
+    /// (`_feedback_missing_dep`), unless `_add_dep` recorded none because
+    /// only USE has to change.
+    fn backtrack_feedback(
+        &self,
+        request: &EmergeRequest,
+        node: &BacktrackNode,
+        run: RunFeedback<'_>,
+        cache: &ResolutionCache,
+    ) -> Vec<BacktrackNode> {
+        let runtime_masks: Vec<RuntimeMask> =
+            node.masks.iter().map(|mask| mask.mask.clone()).collect();
+        if !run.slot_conflict.is_empty() {
+            return run
+                .slot_conflict
+                .iter()
+                .map(|conflict| {
+                    node.with_mask(BacktrackMask {
+                        mask: RuntimeMask {
+                            cpv: conflict.cpv.clone(),
+                            installed: false,
+                        },
+                        atom: None,
+                        conflict_parents: Some(conflict.conflict_parents.clone()),
+                    })
+                })
+                .collect();
+        }
+        let parent = run.missing_parent.or_else(|| {
+            self.unrecorded_missing_parent(request, run.failure, &runtime_masks, cache)
+        });
+        let Some(parent) = parent else {
+            return Vec::new();
+        };
+        if runtime_masks.contains(&parent)
+            || self.only_use_change_needed(request, run.failure, &runtime_masks, cache)
+        {
+            return Vec::new();
+        }
+        let atom = match run.failure {
+            Some(ResolveFailure::Unsatisfied(atom)) => Some(atom.clone()),
+            _ => None,
+        };
+        vec![node.with_mask(BacktrackMask {
+            mask: parent,
+            atom,
+            conflict_parents: None,
+        })]
     }
 
     /// Portage's `depgraph._get_missed_updates` for the "missing dependency"
@@ -1433,8 +1564,12 @@ impl Session {
             )
         };
         let version = |cpv: &str| crate::version::split_cpv(cpv).1.unwrap_or_default();
+        // _show_unsatisfied_dep(check_backtrack=True) checks the candidates
+        // against the run's whole runtime_pkg_mask: the backtracker's masks
+        // (slot conflict ones included) and the resolver's own.
         let masked_ebuilds: Vec<&str> = mask_atoms
             .iter()
+            .chain(&resolved.runtime_masks)
             .filter(|(mask, _)| !mask.installed)
             .map(|(mask, _)| mask.cpv.as_str())
             .collect();
@@ -2871,6 +3006,11 @@ impl Session {
         // keep the runtime_pkg_mask that run was resolved with.
         let masks = resolved.runtime_masks.clone();
         let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|(mask, _)| mask.clone()).collect();
+        // The backtrack steps that led to the run (count_internal_masks adds
+        // its own masks on top of them).
+        let steps = resolved
+            .backtracked
+            .saturating_sub(resolved.missing_dep_masks.len());
         // The resolver's databases are built once, and only when a run is
         // left with an unsatisfied atom: building them walks the whole tree.
         let mut dbs = None;
@@ -2921,7 +3061,7 @@ impl Session {
             }
             let mut carried = std::mem::take(&mut resolved.use_changes_recorded);
             *resolved = self.resolve_with_use_overrides(request, &runtime_masks, &overrides, cache);
-            self.finish_backtracked_run(request, resolved, &masks);
+            self.finish_backtracked_run(request, resolved, &masks, steps);
             crate::depgraph::merge_use_changes(&mut carried, &resolved.use_changes_recorded);
             resolved.use_changes_recorded = carried;
         }

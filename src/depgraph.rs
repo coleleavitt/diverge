@@ -1478,6 +1478,34 @@ pub struct ResolvePlanOutcome {
     /// `_backtrack_depgraph` stops after it unless --autounmask-backtrack=y
     /// and returns this run as it is, without `Backtracker.get_best_run`.
     pub autounmask_change_recorded: bool,
+    /// When the first pass ended on a slot conflict no shared version
+    /// settles: the "slot conflict" backtrack info Portage's
+    /// `_slot_confict_backtrack` records for that run, one entry per
+    /// conflicting package, highest version first. Empty otherwise. Portage's
+    /// run fails there and backtracks (need_restart) even when this
+    /// resolver's later passes settle the conflict by other retries.
+    pub slot_conflict: Vec<SlotConflictMask>,
+}
+
+/// One package of a slot conflict's backtrack data
+/// (`_slot_confict_backtrack`'s `(to_be_masked, conflict_atoms)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotConflictMask {
+    /// The conflicting ebuild the backtracker may mask.
+    pub cpv: String,
+    /// The parents of the conflict's parent atoms that this package does not
+    /// match (`conflict_atoms`): `Backtracker._check_runtime_pkg_mask` keeps
+    /// the mask only while one of them is not masked itself.
+    pub conflict_parents: Vec<ConflictParent>,
+}
+
+/// The parent of a slot conflict's parent atom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictParent {
+    /// An argument (AtomArg / SetArg): never in `runtime_pkg_mask`.
+    Argument,
+    /// A package instance: the ebuild or the installed package of `cpv`.
+    Package { cpv: String, installed: bool },
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -1582,6 +1610,7 @@ impl ResolvePlanOutcome {
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
             autounmask_change_recorded: false,
+            slot_conflict: Vec::new(),
         }
     }
 
@@ -1601,6 +1630,7 @@ impl ResolvePlanOutcome {
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
             autounmask_change_recorded: false,
+            slot_conflict: Vec::new(),
         }
     }
 
@@ -2204,6 +2234,20 @@ struct SearchTrace {
     /// emerge backtracks past such a run (`backtrack: 1/20`, the older
     /// parent is resolved), so they stay out of the need_config_change gate.
     sibling_use_changes: UseChanges,
+    /// Each (parent, atom) pair that selected an ebuild, with the slot it
+    /// selected in and the atom's required IUSE: Portage's `_parent_atoms`,
+    /// which `_process_slot_conflict` reads for a conflicting slot. The
+    /// parent is None for an argument.
+    slot_parent_atoms: Vec<SlotParentAtom>,
+}
+
+/// One (parent, atom) pair of `SearchTrace::slot_parent_atoms`.
+#[derive(Debug, Clone)]
+struct SlotParentAtom {
+    slot_key: SlotKey,
+    parent: Option<String>,
+    atom: Atom,
+    required_iuse: BTreeSet<String>,
 }
 
 impl SearchTrace {
@@ -4459,6 +4503,20 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_core(&self, targets: &[&str]) -> ResolvePlanOutcome {
+        let mut first_conflict = Vec::new();
+        let mut outcome = self.resolve_runs(targets, &mut first_conflict);
+        outcome.slot_conflict = first_conflict;
+        outcome
+    }
+
+    /// [`Self::resolve_core`]'s passes. `first_conflict` receives the first
+    /// pass's slot-conflict backtrack info (`slot_conflict_masks`) when that
+    /// pass ended on a slot conflict it could not settle.
+    fn resolve_runs(
+        &self,
+        targets: &[&str],
+        first_conflict: &mut Vec<SlotConflictMask>,
+    ) -> ResolvePlanOutcome {
         if let Err(reason) = self.validate_policy() {
             return ResolvePlanOutcome::failure(ResolveFailure::InvalidPolicy(reason));
         }
@@ -4566,6 +4624,9 @@ impl<'a> Resolver<'a> {
         // The root run's own changes: the root node's parameters are empty,
         // so get_best_run's rerun of it holds only what attempt 0 records.
         let mut root_use_changes = UseChanges::new();
+        // The passes that only added a shared-version pin (see the Conflict
+        // arm); every other retry is a mask step.
+        let mut pin_steps = 0;
         for attempt in 0..=self.params.backtrack_limit {
             let result = self.resolve_pass(
                 &parsed,
@@ -4736,7 +4797,30 @@ impl<'a> Resolver<'a> {
                     replace_installed.extend(trace.replace_installed.iter().cloned());
                     // Compute one version in this slot satisfying every package
                     // and SONAME constraint, then re-resolve with that pin.
-                    match self.shared_version(&slot_key, &constraints, &rejected_versions) {
+                    let shared = self.shared_version(&slot_key, &constraints, &rejected_versions);
+                    // A conflict no shared version settles ends Portage's run
+                    // with "slot conflict" backtrack info
+                    // (_slot_confict_backtrack); Backtracker._feedback_slot_conflict
+                    // then explores one node per conflicting package. The
+                    // shared-version pins stand for Portage's in-run solving,
+                    // so passes reached only through pins are the first run.
+                    // After "missing dependency" masks alone, the conflict is
+                    // that of the backtracker's node holding those masks:
+                    // the session's Backtracker replays them from the root
+                    // run's failure and explores the conflict from there.
+                    if shared.is_none() {
+                        let mask_steps = attempt - pin_steps;
+                        if mask_steps == 0 {
+                            *first_conflict = self.slot_conflict_masks(&slot_key, &trace);
+                        } else if mask_steps == missing_dep_masks.len()
+                            && !recorded_autounmask_change(&trace)
+                            && !self.slot_conflict_masks(&slot_key, &trace).is_empty()
+                            && let Some(first) = first_missing_failure
+                        {
+                            return first;
+                        }
+                    }
+                    match shared {
                         // Only the keyword term of the need_config_change gate
                         // is left out here: when the keyword-relaxed run's
                         // conflict has a version every parent accepts,
@@ -4754,6 +4838,7 @@ impl<'a> Resolver<'a> {
                             // packages so the shared version is chosen (a
                             // non-terminal mask step).
                             pins.insert(slot_key, cpv);
+                            pin_steps += 1;
                         }
                         _ => {
                             if may_backtrack(attempt, &trace)
@@ -5452,6 +5537,62 @@ impl<'a> Resolver<'a> {
             return true;
         }
         false
+    }
+
+    /// The "slot conflict" backtrack info of a pass that ended on a conflict
+    /// in `slot_key`, as `_process_slot_conflict` and `_slot_confict_backtrack`
+    /// build it: the conflicting packages (the pass's selections in the slot)
+    /// sorted highest first (`conflict_pkgs.sort(reverse=True)`), each with
+    /// the parents of every parent atom of the slot it does not match
+    /// (`conflict_atoms`: `all_parents` minus the atoms that match it).
+    fn slot_conflict_masks(
+        &self,
+        slot_key: &SlotKey,
+        trace: &SearchTrace,
+    ) -> Vec<SlotConflictMask> {
+        let mut conflict_pkgs: Vec<&String> = trace
+            .selected
+            .iter()
+            .filter(|cpv| package_slot_key(self.available, cpv) == *slot_key)
+            .collect();
+        if conflict_pkgs.len() < 2 {
+            return Vec::new();
+        }
+        conflict_pkgs.sort_by(|left, right| crate::version::cpv_cmp(right, left));
+        conflict_pkgs.dedup();
+        let parent_atoms: Vec<&SlotParentAtom> = trace
+            .slot_parent_atoms
+            .iter()
+            .filter(|entry| entry.slot_key == *slot_key)
+            .collect();
+        conflict_pkgs
+            .into_iter()
+            .map(|cpv| {
+                let mut conflict_parents: Vec<ConflictParent> = Vec::new();
+                for entry in &parent_atoms {
+                    if self
+                        .matching_available_for(&entry.atom, &entry.required_iuse)
+                        .contains(cpv)
+                    {
+                        continue;
+                    }
+                    let parent = match &entry.parent {
+                        None => ConflictParent::Argument,
+                        Some(parent) => ConflictParent::Package {
+                            cpv: parent.clone(),
+                            installed: !trace.selected.contains(parent),
+                        },
+                    };
+                    if !conflict_parents.contains(&parent) {
+                        conflict_parents.push(parent);
+                    }
+                }
+                SlotConflictMask {
+                    cpv: cpv.clone(),
+                    conflict_parents,
+                }
+            })
+            .collect()
     }
 
     /// Computes the highest visible version in `slot_key` that satisfies every
@@ -6254,6 +6395,25 @@ impl GraphBuilder<'_> {
             self.record_use_change(cpv.clone(), changes);
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
+        // _add_pkg records (parent, atom) in _parent_atoms for the package
+        // the atom selected: the argument, or the package whose dependency
+        // is being expanded (expand_dependency_atoms' frame for this atom).
+        let parent = if is_target {
+            None
+        } else {
+            self.expansion_path
+                .last()
+                .filter(|(_, frame_atom, _)| frame_atom == atom)
+                .map(|(parent, _, _)| parent.clone())
+        };
+        if is_target || parent.is_some() {
+            self.trace.slot_parent_atoms.push(SlotParentAtom {
+                slot_key: slot_key.clone(),
+                parent,
+                atom: atom.clone(),
+                required_iuse: required_iuse.clone(),
+            });
+        }
         self.trace.versions.push(VersionChoice {
             atom: atom.clone(),
             required_iuse: required_iuse.clone(),
