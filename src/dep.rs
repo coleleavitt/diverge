@@ -1465,6 +1465,167 @@ pub fn check_required_use(
     iuse_match: impl Fn(&str) -> bool,
     eapi: Option<&str>,
 ) -> Result<bool, DepError> {
+    required_use_tree(required_use, use_, iuse_match, eapi).map(|tree| tree.satisfied())
+}
+
+/// One node of the tree `check_required_use` returns: a flag
+/// (`_RequiredUseLeaf`) or a group (`_RequiredUseBranch`).
+#[derive(Debug)]
+enum RequiredUseNode {
+    Leaf {
+        token: String,
+        satisfied: bool,
+    },
+    Branch {
+        operator: Option<String>,
+        parent: Option<usize>,
+        children: Vec<usize>,
+        satisfied: bool,
+    },
+}
+
+/// The tree `portage.dep.check_required_use` returns: its truth is whether
+/// REQUIRED_USE holds, and `tounicode()` the constraints that do not.
+#[derive(Debug)]
+pub struct RequiredUseTree {
+    nodes: Vec<RequiredUseNode>,
+}
+
+impl RequiredUseTree {
+    const ROOT: usize = 0;
+
+    /// Whether the USE flags satisfy every constraint (`bool(tree)`).
+    pub fn satisfied(&self) -> bool {
+        self.node_satisfied(Self::ROOT)
+    }
+
+    /// `tree.tounicode()`: the unsatisfied constraints, the whole group
+    /// kept under a `||`, `^^` or `??`.
+    pub fn unsatisfied(&self) -> String {
+        self.tounicode(Self::ROOT)
+    }
+
+    fn node_satisfied(&self, index: usize) -> bool {
+        match &self.nodes[index] {
+            RequiredUseNode::Leaf { satisfied, .. } | RequiredUseNode::Branch { satisfied, .. } => {
+                *satisfied
+            }
+        }
+    }
+
+    fn operator(&self, index: usize) -> Option<&str> {
+        match &self.nodes[index] {
+            RequiredUseNode::Branch { operator, .. } => operator.as_deref(),
+            RequiredUseNode::Leaf { .. } => None,
+        }
+    }
+
+    fn parent(&self, index: usize) -> Option<usize> {
+        match &self.nodes[index] {
+            RequiredUseNode::Branch { parent, .. } => *parent,
+            RequiredUseNode::Leaf { .. } => None,
+        }
+    }
+
+    fn children(&self, index: usize) -> &[usize] {
+        match &self.nodes[index] {
+            RequiredUseNode::Branch { children, .. } => children,
+            RequiredUseNode::Leaf { .. } => &[],
+        }
+    }
+
+    fn children_mut(&mut self, index: usize) -> &mut Vec<usize> {
+        match &mut self.nodes[index] {
+            RequiredUseNode::Branch { children, .. } => children,
+            RequiredUseNode::Leaf { .. } => unreachable!("a leaf has no children"),
+        }
+    }
+
+    fn set_satisfied(&mut self, index: usize, value: bool) {
+        if let RequiredUseNode::Branch { satisfied, .. } = &mut self.nodes[index] {
+            *satisfied = value;
+        }
+    }
+
+    fn set_parent(&mut self, index: usize, value: usize) {
+        if let RequiredUseNode::Branch { parent, .. } = &mut self.nodes[index] {
+            *parent = Some(value);
+        }
+    }
+
+    fn add_branch(&mut self, parent: usize, operator: Option<String>) -> usize {
+        let index = self.nodes.len();
+        self.nodes.push(RequiredUseNode::Branch {
+            operator,
+            parent: Some(parent),
+            children: Vec::new(),
+            satisfied: false,
+        });
+        self.children_mut(parent).push(index);
+        index
+    }
+
+    /// Moves `node`'s children up to its parent, in its place (it is the
+    /// parent's last child).
+    fn splice_into_parent(&mut self, node: usize, parent: usize) {
+        self.children_mut(parent).pop();
+        let children = self.children(node).to_vec();
+        for child in children {
+            self.children_mut(parent).push(child);
+            self.set_parent(child, parent);
+        }
+    }
+
+    fn tounicode(&self, index: usize) -> String {
+        let RequiredUseNode::Branch {
+            operator,
+            parent,
+            children,
+            ..
+        } = &self.nodes[index]
+        else {
+            let RequiredUseNode::Leaf { token, .. } = &self.nodes[index] else {
+                unreachable!()
+            };
+            return token.clone();
+        };
+        let include_parens = parent.is_some();
+        let mut tokens: Vec<String> = Vec::new();
+        if let Some(operator) = operator {
+            tokens.push(operator.clone());
+        }
+        if include_parens {
+            tokens.push("(".to_string());
+        }
+        let mut complex_nesting = false;
+        let mut node = Some(index);
+        while let Some(current) = node {
+            if matches!(self.operator(current), Some("||" | "^^" | "??")) {
+                complex_nesting = true;
+                break;
+            }
+            node = self.parent(current);
+        }
+        for child in children {
+            if complex_nesting || !self.node_satisfied(*child) {
+                tokens.push(self.tounicode(*child));
+            }
+        }
+        if include_parens {
+            tokens.push(")".to_string());
+        }
+        tokens.join(" ")
+    }
+}
+
+/// `portage.dep.check_required_use`, returning its tree (see
+/// [`RequiredUseTree`]).
+pub fn required_use_tree(
+    required_use: &str,
+    use_: &[&str],
+    iuse_match: impl Fn(&str) -> bool,
+    eapi: Option<&str>,
+) -> Result<RequiredUseTree, DepError> {
     let attrs = required_use_eapi(eapi);
     let valid_operators: &[&str] = if attrs.at_most_one_of {
         &["||", "^^", "??"]
@@ -1502,21 +1663,29 @@ pub fn check_required_use(
         }
     };
 
-    let mysplit = required_use.split_whitespace();
+    let mut tree = RequiredUseTree {
+        nodes: vec![RequiredUseNode::Branch {
+            operator: None,
+            parent: None,
+            children: Vec::new(),
+            satisfied: false,
+        }],
+    };
+    let mut node = RequiredUseTree::ROOT;
     let mut level = 0usize;
     let mut stack: Vec<Vec<StackItem>> = vec![Vec::new()];
     let mut need_bracket = false;
 
-    for token in mysplit {
+    for token in required_use.split_whitespace() {
         if token == "(" {
+            if !need_bracket {
+                node = tree.add_branch(node, None);
+            }
             need_bracket = false;
             stack.push(Vec::new());
             level += 1;
         } else if token == ")" {
-            if need_bracket {
-                return Err(malformed(required_use));
-            }
-            if level == 0 {
+            if need_bracket || level == 0 {
                 return Err(malformed(required_use));
             }
             level -= 1;
@@ -1528,49 +1697,88 @@ pub fn check_required_use(
                     StackItem::Op(_) => false,
                 })
                 .collect();
+            let parent = tree.parent(node).ok_or_else(|| malformed(required_use))?;
 
             let mut op: Option<String> = None;
-            if let Some(last) = stack[level].last().cloned() {
-                match last {
-                    StackItem::Op(token) if valid_operators.contains(&token.as_str()) => {
-                        stack[level].pop();
+            if let Some(StackItem::Op(token)) = stack[level].last().cloned() {
+                if valid_operators.contains(&token.as_str()) {
+                    stack[level].pop();
+                    let satisfied = is_satisfied(&token, &l_bools);
+                    stack[level].push(StackItem::Bool(satisfied));
+                    tree.set_satisfied(node, satisfied);
+                    op = Some(token);
+                } else if token.ends_with('?') {
+                    stack[level].pop();
+                    if is_active(&token[..token.len() - 1])? {
                         let satisfied = is_satisfied(&token, &l_bools);
                         stack[level].push(StackItem::Bool(satisfied));
+                        tree.set_satisfied(node, satisfied);
                         op = Some(token);
+                    } else {
+                        // An inactive conditional contributes nothing.
+                        tree.set_satisfied(node, true);
+                        tree.children_mut(parent).pop();
+                        node = parent;
+                        continue;
                     }
-                    StackItem::Op(token) if token.ends_with('?') => {
-                        stack[level].pop();
-                        op = Some(token.clone());
-                        if is_active(&token[..token.len() - 1])? {
-                            let satisfied = is_satisfied(&token, &l_bools);
-                            stack[level].push(StackItem::Bool(satisfied));
-                        }
-                        // Inactive conditional contributes nothing.
-                    }
-                    // Top of stack is a plain boolean (no operator governs this
-                    // group): fall through to the `op.is_none()` handling below.
-                    StackItem::Bool(_) | StackItem::Op(_) => {}
                 }
             }
 
-            if op.is_none() {
-                let satisfied = !l_bools.contains(&false);
-                if !l.is_empty() {
-                    stack[level].push(StackItem::Bool(satisfied));
+            match op {
+                None => {
+                    let satisfied = !l_bools.contains(&false);
+                    tree.set_satisfied(node, satisfied);
+                    if !l.is_empty() {
+                        stack[level].push(StackItem::Bool(satisfied));
+                    }
+                    let parent_operator = tree.operator(parent).unwrap_or_default();
+                    if tree.children(node).len() <= 1 || !valid_operators.contains(&parent_operator)
+                    {
+                        tree.splice_into_parent(node, parent);
+                    }
                 }
+                Some(_) if tree.children(node).is_empty() => {
+                    tree.children_mut(parent).pop();
+                }
+                Some(op)
+                    if tree.children(node).len() == 1 && valid_operators.contains(&op.as_str()) =>
+                {
+                    tree.children_mut(parent).pop();
+                    let only = tree.children(node)[0];
+                    tree.children_mut(parent).push(only);
+                    if matches!(tree.nodes[only], RequiredUseNode::Branch { .. }) {
+                        tree.set_parent(only, parent);
+                        node = only;
+                        let node_parent_operator = tree.operator(parent).unwrap_or_default();
+                        if tree.operator(node).is_none()
+                            && !valid_operators.contains(&node_parent_operator)
+                        {
+                            tree.splice_into_parent(node, parent);
+                        }
+                    }
+                }
+                Some(_) => {}
             }
+            node = tree.parent(node).ok_or_else(|| malformed(required_use))?;
         } else if valid_operators.contains(&token) || token.ends_with('?') {
             if need_bracket {
                 return Err(malformed(required_use));
             }
             need_bracket = true;
             stack[level].push(StackItem::Op(token.to_string()));
+            node = tree.add_branch(node, Some(token.to_string()));
         } else {
             if need_bracket {
                 return Err(malformed(required_use));
             }
             let satisfied = is_active(token)?;
             stack[level].push(StackItem::Bool(satisfied));
+            let index = tree.nodes.len();
+            tree.nodes.push(RequiredUseNode::Leaf {
+                token: token.to_string(),
+                satisfied,
+            });
+            tree.children_mut(node).push(index);
         }
     }
 
@@ -1579,7 +1787,9 @@ pub fn check_required_use(
     }
 
     let top = stack.pop().expect("base level present");
-    Ok(!top
+    let satisfied = !top
         .iter()
-        .any(|item| matches!(item, StackItem::Bool(false))))
+        .any(|item| matches!(item, StackItem::Bool(false)));
+    tree.set_satisfied(RequiredUseTree::ROOT, satisfied);
+    Ok(tree)
 }

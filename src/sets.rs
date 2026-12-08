@@ -158,6 +158,44 @@ impl SetRegistry {
         atoms
     }
 
+    /// The atoms of set `name` in the order `depgraph._resolve` selects
+    /// them: `_expand_set_args` yields the set, then pops its nested sets
+    /// off a stack they were pushed on in sorted order (so the last one in
+    /// sorted order comes first), and `_resolve` takes each yielded set's own
+    /// atoms sorted by their string. An atom listed by several sets keeps
+    /// its first place.
+    pub fn resolve_order(&self, name: &str) -> Vec<String> {
+        let mut traversed = BTreeSet::new();
+        let mut seen_atoms = BTreeSet::new();
+        let mut atoms = Vec::new();
+        let mut stack = vec![name];
+        while let Some(set) = stack.pop() {
+            if !traversed.insert(set) {
+                continue;
+            }
+            let Some(members) = self.sets.get(set) else {
+                continue;
+            };
+            let mut own: Vec<&String> = Vec::new();
+            let mut nested: Vec<&String> = Vec::new();
+            for member in members {
+                match member {
+                    SetMember::Atom(atom) => own.push(atom),
+                    SetMember::SetRef(set_name) => nested.push(set_name),
+                }
+            }
+            own.sort();
+            for atom in own {
+                if seen_atoms.insert(atom) {
+                    atoms.push(atom.clone());
+                }
+            }
+            nested.sort();
+            stack.extend(nested.into_iter().map(String::as_str));
+        }
+        atoms
+    }
+
     /// The nested sets leading from `name` to the set that lists `atom`
     /// (outermost first, in `expand`'s depth-first order), e.g. `world`,
     /// `selected`; `None` when the expansion does not list it.

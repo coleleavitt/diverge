@@ -898,6 +898,33 @@ impl PackageDb {
         self.rebuild_indexes();
     }
 
+    /// The cpvs stored by more than one package identity (one per
+    /// repository, root, source or BUILD_ID), without loading lazy metadata.
+    pub fn shared_cpvs(&self) -> Vec<String> {
+        self.by_cpv
+            .iter()
+            .filter(|(_, indexes)| indexes.len() > 1)
+            .map(|(cpv, _)| cpv.clone())
+            .collect()
+    }
+
+    /// Removes the exact package `identities`, re-indexing once. A cpv stays
+    /// listed while another identity still stores it.
+    pub fn remove_candidates(&mut self, identities: &[PackageIdentity]) {
+        if identities.is_empty() {
+            return;
+        }
+        self.entries
+            .retain(|entry| !identities.contains(entry.identity()));
+        let stored: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .map(|entry| entry.identity().cpv.as_str())
+            .collect();
+        self.cpv_order.retain(|cpv| stored.contains(cpv.as_str()));
+        self.rebuild_indexes();
+    }
+
     /// Returns true while some entry for `cpv` is a lazy candidate whose
     /// metadata has not been loaded yet.
     pub fn is_pending(&self, cpv: &str) -> bool {
