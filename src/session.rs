@@ -758,15 +758,8 @@ impl Session {
     /// pruned at the last `*` or `-*` with negative tokens kept for the
     /// matcher, and `* -@EULA` when that leaves nothing.
     pub(crate) fn accept_license(&self) -> Vec<String> {
-        let layers = [
-            self.profile
-                .as_ref()
-                .and_then(|profile| profile.variables.get("ACCEPT_LICENSE")),
-            self.variables.get("ACCEPT_LICENSE"),
-        ];
-        let tokens: Vec<String> = layers
-            .into_iter()
-            .flatten()
+        let tokens: Vec<String> = self
+            .configured_layers("ACCEPT_LICENSE")
             .flat_map(|value| value.split_whitespace().map(str::to_string))
             .collect();
         let pruned = crate::util::prune_incremental(&tokens);
@@ -781,13 +774,24 @@ impl Session {
         self.configured_value(name).is_some()
     }
 
+    /// The value of `name` in the last configuration layer that sets it
+    /// (see [`Self::configured_layers`]).
     fn configured_value(&self, name: &str) -> Option<&str> {
-        self.variables.get(name).map(String::as_str).or_else(|| {
-            self.profile
-                .as_ref()
-                .and_then(|profile| profile.variables.get(name))
-                .map(String::as_str)
-        })
+        self.configured_layers(name).last()
+    }
+
+    /// The values of `name` in each configuration layer that sets it,
+    /// lowest first: the profile's, then the session's own variables
+    /// (make.globals, make.conf and the environment).
+    fn configured_layers<'s>(&'s self, name: &str) -> impl Iterator<Item = &'s str> + use<'s> {
+        let profile = self
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.variables.get(name));
+        profile
+            .into_iter()
+            .chain(self.variables.get(name))
+            .map(String::as_str)
     }
 
     /// Builds the resolver parameters from this session's configuration and the
