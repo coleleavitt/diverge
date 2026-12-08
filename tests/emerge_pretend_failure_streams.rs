@@ -526,6 +526,79 @@ fn skipped_updates_precede_missing_world_atoms() {
 /// depgraph._resolve pushes every argument's package on _dep_stack in
 /// argument order and _create_graph pops it last in, first out, so the last
 /// argument's dependencies are added (and fail) first. Here core's
+/// resolver/backtracking.py `Backtracker._feedback_slot_conflict`: after qa-2
+/// is masked for its missing dependency, qa-1's `=dev-libs/qc-2` and qb's
+/// `<dev-libs/qc-2` conflict in dev-libs/qc:0, and the run gets one node per
+/// conflicting package (`_slot_confict_backtrack`, highest first, so qc-1 is
+/// masked first). Masking qc-1 leaves qb-1 missing, then qa-1;
+/// `_check_runtime_pkg_mask` drops that node because qc-1's only conflict
+/// parent qa-1 is masked; the qc-2 node leaves qa-1 missing, and the last run
+/// has nothing left for the argument: 5 backtracks, root run shown.
+#[test]
+fn slot_conflict_nodes_count_every_backtrack_run() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/qa-2", "dev-libs/missing");
+    add_ebuild(dir.path(), "dev-libs/qa-1", "=dev-libs/qc-2 dev-libs/qb");
+    add_ebuild(dir.path(), "dev-libs/qb-1", "<dev-libs/qc-2");
+    add_ebuild(dir.path(), "dev-libs/qc-1", "");
+    add_ebuild(dir.path(), "dev-libs/qc-2", "");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/qa"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies ... done!\n\
+             Dependency resolution took ? s (backtrack: 5/20).\n\n"
+        )
+    );
+    assert!(
+        stderr.contains(
+            "emerge: there are no ebuilds to satisfy \"dev-libs/missing\".\n\
+             (dependency required by \"dev-libs/qa-2::gentoo\" [ebuild])\n"
+        ),
+        "{stderr}"
+    );
+}
+
+/// The same conflict with dev-libs/qb-0 available: the run that masks qa-2
+/// fails on the slot conflict (Portage's run does not settle it by other
+/// retries), the qc-1 node leaves qb-1 missing, and masking qb-1 succeeds
+/// with qb-0: 3 backtracks. qb-1's atom matches only the backtrack-masked
+/// qc-1, so `_show_unsatisfied_dep(check_backtrack=True)` lists just the slot
+/// under "triggered by backtracking".
+#[test]
+fn a_run_ending_on_a_slot_conflict_backtracks_through_its_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/qa-2", "dev-libs/missing");
+    add_ebuild(dir.path(), "dev-libs/qa-1", "=dev-libs/qc-2 dev-libs/qb");
+    add_ebuild(dir.path(), "dev-libs/qb-1", "<dev-libs/qc-2");
+    add_ebuild(dir.path(), "dev-libs/qb-0", "");
+    add_ebuild(dir.path(), "dev-libs/qc-1", "");
+    add_ebuild(dir.path(), "dev-libs/qc-2", "");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/qa"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies ... done!\n\
+             Dependency resolution took ? s (backtrack: 3/20).\n\n\
+             [ebuild  N     ] dev-libs/qc-2 \n\
+             [ebuild  N     ] dev-libs/qb-0 \n\
+             [ebuild  N     ] dev-libs/qa-1 \n"
+        )
+    );
+    assert!(
+        stderr.contains(
+            "\n!!! The following update(s) have been skipped due to unsatisfied dependencies\n\
+             !!! triggered by backtracking:\n\n\
+             dev-libs/qb:0\n"
+        ),
+        "{stderr}"
+    );
+}
+
 /// `dev-libs/ncurses:1` is missing (a "missing dependency" backtrack) and
 /// ncurses' `<media-libs/core-3[-static-libs]` fails only on its USE deps
 /// (no backtrack, _add_dep): which one is reported depends on the order.

@@ -794,5 +794,162 @@
         "sys-apps/zz"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/qa-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/missing"
+        },
+        "dev-libs/qa-1": {
+          "EAPI": "7",
+          "RDEPEND": "=dev-libs/qc-2 dev-libs/qb"
+        },
+        "dev-libs/qb-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/qc-2"
+        },
+        "dev-libs/qb-0": {
+          "EAPI": "7"
+        },
+        "dev-libs/qc-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/qc-2": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/qa"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/qa-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/missing"
+        },
+        "dev-libs/qa-1": {
+          "EAPI": "7",
+          "RDEPEND": "=dev-libs/qc-2 dev-libs/qb"
+        },
+        "dev-libs/qb-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/qc-2"
+        },
+        "dev-libs/qc-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/qc-2": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/qa"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/qa-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/missing"
+        },
+        "dev-libs/qa-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/qb =dev-libs/qc-2"
+        },
+        "dev-libs/qb-2": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/qc-2"
+        },
+        "dev-libs/qb-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/qc"
+        },
+        "dev-libs/qc-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/qc-2": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/qa-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/qb =dev-libs/qc-2"
+        }
+      },
+      "world": [
+        "dev-libs/qa"
+      ],
+      "user_config": {},
+      "args": [
+        "-puD",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/qa-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/missing"
+        },
+        "dev-libs/qa-1": {
+          "EAPI": "7",
+          "RDEPEND": "=dev-libs/qc-2 dev-libs/qb"
+        },
+        "dev-libs/qb-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/qc-2"
+        },
+        "dev-libs/qb-0": {
+          "EAPI": "7"
+        },
+        "dev-libs/qc-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/qc-2": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/qc-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pe",
+        "dev-libs/qa"
+      ]
+    }
   }
 ]
