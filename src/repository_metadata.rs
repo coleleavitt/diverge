@@ -379,17 +379,19 @@ fn evaluate_bash(
         .iter()
         .position(|root| root == &lookup.portdir)
         .ok_or_else(|| metadata_error(&canonical_ebuild, 0, "PORTDIR root is not mounted"))?;
-    let mut vars = crate::repository_bash::evaluate(crate::repository_bash::BashRequest {
-        roots: &roots,
-        current_root,
-        portdir_root,
-        ebuild_relative: relative_ebuild,
-        ebuild_path: &canonical_ebuild,
-        category,
-        package,
-        version,
-        eapi: &eapi,
-    })?
+    let mut vars = crate::runtime::block_on(crate::repository_bash::evaluate(
+        crate::repository_bash::BashRequest {
+            roots: &roots,
+            current_root,
+            portdir_root,
+            ebuild_relative: relative_ebuild,
+            ebuild_path: &canonical_ebuild,
+            category,
+            package,
+            version,
+            eapi: &eapi,
+        },
+    ))?
     .vars;
 
     if vars.get("EAPI") != Some(&eapi) || supported_eapi_number(&eapi).is_none() {
