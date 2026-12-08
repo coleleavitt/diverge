@@ -9,6 +9,10 @@ pub fn image_archive(image: &Path) -> Result<Vec<u8>, SessionError> {
     let mut out = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut out);
+        // Symlinks are archived as links, as gpkg's tar does: following one
+        // would store a copy of its target, or fail on a link whose target
+        // another package provides (dangling inside the image).
+        builder.follow_symlinks(false);
         builder
             .append_dir("image", image)
             .map_err(|err| io_error(image, err))?;

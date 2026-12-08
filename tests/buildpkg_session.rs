@@ -231,3 +231,60 @@ fn usepkgonly_fails_when_binary_package_is_missing() {
     );
     assert!(!root.join("usr/bin/hello").exists());
 }
+
+/// The package database records the USE the package was built with (the
+/// build's PORTAGE_USE), here make.conf's USE="foo" on an ebuild whose IUSE
+/// has no default: not the ebuild's IUSE defaults.
+#[test]
+fn merge_records_the_built_use_in_the_package_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    buildpkg_fixture(root);
+    let image = root.join("image");
+    write(&image.join("usr/bin/hello"), "hello\n");
+    let session = diverge::session::Session::load(root, root).unwrap();
+    let request = diverge::parse(["app-misc/hello"]).unwrap();
+
+    let report = session
+        .merge_action(&request, &mut OkSpawner, |_| Some(image.clone()))
+        .unwrap();
+
+    assert_eq!(report.merged, vec!["app-misc/hello-1"]);
+    assert_eq!(
+        fs::read_to_string(root.join("var/db/pkg/app-misc/hello-1/USE")).unwrap(),
+        "foo\n"
+    );
+}
+
+/// A symlink whose target another package provides dangles inside the
+/// image; the binary package stores it as a link (gpkg's tar does not follow
+/// links), and the merge installs the link.
+#[test]
+fn buildpkg_archives_a_dangling_symlink_as_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    buildpkg_fixture(root);
+    let image = root.join("image");
+    write(&image.join("usr/bin/hello"), "hello\n");
+    std::os::unix::fs::symlink("hello-provider", image.join("usr/bin/hello-alt")).unwrap();
+    let session = diverge::session::Session::load(root, root).unwrap();
+    let request = diverge::parse(["--buildpkg", "app-misc/hello"]).unwrap();
+
+    let report = session
+        .merge_action(&request, &mut OkSpawner, |_| Some(image.clone()))
+        .unwrap();
+
+    assert_eq!(report.packaged, vec!["app-misc/hello-1"]);
+    assert_eq!(report.merged, vec!["app-misc/hello-1"]);
+    assert_eq!(
+        fs::read_link(root.join("usr/bin/hello-alt")).unwrap(),
+        Path::new("hello-provider")
+    );
+    let decoded = Gpkg::decode(&fs::read(package_path(root)).unwrap()).unwrap();
+    assert!(
+        decoded
+            .image
+            .windows(b"hello-provider".len())
+            .any(|w| w == b"hello-provider")
+    );
+}

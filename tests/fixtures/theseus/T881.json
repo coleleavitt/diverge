@@ -1,0 +1,14 @@
+[
+  {
+    "thread": "T881",
+    "root_cause": "For any merge-list entry whose IUSE has USE_EXPAND flags (python_targets_*, llvm_slot_*, ...), the port printed them inside USE=\"...\" with their prefix (and showed USE_EXPAND_HIDDEN ones), while Portage's Display._display_use splits them into one VAR=\"...\" group per variable via map_to_use_expand, hides USE_EXPAND_HIDDEN variables, and orders flags by _alnum_sort_key.",
+    "case": {
+      "kind": "host",
+      "args": [
+        "-pv",
+        "--nodeps",
+        "dev-python/rich"
+      ]
+    }
+  }
+]
