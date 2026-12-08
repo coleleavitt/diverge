@@ -70,6 +70,23 @@ fn sandbox_supported() -> bool {
 }
 
 #[test]
+fn real_bash_lists_associative_arrays_in_hash_order() {
+    // The bounded evaluator leaves these listings to Bash, whose order
+    // (here ru before en) is what Portage's depend phase records.
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        "EAPI=8\ndeclare -A VOICES=( [en]=a [ru]=b )\nIUSE=\"${!VOICES[@]}\"\nLICENSE=\"${VOICES[*]}\"\n",
+        &[],
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let fields = cache_fields(root.path());
+    assert_eq!(fields["IUSE"], "ru en");
+    assert_eq!(fields["LICENSE"], "b a");
+}
+
+#[test]
 fn real_bash_lists_each_eclass_in_inherited_once_it_is_sourced() {
     if !sandbox_supported() {
         return;

@@ -1440,9 +1440,7 @@ MAP["quoted-key"]=dev-libs/quoted
 DEPEND=${SELECTED}
 RDEPEND=${MAP["quoted-key"]}
 DESCRIPTION=${MAP@a}
-for key in "${!MAP[@]}"; do
-    IUSE+=" map_${key//-/_}"
-done
+IUSE="map_size_${#MAP[@]}"
 "#,
     );
     write(
@@ -1461,10 +1459,7 @@ done
         Some("dev-libs/quoted")
     );
     assert_eq!(fields.get("DESCRIPTION").map(String::as_str), Some("A"));
-    assert_eq!(
-        fields.get("IUSE").map(String::as_str),
-        Some("map_app_misc map_dev_util map_extra_key map_quoted_key")
-    );
+    assert_eq!(fields.get("IUSE").map(String::as_str), Some("map_size_4"));
 }
 
 #[test]
@@ -1544,6 +1539,43 @@ fn partly_quoted_patterns_are_left_to_bash() {
         let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-9999"));
         assert_eq!(fields.get("PROPERTIES").map(String::as_str), Some("live"));
     }
+}
+
+#[test]
+fn listing_an_associative_array_is_left_to_bash() {
+    // Bash lists an associative array in its hash table's order (rhvoice and
+    // azahar in ::guru build IUSE and LICENSE that way); the bounded
+    // evaluator refuses every listing of more than one element.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    let ebuild = dir.path().join("app-misc/demo/demo-1.ebuild");
+    for listing in [
+        "for key in \"${!MAP[@]}\"; do\n\tIUSE+=\" ${key}\"\ndone",
+        "for value in \"${MAP[@]}\"; do\n\tIUSE+=\" ${value}\"\ndone",
+        r#"IUSE="${!MAP[*]}""#,
+        r#"IUSE="${MAP[*]}""#,
+        r#"IUSE="${MAP[@]/#/x}""#,
+    ] {
+        write(
+            &ebuild,
+            &format!("EAPI=8\ndeclare -A MAP=( [en]=a [ru]=b )\n{listing}\n"),
+        );
+        let error = regen_md5_cache(dir.path()).expect_err(listing);
+        assert!(
+            format!("{error}").contains("listing an associative array is unsupported"),
+            "{listing}: {error}"
+        );
+    }
+
+    // One element has a single order.
+    write(
+        &ebuild,
+        "EAPI=8\ndeclare -A MAP=( [en]=a )\nIUSE=\"${!MAP[*]}\"\nRESTRICT=\"${MAP[*]}\"\n",
+    );
+    regen_md5_cache(dir.path()).expect("one-element listing");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(fields.get("IUSE").map(String::as_str), Some("en"));
+    assert_eq!(fields.get("RESTRICT").map(String::as_str), Some("a"));
 }
 
 #[test]

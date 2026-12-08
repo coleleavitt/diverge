@@ -4847,6 +4847,7 @@ fn array_at_word(
     if !valid_variable_name(name) {
         return Ok(None);
     }
+    refuse_associative_listing(name, arrays, path, line)?;
     if indices {
         if !operator.is_empty() {
             return Err(metadata_error(
@@ -4889,6 +4890,30 @@ fn array_at_word(
         }
     }
     Ok(Some(values))
+}
+
+/// Bash lists an associative array's keys and values in its hash table's
+/// order, which this evaluator does not model (it keeps them sorted). A
+/// listing of more than one element is refused, so the Bash backend
+/// evaluates the ebuild instead.
+fn refuse_associative_listing(
+    name: &str,
+    arrays: &ShellArrays,
+    path: &Path,
+    line: usize,
+) -> Result<(), RepositoryError> {
+    if arrays
+        .associative
+        .get(name)
+        .is_some_and(|array| array.len() > 1)
+    {
+        return Err(metadata_error(
+            path,
+            line,
+            "listing an associative array is unsupported",
+        ));
+    }
+    Ok(())
 }
 
 fn array_values(
@@ -6488,6 +6513,7 @@ fn expand_parameter(
             .or_else(|| indirect.strip_suffix("[*]"))
             && valid_variable_name(name)
         {
+            refuse_associative_listing(name, arrays, path, line)?;
             let indices = if let Some(array) = arrays.get(name) {
                 array.keys().map(usize::to_string).collect::<Vec<_>>()
             } else if let Some(array) = arrays.associative.get(name) {
@@ -6546,6 +6572,9 @@ fn expand_parameter(
     } else {
         parse_parameter_target(expression, vars, arrays, path, line)?
     };
+    if let ParameterTarget::All(name) = &target {
+        refuse_associative_listing(name, arrays, path, line)?;
+    }
     if let ParameterTarget::All(name) = &target
         && !rest.is_empty()
     {
