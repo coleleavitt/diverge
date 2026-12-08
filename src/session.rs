@@ -128,6 +128,16 @@ pub struct RepoConfig {
     pub sync_hooks_only_on_change: bool,
 }
 
+/// The Scheduler task a failed package stopped in: its build
+/// (_build_exit, "Failed to emerge") or the install of its image
+/// (_merge_exit, "Failed to install").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FailedStage {
+    #[default]
+    Build,
+    Install,
+}
+
 /// The result of executing a merge plan (see [`Session::merge_action`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeReport {
@@ -139,6 +149,10 @@ pub struct MergeReport {
     pub unmerged: Vec<String>,
     /// The cpv whose build failed, if any (stops the merge there).
     pub failed: Option<String>,
+    /// Where the `failed` package failed: its build or its install.
+    pub failed_stage: FailedStage,
+    /// The build log (PORTAGE_LOG_FILE) of the `failed` package's phases.
+    pub failed_log: Option<PathBuf>,
     /// cpvs not attempted after a failure (resume state).
     pub remaining: Vec<String>,
     /// The packages the merge list holds (the `n` of "(i of n)").
@@ -154,8 +168,20 @@ pub struct MergeReport {
     pub nomerge_favorites: Vec<String>,
     /// Each merged package's ebuild messages (elog/ewarn/eerror...) that
     /// PORTAGE_ELOG_CLASSES keeps, in phase order, for the elog `echo`
-    /// module's summary at the end of the run: (cpv, [(class, line)]).
-    pub elog: Vec<(String, Vec<(String, String)>)>,
+    /// module's summary at the end of the run.
+    pub elog: Vec<ElogEntry>,
+}
+
+/// One package's entry in the elog echo module's summary (mod_echo's
+/// `_items`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ElogEntry {
+    pub cpv: String,
+    /// The build log the summary names ("Log file: ..."), set when it is
+    /// kept in PORT_LOGDIR.
+    pub log_file: Option<PathBuf>,
+    /// (class, line) in phase order.
+    pub messages: Vec<(String, String)>,
 }
 
 /// One fixed-argv command run after a successful package filesystem change.
@@ -4184,13 +4210,27 @@ impl Session {
                 .filter(|rule| metadata.matches_atom(&cpv, &rule.atom))
                 .flat_map(|rule| rule.files.iter().map(String::as_str))
                 .collect::<Vec<_>>();
-            if files.is_empty() {
-                continue;
+            let mut settings = if files.is_empty() {
+                BTreeMap::new()
+            } else {
+                config
+                    .package_environment
+                    .settings(files, &initial)
+                    .map_err(|error| SessionError::Config(error.to_string()))?
+            };
+            // config.setcpv puts the ebuild's metadata (SLOT) and its
+            // repository (PORTAGE_REPO_NAME) into the phase environment; the
+            // setup header and die's report name them.
+            if let Some(slot) = &metadata.slot {
+                let slot = match &metadata.sub_slot {
+                    Some(sub_slot) => format!("{slot}/{sub_slot}"),
+                    None => slot.clone(),
+                };
+                settings.insert("SLOT".to_string(), slot);
             }
-            let settings = config
-                .package_environment
-                .settings(files, &initial)
-                .map_err(|error| SessionError::Config(error.to_string()))?;
+            if let Some(repo) = &metadata.repo {
+                settings.insert("PORTAGE_REPO_NAME".to_string(), repo.clone());
+            }
             environments.insert(cpv, settings);
         }
         Ok(environments)
@@ -4226,7 +4266,7 @@ impl Session {
 
     fn phase_environment(&self) -> BTreeMap<String, String> {
         let (default_uid, default_gid) = root_owner_ids(&self.eroot);
-        BTreeMap::from([
+        let mut environment = BTreeMap::from([
             (
                 "FEATURES".to_string(),
                 self.configured_tokens("FEATURES").join(" "),
@@ -4243,7 +4283,22 @@ impl Session {
                     .map(str::to_string)
                     .unwrap_or_else(|| default_gid.to_string()),
             ),
-        ])
+        ]);
+        // doebuild._prepare_workdir keeps the build log in PORT_LOGDIR when
+        // the configuration sets one (crate::executor::ebuild_sh's
+        // build_log_location).
+        // Scoped to the root like PKGDIR (root_scoped_path).
+        if let Some(logdir) = self
+            .configured_value("PORT_LOGDIR")
+            .filter(|logdir| !logdir.is_empty())
+        {
+            let logdir = root_scoped_path(&self.eroot, Path::new(logdir));
+            environment.insert(
+                "PORT_LOGDIR".to_string(),
+                logdir.to_string_lossy().into_owned(),
+            );
+        }
+        environment
     }
 
     fn phase_environment_for_request(&self, request: &EmergeRequest) -> BTreeMap<String, String> {
@@ -4337,7 +4392,10 @@ impl Session {
         }
     }
 
-    fn execute_merge_request(&self, request: &EmergeRequest) -> String {
+    /// Runs the merge and renders what emerge prints, with the exit status
+    /// when the run decides it: Scheduler.merge returns 1 (and so does
+    /// emerge) when a package failed.
+    fn execute_merge_request(&self, request: &EmergeRequest) -> (String, Option<i32>) {
         // action_build's chk_updated_cfg_files; under --ask the pretend
         // display before the question already showed it.
         let cfg_notice = if request.options.ask.is_yes() {
@@ -4350,9 +4408,9 @@ impl Session {
         let mut request = request.clone();
         let request = &mut request;
         match self.prepare_autounmask(request) {
-            Ok(Some(output)) => return output,
+            Ok(Some(output)) => return (output, None),
             Ok(None) => {}
-            Err(error) => return format!("!!! {error}\n"),
+            Err(error) => return (format!("!!! {error}\n"), None),
         }
         let jobs = requested_job_count(&request.options);
         // One control can track only one live process group, so reuse it only
@@ -4380,12 +4438,25 @@ impl Session {
         let vdb_changed = result
             .as_ref()
             .is_ok_and(|report| !report.merged.is_empty() || !report.unmerged.is_empty());
+        let status = result
+            .as_ref()
+            .is_ok_and(|report| report.failed.is_some())
+            .then_some(1);
         let mut output = match &result {
             Ok(report)
                 if report.failed.is_none()
                     && (!report.merged.is_empty() || !report.nomerge_favorites.is_empty()) =>
             {
                 self.render_merge_progress(request, report)
+            }
+            // Without --keep-going the Scheduler stops at the first failure,
+            // so everything merged came before it.
+            Ok(report)
+                if report.failed.is_some()
+                    && report.failed_stage == FailedStage::Build
+                    && !request.options.keep_going =>
+            {
+                self.render_merge_failure(request, report)
             }
             _ => render_merge(result),
         };
@@ -4397,7 +4468,7 @@ impl Session {
                 Err(error) => output.push_str(&format!("!!! News update failed: {error}\n")),
             }
         }
-        format!("{cfg_notice}{pre_news}{output}")
+        (format!("{cfg_notice}{pre_news}{output}"), status)
     }
 
     /// What emerge prints while it merges, after the run: the resolution
@@ -4446,15 +4517,32 @@ impl Session {
         }
         // The job status display ends with a newline.
         out.push('\n');
-        // post_emerge: the elog echo module's summary (_flush_elog_mod_echo),
-        // then chk_updated_info_files, when /usr/bin/install-info exists and
-        // FEATURES has no noinfo; an info dir that did not change needs no
-        // regeneration.
-        for (cpv, messages) in &report.elog {
-            out.push_str(&format!("\n * Messages for package {cpv}:\n\n"));
-            for (_, line) in messages {
+        out.push_str(&self.render_post_emerge(report));
+        out
+    }
+
+    /// post_emerge after the Scheduler: the elog echo module's summary
+    /// (_flush_elog_mod_echo); then, only when the vdb changed
+    /// (vardbapi._pkgs_changed), chk_updated_info_files, when
+    /// /usr/bin/install-info exists and FEATURES has no noinfo (an info dir
+    /// that did not change needs no regeneration), and
+    /// chk_updated_cfg_files(EROOT, CONFIG_PROTECT).
+    fn render_post_emerge(&self, report: &MergeReport) -> String {
+        let mut out = String::new();
+        // mod_echo._finalize: print(), "Messages for package ...", then
+        // "Log file: ..." when the entry has one, print(), the messages.
+        for entry in &report.elog {
+            out.push_str(&format!("\n * Messages for package {}:\n", entry.cpv));
+            if let Some(log_file) = &entry.log_file {
+                out.push_str(&format!(" * Log file: {}\n", log_file.display()));
+            }
+            out.push('\n');
+            for (_, line) in &entry.messages {
                 out.push_str(&format!(" * {line}\n"));
             }
+        }
+        if report.merged.is_empty() && report.unmerged.is_empty() {
+            return out;
         }
         let noinfo = self
             .configured_tokens("FEATURES")
@@ -4463,8 +4551,85 @@ impl Session {
         if !noinfo && Path::new("/usr/bin/install-info").exists() && !self.info_dirs_changed() {
             out.push_str("\n * GNU info directory index is up-to-date.\n");
         }
-        // post_emerge: chk_updated_cfg_files(EROOT, CONFIG_PROTECT).
         out.push_str(&self.updated_config_notice_for(&self.configured_tokens("CONFIG_PROTECT")));
+        out
+    }
+
+    /// What emerge prints when a build fails and the Scheduler stops there
+    /// (no --keep-going): the progress lines of the packages merged before
+    /// it, "Emerging" for the failed one, then Scheduler._task_complete's
+    /// "Failed to <prog> <cpv>, Log file:" with the package's build log.
+    /// In background mode (Scheduler._background_mode: --jobs above 1,
+    /// --quiet or --quiet-build=y) the build output went only to that log,
+    /// so Scheduler.merge, with one failed package, writes the whole log
+    /// (_locate_failure_log: it exists and is not empty) to stdout after
+    /// the job status display's newline. post_emerge follows, with the
+    /// failed package's elog messages.
+    fn render_merge_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        let stats = ResolutionStats {
+            elapsed: std::time::Duration::from_millis(report.resolve_millis),
+            backtracked: report.backtracked,
+        };
+        let mut out = resolution_preamble(request, stats);
+        out.push_str(">>> Verifying ebuild manifests\n");
+        let total = report.total.max(report.merged.len() + 1);
+        let repo_of = |cpv: &str| {
+            self.available
+                .metadata(cpv)
+                .and_then(|metadata| metadata.repo.clone())
+                .unwrap_or_default()
+        };
+        for (index, cpv) in report.merged.iter().enumerate() {
+            let repo = repo_of(cpv);
+            let n = index + 1;
+            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
+            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
+            for (_, atom) in report
+                .world_recorded
+                .iter()
+                .filter(|(merged, _)| merged == cpv)
+            {
+                out.push_str(&format!(
+                    ">>> Recording {atom} in \"world\" favorites file...\n"
+                ));
+            }
+            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
+        }
+        if let Some(failed) = &report.failed {
+            let n = report.merged.len() + 1;
+            let repo = repo_of(failed);
+            out.push_str(&format!(">>> Emerging ({n} of {total}) {failed}::{repo}\n"));
+            let log_path = locate_failure_log(report.failed_log.as_deref()); // Scheduler._build_exit: self._failed_pkg_msg(failed_pkg,
+            // "emerge", "for"). The action is emerge's own name, which
+            // program_name() reads from the usage banner.
+            out.push_str(&failed_pkg_msg(
+                failed,
+                &crate::cli::program_name(),
+                "for",
+                &self.target_root(),
+                log_path,
+            ));
+            // The job status display ends with a newline.
+            out.push('\n');
+            // Scheduler.merge, with one failed package in background mode:
+            //
+            //     log_path = self._locate_failure_log(failed_pkg)
+            //     if log_path is not None:
+            //         log_file = open(_unicode_encode(log_path), mode="rb")
+            //         if log_path.endswith(".gz"):
+            //             log_file = gzip.GzipFile(filename="", mode="rb", fileobj=log_file)
+            //     if log_file is not None:
+            //         for line in log_file:
+            //             writemsg_level(line, noiselevel=-1)
+            //
+            // (writemsg_level below logging.WARNING writes to stdout.)
+            if scheduler_background(&request.options)
+                && let Some(log_path) = log_path
+            {
+                out.push_str(&read_failure_log(log_path));
+            }
+        }
+        out.push_str(&self.render_post_emerge(report));
         out
     }
 
@@ -5158,6 +5323,12 @@ impl Session {
     }
 
     fn merge_action_streams_inner(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
+        let mut status = None;
+        let mut execute = |request: &EmergeRequest| {
+            let (stdout, merge_status) = self.execute_merge_request(request);
+            status = merge_status;
+            stdout
+        };
         let stdout = if request.options.autounmask_only.is_yes() {
             let unsupported = self.unsupported_merge_options(request, false);
             if unsupported.is_empty() {
@@ -5177,12 +5348,12 @@ impl Session {
         } else if is_resume_pretend_request(request) {
             self.resume_pretend_action(request)
         } else if is_resume_local_binary_request(request) {
-            self.execute_merge_request(request)
+            execute(request)
         } else if is_empty_resume_request(request) {
             let unsupported =
                 unsupported_resume_merge_options(&request.options, self.installed.is_empty());
             if unsupported.is_empty() {
-                self.execute_merge_request(request)
+                execute(request)
             } else {
                 format!(
                     "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
@@ -5216,14 +5387,14 @@ impl Session {
             }
             print!("{}", self.pretend(request));
             match ask_user_to_continue(request) {
-                Ok(true) => self.execute_merge_request(request),
+                Ok(true) => execute(request),
                 Ok(false) => "\nQuitting.\n".to_string(),
                 Err(err) => format!("!!! {err}\n"),
             }
         } else {
             let unsupported = self.unsupported_merge_options(request, false);
             if unsupported.is_empty() {
-                self.execute_merge_request(request)
+                execute(request)
             } else {
                 format!(
                     "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
@@ -5231,7 +5402,7 @@ impl Session {
                 )
             }
         };
-        (stdout, String::new(), None)
+        (stdout, String::new(), status)
     }
 
     fn dispatch_action(&self, request: &EmergeRequest) -> String {
@@ -6969,7 +7140,13 @@ impl Session {
                         scheduler.run(&build_mergelist, &plan)
                     };
                     if !schedule.is_complete() {
-                        record_failed_merge(&mut report, &mut unavailable_cpvs, cpv);
+                        self.record_failed_build(
+                            request,
+                            &mut report,
+                            &mut unavailable_cpvs,
+                            cpv,
+                            &plan,
+                        );
                         if keep_going {
                             continue;
                         }
@@ -6999,7 +7176,13 @@ impl Session {
                     command_runner,
                     &mut report,
                 )? {
-                    record_failed_merge(&mut report, &mut unavailable_cpvs, cpv);
+                    self.record_failed_install(
+                        request,
+                        &mut report,
+                        &mut unavailable_cpvs,
+                        cpv,
+                        &plan,
+                    );
                     if keep_going {
                         continue;
                     }
@@ -7049,6 +7232,120 @@ impl Session {
         }
         self.persist_merged_security_advisories(request, &report.merged)?;
         Ok(report)
+    }
+
+    /// A package whose build failed: recorded like any failed merge, and,
+    /// as EbuildPhase's die hooks run elog_process for it, its ebuild
+    /// messages go to the elog echo summary post_emerge prints.
+    /// Its build log is the PORTAGE_LOG_FILE its phases ran with (the
+    /// Scheduler keeps it as failed_pkg.build_log for _failed_pkg_msg),
+    /// looked up from the same phase environment the session's spawner
+    /// gives it.
+    fn record_failed_build(
+        &self,
+        request: &EmergeRequest,
+        report: &mut MergeReport,
+        failed_cpvs: &mut HashSet<String>,
+        cpv: &str,
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+    ) {
+        let environment = self.failed_package_environment(request, cpv, plan);
+        record_failed_package(
+            report,
+            failed_cpvs,
+            cpv,
+            FailedStage::Build,
+            environment.as_ref(),
+        );
+        if let Some(environment) = environment {
+            self.record_elog(report, cpv, &environment);
+        }
+    }
+
+    /// elog_process for `cpv` with the echo module (mod_echo.process): its
+    /// messages, and the log file the summary names when the build log is
+    /// kept in PORT_LOGDIR:
+    ///
+    /// ```python
+    /// logfile = None
+    /// if (key == mysettings.mycpv and "PORT_LOGDIR" in mysettings
+    ///         and "PORTAGE_LOG_FILE" in mysettings):
+    ///     logfile = mysettings["PORTAGE_LOG_FILE"]
+    /// ```
+    fn record_elog(
+        &self,
+        report: &mut MergeReport,
+        cpv: &str,
+        environment: &BTreeMap<String, String>,
+    ) {
+        let messages = self.collected_elog(environment);
+        if messages.is_empty() {
+            return;
+        }
+        let log_file = environment
+            .get("PORT_LOGDIR")
+            .is_some_and(|logdir| !logdir.is_empty())
+            .then(|| crate::executor::ebuild_sh::build_log_file(environment))
+            .flatten();
+        report.elog.push(ElogEntry {
+            cpv: cpv.to_string(),
+            log_file,
+            messages,
+        });
+    }
+
+    /// A package whose image failed to install (Scheduler._merge_exit's
+    /// failure), with its build log as for a failed build.
+    fn record_failed_install(
+        &self,
+        request: &EmergeRequest,
+        report: &mut MergeReport,
+        failed_cpvs: &mut HashSet<String>,
+        cpv: &str,
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+    ) {
+        let environment = self.failed_package_environment(request, cpv, plan);
+        record_failed_package(
+            report,
+            failed_cpvs,
+            cpv,
+            FailedStage::Install,
+            environment.as_ref(),
+        );
+    }
+
+    /// The phase environment the session's spawner (SessionEbuildSpawner)
+    /// gave `cpv`'s phases; None when package.env failed, as the phases did
+    /// then without choosing a log.
+    fn failed_package_environment(
+        &self,
+        request: &EmergeRequest,
+        cpv: &str,
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+    ) -> Option<BTreeMap<String, String>> {
+        self.package_phase_environment(
+            &plan.phase_context(cpv),
+            self.phase_environment_for_request(request),
+        )
+    }
+
+    /// The environment SessionEbuildSpawner::run_phase gives a package's
+    /// phases: its context's, the session's (`session_environment`), then
+    /// its package.env and config.setcpv settings. None when package.env
+    /// fails, as the phases did then.
+    fn package_phase_environment(
+        &self,
+        context: &crate::executor::PhaseContext,
+        session_environment: BTreeMap<String, String>,
+    ) -> Option<BTreeMap<String, String>> {
+        let mut environment = context.environment(crate::executor::Phase::PkgSetup);
+        environment.extend(session_environment);
+        let package_environments = self
+            .package_phase_environments()
+            .map_err(|error| error.to_string());
+        apply_package_phase_environment(&mut environment, &package_environments)
+            .ok()
+            .map(|()| environment)
     }
 
     fn fail_clean_enabled(&self, options: &EmergeOptions) -> bool {
@@ -7203,7 +7500,7 @@ impl Session {
                 }
                 pending.remove(&cpv);
                 if !build_succeeded {
-                    record_failed_merge(report, unavailable_cpvs, &cpv);
+                    self.record_failed_build(request, report, unavailable_cpvs, &cpv, plan);
                     if !keep_going {
                         stop = true;
                         break;
@@ -7241,7 +7538,7 @@ impl Session {
                 )? {
                     completed.insert(cpv);
                 } else {
-                    record_failed_merge(report, unavailable_cpvs, &cpv);
+                    self.record_failed_install(request, report, unavailable_cpvs, &cpv, plan);
                     if !keep_going {
                         stop = true;
                         break;
@@ -7708,10 +8005,9 @@ impl Session {
             &context.environment(crate::executor::Phase::PkgPostinst),
         );
         // elog_process after the merge: the messages the phases logged.
-        let messages =
-            self.collected_elog(&context.environment(crate::executor::Phase::PkgPostinst));
-        if !messages.is_empty() {
-            report.elog.push((cpv.to_string(), messages));
+        if let Some(environment) = self.package_phase_environment(context, self.phase_environment())
+        {
+            self.record_elog(report, cpv, &environment);
         }
         if !merged.contents.is_empty()
             && let Err(error) = self.run_post_transaction_hooks(command_runner)
@@ -9821,7 +10117,7 @@ fn is_cfg_name(name: &str) -> bool {
 
 /// `os.access(path, W_OK)` from the mode bits and this process's
 /// effective uid and groups (/proc/self/status).
-fn writable_by_this_process(path: &Path) -> bool {
+pub(crate) fn writable_by_this_process(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -10018,6 +10314,22 @@ fn nothing_to_resume() -> String {
 
 fn ask_requires_terminal() -> String {
     "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string()
+}
+
+/// A failed package with where it failed and its build log; the first
+/// failure is the one the report names.
+fn record_failed_package(
+    report: &mut MergeReport,
+    failed_cpvs: &mut HashSet<String>,
+    cpv: &str,
+    stage: FailedStage,
+    environment: Option<&BTreeMap<String, String>>,
+) {
+    if report.failed.is_none() {
+        report.failed_stage = stage;
+        report.failed_log = environment.and_then(crate::executor::ebuild_sh::build_log_file);
+    }
+    record_failed_merge(report, failed_cpvs, cpv);
 }
 
 fn record_failed_merge(report: &mut MergeReport, failed_cpvs: &mut HashSet<String>, cpv: &str) {
@@ -10339,6 +10651,113 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
         }
     }
     unsupported
+}
+
+/// Scheduler._background_mode: builds run in the background (their output
+/// only in the build log) with more than one job (`--jobs` without a count
+/// is unlimited), `--quiet` or `--quiet-build=y`, unless an option in
+/// _opts_no_background (--pretend, --fetchonly, --fetch-all-uri) is given.
+fn scheduler_background(options: &EmergeOptions) -> bool {
+    (options.jobs.is_some_and(|jobs| jobs > 1)
+        || options.jobs_auto.is_yes()
+        || options.quiet.is_yes()
+        || options.quiet_build.is_yes())
+        && !(options.pretend || options.fetchonly || options.fetch_all_uri)
+}
+
+/// Scheduler._locate_failure_log: the failed package's build log when it
+/// exists and is not empty.
+///
+/// ```python
+/// log_paths = [failed_pkg.build_log]
+/// for log_path in log_paths:
+///     if not log_path:
+///         continue
+///     try:
+///         log_size = os.stat(log_path).st_size
+///     except OSError:
+///         continue
+///     if log_size == 0:
+///         continue
+///     return log_path
+/// return None
+/// ```
+fn locate_failure_log(build_log: Option<&Path>) -> Option<&Path> {
+    let log_path = build_log.filter(|path| !path.as_os_str().is_empty())?;
+    let log_size = std::fs::metadata(log_path).ok()?.len();
+    (log_size != 0).then_some(log_path)
+}
+
+/// Scheduler._failed_pkg_msg, as the status display prints each message
+/// (">>> " and a newline):
+///
+/// ```python
+/// msg = f"{bad('Failed')} to {action} {colorize('INFORM', pkg.cpv)}"
+/// if pkg.root_config.settings["ROOT"] != "/":
+///     msg += f" {preposition} {pkg.root}"
+/// log_path = self._locate_failure_log(failed_pkg)
+/// if log_path is not None:
+///     msg += ", Log file:"
+/// self._status_msg(msg)
+/// if log_path is not None:
+///     self._status_msg(f" '{colorize('INFORM', log_path)}'")
+/// ```
+///
+/// settings["ROOT"] (and so pkg.root) ends with a slash.
+fn failed_pkg_msg(
+    cpv: &str,
+    action: &str,
+    preposition: &str,
+    root: &Path,
+    log_path: Option<&Path>,
+) -> String {
+    let mut msg = format!("Failed to {action} {cpv}");
+    if root != Path::new("/") {
+        msg.push_str(&format!(
+            " {preposition} {}/",
+            root.to_string_lossy().trim_end_matches('/')
+        ));
+    }
+    match log_path {
+        Some(log_path) => format!(">>> {msg}, Log file:\n>>>  '{}'\n", log_path.display()),
+        None => format!(">>> {msg}\n"),
+    }
+}
+
+/// Scheduler.merge's dump of the failure log: the file's bytes, read
+/// through gzip.GzipFile when the path ends with ".gz". A decompression
+/// error is printed after what was read (`except zlib.error as e:
+/// writemsg_level(f"{e}\n", ...)`); its text is the decompressor's, gzip's
+/// here where Portage shows zlib's.
+fn read_failure_log(log_path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(log_path) else {
+        return String::new();
+    };
+    if !log_path.to_string_lossy().ends_with(".gz") {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    let mut command = std::process::Command::new("gzip");
+    command
+        .args(["-d", "-c"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match crate::runtime::block_on(crate::executor::spawn::pipe_through(
+        command,
+        &bytes,
+        u64::MAX,
+    )) {
+        Ok(piped) => {
+            let mut text = String::from_utf8_lossy(&piped.stdout).into_owned();
+            if !piped.status.as_ref().is_ok_and(|status| status.success()) {
+                let error = String::from_utf8_lossy(&piped.stderr);
+                text.push_str(error.trim_end());
+                text.push('\n');
+            }
+            text
+        }
+        Err(error) => format!("{error}\n"),
+    }
 }
 
 fn requested_job_count(options: &EmergeOptions) -> usize {

@@ -57,7 +57,11 @@ const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
     "CHILD_MAX",
     "COLUMNS",
     "COPROC",
+    "DIRSTACK",
     "ENV",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
     "EXECIGNORE",
     "FCEDIT",
     "FIGNORE",
@@ -84,6 +88,7 @@ const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
     "MAPFILE",
     "OLDPWD",
     "OPTARG",
+    "OPTERR",
     "OPTIND",
     "OSTYPE",
     "PATH",
@@ -96,6 +101,7 @@ const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
     "PS1",
     "PS2",
     "PS3",
+    "PS4",
     "PWD",
     "RANDOM",
     "READLINE_ARGUMENT",
@@ -107,6 +113,7 @@ const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
     "SHELL",
     "SHELLOPTS",
     "SHLVL",
+    "SRANDOM",
     "TIMEFORMAT",
     "TMPDIR",
     "TMOUT",
@@ -702,6 +709,46 @@ __diverge_death_hooks() {
 	done
 	return 0
 }
+# isolated-functions.sh's __dump_trace: the frames after __qa_call (the
+# ebuild's own calls), each as "<file>, line <n>:  Called <function> <args>".
+__dump_trace() {
+	local strip=${1:-1} filespacing=$2 linespacing=$3
+	local sourcefile funcname lineno n p j args newarg
+
+	(( n = ${#FUNCNAME[@]} - 1 ))
+	(( p = ${#BASH_ARGV[@]} ))
+	while (( n > 0 )) ; do
+		[[ "${FUNCNAME[${n}]}" == "__qa_call" ]] && break
+		(( p -= ${BASH_ARGC[${n}]:-0} ))
+		(( n-- ))
+	done
+	if (( n == 0 )) ; then
+		(( n = ${#FUNCNAME[@]} - 1 ))
+		(( p = ${#BASH_ARGV[@]} ))
+	fi
+
+	eerror "Call stack:"
+	while (( n > strip )) ; do
+		funcname=${FUNCNAME[${n} - 1]}
+		sourcefile=${BASH_SOURCE[${n}]##*/}
+		lineno=${BASH_LINENO[${n} - 1]}
+		# Display function arguments
+		args=
+		if [[ ${#BASH_ARGV[@]} -gt 0 ]]; then
+			for (( j = 1 ; j <= ${BASH_ARGC[${n} - 1]:-0} ; ++j )); do
+				newarg=${BASH_ARGV[$(( p - j - 1 ))]}
+				args="${args:+${args} }'${newarg}'"
+			done
+			(( p -= ${BASH_ARGC[${n} - 1]:-0} ))
+		fi
+		eerror "  $(printf "%${filespacing}s" "${sourcefile}"), line $(printf "%${linespacing}s" "${lineno}"):  Called ${funcname}${args:+ ${args}}"
+		(( n-- ))
+	done
+}
+# isolated-functions.sh's die: the ERROR banner, the call stack and the
+# snippet of the calling line when the main script is ebuild.sh, the support
+# request, the die hooks, then where the build log, the environment and the
+# working directory are.
 die() {
 	local retval=$?
 	if (( ${EAPI:-0} >= 6 )) && [[ ${1:-} == -n ]]; then
@@ -711,16 +758,67 @@ die() {
 			return "$(( retval ? retval : 1 ))"
 		fi
 	fi
+	set +x
+	local IFS=$' \t\n'
 	set +e
-	if declare -F eerror >/dev/null; then
-		eerror "ERROR: ${CATEGORY:-unknown}/${PF:-unknown} failed (${EBUILD_PHASE:-unknown} phase):"
-		eerror "  ${*:-(no error message)}"
-		[[ -z ${PORTAGE_LOG_FILE:-} ]] || \
-			eerror "The complete build log is located at '${PORTAGE_LOG_FILE}'."
-	else
-		printf 'die: %s\n' "${*:-(no error message)}" >&2
+	local n filespacing=0 linespacing=0 sourcefile lineno main_index
+	(( n = ${#FUNCNAME[@]} - 1 ))
+	while (( n > 0 )) ; do
+		[[ "${FUNCNAME[${n}]}" == "__qa_call" ]] && break
+		(( n-- ))
+	done
+	(( n == 0 )) && (( n = ${#FUNCNAME[@]} - 1 ))
+	while (( n > 0 )); do
+		sourcefile=${BASH_SOURCE[${n}]} sourcefile=${sourcefile##*/}
+		lineno=${BASH_LINENO[${n}]}
+		((filespacing < ${#sourcefile})) && filespacing=${#sourcefile}
+		((linespacing < ${#lineno}))     && linespacing=${#lineno}
+		(( n-- ))
+	done
+	local phase_str=
+	[[ -n ${EBUILD_PHASE:-} ]] && phase_str=" (${EBUILD_PHASE} phase)"
+	eerror "ERROR: ${CATEGORY:-}/${PF:-}::${PORTAGE_REPO_NAME:-} failed${phase_str}:"
+	eerror "  ${*:-(no error message)}"
+	eerror
+	(( main_index = ${#BASH_SOURCE[@]} - 1 ))
+	if [[ ${BASH_SOURCE[main_index]##*/} == ebuild.sh ]]; then
+		__dump_trace 2 "${filespacing}" "${linespacing}"
+		eerror "  $(printf "%${filespacing}s" "${BASH_SOURCE[1]##*/}"), line $(printf "%${linespacing}s" "${BASH_LINENO[0]}"):  Called die"
+		eerror "The specific snippet of code:"
+		# The line that called die, with the lines continued into it.
+		sed -n \
+			-e "${BASH_LINENO[0]}{H;g;p;q}" \
+			-e '/\\$/H' \
+			-e '/[^\]$/{s:^.*$::;h}' \
+			"${BASH_SOURCE[1]}" \
+			| sed -e '1d' -e 's:^:RETAIN-LEADING-SPACE:' \
+			| while read -r n ; do eerror "  ${n#RETAIN-LEADING-SPACE}" ; done
+		eerror
 	fi
+	eerror "If you need support, post the output of \`${__DIVERGE_PROGRAM} --info '=${CATEGORY:-}/${PF:-}::${PORTAGE_REPO_NAME:-}'\`,"
+	eerror "the complete build log and the output of \`${__DIVERGE_PROGRAM} -pqv '=${CATEGORY:-}/${PF:-}::${PORTAGE_REPO_NAME:-}'\`."
 	__diverge_death_hooks
+	if [[ -n ${PORTAGE_LOG_FILE:-} ]] ; then
+		eerror "The complete build log is located at '${PORTAGE_LOG_FILE}'."
+		if [[ ${PORTAGE_LOG_FILE} != ${T:-}/* ]] && \
+			! __diverge_env_has_word fail-clean "${FEATURES:-}" ; then
+			# Display path to symlink in ${T}, as requested in bug #412865.
+			local log_ext=log
+			[[ ${PORTAGE_LOG_FILE} != *.log ]] && log_ext+=.${PORTAGE_LOG_FILE##*.}
+			eerror "For convenience, a symlink to the build log is located at '${T:-}/build.${log_ext}'."
+		fi
+	fi
+	if [[ -f ${T:-}/environment ]]; then
+		eerror "The ebuild environment file is located at '${T}/environment'."
+	elif [[ -n ${T:-} && -d ${T} ]]; then
+		{
+			set
+			export
+		} > "${T}/die.env"
+		eerror "The ebuild environment file is located at '${T}/die.env'."
+	fi
+	eerror "Working directory: '$(pwd)'"
+	[[ -n ${S:-} ]] && eerror "S: '${S}'"
 	__diverge_record_exit
 	if [[ -n ${EBUILD_MASTER_PID:-} && ${BASHPID} != "${EBUILD_MASTER_PID}" ]]; then
 		kill -s SIGTERM "${EBUILD_MASTER_PID}" 2>/dev/null
@@ -1162,10 +1260,13 @@ __elog_base() {
 	mkdir -p "${T}/logging" || die "could not create ebuild message log"
 	log=${T}/logging/${EBUILD_PHASE}
 	[[ ! -L ${log} && ! -d ${log} ]] || die "unsafe ebuild message log path"
-	while IFS= read -r line; do
+	# isolated-functions.sh __elog_base: `IFS=$'\n'; for line in $* ; do`,
+	# so word splitting drops empty lines (a bare `eerror` logs nothing).
+	local IFS=$'\n'
+	for line in $*; do
 		printf '%s %s\n' "${kind}" "${line}" >> "${log}" || \
 			die "could not write ebuild message log"
-	done <<< "$*"
+	done
 }
 elog() { __elog_base LOG "$*"; printf ' * %s\n' "$*" >&2; }
 einfo() { __elog_base INFO "$*"; printf ' * %s\n' "$*" >&2; }
@@ -1226,11 +1327,39 @@ __diverge_phase_call() {
 	fi
 	return "${status}"
 }
+# isolated-functions.sh's __vecho: progress lines, silenced by --quiet.
+__vecho() {
+	[[ ${PORTAGE_QUIET:-} == 1 ]] || echo "$@" >&2
+}
+# phase-functions.sh's __dyn_<phase>: the pre_ hook, the phase's opening
+# line, the phase, its closing line, then the post_ hook.
 __diverge_phase_with_hooks() {
-	local phase=$1 hook
-	for hook in "pre_${phase}" "${phase}" "post_${phase}"; do
-		__diverge_phase_call "${hook}" || return $?
-	done
+	local phase=$1
+	__diverge_phase_call "pre_${phase}" || return $?
+	case ${phase} in
+		src_unpack) __vecho ">>> Unpacking source..." ;;
+		src_prepare) __vecho ">>> Preparing source in ${PWD} ..." ;;
+		src_configure) __vecho ">>> Configuring source in ${PWD} ..." ;;
+		src_compile) __vecho ">>> Compiling source in ${PWD} ..." ;;
+		src_test) __vecho ">>> Test phase: ${CATEGORY}/${PF}" ;;
+		src_install)
+			__vecho
+			__vecho ">>> Install ${CATEGORY}/${PF} into ${D}"
+			;;
+	esac
+	__diverge_phase_call "${phase}" || return $?
+	case ${phase} in
+		src_unpack) __vecho ">>> Source unpacked in ${WORKDIR}" ;;
+		src_prepare) __vecho ">>> Source prepared." ;;
+		src_configure) __vecho ">>> Source configured." ;;
+		src_compile) __vecho ">>> Source compiled." ;;
+		src_test) __vecho ">>> Completed testing ${CATEGORY}/${PF}" ;;
+		src_install)
+			__vecho ">>> Completed installing ${PF} into ${D}"
+			__vecho
+			;;
+	esac
+	__diverge_phase_call "post_${phase}"
 }
 __diverge_install_qa_hooks() {
 	local repo directory hook name existing duplicate index minimum
@@ -1451,12 +1580,13 @@ __diverge_should_run_test() {
 			&& __diverge_env_has_word network "${ALLOW_TEST:-}"; } \
 		&& ! { __diverge_env_has_word test_privileged "${PORTAGE_PROPERTIES:-}" \
 			&& __diverge_env_has_word privileged "${ALLOW_TEST:-}"; }; then
-		einfo "Skipping test phase due to RESTRICT=test."
+		einfo "Skipping make test/check due to ebuild restriction."
+		__vecho ">>> Test phase [disabled because of RESTRICT=test]: ${CATEGORY}/${PF}"
 		return 1
 	fi
 	if [[ ${EBUILD_FORCE_TEST:-0} != 1 ]] \
 		&& ! __diverge_env_has_word test "${FEATURES:-}"; then
-		einfo "Skipping test phase because FEATURES=test is disabled."
+		__vecho ">>> Test phase [not enabled]: ${CATEGORY}/${PF}"
 		return 1
 	fi
 	return 0
@@ -1495,6 +1625,8 @@ unpack() {
 	local f archive suffix entries verbose entry component prefix
 	local -a components=()
 	for f in "$@"; do
+		# phase-helpers.sh's unpack names each archive as it starts on it.
+		__vecho ">>> Unpacking '${f}' to ${PWD}"
 		case ${f} in
 			./*) archive=${f} ;;
 			*/*)
@@ -2063,6 +2195,161 @@ fn phase_uses_userpriv(phase: Phase) -> bool {
     )
 }
 
+/// doebuild._prepare_workdir's choice of the build log (PORTAGE_LOG_FILE),
+/// with what it creates on the way: PORT_LOGDIR (ensure_dirs, mode 02770
+/// when new), `${PORTAGE_BUILDDIR}/.logid`, the split-log subdirectory
+/// (_ensure_log_subdirs) and the `${T}/build.log` symlink to a log kept in
+/// PORT_LOGDIR (bug #412865). See [`build_log_location`] for the rule.
+pub fn prepare_build_log_file(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    build_log_location(env, true)
+}
+
+/// The build log a package's phases wrote, looked up from its phase
+/// environment by the same rule without creating anything, as
+/// Scheduler._locate_failure_log reads the failed package's
+/// PORTAGE_LOG_FILE after the build.
+pub fn build_log_file(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    build_log_location(env, false)
+}
+
+/// doebuild._prepare_workdir:
+///
+/// ```python
+/// compress_log_ext = ""
+/// if "compress-build-logs" in mysettings.features:
+///     compress_log_ext = ".gz"
+/// logdir_subdir_ok = False
+/// if "PORT_LOGDIR" in mysettings and os.access(mysettings["PORT_LOGDIR"], os.W_OK):
+///     logdir = normalize_path(mysettings["PORT_LOGDIR"])
+///     logid_path = os.path.join(mysettings["PORTAGE_BUILDDIR"], ".logid")
+///     if not os.path.exists(logid_path):
+///         open(_unicode_encode(logid_path), "w").close()
+///     logid_time = time.strftime("%Y%m%d-%H%M%S", time.gmtime(os.stat(logid_path).st_mtime))
+///     if "split-log" in mysettings.features:
+///         log_subdir = os.path.join(logdir, "build", mysettings["CATEGORY"])
+///         mysettings["PORTAGE_LOG_FILE"] = os.path.join(
+///             log_subdir, f"{mysettings['PF']}:{logid_time}.log{compress_log_ext}")
+///     else:
+///         log_subdir = logdir
+///         mysettings["PORTAGE_LOG_FILE"] = os.path.join(
+///             logdir, f"{mysettings['CATEGORY']}:{mysettings['PF']}:{logid_time}.log{compress_log_ext}")
+///     if log_subdir is logdir:
+///         logdir_subdir_ok = True
+///     else:
+///         _ensure_log_subdirs(logdir, log_subdir) ...
+///         if os.access(log_subdir, os.W_OK):
+///             logdir_subdir_ok = True
+/// tmpdir_log_path = os.path.join(mysettings["T"], f"build.log{compress_log_ext}")
+/// if not logdir_subdir_ok:
+///     mysettings["PORTAGE_LOG_FILE"] = tmpdir_log_path
+/// else:
+///     # Create a symlink from tmpdir_log_path to PORTAGE_LOG_FILE, as
+///     # requested in bug #412865.
+/// ```
+///
+/// An empty PORT_LOGDIR is dropped first (`if not mysettings.get("PORT_LOGDIR")`).
+/// A PORTAGE_LOG_FILE the caller already set is the outcome of that choice
+/// (the executor's callers and tests pass it), kept with the compression
+/// suffix.
+fn build_log_location(env: &BTreeMap<String, String>, create: bool) -> Option<PathBuf> {
+    let compress_ext = if env_has_token(env, "FEATURES", "compress-build-logs") {
+        ".gz"
+    } else {
+        ""
+    };
+    if let Some(explicit) = env.get("PORTAGE_LOG_FILE").filter(|path| !path.is_empty()) {
+        let mut path = PathBuf::from(explicit);
+        if !compress_ext.is_empty() && path.extension() != Some(OsStr::new("gz")) {
+            path.as_mut_os_string().push(compress_ext);
+        }
+        return Some(path);
+    }
+    let tmpdir_log_path = Path::new(env.get("T")?).join(format!("build.log{compress_ext}"));
+    let Some(logdir) = env
+        .get("PORT_LOGDIR")
+        .filter(|logdir| !logdir.is_empty())
+        .map(PathBuf::from)
+    else {
+        return Some(tmpdir_log_path);
+    };
+    if create && !logdir.exists() && std::fs::create_dir_all(&logdir).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        // apply_secpass_permissions(..., mode=0o2770) on a new PORT_LOGDIR;
+        // a failure is only reported, never fatal.
+        if let Err(error) =
+            std::fs::set_permissions(&logdir, std::fs::Permissions::from_mode(0o2770))
+        {
+            eprintln!("!!! {}: {error}", logdir.display());
+        }
+    }
+    if !crate::session::writable_by_this_process(&logdir) {
+        return Some(tmpdir_log_path);
+    }
+    let logid_path = Path::new(env.get("PORTAGE_BUILDDIR")?).join(".logid");
+    if create && !logid_path.exists() && File::create(&logid_path).is_err() {
+        return Some(tmpdir_log_path);
+    }
+    let Some(logid_mtime) = std::fs::metadata(&logid_path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+    else {
+        return Some(tmpdir_log_path);
+    };
+    let logid_time = gmtime_stamp(logid_mtime.as_secs());
+    let (category, pf) = (env.get("CATEGORY")?, env.get("PF")?);
+    let (log_subdir, log_file) = if env_has_token(env, "FEATURES", "split-log") {
+        let log_subdir = logdir.join("build").join(category);
+        let log_file = log_subdir.join(format!("{pf}:{logid_time}.log{compress_ext}"));
+        (log_subdir, log_file)
+    } else {
+        let log_file = logdir.join(format!("{category}:{pf}:{logid_time}.log{compress_ext}"));
+        (logdir.clone(), log_file)
+    };
+    if log_subdir != logdir {
+        if create && std::fs::create_dir_all(&log_subdir).is_err() {
+            return Some(tmpdir_log_path);
+        }
+        if !crate::session::writable_by_this_process(&log_subdir) {
+            return Some(tmpdir_log_path);
+        }
+    }
+    if create && std::fs::read_link(&tmpdir_log_path).ok().as_deref() != Some(log_file.as_path()) {
+        // os.unlink(tmpdir_log_path) (OSError ignored), then os.symlink.
+        if let Err(error) = std::fs::remove_file(&tmpdir_log_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("!!! {}: {error}", tmpdir_log_path.display());
+        }
+        if let Err(error) = std::os::unix::fs::symlink(&log_file, &tmpdir_log_path) {
+            eprintln!("!!! {}: {error}", tmpdir_log_path.display());
+        }
+    }
+    Some(log_file)
+}
+
+/// `time.strftime("%Y%m%d-%H%M%S", time.gmtime(seconds))`.
+fn gmtime_stamp(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let rest = seconds % 86_400;
+    // Days since 1970-01-01 to a proleptic Gregorian civil date.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
 fn env_has_token(env: &BTreeMap<String, String>, key: &str, expected: &str) -> bool {
     env.get(key)
         .is_some_and(|value| value.split_whitespace().any(|token| token == expected))
@@ -2304,6 +2591,57 @@ impl EbuildSpawner {
             ));
         }
         Self::initialize_control_file(&path, privilege, "ebuild exit-status")?;
+        Ok(path)
+    }
+
+    /// Writes the phase driver to `<PORTAGE_BUILDDIR>/.diverge/ebuild.sh`
+    /// (world-readable, so a userpriv phase can read it) and returns its path.
+    fn write_driver_script(build_dir: &Path, script: &str) -> Result<PathBuf, String> {
+        let directory = build_dir.join(".diverge");
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "phase driver directory is not a directory: {}",
+                    directory.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&directory).map_err(|error| {
+                    format!(
+                        "could not create phase driver directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect phase driver directory {}: {error}",
+                    directory.display()
+                ));
+            }
+        }
+        let path = directory.join("ebuild.sh");
+        Self::remove_control_file(&path, "phase driver")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                format!("could not create phase driver {}: {error}", path.display())
+            })?;
+        file.write_all(script.as_bytes())
+            .map_err(|error| format!("could not write phase driver {}: {error}", path.display()))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (target, mode) in [(&directory, 0o755), (&path, 0o644)] {
+                std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode)).map_err(
+                    |error| format!("could not set permissions on {}: {error}", target.display()),
+                )?;
+            }
+        }
         Ok(path)
     }
 
@@ -2794,6 +3132,24 @@ impl EbuildSpawner {
             }
         }
 
+        self.filter_saved_environment(env, &raw_environment, &environment)
+            .map_err(|error| {
+                format!(
+                    "could not filter installed environment {}: {error}",
+                    saved.display()
+                )
+            })
+    }
+
+    /// Filters a raw `declare -p`/`declare -f` dump into a sourceable
+    /// environment file (the phase's own variables, the readonly and the
+    /// shell's special ones dropped) and removes the dump.
+    fn filter_saved_environment(
+        &self,
+        env: &BTreeMap<String, String>,
+        raw_environment: &Path,
+        environment: &Path,
+    ) -> io::Result<()> {
         let mut filters: Vec<String> = env.keys().chain(self.base_env.keys()).cloned().collect();
         filters.extend(
             SAVED_ENVIRONMENT_FILTERS
@@ -2803,22 +3159,41 @@ impl EbuildSpawner {
         filters.sort_unstable();
         filters.dedup();
         let filtered = (|| -> io::Result<()> {
-            let input = BufReader::new(File::open(&raw_environment)?);
+            let input = BufReader::new(File::open(raw_environment)?);
             let output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&environment)?;
+                .open(environment)?;
             filter_bash_environment(&filters, input, output)
         })();
-        let _ = std::fs::remove_file(&raw_environment);
-        if let Err(error) = filtered {
-            let _ = std::fs::remove_file(&environment);
-            return Err(format!(
-                "could not filter installed environment {}: {error}",
-                saved.display()
-            ));
+        let _ = std::fs::remove_file(raw_environment);
+        if filtered.is_err() {
+            let _ = std::fs::remove_file(environment);
         }
-        Ok(())
+        filtered
+    }
+
+    /// phase-functions.sh's __ebuild_main: after a phase it saves the
+    /// environment to `${T}/environment` through
+    /// __filter_readonly_variables. The driver leaves the dump in
+    /// `${T}/.environment.raw`.
+    fn save_phase_environment(&self, env: &BTreeMap<String, String>) -> Result<(), String> {
+        let Some(temp_dir) = env.get("T").map(PathBuf::from) else {
+            return Ok(());
+        };
+        let raw_environment = temp_dir.join(".environment.raw");
+        if !raw_environment.is_file() {
+            return Ok(());
+        }
+        let environment = temp_dir.join("environment");
+        Self::remove_control_file(&environment, "saved environment")?;
+        self.filter_saved_environment(env, &raw_environment, &environment)
+            .map_err(|error| {
+                format!(
+                    "could not save the phase environment {}: {error}",
+                    environment.display()
+                )
+            })
     }
 
     fn isolated_command(
@@ -2870,20 +3245,7 @@ impl EbuildSpawner {
     }
 
     fn configure_build_log_path(env: &mut BTreeMap<String, String>) {
-        if !env_has_token(env, "FEATURES", "compress-build-logs") {
-            return;
-        }
-        let mut path = env
-            .get("PORTAGE_LOG_FILE")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env.get("T").map(|temp| Path::new(temp).join("build.log")));
-        if let Some(path) = path.as_mut()
-            && path.extension() != Some(OsStr::new("gz"))
-        {
-            path.as_mut_os_string().push(".gz");
-        }
-        if let Some(path) = path {
+        if let Some(path) = prepare_build_log_file(env) {
             env.insert(
                 "PORTAGE_LOG_FILE".to_string(),
                 path.to_string_lossy().into_owned(),
@@ -3043,6 +3405,74 @@ impl EbuildSpawner {
             self.log_bytes(env, &build_log, &filtered, true)?;
         }
         Ok((log, build_log))
+    }
+
+    /// EbuildPhase._start for the setup phase: the header that starts a
+    /// build's log (einfo lines, written to the log only), "Package" with
+    /// the slot, "Repository" when there is one, the package's USE (sorted,
+    /// as PORTAGE_USE is) and the enabled FEATURES of _features_display, in
+    /// that tuple's order. The log starts over with it, as the clean phase
+    /// before setup removes the old one.
+    fn write_setup_header(&self, env: &BTreeMap<String, String>) -> Result<(), String> {
+        const FEATURES_DISPLAY: [&str; 19] = [
+            "ccache",
+            "compressdebug",
+            "distcc",
+            "fakeroot",
+            "installsources",
+            "keeptemp",
+            "keepwork",
+            "network-sandbox",
+            "network-sandbox-proxy",
+            "nostrip",
+            "preserve-libs",
+            "sandbox",
+            "selinux",
+            "sesandbox",
+            "splitdebug",
+            "suidctl",
+            "test",
+            "userpriv",
+            "usersandbox",
+        ];
+        let Some(log) = env
+            .get("PORTAGE_LOG_FILE")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(());
+        };
+        let value = |key: &str| env.get(key).map_or("", String::as_str);
+        let mut header = format!(
+            " * Package:    {}/{}:{}\n",
+            value("CATEGORY"),
+            value("PF"),
+            value("SLOT")
+        );
+        if !value("PORTAGE_REPO_NAME").is_empty() {
+            header.push_str(&format!(" * Repository: {}\n", value("PORTAGE_REPO_NAME")));
+        }
+        let mut use_flags: Vec<&str> = value("USE").split_whitespace().collect();
+        use_flags.sort_unstable();
+        header.push_str(&format!(" * USE:        {}\n", use_flags.join(" ")));
+        let features: Vec<&str> = value("FEATURES").split_whitespace().collect();
+        let relevant: Vec<&str> = FEATURES_DISPLAY
+            .into_iter()
+            .filter(|feature| features.contains(feature))
+            .collect();
+        if !relevant.is_empty() {
+            header.push_str(&format!(" * FEATURES:   {}\n", relevant.join(" ")));
+        }
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "could not create build log directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+        let header = self.filter_log(env, header.as_bytes())?;
+        self.log_bytes(env, &log, &header, false)
     }
 
     fn append_build_log(
@@ -3420,6 +3850,15 @@ impl EbuildSpawner {
             }
         };
         Self::configure_build_log_path(&mut phase_env);
+        if phase == Phase::PkgSetup
+            && let Err(error) = self.write_setup_header(&phase_env)
+        {
+            return PhaseOutcome {
+                phase,
+                success: false,
+                message: Some(error),
+            };
+        }
         let exit_file = match Self::prepare_exit_file(&phase_env, &build_dir, execution.privilege) {
             Ok(path) => path,
             Err(error) => {
@@ -3626,10 +4065,32 @@ fi
 if [[ $1 == src_install ]]; then
 	__diverge_install_postprocess
 fi
+# phase-functions.sh's __ebuild_main saves the environment after each phase
+# but clean, help, info and nofetch; the spawner filters this dump into
+# ${T}/environment (__filter_readonly_variables), which die names.
+case $1 in
+	pkg_info|pkg_nofetch) ;;
+	*) { declare -p; declare -f; } > "${T}/.environment.raw" 2>/dev/null || : ;;
+esac
 __diverge_record_exit
 "#,
         ]
         .concat();
+        // die's support request names the program, as Portage's does.
+        let script = format!("__DIVERGE_PROGRAM={}\n{script}", crate::cli::program_name());
+        // Bash runs the driver as a file named ebuild.sh, as Portage runs
+        // bin/ebuild.sh: die prints its call stack only when the main
+        // script is ebuild.sh, and the frames name the file.
+        let driver = match Self::write_driver_script(&build_dir, &script) {
+            Ok(driver) => driver,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
         let (program, program_args) = Self::phase_program(&bash, fakeroot.as_ref());
         let mut command = match isolation {
             Some(isolation) => {
@@ -3658,9 +4119,7 @@ __diverge_record_exit
         };
         command
             .arg("--norc")
-            .arg("-c")
-            .arg(script)
-            .arg("diverge-ebuild") // $0
+            .arg(&driver) // $0
             .arg(func) // $1 = phase function name
             .args(&self.eclass_locations)
             .env_clear()
@@ -3781,6 +4240,13 @@ __diverge_record_exit
                 let completed = std::fs::metadata(&exit_file)
                     .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0);
                 if out.status.success() && completed {
+                    if let Err(error) = self.save_phase_environment(&phase_env) {
+                        return PhaseOutcome {
+                            phase,
+                            success: false,
+                            message: Some(error),
+                        };
+                    }
                     if let Err(error) = Self::mark_phase_complete(phase, &phase_env) {
                         return PhaseOutcome {
                             phase,
@@ -3861,7 +4327,6 @@ __diverge_record_exit
                     "ERROR: {package} failed ({phase_name} phase): {reason}. The complete build log is located at '{}'.",
                     build_log.display()
                 );
-                let _ = self.append_build_log(&phase_env, &build_log, &summary);
                 if let Some(error) = fail_clean_log_error {
                     summary.push_str(&format!(" fail-clean skipped: {error}"));
                 } else if fail_clean && let Err(error) = Self::fail_clean(&phase_env) {

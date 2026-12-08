@@ -1,0 +1,22 @@
+[
+  {
+    "thread": "T706",
+    "root_cause": "When a build phase died in a background-mode merge (--jobs>1, --quiet-build=y, --quiet), the port printed a stub '!!! Failed to merge' summary of about 200 bytes. Portage's Scheduler prints _failed_pkg_msg ('Failed to emerge <cpv>, Log file:' plus the failed package's PORTAGE_LOG_FILE), then the whole build log (setup header, __dyn_* banners, isolated-functions.sh's die report with call stack), then post_emerge.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\npkg_setup() {\n\tdie \"setup refuses to run\"\n}"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "--jobs=2",
+        "--quiet-build=y",
+        "net-misc/qq"
+      ]
+    }
+  }
+]

@@ -1147,9 +1147,11 @@ fn current_user_userpriv_is_a_noop_and_unprivileged_is_accepted() {
     let outcome = EbuildSpawner::new().run_phase(Phase::SrcUnpack, &env);
 
     assert!(outcome.success, "{:?}", outcome.message);
+    // __dyn_unpack's opening and closing lines frame the phase's output.
+    let work = context.dirs.work_dir.display();
     assert_eq!(
         std::fs::read_to_string(context.dirs.temp_dir.join("src_unpack.log")).unwrap(),
-        format!("{uid}\n{gid}\n")
+        format!(">>> Unpacking source...\n{uid}\n{gid}\n>>> Source unpacked in {work}\n")
     );
 
     env.remove("PORTAGE_BUILD_UID");
@@ -1821,7 +1823,7 @@ fn build_log_failure_summary_and_feature_failure_policy_are_routed() {
         r#"src_compile() {
     : > "${WORKDIR}/work-marker"
     : > "${D}/image-marker"
-    return 9
+    die "work is broken"
 }
 "#,
         "8",
@@ -1834,7 +1836,15 @@ fn build_log_failure_summary_and_feature_failure_policy_are_routed() {
     assert!(!clean.dirs.work_dir.exists());
     assert!(!clean.dirs.image_dir.exists());
     let preserved = std::fs::read_to_string(clean.dirs.build_dir.join("build.log")).unwrap();
+    // Portage ignores a phase function's return status, so only die fails
+    // the phase; its report ('ERROR: ... failed (compile phase):') follows
+    // phase-functions.sh's __dyn_compile opening line in the log.
     assert!(preserved.contains("compile phase"), "{preserved}");
+    assert!(preserved.contains(">>> Compiling source in"), "{preserved}");
+    assert!(
+        preserved.contains("failed (compile phase):\n *   work is broken\n"),
+        "{preserved}"
+    );
 }
 
 #[test]
@@ -2048,6 +2058,9 @@ fn build_logs_are_filtered_and_gzip_compressed() {
         "PORTAGE_LOG_FILE".to_string(),
         log.to_string_lossy().into_owned(),
     );
+    // PORTAGE_QUIET (--quiet) silences __vecho, so the phase's own opening
+    // and closing lines stay out of the log; the next test covers them.
+    env.insert("PORTAGE_QUIET".to_string(), "1".to_string());
 
     let outcome = EbuildSpawner::new().run_phase(Phase::SrcCompile, &env);
 
@@ -2064,6 +2077,239 @@ fn build_logs_are_filtered_and_gzip_compressed() {
     assert_eq!(
         std::fs::read_to_string(context.dirs.temp_dir.join("src_compile.log")).unwrap(),
         "keep\ndrop\n"
+    );
+}
+
+// phase-functions.sh's __dyn_compile opens and closes the phase with __vecho
+// lines, which the log filter and the compressed build log receive too.
+#[test]
+fn filtered_build_log_keeps_the_phase_banners() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if Command::new("gzip").arg("--version").output().is_err() {
+        return;
+    }
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (dir, context) = ebuild_fixture("src_compile() { printf 'keep\\ndrop\\n'; }\n", "8", &[]);
+    let filter = dir.path().join("filter-log");
+    std::fs::write(
+        &filter,
+        "#!/bin/sh\nwhile IFS= read -r line; do [ \"$line\" = drop ] || printf '%s\\n' \"$line\"; done\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&filter).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&filter, permissions).unwrap();
+    let log = dir.path().join("logs/build.log");
+    let mut env = context.environment(Phase::SrcCompile);
+    env.insert("FEATURES".to_string(), "compress-build-logs".to_string());
+    env.insert(
+        "PORTAGE_LOG_FILTER_FILE_CMD".to_string(),
+        filter.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PORTAGE_LOG_FILE".to_string(),
+        log.to_string_lossy().into_owned(),
+    );
+
+    let outcome = EbuildSpawner::new().run_phase(Phase::SrcCompile, &env);
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    let output = Command::new("gzip")
+        .args(["-cd", "--"])
+        .arg(log.with_extension("log.gz"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let work = context.dirs.work_dir.display();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(">>> Compiling source in {work} ...\nkeep\n>>> Source compiled.\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(context.dirs.temp_dir.join("src_compile.log")).unwrap(),
+        format!(">>> Compiling source in {work} ...\nkeep\ndrop\n>>> Source compiled.\n")
+    );
+}
+
+/// `context`'s phase environment with what config.setcpv adds for a build:
+/// the slot and the repository. No PORTAGE_LOG_FILE: the executor picks it
+/// as doebuild's _prepare_workdir does (`${T}/build.log` without
+/// PORT_LOGDIR).
+fn build_environment(
+    context: &PhaseContext,
+    phase: Phase,
+) -> std::collections::BTreeMap<String, String> {
+    let mut env = context.environment(phase);
+    env.insert("SLOT".to_string(), "3/1".to_string());
+    env.insert("PORTAGE_REPO_NAME".to_string(), "overlay".to_string());
+    env.insert(
+        "FEATURES".to_string(),
+        "nostrip unrelated keepwork keeptemp".to_string(),
+    );
+    env
+}
+
+fn temp_build_log(context: &PhaseContext) -> std::path::PathBuf {
+    context.dirs.temp_dir.join("build.log")
+}
+
+/// The build log with what locates the legacy's own installation masked as
+/// the oracle masks it: ebuild.sh's line numbers and the working directory.
+fn mask_install_location(log: &str) -> String {
+    log.lines()
+        .map(|line| {
+            if line.starts_with(" * Working directory: '") {
+                " * Working directory: '?'".to_string()
+            } else if let Some((head, tail)) = line.split_once("ebuild.sh, line ")
+                && let Some((digits, rest)) = tail.split_once(':')
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                format!("{head}ebuild.sh, line ?:{rest}")
+            } else {
+                line.to_string()
+            }
+        })
+        .map(|line| line + "\n")
+        .collect()
+}
+
+// EbuildPhase._start writes the setup header into the build log (Package
+// with the full SLOT, Repository, the sorted USE and the enabled FEATURES of
+// _features_display in that tuple's order); isolated-functions.sh's die then
+// reports with the call stack after __qa_call, the snippet of the calling
+// line, the support request and where the log and ${T}/die.env (no saved
+// environment before the setup phase completes) are.
+#[test]
+fn setup_die_writes_the_header_and_the_full_die_report_to_the_build_log() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture(
+        "pkg_setup() {\n\tdie \"setup is broken\"\n}\n",
+        "8",
+        &["zeta", "alpha"],
+    );
+    let env = build_environment(&context, Phase::PkgSetup);
+
+    let outcome = EbuildSpawner::new().run_phase(Phase::PkgSetup, &env);
+
+    assert!(!outcome.success);
+    let temp = context.dirs.temp_dir.display();
+    let work = context.dirs.work_dir.display();
+    let program = diverge::cli::program_name();
+    let log = std::fs::read_to_string(temp_build_log(&context)).unwrap();
+    assert_eq!(
+        mask_install_location(&log),
+        format!(
+            " * Package:    cat/pkg-1:3/1
+ * Repository: overlay
+ * USE:        alpha zeta
+ * FEATURES:   keeptemp keepwork nostrip
+ * ERROR: cat/pkg-1::overlay failed (setup phase):
+ *   setup is broken
+ *\x20
+ * Call stack:
+ *      ebuild.sh, line ?:  Called pkg_setup
+ *   pkg-1.ebuild, line   3:  Called die
+ * The specific snippet of code:
+ *   \tdie \"setup is broken\"
+ *\x20
+ * If you need support, post the output of `{program} --info '=cat/pkg-1::overlay'`,
+ * the complete build log and the output of `{program} -pqv '=cat/pkg-1::overlay'`.
+ * The complete build log is located at '{temp}/build.log'.
+ * The ebuild environment file is located at '{temp}/die.env'.
+ * Working directory: '?'
+ * S: '{work}/pkg-1'
+"
+        )
+    );
+}
+
+// phase-functions.sh's __ebuild_main saves the environment after a phase
+// through __filter_readonly_variables, so it can be sourced again (no
+// readonly or shell-special variables), and die names ${T}/environment.
+#[test]
+fn phase_environment_is_saved_sourceable_and_named_by_a_later_die() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture(
+        "src_compile() {\n\tKEPT_VALUE=compiled\n}\nsrc_install() {\n\tdie \"install is broken\"\n}\n",
+        "8",
+        &[],
+    );
+    let compiled = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+    assert!(compiled.success, "{:?}", compiled.message);
+    let saved = context.dirs.temp_dir.join("environment");
+    let text = std::fs::read_to_string(&saved).unwrap();
+    assert!(text.contains("KEPT_VALUE=compiled") || text.contains("KEPT_VALUE=\"compiled\""));
+    assert!(!text.contains("EUID="), "{text}");
+    assert!(!context.dirs.temp_dir.join(".environment.raw").exists());
+    let sourced = Command::new("bash")
+        .args([
+            "--norc",
+            "-c",
+            "set -e; source \"$1\"; printf '%s' \"${KEPT_VALUE}\"",
+            "-",
+        ])
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(
+        sourced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sourced.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&sourced.stdout), "compiled");
+
+    let installed = EbuildSpawner::new().run_phase(
+        Phase::SrcInstall,
+        &build_environment(&context, Phase::SrcInstall),
+    );
+    assert!(!installed.success);
+    let log = std::fs::read_to_string(temp_build_log(&context)).unwrap();
+    assert!(
+        log.contains(&format!(
+            " * The ebuild environment file is located at '{}'.\n",
+            saved.display()
+        )),
+        "{log}"
+    );
+}
+
+// phase-helpers.sh's unpack announces each archive with the directory it
+// unpacks into, between __dyn_unpack's opening and closing lines.
+#[test]
+fn unpack_announces_each_archive_in_the_phase_output() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (dir, context) = ebuild_fixture("", "8", &[]);
+    let distdir = dir.path().join("distfiles");
+    let sources = dir.path().join("archive-inputs");
+    std::fs::create_dir_all(sources.join("payload")).unwrap();
+    std::fs::create_dir_all(&distdir).unwrap();
+    std::fs::write(sources.join("payload/marker"), "payload\n").unwrap();
+    create_tar(&distdir.join("payload.tar"), &sources, "-cf", "payload");
+    let mut env = context.environment(Phase::SrcUnpack);
+    env.insert(
+        "DISTDIR".to_string(),
+        distdir.to_string_lossy().into_owned(),
+    );
+    env.insert("A".to_string(), "payload.tar".to_string());
+
+    let outcome = EbuildSpawner::new().run_phase(Phase::SrcUnpack, &env);
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    let work = context.dirs.work_dir.display();
+    assert_eq!(
+        std::fs::read_to_string(context.dirs.temp_dir.join("src_unpack.log")).unwrap(),
+        format!(
+            ">>> Unpacking source...\n>>> Unpacking 'payload.tar' to {work}\n>>> Source unpacked in {work}\n"
+        )
     );
 }
 
