@@ -182,6 +182,19 @@ pub struct MergeReport {
     /// The pkg_pretend runs (Scheduler._run_pkg_pretend), in the order
     /// their results were emitted.
     pub pretended: Vec<PretendResult>,
+    /// The merge list the Scheduler started with (the packages to merge).
+    pub merge_order: Vec<String>,
+    /// Each package the Scheduler built and installed or failed, in the
+    /// order it finished.
+    pub attempts: Vec<MergeAttempt>,
+}
+
+/// One package the Scheduler finished: merged, or failed with its build
+/// log (`_failed_pkg.build_log`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeAttempt {
+    pub cpv: String,
+    pub failed: Option<Option<PathBuf>>,
 }
 
 /// One `_emit_pkg_pretend_result`: the package, what its pkg_pretend wrote
@@ -5357,14 +5370,6 @@ impl Session {
         }
     }
 
-    /// Runs the merge and renders what emerge prints, with the exit status
-    /// when the run decides it: Scheduler.merge returns 1 (and so does
-    /// emerge) when a package failed.
-    fn execute_merge_request(&self, request: &EmergeRequest) -> (String, Option<i32>) {
-        let (stdout, stderr, failed) = self.execute_merge_request_streams(request);
-        (stdout + &stderr, failed.then_some(1))
-    }
-
     /// The merge's stdout, its stderr (the resume branch's report of
     /// dropped tasks) and whether the merge failed: an error, or a package
     /// that did not merge (MergeReport.failed).
@@ -5412,7 +5417,7 @@ impl Session {
         let vdb_changed = result
             .as_ref()
             .is_ok_and(|report| !report.merged.is_empty() || !report.unmerged.is_empty());
-        let stderr = match &result {
+        let mut stderr = match &result {
             Ok(MergeReport {
                 resume: Some(dropped),
                 ..
@@ -5446,6 +5451,15 @@ impl Session {
                     && !request.options.keep_going =>
             {
                 self.render_pretend_failure(request, report)
+            }
+            Ok(report)
+                if report.failed.is_some()
+                    && report.failed_stage != FailedStage::Pretend
+                    && request.options.keep_going =>
+            {
+                let (out, err) = self.render_keep_going_failure(request, report);
+                stderr.push_str(&err);
+                out
             }
             _ => render_merge(result),
         };
@@ -5539,6 +5553,198 @@ impl Session {
         }
         out.push_str(&self.updated_config_notice_for(&self.configured_tokens("CONFIG_PROTECT")));
         out
+    }
+
+    /// What emerge prints when a package fails under --keep-going
+    /// (Scheduler.merge, Scheduler.py:1413-1652). A failure ends the
+    /// Scheduler's pass (`_keep_scheduling` stops on a failed package);
+    /// Scheduler.merge removes the failed package from the resume list and
+    /// `_calc_resume_list` (:2656-2760) prints "*** Resuming merge...",
+    /// runs resume_depgraph (with its timing line), and for each task it
+    /// drops writes `emerge --keep-going: <cpv> dropped because it requires
+    /// <atoms>` (textwrap.wrap(msg, 75), eerror with phase "other", so the
+    /// lines also join the elog summary) before the next pass merges the
+    /// rest, counted from 1 again. At the end: the whole log of a single
+    /// failed package in background mode, the elog summary, and on stderr
+    /// the list of every failed package (including the dropped ones).
+    fn render_keep_going_failure(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+    ) -> (String, String) {
+        let mut out = merge_preamble(request, report);
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
+        let repo_of = |cpv: &str| {
+            self.available
+                .metadata(cpv)
+                .and_then(|metadata| metadata.repo.clone())
+                .unwrap_or_default()
+        };
+        let params = self.resolve_params(request);
+        let mut remaining = report.merge_order.clone();
+        let mut total = remaining.len();
+        let mut index = 0;
+        let mut pass_open = false;
+        // _failed_pkgs_all, and the elog messages of the dropped tasks.
+        let mut failed_all: Vec<(String, Option<PathBuf>)> = Vec::new();
+        let mut dropped_elog: Vec<(String, ElogEntry)> = Vec::new();
+        for attempt in &report.attempts {
+            index += 1;
+            pass_open = true;
+            remaining.retain(|cpv| *cpv != attempt.cpv);
+            let repo = repo_of(&attempt.cpv);
+            let cpv = &attempt.cpv;
+            out.push_str(&format!(
+                ">>> Emerging ({index} of {total}) {cpv}::{repo}\n"
+            ));
+            let Some(build_log) = &attempt.failed else {
+                out.push_str(&format!(
+                    ">>> Installing ({index} of {total}) {cpv}::{repo}\n"
+                ));
+                for (_, atom) in report
+                    .world_recorded
+                    .iter()
+                    .filter(|(merged, _)| merged == cpv)
+                {
+                    out.push_str(&format!(
+                        ">>> Recording {atom} in \"world\" favorites file...\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    ">>> Completed ({index} of {total}) {cpv}::{repo}\n"
+                ));
+                continue;
+            };
+            let log_path = locate_failure_log(build_log.as_deref());
+            out.push_str(&failed_pkg_msg(
+                cpv,
+                &crate::cli::program_name(),
+                "for",
+                &self.target_root(),
+                log_path,
+            ));
+            failed_all.push((cpv.clone(), log_path.map(Path::to_path_buf)));
+            // The job status display ends the pass with a newline.
+            out.push('\n');
+            pass_open = false;
+            // "if not mergelist: break"
+            if remaining.is_empty() {
+                break;
+            }
+            out.push_str("*** Resuming merge...\n");
+            if shows_dependency_spinner(&request.options) {
+                out.push_str("Calculating dependencies ... done!\n");
+                out.push_str("Dependency resolution took 0.00 s.\n\n");
+            }
+            let deep = params.deep;
+            let update = params.update;
+            let Ok((pruned, dropped)) =
+                self.prune_resume_mergelist(&params, deep, update, remaining.clone())
+            else {
+                break;
+            };
+            for task in dropped {
+                let mut msg = format!("emerge --keep-going: {}", task.cpv);
+                if self.target_root() != Path::new("/") {
+                    msg.push_str(&format!(
+                        " for {}/",
+                        self.target_root().to_string_lossy().trim_end_matches('/')
+                    ));
+                }
+                if task.atoms.is_empty() {
+                    msg.push_str(" dropped because it is masked or unavailable");
+                } else {
+                    msg.push_str(&format!(
+                        " dropped because it requires {}",
+                        crate::pyset::str_set_order(&task.atoms).join(", ")
+                    ));
+                }
+                let lines = python_textwrap(&msg, 75);
+                for line in &lines {
+                    out.push_str(&format!(" * {line}\n"));
+                }
+                dropped_elog.push((
+                    cpv.clone(),
+                    ElogEntry {
+                        cpv: task.cpv.clone(),
+                        log_file: None,
+                        messages: lines
+                            .into_iter()
+                            .map(|line| ("ERROR".to_string(), line))
+                            .collect(),
+                    },
+                ));
+                failed_all.push((task.cpv, None));
+            }
+            remaining = pruned;
+            total = remaining.len();
+            index = 0;
+            // "if not self._mergelist: break"
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if pass_open {
+            out.push('\n');
+        }
+        // Scheduler.merge: with one failed package in background mode, its
+        // whole log (:1541-1578).
+        if scheduler_background(&request.options)
+            && let [(_, Some(log_path))] = failed_all.as_slice()
+            && request.options.quiet_fail != crate::cli::YesNo::Yes
+        {
+            out.push_str(&read_failure_log(log_path));
+        }
+        // mod_echo's summary: the dropped tasks' messages follow the package
+        // whose failure dropped them.
+        let mut summary = report.clone();
+        summary.elog = Vec::new();
+        for entry in &report.elog {
+            summary.elog.push(entry.clone());
+            for (after, dropped) in &dropped_elog {
+                if *after == entry.cpv {
+                    summary.elog.push(dropped.clone());
+                }
+            }
+        }
+        for (after, dropped) in &dropped_elog {
+            if !report.elog.iter().any(|entry| entry.cpv == *after) {
+                summary.elog.push(dropped.clone());
+            }
+        }
+        out.push_str(&self.render_post_emerge(&summary));
+        // `if len(self._failed_pkgs_all) > 1 or (self._failed_pkgs_all and
+        // keep_going)`: the list, on stderr (EOutput.eerror).
+        let mut err = String::new();
+        if !failed_all.is_empty() {
+            let msg = if failed_all.len() > 1 {
+                format!(
+                    "The following {} packages have failed to build, install, or execute postinst:",
+                    failed_all.len()
+                )
+            } else {
+                "The following package has failed to build, install, or execute postinst:"
+                    .to_string()
+            };
+            err.push_str(" * \n");
+            for line in python_textwrap(&msg, 72) {
+                err.push_str(&format!(" * {line}\n"));
+            }
+            err.push_str(" * \n");
+            for (cpv, log_path) in &failed_all {
+                let mut line = format!(" {}", package_repr(self, cpv, false, true));
+                if log_path.is_some() {
+                    line.push_str(", Log file:");
+                }
+                err.push_str(&format!(" * {line}\n"));
+                if let Some(log_path) = log_path {
+                    err.push_str(&format!(" *   '{}'\n", log_path.display()));
+                }
+            }
+            err.push_str(" * \n");
+        }
+        (out, err)
     }
 
     /// What emerge prints when a build fails and the Scheduler stops there
@@ -6391,9 +6597,11 @@ impl Session {
 
     fn merge_action_streams_inner(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         let mut status = None;
+        let mut stderr = String::new();
         let mut execute = |request: &EmergeRequest| {
-            let (stdout, merge_status) = self.execute_merge_request(request);
-            status = merge_status;
+            let (stdout, merge_stderr, failed) = self.execute_merge_request_streams(request);
+            status = failed.then_some(1);
+            stderr = merge_stderr;
             stdout
         };
         let stdout = if request.options.autounmask_only.is_yes() {
@@ -6469,7 +6677,7 @@ impl Session {
                 )
             }
         };
-        (stdout, String::new(), status)
+        (stdout, stderr, status)
     }
 
     fn dispatch_action(&self, request: &EmergeRequest) -> String {
@@ -8226,6 +8434,7 @@ impl Session {
         report.failed_log = pretend.failed_log;
         report.elog = pretend.elog;
         report.total = mergelist.len();
+        report.merge_order = mergelist.clone();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
         report.resolve_millis = resolve_millis;
@@ -8336,6 +8545,10 @@ impl Session {
                 }
                 let index = merge_index;
                 merge_index += 1;
+                // Dropped by resume_depgraph after an earlier failure.
+                if unavailable_cpvs.contains(cpv) {
+                    continue;
+                }
                 if keep_going && self.cpv_depends_on_unavailable(cpv, &unavailable_cpvs, request) {
                     report.remaining.push(cpv.clone());
                     unavailable_cpvs.insert(cpv.clone());
@@ -8356,6 +8569,12 @@ impl Session {
                             &plan,
                         );
                         if keep_going {
+                            self.keep_going_drop(
+                                request,
+                                &mergelist[index + 1..],
+                                &mut report,
+                                &mut unavailable_cpvs,
+                            );
                             continue;
                         }
                         report.remaining = mergelist[index + 1..].to_vec();
@@ -8392,6 +8611,12 @@ impl Session {
                         &plan,
                     );
                     if keep_going {
+                        self.keep_going_drop(
+                            request,
+                            &mergelist[index + 1..],
+                            &mut report,
+                            &mut unavailable_cpvs,
+                        );
                         continue;
                     }
                     report.remaining = mergelist[index + 1..].to_vec();
@@ -8879,6 +9104,13 @@ impl Session {
                         stop = true;
                         break;
                     }
+                    let rest: Vec<String> = mergelist
+                        .iter()
+                        .filter(|cpv| pending.contains(*cpv))
+                        .cloned()
+                        .collect();
+                    self.keep_going_drop(request, &rest, report, unavailable_cpvs);
+                    pending.retain(|cpv| !unavailable_cpvs.contains(cpv));
                     continue;
                 }
 
@@ -8917,6 +9149,13 @@ impl Session {
                         stop = true;
                         break;
                     }
+                    let rest: Vec<String> = mergelist
+                        .iter()
+                        .filter(|cpv| pending.contains(*cpv))
+                        .cloned()
+                        .collect();
+                    self.keep_going_drop(request, &rest, report, unavailable_cpvs);
+                    pending.retain(|cpv| !unavailable_cpvs.contains(cpv));
                 }
             }
             if stop {
@@ -9019,9 +9258,27 @@ impl Session {
         // create_depgraph_params, so a run started with --deep resumes deep.
         let deep = params.deep || self.resume_option_enabled("deep")?;
         let update = params.update || self.resume_option_enabled("update")?;
+        Ok(
+            match self.prune_resume_mergelist(&params, deep, update, mergelist) {
+                Ok((mergelist, dropped)) => ResumePlan::Loaded { mergelist, dropped },
+                Err(unsatisfied) => ResumePlan::Unsatisfied(unsatisfied),
+            },
+        )
+    }
+
+    /// resume_depgraph's loop over `_loadResumeCommand` with
+    /// skip_unsatisfied=True: the list left and the tasks dropped, or the
+    /// UnsatisfiedResumeDep it re-raises when pruning cannot shrink the list.
+    fn prune_resume_mergelist(
+        &self,
+        params: &ResolveParams,
+        deep: bool,
+        update: bool,
+        mut mergelist: Vec<String>,
+    ) -> Result<(Vec<String>, Vec<DroppedResumeTask>), Vec<UnsatisfiedResumeDep>> {
         let mut dropped: Vec<DroppedResumeTask> = Vec::new();
         loop {
-            let graph = self.resume_graph(&params, deep, update && deep, &mergelist);
+            let graph = self.resume_graph(params, deep, update && deep, &mergelist);
             if graph.unsatisfied.is_empty() {
                 break;
             }
@@ -9074,7 +9331,7 @@ impl Session {
                     .any(|(node, _)| !node.installed && node.cpv == *cpv)
             });
             if mergelist.len() == before {
-                return Ok(ResumePlan::Unsatisfied(graph.unsatisfied));
+                return Err(graph.unsatisfied);
             }
             // dropped_tasks.update(... if pkg.operation != "nomerge")
             dropped.extend(
@@ -9087,7 +9344,7 @@ impl Session {
                     }),
             );
         }
-        Ok(ResumePlan::Loaded { mergelist, dropped })
+        Ok((mergelist, dropped))
     }
 
     /// The resume depgraph `_loadResumeCommand` builds: every task of the
@@ -9657,6 +9914,36 @@ impl Session {
         self.eroot.join("var/cache/diverge/resume-options")
     }
 
+    /// Scheduler.merge under --keep-going after a failure (Scheduler.py:
+    /// 1483-1519): the packages not yet merged go through resume_depgraph
+    /// (`_calc_resume_list`), and the tasks it drops for an unsatisfied
+    /// dependency never run.
+    fn keep_going_drop(
+        &self,
+        request: &EmergeRequest,
+        rest: &[String],
+        report: &mut MergeReport,
+        unavailable_cpvs: &mut HashSet<String>,
+    ) {
+        let remaining: Vec<String> = rest
+            .iter()
+            .filter(|cpv| !unavailable_cpvs.contains(*cpv))
+            .cloned()
+            .collect();
+        let params = self.resolve_params(request);
+        let (deep, update) = (params.deep, params.update);
+        let dropped = match self.prune_resume_mergelist(&params, deep, update, remaining.clone()) {
+            Ok((_, dropped)) => dropped.into_iter().map(|task| task.cpv).collect(),
+            // The UnsatisfiedResumeDep ends the run: nothing more is merged.
+            Err(_) => remaining,
+        };
+        for cpv in dropped {
+            if unavailable_cpvs.insert(cpv.clone()) {
+                report.remaining.push(cpv);
+            }
+        }
+    }
+
     fn cpv_depends_on_unavailable(
         &self,
         cpv: &str,
@@ -9789,6 +10076,10 @@ impl Session {
             Some(&context.use_flags),
         )?;
         report.merged.push(cpv.to_string());
+        report.attempts.push(MergeAttempt {
+            cpv: cpv.to_string(),
+            failed: None,
+        });
         if record_world {
             report.world_recorded.push((cpv.to_string(), cp.clone()));
         }
@@ -12153,9 +12444,16 @@ fn record_failed_package(
     stage: FailedStage,
     environment: Option<&BTreeMap<String, String>>,
 ) {
+    let build_log = environment.and_then(crate::executor::ebuild_sh::build_log_file);
     if report.failed.is_none() {
         report.failed_stage = stage;
-        report.failed_log = environment.and_then(crate::executor::ebuild_sh::build_log_file);
+        report.failed_log = build_log.clone();
+    }
+    if stage != FailedStage::Pretend {
+        report.attempts.push(MergeAttempt {
+            cpv: cpv.to_string(),
+            failed: Some(build_log),
+        });
     }
     record_failed_merge(report, failed_cpvs, cpv);
 }
