@@ -746,6 +746,33 @@ fn or_choice_unsat_use_installed_beats_non_installed() {
     );
 }
 
+// dep_zapdeps tests all_use_unmasked on the flags
+// `atom.violated_conditionals(pkg_use_enabled(avail_pkg),
+// avail_pkg.iuse.is_valid_flag)` keeps (dep_check.py:500-523): a `foo(+)`
+// on a package without foo in IUSE is satisfied by its default, so a
+// use.mask on foo does not send the choice to `other`.
+#[test]
+fn or_choice_masked_flag_satisfied_by_its_default_stays_unsat_use() {
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[(
+                "RDEPEND",
+                "|| ( app-b/lib[alpha(+),beta] app-b/other[gamma] )",
+            )]),
+        ),
+        ("app-b/lib-1", pkg_iuse(&["beta"], &[])),
+        ("app-b/other-1", pkg_iuse(&["gamma"], &[])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_use_mask(["alpha"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-b/top"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-b/lib[alpha(+),beta]")
+    );
+}
+
 // dep_zapdeps: when the unmet USE dep needs a flag in use.mask enabled,
 // all_use_unmasked is False and the choice goes to the `other` bin.
 #[test]

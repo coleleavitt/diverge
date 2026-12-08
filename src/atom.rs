@@ -456,6 +456,48 @@ impl Atom {
         Some(body.split(',').filter_map(parse_use_dep_item))
     }
 
+    /// The USE flags of this atom's USE deps that `other_use` violates, as
+    /// Portage's `Atom.violated_conditionals(other_use, is_valid_flag)`
+    /// (portage/dep/__init__.py:1342-1401) keeps them for an atom whose
+    /// conditionals were already evaluated: the flags it needs enabled, then
+    /// the flags it needs disabled. A flag that is neither valid nor given a
+    /// `(+)`/`(-)` default is always kept; `(+)`/`(-)` stand in for a flag
+    /// `is_valid_flag` rejects. Conditional items (`flag?`, `flag=`, ...)
+    /// need the parent's USE and are not reported.
+    pub fn violated_use_flags(
+        &self,
+        other_use: &std::collections::BTreeSet<String>,
+        is_valid_flag: impl Fn(&str) -> bool,
+    ) -> (Vec<&str>, Vec<&str>) {
+        use crate::matching::UseDefault;
+        let (mut enabled, mut disabled) = (Vec::new(), Vec::new());
+        for item in self.use_dep_items().into_iter().flatten() {
+            if item.is_conditional() {
+                continue;
+            }
+            let wants_disabled = item.prefix == Some('-');
+            let valid = is_valid_flag(item.flag);
+            let kept = if !valid && item.default.is_none() {
+                true
+            } else if !wants_disabled {
+                !other_use.contains(item.flag)
+                    && (valid || item.default == Some(UseDefault::Disabled))
+            } else if !other_use.contains(item.flag) {
+                !valid && item.default == Some(UseDefault::Enabled)
+            } else {
+                true
+            };
+            if kept {
+                if wants_disabled {
+                    disabled.push(item.flag);
+                } else {
+                    enabled.push(item.flag);
+                }
+            }
+        }
+        (enabled, disabled)
+    }
+
     /// Portage's `atom.use.conditional`: whether any USE dependency item is
     /// a conditional (`flag?`, `!flag?`, `flag=`, `!flag=`).
     pub fn has_use_conditional(&self) -> bool {

@@ -8550,35 +8550,8 @@ impl GraphBuilder<'_> {
                 continue;
             }
             all_use_satisfied = false;
-            let db = if installed {
-                installed_db
-            } else {
-                self.resolver.available
-            };
-            let Some(metadata) = db.metadata(&avail) else {
-                continue;
-            };
-            let current = self.resolver.effective_use_for(&avail, metadata);
-            let policy = self.resolver.package_use_policy(&avail, metadata);
-            let (force, masked) = (&policy.force, &policy.masked);
-            for token in dependency
-                .atom
-                .parsed_use_deps()
-                .map(|deps| deps.tokens)
-                .unwrap_or_default()
-            {
-                let wanted = !token.negated;
-                if current.contains(&token.name) == wanted {
-                    continue;
-                }
-                let blocked = if wanted {
-                    masked.contains(&token.name)
-                } else {
-                    force.contains(&token.name) && !masked.contains(&token.name)
-                };
-                if blocked {
-                    return None;
-                }
+            if self.use_change_masked(&avail, installed, &dependency.atom) {
+                return None;
             }
         }
         if all_use_satisfied {
@@ -8879,25 +8852,25 @@ impl GraphBuilder<'_> {
         }
     }
 
-    /// dep_zapdeps' `all_use_unmasked` test for one atom: a flag the atom
-    /// needs enabled is in `cpv`'s use.mask, or one it needs disabled is in
-    /// its use.force and not masked.
+    /// dep_zapdeps' `all_use_unmasked` test for one atom (dep_check.py:
+    /// 500-523): of the flags `atom.violated_conditionals(pkg_use_enabled(
+    /// avail_pkg), avail_pkg.iuse.is_valid_flag)` keeps, one the atom needs
+    /// enabled is in `cpv`'s use.mask, or one it needs disabled is in its
+    /// use.force and not masked.
     fn use_change_masked(&self, cpv: &str, installed: bool, atom: &Atom) -> bool {
         let Some(metadata) = self.choice_db(installed).metadata(cpv) else {
             return false;
         };
-        let Some(deps) = atom.parsed_use_deps() else {
-            return false;
-        };
+        let current = self.resolver.effective_use_for(cpv, metadata);
+        let valid_iuse = self.resolver.params.valid_iuse_flags(metadata);
+        let (enabled, disabled) =
+            atom.violated_use_flags(&current, |flag| valid_iuse.contains(flag));
         let policy = self.resolver.package_use_policy(cpv, metadata);
         let (force, mask) = (&policy.force, &policy.masked);
-        deps.tokens.iter().any(|token| {
-            if token.negated {
-                force.contains(&token.name) && !mask.contains(&token.name)
-            } else {
-                mask.contains(&token.name)
-            }
-        })
+        enabled.iter().any(|flag| mask.contains(*flag))
+            || disabled
+                .iter()
+                .any(|flag| force.contains(*flag) && !mask.contains(*flag))
     }
 
     fn branch_downgrades_unmasked(&self, branch: &[DependencyAtom]) -> bool {
