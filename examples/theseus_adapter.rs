@@ -171,10 +171,6 @@ impl Materializer {
             .unwrap_or_default();
         // The host snapshot is shared: it is kept after the case.
         let keep = answer.get("keep").and_then(Value::as_bool).unwrap_or(false);
-        let lock = answer
-            .get("lock")
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
         // A merge case runs inside the sandbox command the legacy uses.
         let wrap = answer
             .get("wrap")
@@ -190,9 +186,20 @@ impl Materializer {
             eprefix,
             env,
             keep,
-            lock,
             wrap,
         })
+    }
+
+    /// Ends the case's hold on its tree path (or on the host snapshot), which
+    /// the materializer took when it wrote the tree.
+    fn release(&mut self) -> Result<(), String> {
+        writeln!(self.stdin, "{}", json!({ "kind": "release" })).map_err(|e| e.to_string())?;
+        self.stdin.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        self.stdout
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// The steps of a merge the port ran in `eprefix`: the legacy adapter reads
@@ -235,9 +242,6 @@ struct Materialized {
     eprefix: PathBuf,
     env: Vec<(String, String)>,
     keep: bool,
-    /// The lock a host case holds while diverge runs on the shared snapshot,
-    /// the same one the legacy adapter holds around emerge.
-    lock: Option<PathBuf>,
     /// The sandbox command (bubblewrap) a merge runs under, if any.
     wrap: Vec<String>,
 }
@@ -409,17 +413,6 @@ fn case_args(case: &Value) -> Vec<String> {
 fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
     let tree = materializer.materialize(case)?;
     let _cleanup = (!tree.keep).then(|| Tree(tree.eprefix.clone()));
-    let _lock = tree
-        .lock
-        .as_ref()
-        .map(|path| {
-            let file =
-                std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            file.lock()
-                .map_err(|e| format!("lock {}: {e}", path.display()))?;
-            Ok::<_, String>(file)
-        })
-        .transpose()?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let output = Command::new(exe)
         .arg("--emerge")
@@ -517,7 +510,8 @@ fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
                     "resolve" => run_resolve(&case, m),
                     "merge" => run_merge(&case, m),
                     _ => run_emerge(&case, m),
-                };
+                }
+                .and_then(|steps| m.release().map(|()| steps));
                 if r.is_err() {
                     // A broken pipe or a stuck child is not carried into the next case.
                     *materializer = None;

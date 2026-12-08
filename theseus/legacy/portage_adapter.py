@@ -25,6 +25,7 @@ very same files (the port adapter runs this mode; it never resolves here).
 """
 
 import base64
+import contextlib
 import fcntl
 import grp
 import hashlib
@@ -130,10 +131,38 @@ def run_atom(case):
     return [{"step": "atom", "pieces": pieces}]
 
 
+TREES = os.path.join(tempfile.gettempdir(), "theseus-trees")
+
+
+def case_root(case):
+    """The case's tree path: one per case content, the same for the legacy and
+    the port, and the same length for every case. Portage's set order hashes
+    EROOT (Package._hash_key, Blocker._hash_key), so both sides must see the
+    same string; a fresh mkdtemp per run gave each side a different order."""
+    key = hashlib.sha256(json.dumps(case, sort_keys=True).encode()).hexdigest()[:16]
+    return os.path.join(TREES, key)
+
+
+@contextlib.contextmanager
+def case_tree(case):
+    """Hold the case path while its tree exists: the same case can run in two
+    processes at once (a worker's check and a production pass)."""
+    root = case_root(case)
+    os.makedirs(TREES, exist_ok=True)
+    with open(root + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        shutil.rmtree(root, ignore_errors=True)
+        try:
+            yield root
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def playground(case):
     # Source archives (distfiles) travel base64-encoded in the case.
     distfiles = {name: base64.b64decode(data) for name, data in case.get("distfiles", {}).items()}
     pg = ResolverPlayground(
+        eprefix=case_root(case),
         ebuilds=case.get("ebuilds", {}),
         installed=case.get("installed", {}),
         binpkgs=case.get("binpkgs", {}),
@@ -581,6 +610,11 @@ def materialize(case):
 
 
 def main():
+    # Portage's set and dict order follows str hashes. emerge subprocesses get
+    # PYTHONHASHSEED=0 from emerge_env, but resolve cases run Portage inside
+    # this process, so it needs the same fixed seed or their order is random.
+    if os.environ.get("PYTHONHASHSEED") != "0":
+        os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, "PYTHONHASHSEED": "0"})
     # The harness stops an adapter with SIGTERM (a check runs one case in a fresh
     # process, then kills it); without a handler Python skips the finally below and
     # the gpg-agent outlives it.
@@ -588,24 +622,38 @@ def main():
     mode_materialize = "--materialize" in sys.argv[1:]
     out = sys.stdout
     sys.stdout = sys.stderr  # nothing but answers on the real stdout
+    # The lock on the tree the port is running in: taken when the tree is
+    # written, released when the port says its run is over.
+    held = contextlib.ExitStack()
     try:
         for line in sys.stdin:
             if not line.strip():
                 continue
             try:
                 case = json.loads(line)
-                if mode_materialize and case.get("kind") == "merge-state":
+                if mode_materialize and case.get("kind") == "release":
+                    held.close()
+                    answer = {"released": True}
+                elif mode_materialize and case.get("kind") == "merge-state":
                     # The port merged into a tree: its result, normalized like ours.
                     answer = {"steps": merge_steps(case["code"], case["stdout"], case["stderr"], case["eprefix"])}
                 elif mode_materialize and case.get("kind") == "host":
                     # The snapshot is shared and kept: the port must not delete it.
+                    held.close()
                     root = host_root()
-                    answer = {"eprefix": root, "env": host_env(root), "keep": True, "lock": host_lock(root)}
+                    lock = held.enter_context(open(host_lock(root), "w"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    answer = {"eprefix": root, "env": host_env(root), "keep": True}
                 elif mode_materialize:
+                    held.close()
+                    held.enter_context(case_tree(case))
                     eprefix, repositories = materialize(case)
                     answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
                     if case.get("kind") == "merge":
                         answer["wrap"] = sandboxed([], eprefix)
+                elif case.get("kind") in ("resolve", "emerge", "merge"):
+                    with case_tree(case):
+                        answer = {"steps": KINDS[case["kind"]](case)}
                 else:
                     answer = {"steps": KINDS[case["kind"]](case)}
             except Exception as e:  # noqa: BLE001
@@ -615,6 +663,7 @@ def main():
             out.write(json.dumps(answer) + "\n")
             out.flush()
     finally:
+        held.close()
         stop_gpg()
         shutil.rmtree(GPG_HOME, ignore_errors=True)
 
