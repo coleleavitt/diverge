@@ -1,0 +1,14 @@
+[
+  {
+    "file": "tests/portage/emerge_actions_full.rs",
+    "line": "assert!(output.contains(\"Total: 0 package(s)\"), \"{output}\");",
+    "thread": "T153",
+    "reason": "Replaced by Portage's real PackageCounters.__str__ for an empty merge list ('Total: 0 packages, Size of downloads: 0 KiB'); the old line asserted diverge's former stub."
+  },
+  {
+    "file": "tests/world_merge_session.rs",
+    "line": "assert!(declined.contains(\"USE=\\\"feature\\\"\"), \"{declined}\");",
+    "thread": "T153",
+    "reason": "Replaced by Portage's _create_use_string output 'USE=\"feature%*\"' (flag newly added to IUSE and enabled); the test also gains a stricter full-line assertion."
+  }
+]
