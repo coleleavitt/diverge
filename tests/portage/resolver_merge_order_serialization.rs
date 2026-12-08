@@ -19,7 +19,7 @@
 use diverge::dbapi::PackageDb;
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
 
-use crate::resolver_fixture::{db, pkg};
+use crate::resolver_fixture::{db, pkg, pkg_slot};
 
 fn mergelist(available: &PackageDb, targets: &[&str], params: ResolveParams) -> Vec<String> {
     let outcome = Resolver::new(available, &PackageDb::new(), params).resolve(targets);
@@ -419,4 +419,86 @@ fn any_of_groups_and_virtuals_enter_the_digraph_after_plain_dependencies() {
             "{rdepend}"
         );
     }
+}
+
+#[test]
+fn an_unsatisfied_runtime_slot_operator_edge_is_never_ignored_on_the_same_root() {
+    // A RDEPEND b:= and B RDEPEND a. A runtime_slot_op priority survives
+    // DepPriorityNormalRange._ignore_runtime unless the root is cross, and
+    // DepPrioritySatisfiedRange._ignore_runtime unless it is satisfied or
+    // cross (DepPriorityNormalRange.py:39-49, DepPrioritySatisfiedRange.py:
+    // 108-120), so no level frees A and emerge reports the cycle; the same
+    // graph with a plain RDEPEND merges A first.
+    let slot_op = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B:=")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+    ]);
+    let outcome = Resolver::new(&slot_op, &PackageDb::new(), ResolveParams::default())
+        .resolve(&["dev-libs/A"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome.error
+    );
+
+    // depgraph._cross(pkg.root) (depgraph.py:4936-4941): on a cross root the
+    // edge is ignorable like any runtime edge.
+    assert_eq!(
+        mergelist(
+            &slot_op,
+            &["dev-libs/A"],
+            ResolveParams::default().with_cross_root(true)
+        ),
+        ["dev-libs/A-1", "dev-libs/B-1"]
+    );
+
+    let plain = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+    ]);
+    assert_eq!(
+        mergelist(&plain, &["dev-libs/A"], ResolveParams::default()),
+        ["dev-libs/A-1", "dev-libs/B-1"]
+    );
+}
+
+#[test]
+fn an_installed_package_in_the_childs_slot_satisfies_a_slot_operator_edge() {
+    // mypriority.satisfied (depgraph.py:4559-4584): with B installed in the
+    // slot of the B being merged, the edge is satisfied, so
+    // DepPrioritySatisfiedRange.ignore_medium drops it once drop_satisfied
+    // is set, and B merges before A.
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B:=")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A")])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/A")]))]);
+    assert_eq!(
+        mergelist_with(
+            &available,
+            &installed,
+            &["dev-libs/A"],
+            ResolveParams::default().with_emptytree(true)
+        ),
+        ["dev-libs/B-1", "dev-libs/A-1"]
+    );
+
+    // "Do not allow slotted deps to be satisfied by wrong slots": an
+    // installed B in another slot leaves the edge unsatisfied.
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B:=")])),
+        ("dev-libs/B-2", pkg_slot("2", &[("RDEPEND", "dev-libs/A")])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg_slot("1", &[]))]);
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_emptytree(true),
+    )
+    .resolve(&["dev-libs/A"]);
+    assert!(
+        matches!(outcome.error, Some(ResolveFailure::CircularDependency(_))),
+        "{:?}",
+        outcome.error
+    );
 }
