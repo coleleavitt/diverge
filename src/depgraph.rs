@@ -662,8 +662,6 @@ impl ResolveParams {
             self.use_force.clear();
             self.use_mask.clear();
         }
-        self.use_expand_flags
-            .extend(policy.use_expand.enabled.iter().cloned());
         self.profile_policy = policy;
         self
     }
@@ -955,15 +953,6 @@ impl ResolveParams {
                 self.use_expand_flags.insert(format!("{prefix}{value}"));
             }
         }
-        self
-    }
-
-    /// Drops the per-variable USE_EXPAND flags (including the profile's,
-    /// which [`Self::with_profile_policy`] adds) for a caller that already
-    /// stacked the USE_EXPAND variables into its USE operations layer by
-    /// layer, as `config.regenerate` does (`Session::resolve_params`).
-    pub fn without_separate_use_expand(mut self) -> Self {
-        self.use_expand_flags.clear();
         self
     }
 

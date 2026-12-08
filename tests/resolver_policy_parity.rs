@@ -658,8 +658,12 @@ fn use_expand_implicit_unprefixed_hidden_and_stable_files_feed_effective_use() {
     available.insert("dev-libs/Arch-1", package("9"));
     available.insert("dev-libs/Video-1", package("9"));
     let installed = PackageDb::new();
+    // config.regenerate stacks the profile's USE_EXPAND values into USE
+    // (the USE operations Session builds); the profile policy carries only
+    // the masks, forces and implicit IUSE.
     let params = ResolveParams::default()
         .accept_keyword("~x86")
+        .with_use_tokens(&expand.enabled)
         .with_profile_policy(profile.policy());
     let resolver = Resolver::new(&available, &installed, params);
 

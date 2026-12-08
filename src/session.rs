@@ -726,26 +726,17 @@ impl Session {
             .unwrap_or_default();
         // A session loaded from disk keeps make.conf apart from the merged
         // variables; one built in memory carries make.conf in `variables`.
-        if let Some(conf) = self
+        let conf_layer = self
             .profile
             .as_ref()
-            .and_then(|profile| profile.conf_layer.as_ref())
-        {
-            push_layer(conf.get("USE").map(String::as_str), global_use, &|name| {
-                conf.get(name)
-                    .map(|value| value.split_whitespace().map(str::to_string).collect())
-            });
-        } else {
-            push_layer(
-                self.variables.get("USE").map(String::as_str),
-                global_use,
-                &|name| {
-                    self.variables
-                        .get(name)
-                        .map(|value| value.split_whitespace().map(str::to_string).collect())
-                },
-            );
-        }
+            .and_then(|profile| profile.conf_layer.as_ref());
+        let conf = |name: &str| match conf_layer {
+            Some(layer) => layer.get(name),
+            None => self.variables.get(name),
+        };
+        push_layer(conf("USE").map(String::as_str), global_use, &|name| {
+            conf(name).map(|value| value.split_whitespace().map(str::to_string).collect())
+        });
         operations
     }
 
@@ -954,9 +945,6 @@ impl Session {
         } else if self.has_configured_value("ACCEPT_RESTRICT") {
             params = params.with_accept_restrict(self.configured_tokens("ACCEPT_RESTRICT"));
         }
-        // global_use_operations already stacked the USE_EXPAND variables into
-        // the USE operations, layer by layer.
-        params = params.without_separate_use_expand();
         if request.options.nodeps {
             params.dep_keys.clear();
             params.recurse = false;
