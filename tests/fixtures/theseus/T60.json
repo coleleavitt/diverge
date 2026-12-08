@@ -797,7 +797,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first with _check_runtime_pkg_mask, so it counts more runs (e.g. 3/20 or 5/20).",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
     "case": {
       "kind": "emerge",
       "ebuilds": {
@@ -834,7 +834,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first with _check_runtime_pkg_mask, so it counts more runs (e.g. 3/20 or 5/20).",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
     "case": {
       "kind": "emerge",
       "ebuilds": {
@@ -868,7 +868,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first with _check_runtime_pkg_mask, so it counts more runs (e.g. 3/20 or 5/20).",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
     "case": {
       "kind": "emerge",
       "ebuilds": {
@@ -913,7 +913,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first with _check_runtime_pkg_mask, so it counts more runs (e.g. 3/20 or 5/20).",
+    "root_cause": "When a backtracking run ended on a slot conflict that no shared version settles, the port either settled it with its own parent-version retries (the run succeeded with backtrack 1/20) or followed one guessed mask chain. Portage's Backtracker._feedback_slot_conflict adds one node per conflicting package and explores them depth-first through _add's checks, so it counts more runs (e.g. 3/20 or 5/20).",
     "case": {
       "kind": "emerge",
       "ebuilds": {

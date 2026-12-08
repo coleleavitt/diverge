@@ -1491,21 +1491,30 @@ pub struct ResolvePlanOutcome {
 /// (`_slot_confict_backtrack`'s `(to_be_masked, conflict_atoms)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotConflictMask {
-    /// The conflicting ebuild the backtracker may mask.
-    pub cpv: String,
-    /// The parents of the conflict's parent atoms that this package does not
-    /// match (`conflict_atoms`): `Backtracker._check_runtime_pkg_mask` keeps
-    /// the mask only while one of them is not masked itself.
-    pub conflict_parents: Vec<ConflictParent>,
+    /// The conflicting package instance the backtracker may mask.
+    pub package: PackageInstance,
+    /// The conflict's (parent, atom) pairs whose atom this package does not
+    /// match (`conflict_atoms`, the mask's "slot conflict" info):
+    /// `Backtracker._check_runtime_pkg_mask` keeps the mask only while one
+    /// of their parents is not masked itself.
+    pub conflict_atoms: Vec<(ConflictParent, String)>,
 }
 
-/// The parent of a slot conflict's parent atom.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A Package instance in the graph: the ebuild or the installed package of
+/// `cpv` (Portage's Package objects differ by type_name).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackageInstance {
+    pub cpv: String,
+    pub installed: bool,
+}
+
+/// The parent of a (parent, atom) pair in `_parent_atoms`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConflictParent {
     /// An argument (AtomArg / SetArg): never in `runtime_pkg_mask`.
     Argument,
-    /// A package instance: the ebuild or the installed package of `cpv`.
-    Package { cpv: String, installed: bool },
+    /// A package whose dependency the atom is.
+    Package(PackageInstance),
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -2251,10 +2260,10 @@ struct SearchTrace {
     /// emerge backtracks past such a run (`backtrack: 1/20`, the older
     /// parent is resolved), so they stay out of the need_config_change gate.
     sibling_use_changes: UseChanges,
-    /// Each (parent, atom) pair that selected an ebuild, with the slot it
-    /// selected in and the atom's required IUSE: Portage's `_parent_atoms`,
-    /// which `_process_slot_conflict` reads for a conflicting slot. The
-    /// parent is None for an argument.
+    /// Each (parent, atom) pair that selected a package (an ebuild, or the
+    /// installed package kept for it), with that package's slot and the
+    /// atom's required IUSE: Portage's `_parent_atoms`, which `_add_pkg`
+    /// fills and `_process_slot_conflict` reads for a conflicting slot.
     slot_parent_atoms: Vec<SlotParentAtom>,
 }
 
@@ -2262,7 +2271,7 @@ struct SearchTrace {
 #[derive(Debug, Clone)]
 struct SlotParentAtom {
     slot_key: SlotKey,
-    parent: Option<String>,
+    parent: ConflictParent,
     atom: Atom,
     required_iuse: BTreeSet<String>,
 }
@@ -2388,6 +2397,9 @@ enum PassResult {
     Conflict {
         slot_key: SlotKey,
         constraints: Vec<ProviderConstraint>,
+        /// The package instances in the slot (`first_conflicting_slot`);
+        /// empty for a broken SONAME constraint.
+        instances: Vec<PackageInstance>,
         trace: SearchTrace,
     },
     Failed {
@@ -4809,6 +4821,7 @@ impl<'a> Resolver<'a> {
                 PassResult::Conflict {
                     slot_key,
                     constraints,
+                    instances,
                     trace,
                 } => {
                     replace_installed.extend(trace.replace_installed.iter().cloned());
@@ -4828,10 +4841,11 @@ impl<'a> Resolver<'a> {
                     if shared.is_none() {
                         let mask_steps = attempt - pin_steps;
                         if mask_steps == 0 {
-                            *first_conflict = self.slot_conflict_masks(&slot_key, &trace);
+                            *first_conflict =
+                                self.slot_conflict_masks(&slot_key, &instances, &trace);
                         } else if mask_steps == missing_dep_masks.len()
                             && !recorded_autounmask_change(&trace)
-                            && !self.slot_conflict_masks(&slot_key, &trace).is_empty()
+                            && instances.len() > 1
                             && let Some(first) = first_missing_failure
                         {
                             return first;
@@ -5146,7 +5160,14 @@ impl<'a> Resolver<'a> {
             }
             let roots_before = builder.roots.len();
             builder.current_target = Some(atom.clone());
-            if let Err(failure) = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0) {
+            if let Err(failure) = builder.expand_atom(
+                atom,
+                &BTreeSet::new(),
+                true,
+                None,
+                0,
+                &ConflictParent::Argument,
+            ) {
                 if matches!(failure, ResolveFailure::Unsatisfied(_)) {
                     builder.trace.chain_entry(&failure).target = Some(atom_to_request(atom));
                 }
@@ -5210,9 +5231,14 @@ impl<'a> Resolver<'a> {
                     if command_line {
                         builder.greedy_argument_atoms.push(slot_atom.clone());
                     }
-                    if let Err(failure) =
-                        builder.expand_atom(&slot_atom, &BTreeSet::new(), true, None, 0)
-                    {
+                    if let Err(failure) = builder.expand_atom(
+                        &slot_atom,
+                        &BTreeSet::new(),
+                        true,
+                        None,
+                        0,
+                        &ConflictParent::Argument,
+                    ) {
                         builder.trace.missing_argument = Some(atom_to_request(atom));
                         return PassResult::Failed {
                             failure,
@@ -5311,13 +5337,14 @@ impl<'a> Resolver<'a> {
             return PassResult::Conflict {
                 slot_key,
                 constraints: vec![constraint],
+                instances: Vec::new(),
                 trace: builder.trace,
             };
         }
 
         // Detect a slot conflict: a cp whose constraints cannot all be met by
         // the single version currently selected.
-        if let Some(slot_key) = builder.first_conflicting_slot() {
+        if let Some((slot_key, instances)) = builder.first_conflicting_slot() {
             let constraints = builder
                 .constraints_by_slot
                 .get(&slot_key)
@@ -5326,6 +5353,7 @@ impl<'a> Resolver<'a> {
             return PassResult::Conflict {
                 slot_key,
                 constraints,
+                instances,
                 trace: builder.trace,
             };
         }
@@ -5567,26 +5595,23 @@ impl<'a> Resolver<'a> {
     }
 
     /// The "slot conflict" backtrack info of a pass that ended on a conflict
-    /// in `slot_key`, as `_process_slot_conflict` and `_slot_confict_backtrack`
-    /// build it: the conflicting packages (the pass's selections in the slot)
-    /// sorted highest first (`conflict_pkgs.sort(reverse=True)`), each with
-    /// the parents of every parent atom of the slot it does not match
+    /// between `instances` in `slot_key`, as `_process_slot_conflict` and
+    /// `_slot_confict_backtrack` build it: the conflicting packages sorted
+    /// highest first (`conflict_pkgs.sort(reverse=True)`; Python's sort is
+    /// stable, so equal versions keep the order they entered the slot), each
+    /// with the parents of every parent atom of the slot it does not match
     /// (`conflict_atoms`: `all_parents` minus the atoms that match it).
     fn slot_conflict_masks(
         &self,
         slot_key: &SlotKey,
+        instances: &[PackageInstance],
         trace: &SearchTrace,
     ) -> Vec<SlotConflictMask> {
-        let mut conflict_pkgs: Vec<&String> = trace
-            .selected
-            .iter()
-            .filter(|cpv| package_slot_key(self.available, cpv) == *slot_key)
-            .collect();
-        if conflict_pkgs.len() < 2 {
+        if instances.len() < 2 {
             return Vec::new();
         }
-        conflict_pkgs.sort_by(|left, right| crate::version::cpv_cmp(right, left));
-        conflict_pkgs.dedup();
+        let mut conflict_pkgs = instances.to_vec();
+        conflict_pkgs.sort_by(|left, right| crate::version::cpv_cmp(&right.cpv, &left.cpv));
         let parent_atoms: Vec<&SlotParentAtom> = trace
             .slot_parent_atoms
             .iter()
@@ -5594,29 +5619,25 @@ impl<'a> Resolver<'a> {
             .collect();
         conflict_pkgs
             .into_iter()
-            .map(|cpv| {
-                let mut conflict_parents: Vec<ConflictParent> = Vec::new();
+            .map(|package| {
+                let mut conflict_atoms: Vec<(ConflictParent, String)> = Vec::new();
                 for entry in &parent_atoms {
-                    if self
-                        .matching_available_for(&entry.atom, &entry.required_iuse)
-                        .contains(cpv)
-                    {
-                        continue;
-                    }
-                    let parent = match &entry.parent {
-                        None => ConflictParent::Argument,
-                        Some(parent) => ConflictParent::Package {
-                            cpv: parent.clone(),
-                            installed: !trace.selected.contains(parent),
-                        },
+                    // atom.match(pkg): the ebuild against the repository,
+                    // the installed instance against the installed db.
+                    let matches = if package.installed {
+                        self.installed_matches(&entry.atom).contains(&package.cpv)
+                    } else {
+                        self.matching_available_for(&entry.atom, &entry.required_iuse)
+                            .contains(&package.cpv)
                     };
-                    if !conflict_parents.contains(&parent) {
-                        conflict_parents.push(parent);
+                    let parent_atom = (entry.parent.clone(), atom_to_request(&entry.atom));
+                    if !matches && !conflict_atoms.contains(&parent_atom) {
+                        conflict_atoms.push(parent_atom);
                     }
                 }
                 SlotConflictMask {
-                    cpv: cpv.clone(),
-                    conflict_parents,
+                    package,
+                    conflict_atoms,
                 }
             })
             .collect()
@@ -6278,6 +6299,8 @@ impl GraphBuilder<'_> {
     /// dependencies. `is_target` distinguishes a top-level request (always
     /// considered for merge) from a transitive dependency (may be satisfied by
     /// an installed package).
+    /// Selects (or keeps installed) a package for `atom`, whose (parent,
+    /// atom) pair `_add_pkg` records in `_parent_atoms` with `parent`.
     fn expand_atom(
         &mut self,
         atom: &Atom,
@@ -6285,6 +6308,7 @@ impl GraphBuilder<'_> {
         is_target: bool,
         stale_owner: Option<&str>,
         depth: usize,
+        parent: &ConflictParent,
     ) -> Result<(), ResolveFailure> {
         if self.resolver.package_provided_satisfies(atom) {
             return Ok(());
@@ -6357,10 +6381,7 @@ impl GraphBuilder<'_> {
             if transitive_virtual || self.resolver.within_depth(child_depth) {
                 self.expand_satisfied_dependencies(atom, depth)?;
             }
-            self.installed_constraints.push(InstalledConstraint {
-                atom: atom.clone(),
-                stale_owner: stale_owner.map(str::to_string),
-            });
+            self.keep_installed(atom, required_iuse, stale_owner, parent);
             return Ok(());
         }
 
@@ -6391,10 +6412,7 @@ impl GraphBuilder<'_> {
                     &self.rejected_versions,
                 )
             {
-                self.installed_constraints.push(InstalledConstraint {
-                    atom: atom.clone(),
-                    stale_owner: stale_owner.map(str::to_string),
-                });
+                self.keep_installed(atom, required_iuse, stale_owner, parent);
                 return Ok(());
             }
             // rejected_candidate skips invalid metadata (a mask, not a policy
@@ -6423,24 +6441,13 @@ impl GraphBuilder<'_> {
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
         // _add_pkg records (parent, atom) in _parent_atoms for the package
-        // the atom selected: the argument, or the package whose dependency
-        // is being expanded (expand_dependency_atoms' frame for this atom).
-        let parent = if is_target {
-            None
-        } else {
-            self.expansion_path
-                .last()
-                .filter(|(_, frame_atom, _)| frame_atom == atom)
-                .map(|(parent, _, _)| parent.clone())
-        };
-        if is_target || parent.is_some() {
-            self.trace.slot_parent_atoms.push(SlotParentAtom {
-                slot_key: slot_key.clone(),
-                parent,
-                atom: atom.clone(),
-                required_iuse: required_iuse.clone(),
-            });
-        }
+        // the atom selected.
+        self.trace.slot_parent_atoms.push(SlotParentAtom {
+            slot_key: slot_key.clone(),
+            parent: parent.clone(),
+            atom: atom.clone(),
+            required_iuse: required_iuse.clone(),
+        });
         self.trace.versions.push(VersionChoice {
             atom: atom.clone(),
             required_iuse: required_iuse.clone(),
@@ -6456,6 +6463,31 @@ impl GraphBuilder<'_> {
             },
         );
         self.expand_cpv(&cpv, is_target, depth)
+    }
+
+    /// Keeps the installed package for `atom`: `_select_pkg_highest_available`
+    /// returned the installed instance, which `_add_pkg` adds to the graph
+    /// with (parent, atom) in its `_parent_atoms`, so the pair is one of the
+    /// slot's `all_parents` if that slot ends in a conflict.
+    fn keep_installed(
+        &mut self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        stale_owner: Option<&str>,
+        parent: &ConflictParent,
+    ) {
+        if let Some(kept) = self.resolver.installed_matches(atom).last() {
+            self.trace.slot_parent_atoms.push(SlotParentAtom {
+                slot_key: package_slot_key(self.resolver.installed, kept),
+                parent: parent.clone(),
+                atom: atom.clone(),
+                required_iuse: required_iuse.clone(),
+            });
+        }
+        self.installed_constraints.push(InstalledConstraint {
+            atom: atom.clone(),
+            stale_owner: stale_owner.map(str::to_string),
+        });
     }
 
     fn expand_cpv(
@@ -6622,12 +6654,18 @@ impl GraphBuilder<'_> {
                 dependency.atom.clone(),
                 dependency.unevaluated.clone(),
             ));
+            // expand_dependency_atoms' owners are the ebuilds expand_cpv
+            // selected (their plain atoms and their || ( ) choices alike).
             let expanded = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
                 false,
                 None,
                 child_depth,
+                &ConflictParent::Package(PackageInstance {
+                    cpv: cpv.to_string(),
+                    installed: false,
+                }),
             );
             self.expansion_path.pop();
             if let Err(failure) = expanded {
@@ -7098,6 +7136,10 @@ impl GraphBuilder<'_> {
                     false,
                     Some(&installed_cpv),
                     child_depth,
+                    &ConflictParent::Package(PackageInstance {
+                        cpv: installed_cpv.clone(),
+                        installed: true,
+                    }),
                 ) {
                     // Portage's _add_dep records "missing dependency"
                     // backtrack info for the installed parent too
@@ -9841,28 +9883,34 @@ impl GraphBuilder<'_> {
         Ok(())
     }
 
-    /// Returns the first slot conflict: two or more selected versions occupying
-    /// the same cp+slot. Other slots remain independently selectable.
-    fn first_conflicting_slot(&self) -> Option<SlotKey> {
-        // Group selected cpvs by (cp, slot); a cp+slot with >1 version conflicts.
-        let mut by_cp_slot: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-        for cpv in &self.selected {
-            let (cp, _) = crate::version::split_cpv(cpv);
-            let slot = self
-                .resolver
-                .available
-                .metadata(cpv)
-                .and_then(|m| m.slot.clone())
-                .unwrap_or_else(|| "0".to_string());
-            by_cp_slot
-                .entry((cp, slot))
-                .or_default()
-                .insert(cpv.clone());
+    /// Returns the first slot conflict: two or more package instances
+    /// occupying the same cp+slot, with those instances in the order the
+    /// pass added them. Other slots remain independently selectable.
+    ///
+    /// The instances are the ebuilds this pass selected for merge
+    /// (`selected`): an installed package kept for an atom stays out of the
+    /// slot here, and one a selected ebuild breaks fails the pass in
+    /// `check_installed_constraints` instead.
+    fn first_conflicting_slot(&self) -> Option<(SlotKey, Vec<PackageInstance>)> {
+        let mut by_cp_slot: BTreeMap<SlotKey, Vec<PackageInstance>> = BTreeMap::new();
+        for cpv in &self.trace.selected {
+            if !self.selected.contains(cpv) {
+                continue;
+            }
+            let instances = by_cp_slot
+                .entry(package_slot_key(self.resolver.available, cpv))
+                .or_default();
+            let instance = PackageInstance {
+                cpv: cpv.clone(),
+                installed: false,
+            };
+            if !instances.contains(&instance) {
+                instances.push(instance);
+            }
         }
         by_cp_slot
             .into_iter()
-            .find(|(_, cpvs)| cpvs.len() > 1)
-            .map(|(slot_key, _)| slot_key)
+            .find(|(_, instances)| instances.len() > 1)
     }
 
     /// The package selected for merge that a blocker leaves unresolved, as
