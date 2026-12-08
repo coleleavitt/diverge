@@ -1274,32 +1274,14 @@ impl Session {
                 };
             }
         };
-        params = params.with_argument_atoms(
-            targets
-                .targets
-                .iter()
-                .filter(|target| {
-                    target
-                        .origins
-                        .contains(&crate::session_targets::TargetOrigin::Argument)
-                })
-                .filter_map(|target| {
-                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
-                }),
-        );
-        params = params.with_set_argument_atoms(
-            targets
-                .targets
-                .iter()
-                .filter(|target| {
-                    target.origins.iter().any(|origin| {
-                        matches!(origin, crate::session_targets::TargetOrigin::Set(_))
-                    })
-                })
-                .filter_map(|target| {
-                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
-                }),
-        );
+        params = params.with_argument_atoms(parsed_target_atoms(
+            &targets.targets,
+            crate::session_targets::ExpandedTarget::from_argument,
+        ));
+        params = params.with_set_argument_atoms(parsed_target_atoms(
+            &targets.targets,
+            crate::session_targets::ExpandedTarget::from_any_set,
+        ));
         let resolver =
             Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
         let mut resolved = loop {
@@ -11991,14 +11973,23 @@ fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
 fn set_target_atoms(targets: &[crate::session_targets::ExpandedTarget]) -> Vec<String> {
     targets
         .iter()
-        .filter(|target| {
-            target
-                .origins
-                .iter()
-                .any(|origin| matches!(origin, crate::session_targets::TargetOrigin::Set(_)))
-        })
+        .filter(|target| target.from_any_set())
         .map(|target| target.atom.clone())
         .collect()
+}
+
+/// The atoms of the `targets` that `include` selects, parsed as dependency
+/// atoms (an unparsable one is left out).
+fn parsed_target_atoms(
+    targets: &[crate::session_targets::ExpandedTarget],
+    include: fn(&crate::session_targets::ExpandedTarget) -> bool,
+) -> impl Iterator<Item = Atom> + '_ {
+    targets
+        .iter()
+        .filter(move |target| include(target))
+        .filter_map(|target| {
+            Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+        })
 }
 
 fn resolver_plan_merges(plan: &[ResolverPlanItem]) -> Vec<String> {

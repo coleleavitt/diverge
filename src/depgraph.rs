@@ -4212,7 +4212,11 @@ impl<'a> Resolver<'a> {
     /// `_visible_pkgs[root].match_pkgs(atom)` as `(cpv, installed)` pairs.
     /// The port has no PackageArg targets (file arguments), so
     /// `if isinstance(arg, PackageArg) and arg.package != pkg: continue`
-    /// (:5010) has nothing to drop.
+    /// (:5010) has nothing to drop. The new-style virtual skip
+    /// `if atom.cp != pkg.cp and self._have_new_virt(pkg.root, atom.cp):
+    /// continue` (:4992) cannot fire: `iterAtomsForPackage` only yields atoms
+    /// from `self._atommap.get(cp)` with `cp = cpv_getkey(pkg.cpv)`
+    /// (_sets/base.py:146-153), so `atom.cp == pkg.cp` always.
     fn argument_kinds_for_package(
         &self,
         cpv: &str,
@@ -4300,9 +4304,15 @@ impl<'a> Resolver<'a> {
         self.matches_with_use(cpv, atom, &use_enabled)
     }
 
-    /// `_visible_pkgs[root].match_pkgs(atom)` before any argument is selected
-    /// into the graph: only the package `_select_package` returns for the
-    /// atom itself (depgraph._resolve's own selection), with its own USE.
+    /// `_visible_pkgs[root].match_pkgs(atom)` as the resolve_core pre-check
+    /// sees it. Portage fills `_visible_pkgs` only after
+    /// `_select_pkg_highest_available` returns a visible package
+    /// (`self._dynamic_config._visible_pkgs[pkg.root].cpv_inject(pkg)`,
+    /// depgraph.py:7286-7288), so for one atom it holds what the selections
+    /// so far injected. The pre-check only runs when no visible ebuild
+    /// matches the atom, so its own selection is empty, and no package an
+    /// earlier atom injected can match it either; the atom's own selection
+    /// (with its own USE) therefore stands for the whole match_pkgs result.
     fn argument_selection_visible(&self, atom: &Atom) -> Vec<(String, bool)> {
         self.select_available_search_for(atom, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new())
             .filter(|cpv| self.package_matches_with_own_use(atom, cpv, false))
