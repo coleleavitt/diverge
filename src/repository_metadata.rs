@@ -136,17 +136,16 @@ struct SourceProvenance {
 }
 
 impl EvaluatedMetadata {
-    /// The variables a dependency cache entry of this metadata reads back
-    /// as: the non-empty cache keys and INHERITED, so a cache hit and a fresh
-    /// evaluation describe the package the same way.
+    /// The variables this metadata reads as. A dependency cache entry drops
+    /// empty values, so they are dropped here too, and a cache hit and a
+    /// fresh evaluation describe the package the same way. (Variables the
+    /// entry does not store at all, such as an ebuild's own CHOST, are kept
+    /// as before.)
     pub(super) fn entry_vars(&self) -> HashMap<String, String> {
-        CACHE_KEYS
+        self.vars
             .iter()
-            .chain(&["INHERITED"])
-            .filter_map(|key| {
-                let value = self.vars.get(*key).filter(|value| !value.is_empty())?;
-                Some(((*key).to_string(), value.clone()))
-            })
+            .filter(|(key, value)| !(value.is_empty() && CACHE_KEYS.contains(&key.as_str())))
+            .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     }
 
