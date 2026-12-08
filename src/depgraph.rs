@@ -424,9 +424,13 @@ pub struct ResolveParams {
     pub repository_policy: RepositoryPolicySet,
     /// Dependency variables to follow, in priority order.
     pub dep_keys: Vec<String>,
-    /// Atoms of the required sets (`@world` and `@system`). An installed
-    /// package they keep cannot be uninstalled to resolve a blocker.
+    /// Atoms of the required sets (`@world`: `@selected`, `@system` and
+    /// `@profile`). The package each one puts in the graph, and everything
+    /// it needs, cannot be uninstalled to resolve a blocker.
     pub protected_atoms: Vec<String>,
+    /// Atoms of `@system` (`root_config.sets["system"]`): an installed
+    /// package any of them matches is never uninstalled to resolve a blocker.
+    pub system_atoms: Vec<String>,
     /// `--onlydeps`: the argument packages are not merged, so their blockers
     /// do not apply.
     pub onlydeps: bool,
@@ -508,6 +512,7 @@ impl Default for ResolveParams {
                 "PDEPEND".to_string(),
             ],
             protected_atoms: Vec::new(),
+            system_atoms: Vec::new(),
             onlydeps: false,
             argument_atoms: Vec::new(),
             autounmask_halts_backtrack: false,
@@ -791,6 +796,17 @@ impl ResolveParams {
         S: Into<String>,
     {
         self.protected_atoms = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the `@system` atoms, whose installed matches are never
+    /// uninstalled to resolve a blocker (`_serialize_tasks`).
+    pub fn with_system_atoms<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.system_atoms = atoms.into_iter().map(Into::into).collect();
         self
     }
 
@@ -8905,7 +8921,33 @@ impl GraphBuilder<'_> {
         Ok(needed)
     }
 
+    /// The package an argument or set atom puts in the graph: the one
+    /// selected for merge, or, when it is satisfied without a merge, the best
+    /// installed match left in the final db.
+    fn graph_pick(&self, final_db: &PackageDb, atom: &Atom) -> Option<String> {
+        let matches = final_db.match_atom(atom);
+        matches
+            .iter()
+            .find(|cpv| self.selected.contains(*cpv))
+            .or_else(|| matches.iter().max_by(|l, r| crate::version::cpv_cmp(l, r)))
+            .cloned()
+    }
+
     fn walk_final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
+        // _serialize_tasks: "For packages in the system set, don't take any
+        // chances. If the conflict can't be resolved by a normal replacement
+        // operation then abort." Any @system atom matching the installed
+        // package refuses its uninstall, even when another slot satisfies it.
+        let in_system = self
+            .resolver
+            .params
+            .system_atoms
+            .iter()
+            .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
+            .any(|atom| package_matches_atom(self.resolver.installed, installed, &atom));
+        if in_system {
+            return Ok(true);
+        }
         let final_db = self.final_package_db();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut frontier: Vec<String> = Vec::new();
@@ -8929,25 +8971,24 @@ impl GraphBuilder<'_> {
         // best installed match; installed packages are the only members of
         // the final db not selected for merge). _validate_blockers then
         // treats it as needed, so a blocker against it stays unsolved.
-        let argument_picks = self.argument_atoms.iter().map(|atom| {
-            let mut matches = final_db.match_atom(atom);
-            let best = matches
-                .iter()
-                .find(|cpv| self.selected.contains(*cpv))
-                .or_else(|| matches.iter().max_by(|l, r| crate::version::cpv_cmp(l, r)))
-                .cloned();
-            matches.retain(|cpv| Some(cpv) == best.as_ref());
-            matches
-        });
-        let protected_picks = protected.map(|atom| final_db.match_atom(&atom));
-        for matches in protected_picks.chain(argument_picks) {
-            for cpv in matches {
-                if cpv == installed {
-                    return Ok(true);
-                }
-                if seen.insert(cpv.clone()) {
-                    frontier.push(cpv);
-                }
+        // A required-set atom (@selected, @system, @profile) is a SetArg that
+        // _complete_graph adds the same way: it too puts the one package it
+        // selects in the graph, so an installed package in another slot that
+        // the atom also matches has no parent there. _serialize_tasks
+        // schedules its uninstall and, outside complete mode, lets it go when
+        // another package in graph_db still satisfies the @selected atom
+        // (`for pkg in graph_db.match_pkgs(atom): if pkg == inst_pkg:
+        // continue; satisfied = True`), retrying with myparams["complete"]
+        // (_serialize_tasks_retry), where only digraph parents keep it.
+        let picks = protected
+            .chain(self.argument_atoms.iter().cloned())
+            .filter_map(|atom| self.graph_pick(&final_db, &atom));
+        for cpv in picks {
+            if cpv == installed {
+                return Ok(true);
+            }
+            if seen.insert(cpv.clone()) {
+                frontier.push(cpv);
             }
         }
         while let Some(cpv) = frontier.pop() {

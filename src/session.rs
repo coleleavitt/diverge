@@ -806,6 +806,9 @@ impl Session {
         }
         params = params.with_protected_atoms(protected_atoms);
         if let Some(profile) = &self.profile {
+            params = params.with_system_atoms(profile.system_set.clone());
+        }
+        if let Some(profile) = &self.profile {
             params = params
                 .with_soname_provided(profile.soname_provided())
                 .expect("stacked profile soname.provided rows are valid")

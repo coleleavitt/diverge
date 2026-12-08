@@ -552,5 +552,85 @@
         "sys-apps/e"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a merge's weak blocker hit an installed package that an @selected atom matched while a merge in another slot also satisfied that atom (e.g. world dev-libs/B, installed B:1, merging B:2 with !B:1), the port's final_graph_needs counted every installed match of a required-set atom as needed and failed with Blocked, while Portage's _serialize_tasks only refuses when no other graph_db package matches the @selected atom (and its complete-mode retry keeps only the package the SetArg selects), so it schedules [uninstall]B-1 and succeeds.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/B:1 dev-libs/B:2"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/B"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a merge's weak blocker hit an installed package that an @selected atom matched while a merge in another slot also satisfied that atom (e.g. world dev-libs/B, installed B:1, merging B:2 with !B:1), the port's final_graph_needs counted every installed match of a required-set atom as needed and failed with Blocked, while Portage's _serialize_tasks only refuses when no other graph_db package matches the @selected atom (and its complete-mode retry keeps only the package the SetArg selects), so it schedules [uninstall]B-1 and succeeds.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-0": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/B:1 dev-libs/B:2"
+        },
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/B:1 dev-libs/B:2"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "USE": ""
+        },
+        "dev-libs/A-0": {
+          "EAPI": "5",
+          "USE": "",
+          "RDEPEND": "dev-libs/B:1"
+        }
+      },
+      "world": [
+        "dev-libs/B",
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/A"
+      ]
+    }
   }
 ]
