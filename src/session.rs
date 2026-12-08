@@ -11153,29 +11153,40 @@ fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUs
         .collect();
     let adjustments = adjustments.join(" ");
     let cpv = change.cpv.as_str();
-    let slot_of = |cpv: &str| {
-        session
-            .available
-            .metadata(cpv)
+    let slot_of = |metadata: Option<&crate::dbapi::PackageMetadata>| {
+        metadata
             .and_then(|metadata| metadata.slot.as_deref())
             .map_or("0", |slot| slot.split('/').next().unwrap_or(slot))
             .to_string()
     };
     let cp = crate::version::split_cpv(cpv).0;
-    let newer: Vec<String> = Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS)
-        .map(|atom| {
-            let visible = resolver.visible_matches(&atom);
-            visible
-                .iter()
-                .position(|other| other == cpv)
-                .map(|index| visible[index + 1..].to_vec())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    let slot = slot_of(cpv);
-    if newer.is_empty() {
+    // check_if_latest walks every db of the depgraph's _filtered_trees
+    // ("dbs": the ebuilds and the installed packages), keeping the packages
+    // _pkg_visibility_check accepts; an installed package is visible
+    // whatever its keywords.
+    let mut newer_slots: Vec<String> = Vec::new();
+    if let Ok(atom) = Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS) {
+        let ebuilds = resolver
+            .visible_matches(&atom)
+            .into_iter()
+            .map(|other| (slot_of(session.available.metadata(&other)), other));
+        let installed = resolver
+            .installed_visible_matches(&atom)
+            .into_iter()
+            .map(|other| (slot_of(session.installed.metadata(&other)), other));
+        newer_slots.extend(
+            ebuilds
+                .chain(installed)
+                .filter(|(_, other)| {
+                    crate::version::cpv_cmp(other, cpv) == std::cmp::Ordering::Greater
+                })
+                .map(|(slot, _)| slot),
+        );
+    }
+    let slot = slot_of(session.available.metadata(cpv));
+    if newer_slots.is_empty() {
         format!(">={cpv} {adjustments}\n")
-    } else if newer.iter().all(|other| slot_of(other) != slot) {
+    } else if newer_slots.iter().all(|other| *other != slot) {
         format!(">={cpv}:{slot} {adjustments}\n")
     } else {
         format!("={cpv} {adjustments}\n")
