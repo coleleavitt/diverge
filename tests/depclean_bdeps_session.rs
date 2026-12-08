@@ -24,6 +24,7 @@ fn depclean_with_bdeps_n_drops_build_only_dependencies() {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: HashMap::new(),
         available: PackageDb::new(),
         installed,

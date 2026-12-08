@@ -42,86 +42,374 @@ const FAKEROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_BASH_SYNTAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
-const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
-    "BASH.*",
-    "COMP_.*",
-    "DIVERGE_.*",
-    "DISTCC_SOCKS_PROXY",
-    "HIST.*",
-    "LC_.*",
-    "LD_.*",
-    "PORTAGE_.*",
-    "SANDBOX_.*",
-    "___.*",
-    "CDPATH",
-    "CHILD_MAX",
-    "COLUMNS",
-    "COPROC",
+/// phase-functions.sh:17-37 `portage_readonly_vars`.
+const PORTAGE_READONLY_VARS: &[&str] = &[
+    "D",
+    "EBUILD_PHASE_FUNC",
+    "EBUILD_SH_ARGS",
+    "EBUILD_PHASE",
+    "EMERGE_FROM",
+    "EBUILD",
+    "EROOT",
+    "ED",
+    "FILESDIR",
+    "MERGE_TYPE",
+    "PORTAGE_EBUILD_EXTRA_SOURCE",
+    "PORTAGE_EBUILD_EXIT_FD",
+    "PORTAGE_EBUILD_EXIT_FILE",
+    "PORTAGE_ECLASS_LOCATIONS",
+    "PORTAGE_IPC_ALIVE_FD",
+    "PORTAGE_EXPLICIT_INHERIT",
+    "PORTAGE_OVERRIDE_EPREFIX",
+    "PORTAGE_BINPKG_TAR_OPTS",
+    "PORTAGE_INTERNAL_CALLER",
+    "PORTAGE_ACTUAL_DISTDIR",
+    "PORTAGE_BINPKG_TMPFILE",
+    "PORTAGE_XATTR_EXCLUDE",
+    "PORTAGE_REPOSITORIES",
+    "PORTAGE_WORKDIR_MODE",
+    "PORTAGE_BINPKG_FILE",
+    "PORTAGE_BUILD_GROUP",
+    "PORTAGE_DEPCACHEDIR",
+    "PM_EBUILD_HOOK_DIR",
+    "PORTAGE_BUILD_USER",
+    "PORTAGE_CONFIGROOT",
+    "PORTAGE_IPC_DAEMON",
+    "PORTAGE_PROPERTIES",
+    "PORTAGE_PYTHONPATH",
+    "PORTAGE_UPDATE_ENV",
+    "PORTAGE_REPO_NAME",
+    "PORTAGE_ARCHLIST",
+    "PORTAGE_BIN_PATH",
+    "PORTAGE_BUILDDIR",
+    "PORTAGE_COLORMAP",
+    "PORTAGE_INST_GID",
+    "PORTAGE_INST_UID",
+    "PORTAGE_LOG_FILE",
+    "PORTAGE_PYM_PATH",
+    "PORTAGE_RESTRICT",
+    "PORTAGE_USERNAME",
+    "PORTAGE_GRPNAME",
+    "PORTAGE_VERBOSE",
+    "PORTAGE_BASHRC",
+    "PORTAGE_PYTHON",
+    "PORTAGE_TMPDIR",
+    "PORTAGE_DEBUG",
+    "PORTAGE_IUSE",
+    "PORTAGE_GID",
+    "REPLACED_BY_VERSION",
+    "REPLACING_VERSIONS",
+    "T",
+    "WORKDIR",
+    "__PORTAGE_TEST_HARDLINK_LOCKS",
+    "__PORTAGE_HELPER",
+    "portage_mutable_filtered_vars",
+    "portage_saved_readonly_vars",
+    "portage_readonly_metadata",
+    "portage_readonly_vars",
+];
+
+/// The variables __filter_readonly_variables takes for bash's own: what a
+/// hygienic bash sets (phase-functions.sh:104-109, without PATH and SHELL,
+/// :91) and the ones it lists (:116-131).
+const BASH_VARS: &[&str] = &[
+    "BASH",
+    "BASHOPTS",
+    "BASHPID",
+    "BASH_ALIASES",
+    "BASH_ARGC",
+    "BASH_ARGV",
+    "BASH_ARGV0",
+    "BASH_CMDS",
+    "BASH_COMMAND",
+    "BASH_EXECUTION_STRING",
+    "BASH_LINENO",
+    "BASH_MONOSECONDS",
+    "BASH_SOURCE",
+    "BASH_SUBSHELL",
+    "BASH_VERSINFO",
+    "BASH_VERSION",
+    "COMP_WORDBREAKS",
     "DIRSTACK",
-    "ENV",
     "EPOCHREALTIME",
     "EPOCHSECONDS",
     "EUID",
-    "EXECIGNORE",
-    "FCEDIT",
-    "FIGNORE",
-    "FUNCNAME",
-    "FUNCNEST",
-    "GLOBIGNORE",
-    "GLOBSORT",
     "GROUPS",
-    "HOME",
-    "HOSTFILE",
+    "HISTCMD",
     "HOSTNAME",
     "HOSTTYPE",
     "IFS",
-    "IGNOREEOF",
-    "INPUTRC",
-    "INSIDE_EMACS",
-    "LANG",
     "LINENO",
-    "LINES",
     "MACHTYPE",
-    "MAIL",
-    "MAILCHECK",
-    "MAILPATH",
-    "MAPFILE",
-    "OLDPWD",
-    "OPTARG",
     "OPTERR",
     "OPTIND",
     "OSTYPE",
-    "PATH",
     "PIPESTATUS",
-    "POSIXLY_CORRECT",
     "PPID",
+    "PS4",
+    "PWD",
+    "RANDOM",
+    "SECONDS",
+    "SHELLOPTS",
+    "SHLVL",
+    "SRANDOM",
+    "TERM",
+    "UID",
+    "_",
+    "BASH_LOADABLES_PATH",
+    "BASH_XTRACEFD",
+    "BASH_REMATCH",
+    "BASH_TRAPSIG",
+    "BASH_COMPAT",
+    "BASH_ENV",
+    "COMP_CWORD",
+    "COMP_POINT",
+    "COMP_WORDS",
+    "CHILD_MAX",
+    "COMPREPLY",
+    "COMP_LINE",
+    "COMP_TYPE",
+    "COMP_KEY",
+    "COLUMNS",
+    "CDPATH",
+    "COPROC",
+    "EXECIGNORE",
+    "ENV",
+    "FUNCNAME",
+    "FUNCNEST",
+    "FIGNORE",
+    "FCEDIT",
+    "GLOBIGNORE",
+    "GLOBSORT",
+    "HISTTIMEFORMAT",
+    "HISTFILESIZE",
+    "HISTCONTROL",
+    "HISTIGNORE",
+    "HISTFILE",
+    "HISTSIZE",
+    "HOSTFILE",
+    "HOME",
+    "INSIDE_EMACS",
+    "IGNOREEOF",
+    "INPUTRC",
+    "LINES",
+    "MAILCHECK",
+    "MAILPATH",
+    "MAPFILE",
+    "MAIL",
+    "OLDPWD",
+    "OPTARG",
+    "POSIXLY_CORRECT",
     "PROMPT_COMMAND",
     "PROMPT_DIRTRIM",
     "PS0",
     "PS1",
     "PS2",
     "PS3",
-    "PS4",
-    "PWD",
-    "RANDOM",
     "READLINE_ARGUMENT",
+    "READLINE_POINT",
     "READLINE_LINE",
     "READLINE_MARK",
-    "READLINE_POINT",
     "REPLY",
-    "SECONDS",
-    "SHELL",
-    "SHELLOPTS",
-    "SHLVL",
-    "SRANDOM",
     "TIMEFORMAT",
     "TMPDIR",
     "TMOUT",
-    "UID",
-    "_",
     "auto_resume",
     "histchars",
+    "BASH_FUNC_.*",
 ];
+
+/// The variables save-ebuild-env.sh's __save_ebuild_env unsets before it
+/// writes the environment (save-ebuild-env.sh:47-176).
+const SAVE_EBUILD_ENV_UNSET: &[&str] = &[
+    "BLOCK_SIZE",
+    "COLORTERM",
+    "COLUMNS",
+    "DF_BLOCK_SIZE",
+    "DU_BLOCK_SIZE",
+    "HOME",
+    "LS_BLOCK_SIZE",
+    "LS_COLORS",
+    "POSIXLY_CORRECT",
+    "PWD",
+    "QUOTING_STYLE",
+    "TABSIZE",
+    "TERM",
+    "TIME_STYLE",
+    "TMPDIR",
+    "DISPLAY",
+    "EDITOR",
+    "LESS",
+    "LESSOPEN",
+    "LOGNAME",
+    "PAGER",
+    "TERMCAP",
+    "USER",
+    "ftp_proxy",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSH_.*",
+    "XDG_CONFIG_.*",
+    "XDG_CURRENT_.*",
+    "XDG_DATA_.*",
+    "XDG_MENU_.*",
+    "XDG_RUNTIME_.*",
+    "XDG_SEAT_.*",
+    "XDG_SESSION_.*",
+    "CVS_RSH",
+    "ECHANGELOG_USER",
+    "GPG_AGENT_INFO",
+    "SHELL_SETS_TITLE",
+    "STY",
+    "WINDOW",
+    "XAUTHORITY",
+    "XDG_VTNR",
+    "ACCEPT_LICENSE",
+    "BUILD_PREFIX",
+    "DISTDIR",
+    "DOC_SYMLINKS_DIR",
+    "EBUILD_FORCE_TEST",
+    "FAKEROOTKEY",
+    "LD_PRELOAD",
+    "NOCOLOR",
+    "NO_COLOR",
+    "PKGDIR",
+    "PKGUSE",
+    "PKG_LOGDIR",
+    "PKG_TMPDIR",
+    "PORTAGE_BASHRC_FILES",
+    "PORTAGE_COMPRESS",
+    "PORTAGE_COMPRESS_EXCLUDE_SUFFIXES",
+    "PORTAGE_DOHTML_UNWARNED_SKIPPED_EXTENSIONS",
+    "PORTAGE_DOHTML_UNWARNED_SKIPPED_FILES",
+    "PORTAGE_DOHTML_WARN_ON_SKIPPED_FILES",
+    "PORTAGE_QUIET",
+    "PORTAGE_SANDBOX_DENY",
+    "PORTAGE_SANDBOX_PREDICT",
+    "PORTAGE_SANDBOX_READ",
+    "PORTAGE_SANDBOX_WRITE",
+    "PORTAGE_SOCKS5_PROXY",
+    "PREROOTPATH",
+    "ROOT",
+    "ROOTPATH",
+    "RPMDIR",
+    "USE_EXPAND",
+    "COLS",
+    "EBUILD_MASTER_PID",
+    "ECLASS_DEPTH",
+    "ENDCOL",
+    "LAST_E_CMD",
+    "LAST_E_LEN",
+    "MISC_FUNCTIONS_ARGS",
+    "MOPREFIX",
+    "PORTAGE_BASHRCS_SOURCED",
+    "PORTAGE_COLOR_BAD",
+    "PORTAGE_COLOR_BRACKET",
+    "PORTAGE_COLOR_ERR",
+    "PORTAGE_COLOR_GOOD",
+    "PORTAGE_COLOR_HILITE",
+    "PORTAGE_COLOR_INFO",
+    "PORTAGE_COLOR_LOG",
+    "PORTAGE_COLOR_NORMAL",
+    "PORTAGE_COLOR_QAWARN",
+    "PORTAGE_COLOR_WARN",
+    "PORTAGE_NONFATAL",
+    "QA_INTERCEPTORS",
+    "RC_ENDCOL",
+    "TEMP",
+    "TMP",
+    "XARGS",
+    "_RC_GET_KV_CACHE",
+    "INSTALL_MASK",
+    "PKG_INSTALL_MASK",
+    "CCACHE_.*",
+    "DISTCC_.*",
+];
+
+/// How a saved environment is filtered (__filter_readonly_variables'
+/// options).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedEnvironmentFilter {
+    /// After a phase: `__save_ebuild_env | __filter_readonly_variables
+    /// --filter-features` (phase-functions.sh:1209-1210).
+    AfterPhase,
+    /// An installed package's environment.bz2 loaded for pkg_prerm and the
+    /// like: __preprocess_ebuild_env's `--filter-features --filter-locale
+    /// --filter-path --filter-sandbox` (phase-functions.sh:205), then
+    /// __save_ebuild_env.
+    Preprocess,
+}
+
+/// The names (exact, or with a trailing `.*`) a saved environment drops:
+/// __filter_readonly_variables' filtered_vars (phase-functions.sh:132-191)
+/// for `eapi`, what __save_ebuild_env unsets, and the driver's own
+/// `DIVERGE_*`/`__DIVERGE_*` state.
+fn saved_environment_filters(
+    eapi: Option<u8>,
+    filter: SavedEnvironmentFilter,
+) -> Vec<&'static str> {
+    let mut filters: Vec<&str> = Vec::new();
+    filters.extend(PORTAGE_READONLY_VARS);
+    filters.push("_portage_filter_opts");
+    filters.extend(BASH_VARS);
+    filters.push("___.*");
+    filters.push("SYSROOT");
+    // ___eapi_has_BROOT, ___eapi_has_prefix_variables, ___eapi_has_SYSROOT
+    // and ___eapi_has_PORTDIR_ECLASSDIR (bin/eapi.sh).
+    let eapi = eapi.unwrap_or(0);
+    if eapi >= 7 {
+        filters.push("BROOT");
+    }
+    if eapi >= 3 {
+        filters.extend(["ED", "EPREFIX", "EROOT"]);
+        if eapi >= 7 {
+            filters.push("ESYSROOT");
+        }
+    }
+    if eapi < 7 {
+        filters.extend(["PORTDIR", "ECLASSDIR"]);
+    }
+    filters.extend(["FEATURES", "PORTAGE_FEATURES"]);
+    match filter {
+        SavedEnvironmentFilter::AfterPhase => filters.extend([
+            "SANDBOX_DEBUG_LOG",
+            "SANDBOX_DISABLED",
+            "SANDBOX_ACTIVE",
+            "SANDBOX_BASHRC",
+            "SANDBOX_LIB",
+            "SANDBOX_LOG",
+            "SANDBOX_ON",
+        ]),
+        SavedEnvironmentFilter::Preprocess => {
+            filters.push("SANDBOX_.*");
+            filters.push("PATH");
+            filters.extend([
+                "LC_MESSAGES",
+                "LC_MONETARY",
+                "LC_COLLATE",
+                "LC_NUMERIC",
+                "LC_CTYPE",
+                "LC_PAPER",
+                "LC_TIME",
+                "LC_ALL",
+                "LANG",
+                "LOCPATH",
+            ]);
+        }
+    }
+    // portage_mutable_filtered_vars and portage_saved_readonly_vars
+    // (phase-functions.sh:39-47, 186-190; EMERGE_FROM is never "binary"
+    // for an ebuild phase here).
+    filters.extend([
+        "AA", "HOSTNAME", "A", "CATEGORY", "PVR", "PF", "PN", "PR", "PV", "P",
+    ]);
+    filters.extend(SAVE_EBUILD_ENV_UNSET);
+    filters.extend(["DIVERGE_.*", "__DIVERGE_.*"]);
+    filters.sort_unstable();
+    filters.dedup();
+    filters
+}
 
 /// Failure from a bounded `bash -n` source validation.
 #[derive(Debug)]
@@ -998,26 +1286,26 @@ insinto() { if [ "$1" = "/" ]; then __E_INSDESTTREE=""; else __E_INSDESTTREE="$1
 exeinto() { if [ "$1" = "/" ]; then __E_EXEDESTTREE=""; else __E_EXEDESTTREE="$1"; fi; }
 docinto() { if [ "$1" = "/" ]; then __E_DOCDESTTREE=""; else __E_DOCDESTTREE="/${1#/}"; fi; }
 
-dodir() { mkdir -p $DIROPTIONS "${D%/}/${1#/}" || die "dodir $1"; while [ $# -gt 1 ]; do shift; mkdir -p $DIROPTIONS "${D%/}/${1#/}" || die "dodir $1"; done; }
+dodir() { mkdir -p $DIROPTIONS "${__DIVERGE_ED}/${1#/}" || die "dodir $1"; while [ $# -gt 1 ]; do shift; mkdir -p $DIROPTIONS "${__DIVERGE_ED}/${1#/}" || die "dodir $1"; done; }
 # Portage bin/ebuild-helpers/keepdir: the marker is .keep_<category>_<PN>-<SLOT>.
-keepdir() { for d in "$@"; do dodir "$d"; : >> "${D%/}/${d#/}/.keep_${CATEGORY}_${PN}-${SLOT%/*}" || die "keepdir $d"; done; }
+keepdir() { for d in "$@"; do dodir "$d"; : >> "${__DIVERGE_ED}/${d#/}/.keep_${CATEGORY}_${PN}-${SLOT%/*}" || die "keepdir $d"; done; }
 
-dobin() { dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${D%/}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
-dosbin() { dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${D%/}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
-doexe() { dodir "${__E_EXEDESTTREE}"; for f in "$@"; do install $EXEOPTIONS "$f" "${D%/}/${__E_EXEDESTTREE#/}/" || die "doexe $f"; done; }
+dobin() { dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
+dosbin() { dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
+doexe() { dodir "${__E_EXEDESTTREE}"; for f in "$@"; do install $EXEOPTIONS "$f" "${__DIVERGE_ED}/${__E_EXEDESTTREE#/}/" || die "doexe $f"; done; }
 doins() {
 	local recur=
 	if [ "$1" = "-r" ]; then recur=1; shift; fi
 	dodir "${__E_INSDESTTREE}"
 	for f in "$@"; do
 		if [ -d "$f" ] && [ -n "$recur" ]; then
-			cp -R "$f" "${D%/}/${__E_INSDESTTREE#/}/" || die "doins -r $f"
+			cp -R "$f" "${__DIVERGE_ED}/${__E_INSDESTTREE#/}/" || die "doins -r $f"
 		else
-			install $INSOPTIONS "$f" "${D%/}/${__E_INSDESTTREE#/}/" || die "doins $f"
+			install $INSOPTIONS "$f" "${__DIVERGE_ED}/${__E_INSDESTTREE#/}/" || die "doins $f"
 		fi
 	done
 }
-dolib() { dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${D%/}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
+dolib() { dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
 dolib_so() { dolib "$@"; }
 dolib_a() { dolib "$@"; }
 # Portage bin/ebuild-helpers/dosym; -r (EAPI 8) makes the target relative.
@@ -1037,10 +1325,10 @@ dosym() {
 		tgt=$(realpath -m -s --relative-to="${linkdir}" "${tgt}") || die "dosym -r ${1}"
 	fi
 	dodir "$(dirname "/${lnk#/}")"
-	ln -snf -- "${tgt}" "${D%/}/${lnk#/}" || die "dosym ${tgt} ${lnk}"
+	ln -snf -- "${tgt}" "${__DIVERGE_ED}/${lnk#/}" || die "dosym ${tgt} ${lnk}"
 }
 dodoc() {
-	local recursive= file destination=${D%/}/usr/share/doc/${PF:-pkg}${__E_DOCDESTTREE}
+	local recursive= file destination=${__DIVERGE_ED}/usr/share/doc/${PF:-pkg}${__E_DOCDESTTREE}
 	[[ ${1:-} != -r ]] || { recursive=1; shift; }
 	mkdir -p "${destination}" || die "dodoc: could not create destination"
 	for file in "$@"; do
@@ -1076,8 +1364,8 @@ doman() {
 		fi
 		if [[ ${mandir} == *man[0-9n] ]]; then
 			if [[ -s ${x} ]]; then
-				install -d "${D%/}/usr/share/man/${mandir}" && \
-					install -m0644 "${x}" "${D%/}/usr/share/man/${mandir}/${name}" || ret=1
+				install -d "${__DIVERGE_ED}/usr/share/man/${mandir}" && \
+					install -m0644 "${x}" "${__DIVERGE_ED}/usr/share/man/${mandir}/${name}" || ret=1
 			elif [[ ! -e ${x} ]]; then
 				echo "!!! doman: ${x} does not exist" 1>&2
 				ret=1
@@ -1165,8 +1453,8 @@ doinitd() {
 }
 doinfo() {
 	(( $# >= 1 )) || die "doinfo: at least one argument needed"
-	install -d "${D%/}/usr/share/info" || die "doinfo: failed to install ${D%/}/usr/share/info"
-	install -m0644 "$@" "${D%/}/usr/share/info" || die "doinfo failed"
+	install -d "${__DIVERGE_ED}/usr/share/info" || die "doinfo: failed to install ${__DIVERGE_ED}/usr/share/info"
+	install -m0644 "$@" "${__DIVERGE_ED}/usr/share/info" || die "doinfo failed"
 }
 domo() {
 	(( ${EAPI:-0} <= 8 )) || die "'domo' has been banned for EAPI '${EAPI}'"
@@ -1175,7 +1463,7 @@ domo() {
 	(( ${EAPI:-0} >= 7 )) || tree=/usr
 	for x in "$@"; do
 		if [[ -e ${x} ]]; then
-			dir="${D%/}/${tree#/}/share/locale/$(basename "${x%.*}")/LC_MESSAGES"
+			dir="${__DIVERGE_ED}/${tree#/}/share/locale/$(basename "${x%.*}")/LC_MESSAGES"
 			install -d "${dir}" && install -m0644 "${x}" "${dir}/${MOPREFIX:-${PN}}.mo" || ret=1
 		else
 			echo "!!! domo: ${x} does not exist" 1>&2
@@ -1184,11 +1472,11 @@ domo() {
 	done
 	(( ret == 0 )) || die "domo failed"
 }
-fperms() { local mode="$1"; shift; for f in "$@"; do chmod "$mode" "${D%/}/${f#/}" || die "fperms $f"; done; }
+fperms() { local mode="$1"; shift; for f in "$@"; do chmod "$mode" "${__DIVERGE_ED}/${f#/}" || die "fperms $f"; done; }
 fowners() {
 	local owner=$1 file
 	shift
-	for file in "$@"; do chown "${owner}" "${D%/}/${file#/}" || return; done
+	for file in "$@"; do chown "${owner}" "${__DIVERGE_ED}/${file#/}" || return; done
 }
 einstalldocs() (
 	(( ${EAPI:-0} >= 6 )) || die "einstalldocs() not supported in EAPI ${EAPI:-0}"
@@ -1400,29 +1688,29 @@ __diverge_builtin_install_qa() {
 		die "Aborting due to QA concerns: files installed in \${D}/\${D}"
 	fi
 	for directory in etc/app-defaults usr/man usr/info usr/X11R6 usr/doc usr/locale; do
-		[[ ! -d ${D%/}/${directory} ]] || \
+		[[ ! -d ${__DIVERGE_ED}/${directory} ]] || \
 			eqawarn "QA Notice: deprecated directories: /${directory}"
 	done
 	for directory in var/cache var/lock var/run var/tmp run; do
-		[[ -d ${D%/}/${directory} && ! -L ${D%/}/${directory} ]] || continue
-		if [[ -n $(find "${D%/}/${directory}" -mindepth 1 -print -quit) ]]; then
+		[[ -d ${__DIVERGE_ED}/${directory} && ! -L ${__DIVERGE_ED}/${directory} ]] || continue
+		if [[ -n $(find "${__DIVERGE_ED}/${directory}" -mindepth 1 -print -quit) ]]; then
 			eqawarn "QA Notice: /${directory} contains paths that should be created at runtime"
 		fi
 	done
 	while IFS= read -r -d '' file; do
-		eqawarn "QA Notice: world writable file: /${file#"${D%/}/"}"
-	done < <(find "${D%/}" -type f -perm -0002 -print0)
+		eqawarn "QA Notice: world writable file: /${file#"${__DIVERGE_ED}/"}"
+	done < <(find "${__DIVERGE_ED}" -type f -perm -0002 -print0)
 	while IFS= read -r -d '' file; do
-		eqawarn "QA Notice: setid and world writable file: /${file#"${D%/}/"}"
+		eqawarn "QA Notice: setid and world writable file: /${file#"${__DIVERGE_ED}/"}"
 		die "Unsafe setid and world writable file found in \${D}"
-	done < <(find "${D%/}" -type f \( -perm -2002 -o -perm -4002 \) -print0)
+	done < <(find "${__DIVERGE_ED}" -type f \( -perm -2002 -o -perm -4002 \) -print0)
 	if (( ${EAPI:-0} >= 8 )) || __diverge_env_has_word strict-keepdir "${FEATURES:-}"; then
-		find "${D%/}" -depth -mindepth 1 -type d -empty -delete || \
+		find "${__DIVERGE_ED}" -depth -mindepth 1 -type d -empty -delete || \
 			die "failed to remove empty install directories"
 	else
 		while IFS= read -r -d '' directory; do
-			eqawarn "QA Notice: empty directory installed to /var: /${directory#"${D%/}/"}"
-		done < <(find "${D%/}/var" -depth -mindepth 1 -type d -empty -print0 2>/dev/null)
+			eqawarn "QA Notice: empty directory installed to /var: /${directory#"${__DIVERGE_ED}/"}"
+		done < <(find "${__DIVERGE_ED}/var" -depth -mindepth 1 -type d -empty -print0 2>/dev/null)
 	fi
 }
 __diverge_path_selected() {
@@ -1442,7 +1730,7 @@ __diverge_fix_compressed_symlinks() {
 			[[ ${link} != *"${suffix}" ]] || continue
 			target=$(readlink -- "${link}") || die "could not read symlink ${link}"
 			if [[ ${target} == /* ]]; then
-				compressed=${D%/}${target}${suffix}
+				compressed=${__DIVERGE_ED}${target}${suffix}
 			else
 				compressed=${link%/*}/${target}${suffix}
 			fi
@@ -1450,7 +1738,7 @@ __diverge_fix_compressed_symlinks() {
 			rm -f -- "${link}" && ln -snf -- "${target}${suffix}" "${link}${suffix}" || \
 				die "could not repair compressed symlink ${link}"
 			changed=1
-		done < <(find "${D%/}" -type l -print0)
+		done < <(find "${__DIVERGE_ED}" -type l -print0)
 		[[ -n ${changed} ]] || return 0
 	done
 	die "too many levels of compressed symlink indirection"
@@ -1473,12 +1761,12 @@ __diverge_compress_image() {
 	esac
 	for info_suffix in '' .info; do
 		for compressed in '' .Z .gz .bz2 .lzma .lz .xz .zst; do
-			rm -f -- "${D%/}/usr/share/info/dir${info_suffix}${compressed}" || \
+			rm -f -- "${__DIVERGE_ED}/usr/share/info/dir${info_suffix}${compressed}" || \
 				die "could not remove generated info index"
 		done
 	done
 	while IFS= read -r -d '' file; do
-		relative=/${file#"${D%/}/"}
+		relative=/${file#"${__DIVERGE_ED}/"}
 		__diverge_path_selected "${relative}" "${PORTAGE_DOCOMPRESS[@]}" || continue
 		! __diverge_path_selected "${relative}" "${PORTAGE_DOCOMPRESS_SKIP[@]}" || continue
 		case ${file} in *.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.zip) continue ;; esac
@@ -1490,55 +1778,119 @@ __diverge_compress_image() {
 			zstd) "${compressor[@]}" -q -f --rm -- "${file}" ;;
 			*) return 1 ;;
 		esac || die "failed to compress ${relative}"
-	done < <(find "${D%/}" -type f -print0)
+	done < <(find "${__DIVERGE_ED}" -type f -print0)
 	__diverge_fix_compressed_symlinks "${suffix}"
 }
 __diverge_strip_image() {
+	# bin/estrip, for the files dostrip selects (EAPI 7, --queue/--ignore/
+	# --dequeue) or every one (--prepallstrip, with STRIP_MASK).
 	if __diverge_env_has_word nostrip "${FEATURES:-}" \
 		|| __diverge_env_has_word strip "${PORTAGE_RESTRICT:-}"; then
 		mkdir -p "${PORTAGE_BUILDDIR}/build-info" || die "could not create build-info"
 		: > "${PORTAGE_BUILDDIR}/build-info/DEBUGBUILD" || die "could not record DEBUGBUILD"
 		return 0
 	fi
-	local file relative magic debug split=
-	local -a strip_command=() objcopy_command=()
-	read -r -a strip_command <<< "${STRIP:-strip}"
-	command -v -- "${strip_command[0]}" >/dev/null || die "strip command is unavailable"
+	local file relative description debug split= banner=1 bin key was_writable glob masked
+	local safe_flags def_flags
+	local -A name_of=()
+	local -a strip_flags=() safe_strip_flags=()
+	# estrip:470-476: the ${CHOST}-prefixed tools when they exist.
+	for bin in objcopy ranlib readelf strip "${CHOST:+${CHOST}-}"{objcopy,ranlib,readelf,strip}; do
+		key=${bin#"${CHOST}-"}
+		if [[ -z ${name_of[${key}]} ]] || hash "${bin}" 2>/dev/null; then
+			name_of[${key}]=${bin}
+		fi
+	done
+	# estrip:496-513.
+	case $("${name_of[strip]}" --version 2>/dev/null) in
+		*elfutils*)
+			safe_flags=
+			def_flags=--remove-comment
+			;;
+		*GNU*)
+			safe_flags="--strip-unneeded -N __gentoo_check_ldflags__"
+			def_flags="-R .comment -R .GCC.command.line -R .note.gnu.gold-version"
+			;;
+	esac
+	read -rd '' -a strip_flags <<< "${PORTAGE_STRIP_FLAGS-${safe_flags} ${def_flags}}" || :
+	read -rd '' -a safe_strip_flags <<< "${safe_flags}" || :
 	if __diverge_env_has_word splitdebug "${FEATURES:-}" \
 		&& ! __diverge_env_has_word splitdebug "${PORTAGE_RESTRICT:-}"; then
 		split=1
-		read -r -a objcopy_command <<< "${OBJCOPY:-objcopy}"
-		command -v -- "${objcopy_command[0]}" >/dev/null || die "objcopy command is unavailable"
 	fi
 	while IFS= read -r -d '' file; do
-		relative=/${file#"${D%/}/"}
+		relative=/${file#"${__DIVERGE_ED}/"}
 		case ${relative} in /usr/lib/debug/*|/usr/src/debug/*) continue ;; esac
-		__diverge_path_selected "${relative}" "${PORTAGE_DOSTRIP[@]}" || continue
-		! __diverge_path_selected "${relative}" "${PORTAGE_DOSTRIP_SKIP[@]}" || continue
-		magic=
-		IFS= read -r -n 4 magic < "${file}" || :
-		[[ ${magic} == $'\177ELF' ]] || continue
-		if [[ -n ${split} ]]; then
-			debug=${D%/}/usr/lib/debug${relative}.debug
-			mkdir -p "${debug%/*}" || die "could not create splitdebug directory"
-			local -a keep_debug=( --only-keep-debug )
-			__diverge_env_has_word compressdebug "${FEATURES:-}" && \
-				keep_debug+=( --compress-debug-sections )
-			"${objcopy_command[@]}" "${keep_debug[@]}" -- "${file}" "${debug}" || \
-				die "failed to save debug information for ${relative}"
+		if (( EAPI >= 7 )); then
+			__diverge_path_selected "${relative}" "${PORTAGE_DOSTRIP[@]}" || continue
+			! __diverge_path_selected "${relative}" "${PORTAGE_DOSTRIP_SKIP[@]}" || continue
+		else
+			# estrip:618-631: STRIP_MASK globs skip a file.
+			masked=
+			while IFS= read -r -d '' glob; do
+				# shellcheck disable=2053
+				[[ ${relative} == ${glob} ]] && { masked=1; break; }
+			done < <(set -f; printf '%s\0' ${STRIP_MASK:-})
+			[[ -z ${masked} ]] || continue
 		fi
-		"${strip_command[@]}" --strip-unneeded -- "${file}" || die "failed to strip ${relative}"
-		if [[ -n ${split} ]]; then
-			"${objcopy_command[@]}" --add-gnu-debuglink="${debug}" -- "${file}" || \
-				die "failed to add debug link for ${relative}"
+		description=$(file -S "${file}" 2>/dev/null) || continue
+		# estrip:341-370 queues the ELF files install_qa_check's scanelf
+		# listed in build-info/NEEDED (every ELF object, stripped or not) and
+		# every *.a.
+		case ${description} in
+			*"current ar archive"*) [[ ${file} == *.a ]] || continue ;;
+			*ELF*) ;;
+			*) continue ;;
+		esac
+		if [[ -n ${banner} ]]; then
+			__vecho "strip: ${name_of[strip]} ${strip_flags[*]}"
+			banner=
 		fi
-	done < <(find "${D%/}" -type f -print0)
+		was_writable=1
+		if [[ ! -w ${file} ]]; then
+			was_writable=
+			chmod u+w "${file}"
+		fi
+		# estrip:656-663.
+		if [[ ${description} == *"current ar archive"* ]]; then
+			__vecho "   ${relative}"
+			if [[ -z ${split} ]]; then
+				"${name_of[strip]}" -g "${file}" && "${name_of[ranlib]}" "${file}"
+			fi
+		elif [[ ${description} == *SB\ @(?(pie )executable|shared object)* \
+			|| ${description} == *"SB relocatable"* ]]; then
+			__vecho "   ${relative}"
+			local -a flags=( "${strip_flags[@]}" ) this_split=${split}
+			if [[ ${description} == *"SB relocatable"* ]]; then
+				flags=( "${safe_strip_flags[@]}" )
+				[[ ${file} == *.ko ]] || this_split=
+			fi
+			if [[ -n ${this_split} ]]; then
+				debug=${__DIVERGE_ED}/usr/lib/debug${relative}.debug
+				mkdir -p "${debug%/*}" || die "could not create splitdebug directory"
+				local -a keep_debug=( --only-keep-debug )
+				__diverge_env_has_word compressdebug "${FEATURES:-}" && \
+					keep_debug+=( --compress-debug-sections )
+				"${name_of[objcopy]}" "${keep_debug[@]}" "${file}" "${debug}" || \
+					die "failed to save debug information for ${relative}"
+				chmod a-x,o-w "${debug}"
+			fi
+			"${name_of[strip]}" "${flags[@]}" "${file}"
+			if [[ -n ${this_split} ]]; then
+				"${name_of[objcopy]}" --add-gnu-debuglink="${debug}" "${file}"
+			fi
+		fi
+		[[ -n ${was_writable} ]] || chmod u-w "${file}"
+	done < <(find "${__DIVERGE_ED}" -type f -print0 | LC_ALL=C sort -z)
 }
 __diverge_install_postprocess() {
 	if [[ -e ${PORTAGE_BUILDDIR}/.instprepped ]]; then
 		einfo "${PF} is already instprepped; skipping"
 		return 0
 	fi
+	# misc-functions.sh install_qa_check: an image without ${ED} (nothing
+	# installed under the prefix) gets an empty one.
+	[[ ! -d ${__DIVERGE_ED} && -d ${D} ]] && dodir /
 	__diverge_builtin_install_qa
 	__diverge_install_qa_hooks
 	__diverge_env_has_word binpkg-docompress "${FEATURES:-}" && __diverge_compress_image
@@ -1595,6 +1947,15 @@ has() { local n="$1"; shift; for x in "$@"; do [ "$x" = "$n" ] && return 0; done
 use() {
 	local invert=0 flag="$1" enabled=1 x
 	if [[ ${flag} == !* ]]; then flag=${flag:1}; invert=1; fi
+	# phase-helpers.sh:256-282: outside the depend phase a flag must be in
+	# IUSE_EFFECTIVE (config.setcpv's ___in_portage_iuse), strictly from
+	# EAPI 5 on. Before EAPI 5 Portage matches its implicit-IUSE regex
+	# (PORTAGE_IUSE) and only warns; this port has no such regex, so it
+	# leaves those EAPIs unchecked.
+	if [[ ${EBUILD_PHASE:-depend} != depend && -n ${IUSE_EFFECTIVE+set} ]] \
+		&& [[ " ${IUSE_EFFECTIVE} " != *" ${flag} "* ]]; then
+		die "USE Flag '${flag}' not in IUSE for ${CATEGORY}/${PF}"
+	fi
 	for x in ${USE}; do
 		if [[ ${x} == "${flag}" ]]; then enabled=0; break; fi
 	done
@@ -1616,6 +1977,183 @@ if (( EAPI >= 5 )); then
 		return 0
 	}
 fi
+# isolated-functions.sh:668-671.
+contains_word() {
+	local IFS
+	[[ $1 == +([![:space:]]) && " ${*:2} " == *[[:space:]]"$1"[[:space:]]* ]]
+}
+# isolated-functions.sh:633-662: eclass debug output goes to
+# ${T}/eclass-debug.log (and ECLASS_DEBUG_OUTPUT).
+debug-print() {
+	[[ ${EBUILD_PHASE} = depend || ! -d ${T} || ${#} -eq 0 ]] && return 0
+	if [[ ${ECLASS_DEBUG_OUTPUT} == on ]]; then
+		printf 'debug: %s\n' "${@}" >&2
+	elif [[ -n ${ECLASS_DEBUG_OUTPUT} ]]; then
+		printf 'debug: %s\n' "${@}" >> "${ECLASS_DEBUG_OUTPUT}"
+	fi
+	if [[ -w ${T} ]]; then
+		printf '%s\n' "${@}" >> "${T}/eclass-debug.log"
+		chgrp "${PORTAGE_GRPNAME:-portage}" "${T}/eclass-debug.log"
+		chmod g+w "${T}/eclass-debug.log"
+	fi
+}
+debug-print-function() {
+	debug-print "${1}: entering function, parameters: ${*:2}"
+}
+debug-print-section() {
+	debug-print "now in section ${*}"
+}
+# phase-helpers.sh:288-330.
+use_with() {
+	if [[ -z "${1}" ]]; then
+		echo "!!! use_with() called without a parameter." >&2
+		echo "!!! use_with <USEFLAG> [<flagname> [value]]" >&2
+		return 1
+	fi
+	local UW_SUFFIX
+	if (( EAPI >= 4 )); then UW_SUFFIX=${3+=$3}; else UW_SUFFIX=${3:+=$3}; fi
+	local UWORD=${2:-$1}
+	if use ${1}; then
+		echo "--with-${UWORD}${UW_SUFFIX}"
+	else
+		echo "--without-${UWORD}"
+	fi
+	return 0
+}
+use_enable() {
+	if [[ -z "${1}" ]]; then
+		echo "!!! use_enable() called without a parameter." >&2
+		echo "!!! use_enable <USEFLAG> [<flagname> [value]]" >&2
+		return 1
+	fi
+	local UE_SUFFIX
+	if (( EAPI >= 4 )); then UE_SUFFIX=${3+=$3}; else UE_SUFFIX=${3:+=$3}; fi
+	local UWORD=${2:-$1}
+	if use ${1}; then
+		echo "--enable-${UWORD}${UE_SUFFIX}"
+	else
+		echo "--disable-${UWORD}"
+	fi
+	return 0
+}
+# phase-helpers.sh:126-162.
+insopts() {
+	local IFS
+	if has -s "$@"; then die "Never call insopts() with -s"; else export INSOPTIONS=$*; fi
+}
+diropts() {
+	local IFS
+	export DIROPTIONS=$*
+}
+exeopts() {
+	local IFS
+	if has -s "$@"; then die "Never call exeopts() with -s"; else export EXEOPTIONS=$*; fi
+}
+libopts() {
+	local IFS
+	if (( EAPI >= 7 )); then
+		die "'${FUNCNAME}' has been banned for EAPI '${EAPI}'"
+	elif has -s "$@"; then
+		die "Never call libopts() with -s"
+	else
+		export LIBOPTIONS=$*
+	fi
+}
+# phase-helpers.sh:965-974 (___eapi_has_get_libdir: EAPI 6 on).
+if (( EAPI >= 6 )); then
+	get_libdir() {
+		local libdir_var="LIBDIR_${ABI}"
+		local libdir="lib"
+		[[ -n ${ABI} && -n ${!libdir_var} ]] && libdir=${!libdir_var}
+		echo "${libdir}"
+	}
+	# phase-helpers.sh:1225-1236.
+	in_iuse() {
+		if [[ ! $1 ]]; then
+			printf >&2 '!!! %s\n' \
+				"in_iuse() called without a parameter." \
+				"in_iuse <USEFLAG>"
+			die "in_iuse() called without a parameter"
+		fi
+		contains_word "$1" "${IUSE_EFFECTIVE}"
+	}
+fi
+if (( EAPI >= 9 )); then
+	# phase-helpers.sh:1238-1253.
+	pipestatus() {
+		local status=( "${PIPESTATUS[@]}" )
+		local s ret=0 verbose=""
+		[[ ${1} == -v ]] && { verbose=1; shift; }
+		[[ $# -ne 0 ]] && die "usage: pipestatus [-v]"
+		for s in "${status[@]}"; do
+			[[ ${s} -ne 0 ]] && ret=${s}
+		done
+		[[ ${verbose} ]] && echo "${status[@]}"
+		return "${ret}"
+	}
+else
+	# phase-helpers.sh:31-37 (___eapi_has_assert: EAPI 0 to 8).
+	assert() {
+		local x pipestatus=( "${PIPESTATUS[@]}" )
+		for x in "${pipestatus[@]}"; do
+			[[ ${x} -eq 0 ]] || die "$@"
+		done
+	}
+fi
+# phase-helpers.sh:853-959: has_version and best_version ask the emerge
+# process (the ebuild IPC daemon's QueryCommand) through the FIFOs in
+# ${PORTAGE_BUILDDIR}/.ipc.
+___diverge_best_version_and_has_version_common() {
+	local atom root root_arg ipc=${PORTAGE_BUILDDIR}/.ipc code stdout stderr
+	case $1 in
+		--host-root|-r|-d|-b)
+			root_arg=$1
+			shift ;;
+	esac
+	atom=$1
+	shift
+	[[ $# -gt 0 ]] && die "${FUNCNAME[1]}: unused argument(s): $*"
+	case ${root_arg} in
+		"") if (( EAPI >= 3 )); then
+				root=${ROOT%/}/${EPREFIX#/}
+			else
+				root=${ROOT}
+			fi ;;
+		--host-root)
+			if (( EAPI != 5 && EAPI != 6 )); then
+				die "${FUNCNAME[1]}: option ${root_arg} is not supported with EAPI ${EAPI}"
+			fi
+			root=/${PORTAGE_OVERRIDE_EPREFIX#/} ;;
+		-r|-d|-b)
+			if (( EAPI < 7 )); then
+				die "${FUNCNAME[1]}: option ${root_arg} is not supported with EAPI ${EAPI}"
+			fi
+			case ${root_arg} in
+				-r) root=${ROOT%/}/${EPREFIX#/} ;;
+				-d) root=${ESYSROOT:-/} ;;
+				-b) root=/${PORTAGE_OVERRIDE_EPREFIX#/} ;;
+			esac ;;
+	esac
+	[[ -p ${ipc}/in && -p ${ipc}/out ]] || \
+		die "${FUNCNAME[1]}: no package database to query"
+	printf '%s\0' "${FUNCNAME[1]}" "${root}" "${atom}" > "${ipc}/in" || \
+		die "${FUNCNAME[1]}: could not send the query"
+	{ IFS= read -r -d '' code; IFS= read -r -d '' stdout; IFS= read -r -d '' stderr; } \
+		< "${ipc}/out"
+	[[ -n ${stdout} ]] && printf '%s' "${stdout}"
+	[[ -n ${stderr} ]] && printf '%s' "${stderr}" >&2
+	case ${code} in
+		0|1) return "${code}" ;;
+		2) die "${FUNCNAME[1]}: invalid atom: ${atom}" ;;
+		*) die "${FUNCNAME[1]}: unexpected ebuild-ipc exit code: ${code}" ;;
+	esac
+}
+has_version() {
+	___diverge_best_version_and_has_version_common "$@"
+}
+best_version() {
+	___diverge_best_version_and_has_version_common "$@"
+}
 emake() { "${MAKE:-make}" ${MAKEOPTS} "$@"; }
 unpack() {
 	(( $# > 0 )) || die "unpack: too few arguments"
@@ -1974,6 +2512,9 @@ pub struct EbuildSpawner {
     base_env: BTreeMap<String, String>,
     eclass_locations: Vec<PathBuf>,
     process_control: Option<ProcessGroupControl>,
+    /// Answers the phases' has_version and best_version.
+    #[cfg(unix)]
+    queries: Option<std::sync::Arc<dyn super::phase_query::PhaseQueries>>,
 }
 
 #[cfg(unix)]
@@ -2463,7 +3004,19 @@ impl EbuildSpawner {
             base_env: super::phase::minimal_base_env(),
             eclass_locations: Vec::new(),
             process_control: None,
+            #[cfg(unix)]
+            queries: None,
         }
+    }
+
+    /// Answers the phases' has_version and best_version from `queries`.
+    #[cfg(unix)]
+    pub fn with_queries(
+        mut self,
+        queries: std::sync::Arc<dyn super::phase_query::PhaseQueries>,
+    ) -> Self {
+        self.queries = Some(queries);
+        self
     }
 
     /// Adds repository roots searched by `inherit` in the supplied order.
@@ -2519,7 +3072,8 @@ impl EbuildSpawner {
 
     fn create_phase_dirs(phase: Phase, env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
         let create_image = (phase == Phase::SrcInstall).then_some("D");
-        for key in ["PORTAGE_BUILDDIR", "WORKDIR", "T"]
+        // prepare_build_dirs.py:102 creates HOME with PKG_LOGDIR and T.
+        for key in ["PORTAGE_BUILDDIR", "WORKDIR", "T", "HOME"]
             .into_iter()
             .chain(create_image)
         {
@@ -2796,71 +3350,21 @@ impl EbuildSpawner {
         })
     }
 
-    fn configure_tool(
-        env: &mut BTreeMap<String, String>,
-        key: &str,
-        chost_name: Option<&str>,
-        fallback: &str,
-        path: &str,
-        cwd: &Path,
-        phase: Phase,
-    ) -> Result<(), String> {
-        if let Some(value) = env.get(key).filter(|value| !value.is_empty()).cloned() {
-            Self::require_tool(key, &value, path, cwd, phase)?;
-            return Ok(());
-        }
-        let prefixed = env
-            .get("CHOST")
-            .filter(|chost| !chost.is_empty())
-            .zip(chost_name)
-            .map(|(chost, tool)| format!("{chost}-{tool}"));
-        if let Some(command) = prefixed.as_deref()
-            && let Some(executable) = Self::find_executable(command, path, cwd)
-        {
-            env.insert(key.to_string(), executable.to_string_lossy().into_owned());
-            return Ok(());
-        }
-        if let Some(executable) = Self::find_executable(fallback, path, cwd) {
-            env.insert(key.to_string(), executable.to_string_lossy().into_owned());
-            return Ok(());
-        }
-        Err(match prefixed {
-            Some(prefixed) => format!(
-                "required tool {key} for {} is unavailable (tried {prefixed:?}, then fallback {fallback:?})",
-                phase.func_name()
-            ),
-            None => format!(
-                "required tool {key}={fallback:?} for {} is unavailable",
-                phase.func_name()
-            ),
-        })
-    }
-
+    /// Checks that the phase's fixed tools exist before spawning it. The
+    /// toolchain itself (CC, CXX, AR, LD, MAKE, STRIP) is left to the ebuild,
+    /// its eclasses and the helpers, which pick it from ${CHOST} and the
+    /// environment as Portage's do (toolchain-funcs.eclass, estrip's
+    /// name_of): config.environ() sets none of them.
     fn validate_toolchain(
         &self,
         phase: Phase,
-        env: &mut BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
     ) -> Result<PathBuf, String> {
         let path = self.effective_path(env).to_string();
         let cwd = Self::phase_working_dir(phase, env);
         let bash = Self::require_tool("bash", "bash", &path, &cwd, phase)?;
         match phase {
-            Phase::SrcCompile => {
-                for (key, chost_name, fallback) in [
-                    ("MAKE", None, "make"),
-                    ("CC", Some("gcc"), "cc"),
-                    ("CXX", Some("g++"), "c++"),
-                    ("AR", Some("ar"), "ar"),
-                    ("LD", Some("ld"), "ld"),
-                ] {
-                    Self::configure_tool(env, key, chost_name, fallback, &path, &cwd, phase)?;
-                }
-            }
-            Phase::SrcTest => {
-                Self::configure_tool(env, "MAKE", None, "make", &path, &cwd, phase)?;
-            }
             Phase::SrcInstall => {
-                Self::configure_tool(env, "MAKE", None, "make", &path, &cwd, phase)?;
                 for tool in [
                     "install", "mkdir", "cp", "ln", "rm", "chmod", "find", "stat", "readlink",
                 ] {
@@ -2877,37 +3381,18 @@ impl EbuildSpawner {
             }
             _ => {}
         }
-        if matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package) {
-            if env
+        if matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package)
+            && env
                 .get("PORTAGE_COMPRESS")
                 .is_some_and(|value| !value.is_empty())
-            {
-                Self::require_tool(
-                    "PORTAGE_COMPRESS",
-                    &env["PORTAGE_COMPRESS"],
-                    &path,
-                    &cwd,
-                    phase,
-                )?;
-            }
-            if !env_has_token(env, "FEATURES", "nostrip")
-                && !env_has_token(env, "PORTAGE_RESTRICT", "strip")
-            {
-                Self::configure_tool(env, "STRIP", Some("strip"), "strip", &path, &cwd, phase)?;
-                if env_has_token(env, "FEATURES", "splitdebug")
-                    && !env_has_token(env, "PORTAGE_RESTRICT", "splitdebug")
-                {
-                    Self::configure_tool(
-                        env,
-                        "OBJCOPY",
-                        Some("objcopy"),
-                        "objcopy",
-                        &path,
-                        &cwd,
-                        phase,
-                    )?;
-                }
-            }
+        {
+            Self::require_tool(
+                "PORTAGE_COMPRESS",
+                &env["PORTAGE_COMPRESS"],
+                &path,
+                &cwd,
+                phase,
+            )?;
         }
         if env_has_token(env, "FEATURES", "compress-build-logs")
             || env
@@ -3132,32 +3617,31 @@ impl EbuildSpawner {
             }
         }
 
-        self.filter_saved_environment(env, &raw_environment, &environment)
-            .map_err(|error| {
-                format!(
-                    "could not filter installed environment {}: {error}",
-                    saved.display()
-                )
-            })
+        Self::filter_saved_environment(
+            env,
+            SavedEnvironmentFilter::Preprocess,
+            &raw_environment,
+            &environment,
+        )
+        .map_err(|error| {
+            format!(
+                "could not filter installed environment {}: {error}",
+                saved.display()
+            )
+        })
     }
 
     /// Filters a raw `declare -p`/`declare -f` dump into a sourceable
     /// environment file (the phase's own variables, the readonly and the
     /// shell's special ones dropped) and removes the dump.
     fn filter_saved_environment(
-        &self,
         env: &BTreeMap<String, String>,
+        filter: SavedEnvironmentFilter,
         raw_environment: &Path,
         environment: &Path,
     ) -> io::Result<()> {
-        let mut filters: Vec<String> = env.keys().chain(self.base_env.keys()).cloned().collect();
-        filters.extend(
-            SAVED_ENVIRONMENT_FILTERS
-                .iter()
-                .map(|value| value.to_string()),
-        );
-        filters.sort_unstable();
-        filters.dedup();
+        let eapi = env.get("EAPI").and_then(|eapi| eapi_number(eapi));
+        let filters = saved_environment_filters(eapi, filter);
         let filtered = (|| -> io::Result<()> {
             let input = BufReader::new(File::open(raw_environment)?);
             let output = OpenOptions::new()
@@ -3187,13 +3671,18 @@ impl EbuildSpawner {
         }
         let environment = temp_dir.join("environment");
         Self::remove_control_file(&environment, "saved environment")?;
-        self.filter_saved_environment(env, &raw_environment, &environment)
-            .map_err(|error| {
-                format!(
-                    "could not save the phase environment {}: {error}",
-                    environment.display()
-                )
-            })
+        Self::filter_saved_environment(
+            env,
+            SavedEnvironmentFilter::AfterPhase,
+            &raw_environment,
+            &environment,
+        )
+        .map_err(|error| {
+            format!(
+                "could not save the phase environment {}: {error}",
+                environment.display()
+            )
+        })
     }
 
     fn isolated_command(
@@ -3901,7 +4390,7 @@ impl EbuildSpawner {
         } else {
             None
         };
-        let bash = match self.validate_toolchain(phase, &mut phase_env) {
+        let bash = match self.validate_toolchain(phase, &phase_env) {
             Ok(bash) => bash,
             Err(error) => {
                 return PhaseOutcome {
@@ -3971,8 +4460,20 @@ impl EbuildSpawner {
             EBUILD_HELPERS,
             r#"
 PORTAGE_ECLASS_LOCATIONS=("${@:2}")
+declare -A ___diverge_helper_functions=()
+while IFS=$' \t\n' read -r _ _ ___diverge_name; do
+	___diverge_helper_functions[${___diverge_name}]=1
+done < <(declare -F)
 __DIVERGE_RUNNING_PHASE=$1
 __diverge_phase_funcs "$EAPI" "$1"
+# The install helpers write under ${ED} (doebuild.py:557-561), which is
+# ${D} before EAPI 3 (bin/ebuild-helpers: ED=${D} without prefix support).
+__DIVERGE_ED=${ED-${D}}
+__DIVERGE_ED=${__DIVERGE_ED%/}
+# ebuild.sh:190-193: temporary files go in ${T}.
+if [[ -w ${T} ]]; then
+	export TEMP=${T} TMP=${T} TMPDIR=${T}
+fi
 export EBUILD_MASTER_PID=${BASHPID}
 trap 'exit 1' SIGTERM
 __diverge_on_exit() {
@@ -4021,8 +4522,13 @@ __diverge_compute_A() {
 }
 trap __diverge_on_exit EXIT
 __diverge_enable_unprivileged_ownership
-if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
-	&& [[ -f ${T}/environment ]]; then
+# ebuild.sh:577-592, 627-629: every phase but depend (and clean, which
+# the spawner runs itself) continues from the environment the previous
+# phase saved, unless the ebuild changed or FEATURES has noauto. The fetch
+# check is no ebuild.sh phase in Portage (doebuild fetches in Python), so it
+# reads the ebuild itself, like depend.
+if [[ $1 != @(depend|fetch) && -f ${T}/environment && ! -f ${PORTAGE_BUILDDIR}/.ebuild_changed ]] \
+	&& ! __diverge_env_has_word noauto "${FEATURES:-}"; then
 	___diverge_saved_bashopts=${BASHOPTS}
 	___diverge_saved_ifs=${IFS}
 	builtin source "${T}/environment" || die "could not source saved environment"
@@ -4033,8 +4539,8 @@ if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
 	unset ___diverge_saved_bashopts ___diverge_saved_ifs
 else
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
-	[[ -n ${A+set} ]] || __diverge_compute_A
 fi
+[[ -n ${A+set} ]] || __diverge_compute_A
 case "$1" in
 	src_unpack) cd "$WORKDIR" || die "could not enter WORKDIR" ;;
 	src_*) if [[ -d $S ]]; then cd "$S"; else cd "$WORKDIR"; fi \
@@ -4067,10 +4573,23 @@ if [[ $1 == src_install ]]; then
 fi
 # phase-functions.sh's __ebuild_main saves the environment after each phase
 # but clean, help, info and nofetch; the spawner filters this dump into
-# ${T}/environment (__filter_readonly_variables), which die names.
+# ${T}/environment (__filter_readonly_variables), which die names. The
+# depend phase exits before __ebuild_main (ebuild.sh), and fetch is no
+# ebuild.sh phase, so neither saves one.
 case $1 in
-	pkg_info|pkg_nofetch) ;;
-	*) { declare -p; declare -f; } > "${T}/.environment.raw" 2>/dev/null || : ;;
+	depend|fetch|pkg_info|pkg_nofetch) ;;
+	*) {
+		declare -p
+		# __save_ebuild_env (save-ebuild-env.sh:178-...) leaves out the
+		# helper functions: here every function the helper library defined
+		# before the ebuild was sourced, and the default* ones.
+		while IFS=$' \t\n' read -r _ _ ___diverge_name; do
+			[[ -n ${___diverge_name} ]] || continue
+			[[ -n ${___diverge_helper_functions[${___diverge_name}]} \
+				|| ${___diverge_name} == default || ${___diverge_name} == default_* ]] \
+				|| declare -f "${___diverge_name}"
+		done < <(declare -F)
+	} > "${T}/.environment.raw" 2>/dev/null || : ;;
 esac
 __diverge_record_exit
 "#,
@@ -4199,6 +4718,25 @@ __diverge_record_exit
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
+        #[cfg(unix)]
+        let query_server = match self.queries.clone().map(|queries| {
+            super::phase_query::QueryServer::start(
+                &build_dir,
+                execution
+                    .privilege
+                    .map(|privilege| (privilege.uid, privilege.gid)),
+                queries,
+            )
+        }) {
+            Some(Err(error)) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(format!("could not start the ebuild query FIFOs: {error}")),
+                };
+            }
+            server => server.and_then(Result::ok),
+        };
         let local_process_control = ProcessGroupControl::default();
         let process_control = self
             .process_control
@@ -4211,6 +4749,8 @@ __diverge_record_exit
                 .await
         });
         drop(network_proxy);
+        #[cfg(unix)]
+        drop(query_server);
         let output = waited.and_then(|output| {
             capture.rewind()?;
             let mut combined = Vec::new();

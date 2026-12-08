@@ -25,6 +25,8 @@ pub mod locks;
 pub mod merge;
 pub mod mtimedb;
 pub mod phase;
+#[cfg(unix)]
+pub mod phase_query;
 pub mod scheduler;
 pub mod spawn;
 pub mod unmerge;
@@ -75,6 +77,8 @@ pub use phase::{
     build_phases,
     run_build_phases,
 };
+#[cfg(unix)]
+pub use phase_query::{PhaseQueries, QueryReply};
 pub use scheduler::{
     PackagePlan,
     RunMode,

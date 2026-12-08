@@ -221,6 +221,7 @@ fn phase_context(ebuild: &Path, build: &Path) -> PhaseContext {
         cpv: "app-misc/pkg-1".to_string(),
         eapi: "8".to_string(),
         root: build.join("root"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(build, ebuild),
         use_flags: Vec::new(),
     }

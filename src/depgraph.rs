@@ -6069,7 +6069,7 @@ fn eapi_has_required_use(eapi: &str) -> bool {
     !matches!(eapi, "0" | "1" | "2" | "3" | "3_pre1" | "3_pre2")
 }
 
-fn eapi_supports_iuse_effective(eapi: &str) -> bool {
+pub(crate) fn eapi_supports_iuse_effective(eapi: &str) -> bool {
     matches!(
         eapi,
         "5" | "6" | "7" | "8" | "9" | "9-pre1" | "5_pre1" | "5_pre2" | "6_pre1" | "7_pre1"
