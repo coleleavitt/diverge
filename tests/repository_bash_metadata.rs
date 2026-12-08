@@ -351,6 +351,7 @@ fn a_failed_depend_phase_keeps_the_ebuild_as_corrupt() {
         diverge::dbapi::RootRole::Running,
         0,
         Path::new("/var/tmp"),
+        None,
     )
     .unwrap();
     assert!(loaded.db.metadata("app-misc/demo-1").is_none());
@@ -373,4 +374,34 @@ fn a_failed_depend_phase_keeps_the_ebuild_as_corrupt() {
         output.ends_with(" * S: '/var/tmp/portage/app-misc/demo-1/work/demo-1'\n"),
         "{output}"
     );
+}
+
+// isolated-functions.sh sources bin/version-functions.sh for every EAPI that
+// eapi.sh's ___eapi_has_version_functions accepts (not 0-6), so ebuilds and
+// eclasses can compute SLOT, dependencies and SRC_URI with ver_cut, ver_rs
+// and ver_test.
+#[test]
+fn real_bash_defines_the_eapi7_version_functions() {
+    if !sandbox_supported() {
+        return;
+    }
+    let ebuild = r#"EAPI=8
+SLOT="$(ver_cut 1-2 8.4.12_p1)"
+DESCRIPTION="$(ver_rs 1- - 1.2.3) $(ver_cut 4 1.2.3_alpha4)"
+if ver_test 1.90.0 -ge 1.88; then RDEPEND="dev-lang/rust:1.90"; fi
+KEYWORDS="amd64"
+"#;
+    let root = repository(ebuild, &[]);
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let fields = cache_fields(root.path());
+    assert_eq!(fields["SLOT"], "8.4");
+    assert_eq!(fields["DESCRIPTION"], "1-2-3 alpha");
+    assert_eq!(fields["RDEPEND"], "dev-lang/rust:1.90");
+
+    // EAPI 6 has no version functions: the call fails, so SLOT stays unset.
+    let root = repository("EAPI=6\nSLOT=\"$(ver_cut 1 2.3)\"\nKEYWORDS=amd64\n", &[]);
+    let _ = regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash);
+    let entry = fs::read_to_string(root.path().join("metadata/md5-cache/app-misc/demo-1"))
+        .unwrap_or_default();
+    assert!(!entry.contains("SLOT=2"), "{entry}");
 }
