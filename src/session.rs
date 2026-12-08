@@ -3433,7 +3433,12 @@ impl Session {
         let matches = self.package_name_matches(target);
         match matches.as_slice() {
             [expanded] => Ok(expanded.clone()),
-            [] => Err(ResolveFailure::Unsatisfied(target.to_string())),
+            // depgraph._select_files (depgraph.py:5342-5357): a name no db
+            // has becomes `null/<name>` (or `virtual/<name>` when the
+            // profiles' old-style virtuals name it, `get_virts_p`), which
+            // `_resolve` then reports in argument order.
+            [] if self.profile_virtual_names().contains(target) => Ok(format!("virtual/{target}")),
+            [] => Ok(format!("null/{target}")),
             _ => Err(ResolveFailure::Unsatisfied(format!(
                 "ambiguous package name {target}: {}",
                 matches.join(", ")
@@ -13208,6 +13213,81 @@ fn profile_paths(config_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
 }
 
 impl Session {
+    /// The package names of `VirtualsManager.get_virts_p()`: the old-style
+    /// virtuals the profiles' `virtuals` files define
+    /// (`_read_dirVirtuals`, VirtualsManager.py:45-109), stacked
+    /// incrementally (`stack_dictlist(..., incremental=True)`), whose
+    /// provider list is not empty. The vartree adds none
+    /// (`vartree.get_all_provides()` returns `{}`, vartree.py:1804-1805).
+    fn profile_virtual_names(&self) -> BTreeSet<String> {
+        let Ok(mut profiles) = profile_paths(&self.config_root) else {
+            return BTreeSet::new();
+        };
+        if profiles.is_empty() {
+            return BTreeSet::new();
+        }
+        let custom_profile = self.config_root.join("etc/portage/profile");
+        if custom_profile.is_dir() {
+            profiles.push(custom_profile);
+        }
+        let mut stacked: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for profile in profiles {
+            let text = std::fs::read_to_string(profile.join("virtuals")).unwrap_or_default();
+            // grabdict: the first word keys the rest; a later line replaces.
+            let mut file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in text.lines() {
+                let words: Vec<&str> = line
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect();
+                if let [key, values @ ..] = words.as_slice()
+                    && !values.is_empty()
+                {
+                    file.insert(
+                        key.to_string(),
+                        values.iter().map(|v| v.to_string()).collect(),
+                    );
+                }
+            }
+            for (key, values) in file {
+                // The key must be a plain cp atom, each provider an atom
+                // (a leading "-" allowed); invalid entries are skipped.
+                let valid_key = Atom::parse(&key)
+                    .is_ok_and(|atom| atom.blocker.is_none() && atom.to_string() == atom.cp());
+                if !valid_key {
+                    continue;
+                }
+                let providers: Vec<String> = values
+                    .into_iter()
+                    .filter(|value| {
+                        let atom = value.strip_prefix('-').unwrap_or(value);
+                        Atom::parse(atom).is_ok_and(|atom| atom.blocker.is_none())
+                    })
+                    .collect();
+                if providers.is_empty() {
+                    continue;
+                }
+                let list = stacked.entry(key).or_default();
+                for provider in providers {
+                    if provider == "-*" {
+                        list.clear();
+                    } else if let Some(removed) = provider.strip_prefix('-') {
+                        list.retain(|existing| existing != removed);
+                    } else if !list.contains(&provider) {
+                        list.push(provider);
+                    }
+                }
+            }
+        }
+        stacked
+            .into_iter()
+            .filter(|(_, providers)| !providers.is_empty())
+            .filter_map(|(key, _)| key.split_once('/').map(|(_, name)| name.to_string()))
+            .collect()
+    }
+
     /// The profile Portage names in the descriptions of the @system and
     /// @profile sets: the last profile of the stack, /etc/portage/profile
     /// left out (`PackagesSystemSet`'s `desc_profile`).
@@ -15371,10 +15451,12 @@ fn render_unsatisfied_target(
     });
     let requested = target;
     // It names a package's dependency by `atom.unevaluated_atom`, its USE
-    // conditionals unbound.
+    // conditionals unbound, and "Discard null/ from failed cpv_expand
+    // category expansion" (depgraph.py:6515-6516).
     let target = unsatisfied
         .and_then(|chain| chain.atom.as_deref())
-        .unwrap_or(requested);
+        .unwrap_or(requested)
+        .replace("null/", "");
     let message_start = out.len();
     out.push_str(&format!(
         "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
@@ -15937,7 +16019,15 @@ fn misspell_suggestions(
     target: &str,
 ) -> Option<Vec<String>> {
     if request.options.misspell_suggestions == crate::cli::YesNo::No
-        || !request.raw_targets.iter().any(|raw| raw == target)
+        || !request.raw_targets.iter().any(|raw| {
+            // _select_files turned a short name no db has into
+            // `null/<name>` or `virtual/<name>` (depgraph.py:5342-5357).
+            raw == target
+                || (!raw.contains('/')
+                    && [format!("null/{raw}"), format!("virtual/{raw}")]
+                        .iter()
+                        .any(|expanded| expanded == target))
+        })
     {
         return None;
     }
