@@ -207,6 +207,17 @@ fn an_unwritable_cache_keeps_metadata_in_memory() {
 }
 
 #[test]
+fn a_symlink_in_the_cache_does_not_lead_writes_outside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, depcache) = fixture(dir.path());
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, depcache.join("diverge")).unwrap();
+    assert_eq!(description(&repo, &depcache), "A test");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
 fn no_cache_is_written_without_a_cache_directory() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, depcache) = fixture(dir.path());

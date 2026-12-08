@@ -113,20 +113,7 @@ impl DepCache {
     }
 
     fn write_entry(&self, path: &Path, pf: &str, body: &str) -> std::io::Result<()> {
-        let base = self.base.canonicalize()?;
-        let dir = path.parent().unwrap_or(&self.location);
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(DIR_MODE);
-        builder.create(dir)?;
-        // A symlinked directory must not lead the write out of the cache.
-        let dir = dir.canonicalize()?;
-        if !dir.starts_with(&base) {
-            return Err(std::io::Error::other(
-                "cache directory escapes PORTAGE_DEPCACHEDIR",
-            ));
-        }
+        let dir = self.entry_dir(path)?;
         let temp = dir.join(format!(
             ".{pf}.{}.{}",
             std::process::id(),
@@ -146,6 +133,46 @@ impl DepCache {
             let _ = std::fs::remove_file(&temp);
         }
         result
+    }
+}
+
+impl DepCache {
+    /// The directory of the entry at `path`, created below the existing
+    /// `PORTAGE_DEPCACHEDIR` one component at a time. A component that is
+    /// not a plain directory (a symlink planted in the cache, say) is an
+    /// error, so nothing is created or written outside the cache.
+    fn entry_dir(&self, path: &Path) -> std::io::Result<PathBuf> {
+        let mut dir = self.base.canonicalize()?;
+        let relative = path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(&self.base).ok())
+            .ok_or_else(|| std::io::Error::other("cache entry outside PORTAGE_DEPCACHEDIR"))?;
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return Err(std::io::Error::other("invalid cache directory component"));
+            };
+            dir.push(part);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.is_dir() => continue,
+                Ok(_) => return Err(std::io::Error::other("cache path is not a directory")),
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                Err(_) => {}
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(DIR_MODE);
+            if let Err(error) = builder.create(&dir)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error);
+            }
+            // A concurrent writer may have created it; it must still be a
+            // plain directory.
+            if !std::fs::symlink_metadata(&dir)?.is_dir() {
+                return Err(std::io::Error::other("cache path is not a directory"));
+            }
+        }
+        Ok(dir)
     }
 }
 
