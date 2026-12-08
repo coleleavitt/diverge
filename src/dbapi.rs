@@ -631,6 +631,10 @@ impl LazyCandidate {
             .get_or_init(|| {
                 let mut candidate = (self.load)()?;
                 candidate.normalize(self.identity.clone());
+                // Lazy candidates are repository ebuilds, which have no
+                // built-package PROVIDES; match_soname relies on that to skip
+                // them unloaded, so a loader cannot add one.
+                candidate.metadata.deps.remove("PROVIDES");
                 Ok(candidate)
             })
             .as_ref()
