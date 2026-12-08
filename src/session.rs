@@ -2672,8 +2672,16 @@ impl Session {
             && options.pretend
             && (options.fetchonly || options.fetch_all_uri)
         {
-            // display_problems still writes the missing set atoms to stderr.
+            // display_problems still runs: the skipped updates
+            // (_show_missed_update), then the missing set atoms.
             let mut stderr = String::new();
+            render_missed_updates(
+                &mut stderr,
+                request,
+                self,
+                &self.resolve_params(request),
+                &resolved.missed_updates,
+            );
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
             return (resolution_preamble(request, stats), stderr, false);
         }
@@ -2688,14 +2696,19 @@ impl Session {
             None,
         );
         if resolved.outcome.error.is_none() {
+            // depgraph.display_problems runs _show_missed_update before it
+            // writes the missing set arguments (_missing_args), so the
+            // skipped updates come first on stderr.
             let params = self.resolve_params(request);
+            let mut missed = String::new();
             render_missed_updates(
-                &mut stderr,
+                &mut missed,
                 request,
                 self,
                 &params,
                 &resolved.missed_updates,
             );
+            stderr.insert_str(0, &missed);
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
