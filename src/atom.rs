@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -907,4 +907,353 @@ fn is_valid_slot_part(input: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.'))
+}
+
+/// The operator of one USE dependency item: `_get_usedep_re`'s prefix and
+/// suffix (`portage/dep/__init__.py` `_use_dep.__init__`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseDepOperator {
+    /// `flag`
+    Enabled,
+    /// `-flag`
+    Disabled,
+    /// `flag?`
+    IfEnabled,
+    /// `!flag?`
+    IfDisabled,
+    /// `flag=`
+    Equal,
+    /// `!flag=`
+    NotEqual,
+}
+
+/// One item of a USE dependency, e.g. `!foo(+)?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDepItem {
+    pub text: String,
+    pub operator: UseDepOperator,
+    pub flag: String,
+    /// `(+)` or `(-)`, when given.
+    pub default: Option<&'static str>,
+}
+
+impl UseDepItem {
+    /// `_get_usedep_re`: `^(?P<prefix>[!-]?)(?P<flag>...)(?P<default>(\(\+\)|\(\-\))?)(?P<suffix>[?=]?)$`.
+    fn parse(text: &str) -> Option<Self> {
+        let (prefix, rest) = match text.as_bytes().first() {
+            Some(b'!') => ("!", &text[1..]),
+            Some(b'-') => ("-", &text[1..]),
+            _ => ("", text),
+        };
+        let (rest, suffix) = match rest.as_bytes().last() {
+            Some(b'?') => (&rest[..rest.len() - 1], "?"),
+            Some(b'=') => (&rest[..rest.len() - 1], "="),
+            _ => (rest, ""),
+        };
+        let (flag, default) = if let Some(flag) = rest.strip_suffix("(+)") {
+            (flag, Some("(+)"))
+        } else if let Some(flag) = rest.strip_suffix("(-)") {
+            (flag, Some("(-)"))
+        } else {
+            (rest, None)
+        };
+        if !is_valid_flag(flag) {
+            return None;
+        }
+        let operator = match (prefix, suffix) {
+            ("", "") => UseDepOperator::Enabled,
+            ("-", "") => UseDepOperator::Disabled,
+            ("", "?") => UseDepOperator::IfEnabled,
+            ("", "=") => UseDepOperator::Equal,
+            ("!", "=") => UseDepOperator::NotEqual,
+            ("!", "?") => UseDepOperator::IfDisabled,
+            _ => return None,
+        };
+        Some(Self {
+            text: text.to_string(),
+            operator,
+            flag: flag.to_string(),
+            default,
+        })
+    }
+
+    fn with_operator(&self, disabled: bool) -> Self {
+        let default = self.default.unwrap_or("");
+        let text = if disabled {
+            format!("-{}{default}", self.flag)
+        } else {
+            format!("{}{default}", self.flag)
+        };
+        Self {
+            text,
+            operator: if disabled {
+                UseDepOperator::Disabled
+            } else {
+                UseDepOperator::Enabled
+            },
+            flag: self.flag.clone(),
+            default: self.default,
+        }
+    }
+}
+
+/// `_use_dep._conditionals_class`: the flags of each conditional operator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UseConditionals {
+    pub enabled: BTreeSet<String>,
+    pub disabled: BTreeSet<String>,
+    pub equal: BTreeSet<String>,
+    pub not_equal: BTreeSet<String>,
+}
+
+impl UseConditionals {
+    fn add(&mut self, operator: UseDepOperator, flag: &str) {
+        let set = match operator {
+            UseDepOperator::IfEnabled => &mut self.enabled,
+            UseDepOperator::IfDisabled => &mut self.disabled,
+            UseDepOperator::Equal => &mut self.equal,
+            UseDepOperator::NotEqual => &mut self.not_equal,
+            UseDepOperator::Enabled | UseDepOperator::Disabled => return,
+        };
+        set.insert(flag.to_string());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enabled.is_empty()
+            && self.disabled.is_empty()
+            && self.equal.is_empty()
+            && self.not_equal.is_empty()
+    }
+}
+
+/// Portage's `_use_dep` (`portage/dep/__init__.py`): an atom's USE
+/// dependency items and the flag sets derived from them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDep {
+    pub tokens: Vec<UseDepItem>,
+    /// The flags without a `(+)`/`(-)` default (`required`).
+    pub required: BTreeSet<String>,
+    pub enabled: BTreeSet<String>,
+    pub disabled: BTreeSet<String>,
+    pub missing_enabled: BTreeSet<String>,
+    pub missing_disabled: BTreeSet<String>,
+    pub conditional: Option<UseConditionals>,
+}
+
+impl UseDep {
+    /// `_use_dep.__init__` over the items of `[a,b,...]`.
+    pub fn parse(items: &str) -> Option<Self> {
+        let body = items.strip_prefix('[')?.strip_suffix(']')?;
+        let mut dep = Self {
+            tokens: Vec::new(),
+            required: BTreeSet::new(),
+            enabled: BTreeSet::new(),
+            disabled: BTreeSet::new(),
+            missing_enabled: BTreeSet::new(),
+            missing_disabled: BTreeSet::new(),
+            conditional: None,
+        };
+        let mut conditional = UseConditionals::default();
+        for text in body.split(',') {
+            let item = UseDepItem::parse(text)?;
+            match item.operator {
+                UseDepOperator::Enabled => {
+                    dep.enabled.insert(item.flag.clone());
+                }
+                UseDepOperator::Disabled => {
+                    dep.disabled.insert(item.flag.clone());
+                }
+                operator => conditional.add(operator, &item.flag),
+            }
+            match item.default {
+                Some("(+)") => {
+                    dep.missing_enabled.insert(item.flag.clone());
+                }
+                Some(_) => {
+                    dep.missing_disabled.insert(item.flag.clone());
+                }
+                None => {
+                    dep.required.insert(item.flag.clone());
+                }
+            }
+            dep.tokens.push(item);
+        }
+        if !conditional.is_empty() {
+            dep.conditional = Some(conditional);
+        }
+        Some(dep)
+    }
+
+    /// A derived instance (`_use_dep(tokens, ..., enabled_flags=...)`):
+    /// `required` and the missing sets stay those of `self`.
+    fn derived(
+        &self,
+        tokens: Vec<UseDepItem>,
+        enabled: BTreeSet<String>,
+        disabled: BTreeSet<String>,
+        conditional: Option<UseConditionals>,
+    ) -> Self {
+        Self {
+            tokens,
+            required: self.required.clone(),
+            enabled,
+            disabled,
+            missing_enabled: self.missing_enabled.clone(),
+            missing_disabled: self.missing_disabled.clone(),
+            conditional: conditional.filter(|conditional| !conditional.is_empty()),
+        }
+    }
+
+    /// `_use_dep.evaluate_conditionals(use)`.
+    pub fn evaluate_conditionals(&self, use_enabled: &BTreeSet<String>) -> Self {
+        let mut enabled = self.enabled.clone();
+        let mut disabled = self.disabled.clone();
+        let mut tokens = Vec::new();
+        for item in &self.tokens {
+            let on = use_enabled.contains(&item.flag);
+            match item.operator {
+                UseDepOperator::IfEnabled => {
+                    if on {
+                        enabled.insert(item.flag.clone());
+                        tokens.push(item.with_operator(false));
+                    }
+                }
+                UseDepOperator::Equal | UseDepOperator::NotEqual => {
+                    let set = on == (item.operator == UseDepOperator::Equal);
+                    if set {
+                        enabled.insert(item.flag.clone());
+                    } else {
+                        disabled.insert(item.flag.clone());
+                    }
+                    tokens.push(item.with_operator(!set));
+                }
+                UseDepOperator::IfDisabled => {
+                    if !on {
+                        disabled.insert(item.flag.clone());
+                        tokens.push(item.with_operator(true));
+                    }
+                }
+                UseDepOperator::Enabled | UseDepOperator::Disabled => tokens.push(item.clone()),
+            }
+        }
+        self.derived(tokens, enabled, disabled, None)
+    }
+
+    /// `_use_dep.violated_conditionals(other_use, is_valid_flag,
+    /// parent_use)`: the items `other_use` does not satisfy.
+    pub fn violated_conditionals(
+        &self,
+        other_use: &BTreeSet<String>,
+        is_valid_flag: impl Fn(&str) -> bool,
+        parent_use: Option<&BTreeSet<String>>,
+    ) -> Self {
+        let empty = BTreeSet::new();
+        let parent_use = parent_use.unwrap_or(&empty);
+        let mut enabled = BTreeSet::new();
+        let mut disabled = BTreeSet::new();
+        let mut conditional = UseConditionals::default();
+        let mut tokens = Vec::new();
+        let missing_enabled = &self.missing_enabled;
+        let missing_disabled = &self.missing_disabled;
+        for item in &self.tokens {
+            let flag = item.flag.as_str();
+            let mut keep = |item: &UseDepItem| {
+                tokens.push(item.clone());
+                match item.operator {
+                    UseDepOperator::Enabled => {
+                        enabled.insert(flag.to_string());
+                    }
+                    UseDepOperator::Disabled => {
+                        disabled.insert(flag.to_string());
+                    }
+                    operator => conditional.add(operator, flag),
+                }
+            };
+            let valid = is_valid_flag(flag);
+            if !(valid || missing_enabled.contains(flag) || missing_disabled.contains(flag)) {
+                keep(item);
+                continue;
+            }
+            let other = other_use.contains(flag);
+            let parent = parent_use.contains(flag);
+            let kept = match item.operator {
+                UseDepOperator::Enabled => !other && (valid || missing_disabled.contains(flag)),
+                UseDepOperator::Disabled => {
+                    if other {
+                        true
+                    } else {
+                        !valid && missing_enabled.contains(flag)
+                    }
+                }
+                UseDepOperator::IfEnabled => {
+                    parent && !other && (valid || missing_disabled.contains(flag))
+                }
+                UseDepOperator::Equal => {
+                    if parent && !other {
+                        valid || missing_disabled.contains(flag)
+                    } else if !parent {
+                        other || (!valid && missing_enabled.contains(flag))
+                    } else {
+                        false
+                    }
+                }
+                UseDepOperator::NotEqual => {
+                    if !parent && !other {
+                        valid || missing_disabled.contains(flag)
+                    } else if parent {
+                        other || (!valid && missing_enabled.contains(flag))
+                    } else {
+                        false
+                    }
+                }
+                UseDepOperator::IfDisabled => {
+                    !parent && (other || (!valid && missing_enabled.contains(flag)))
+                }
+            };
+            if kept {
+                keep(item);
+            }
+        }
+        self.derived(tokens, enabled, disabled, Some(conditional))
+    }
+
+    /// `str(_use_dep)`: `[a,b]`, or empty without items.
+    pub fn to_brackets(&self) -> String {
+        if self.tokens.is_empty() {
+            return String::new();
+        }
+        let items: Vec<&str> = self.tokens.iter().map(|item| item.text.as_str()).collect();
+        format!("[{}]", items.join(","))
+    }
+}
+
+impl Atom {
+    /// `Atom.use`: the typed USE dependency, None without one.
+    pub fn use_dep(&self) -> Option<UseDep> {
+        UseDep::parse(self.use_deps.as_deref()?)
+    }
+
+    /// `Atom.without_use`.
+    pub fn without_use(&self) -> Self {
+        let mut atom = self.clone();
+        atom.use_deps = None;
+        atom
+    }
+
+    /// `Atom.without_slot` (keeps the slot operator out too).
+    pub fn without_slot(&self) -> Self {
+        let mut atom = self.clone();
+        atom.slot = None;
+        atom
+    }
+
+    /// The atom with `use_dep` in place of its USE dependency, as
+    /// `Atom.evaluate_conditionals` / `violated_conditionals` rebuild it
+    /// (an empty dependency drops the brackets).
+    pub fn with_use_dep(&self, use_dep: &UseDep) -> Self {
+        let mut atom = self.clone();
+        let brackets = use_dep.to_brackets();
+        atom.use_deps = (!brackets.is_empty()).then_some(brackets);
+        atom
+    }
 }
