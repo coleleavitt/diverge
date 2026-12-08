@@ -22,6 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 use diverge::executor::spawn::{LARGE_ENVIRONMENT_BYTES, SpawnCommand, pipe_log};
+use diverge::runtime::block_on;
 
 fn write_executable(path: &Path, body: &str) {
     fs::write(path, body).expect("write script");
@@ -32,11 +33,13 @@ fn write_executable(path: &Path, body: &str) {
 
 #[test]
 fn fixed_argv_is_not_reparsed_by_a_shell() {
-    let output = SpawnCommand::new("/usr/bin/printf")
-        .args(["%s\n", "one; echo injected", "$(echo expanded)"])
-        .env_clear()
-        .output()
-        .expect("spawn printf");
+    let output = block_on(
+        SpawnCommand::new("/usr/bin/printf")
+            .args(["%s\n", "one; echo injected", "$(echo expanded)"])
+            .env_clear()
+            .output(),
+    )
+    .expect("spawn printf");
 
     assert_eq!(output.status.return_code(), Some(0));
     assert_eq!(output.stdout, b"one; echo injected\n$(echo expanded)\n");
@@ -50,9 +53,9 @@ fn wait_is_repeatable_and_poll_observes_the_cached_status() {
         .spawn()
         .expect("spawn true");
 
-    let first = process.wait().expect("first wait");
+    let first = block_on(process.wait()).expect("first wait");
     assert_eq!(first.return_code(), Some(0));
-    assert_eq!(process.wait().expect("second wait"), first);
+    assert_eq!(block_on(process.wait()).expect("second wait"), first);
     assert_eq!(process.poll().expect("poll after wait"), Some(first));
 }
 
@@ -66,7 +69,7 @@ fn terminate_reports_sigterm_as_a_negative_return_code() {
 
     assert_eq!(process.poll().expect("initial poll"), None);
     process.terminate().expect("send SIGTERM");
-    let status = process.wait().expect("wait after SIGTERM");
+    let status = block_on(process.wait()).expect("wait after SIGTERM");
     assert_eq!(status.signal(), Some(15));
     assert_eq!(status.return_code(), Some(-15));
 }
@@ -80,12 +83,14 @@ fn captured_blocking_pipes_are_drained_without_truncation() {
     fs::write(&input, &expected).expect("write input");
     write_executable(&script, "#!/bin/sh\n/bin/cat \"$1\"\n/bin/cat \"$1\" >&2\n");
 
-    let output = SpawnCommand::new("/bin/sh")
-        .arg(&script)
-        .arg(&input)
-        .env_clear()
-        .output()
-        .expect("capture output");
+    let output = block_on(
+        SpawnCommand::new("/bin/sh")
+            .arg(&script)
+            .arg(&input)
+            .env_clear()
+            .output(),
+    )
+    .expect("capture output");
 
     assert_eq!(output.status.return_code(), Some(0));
     assert_eq!(output.stdout, expected);
@@ -128,12 +133,14 @@ fn e2big_reports_the_largest_environment_variable() {
 fn large_environment_warning_does_not_prevent_a_successful_spawn() {
     let name = "LARGE_ENV_VAR";
     let value = "X".repeat(LARGE_ENVIRONMENT_BYTES);
-    let output = SpawnCommand::new("/bin/true")
-        .env_clear()
-        .env(name, &value)
-        .warn_on_large_env(true)
-        .output()
-        .expect("large but valid environment should spawn");
+    let output = block_on(
+        SpawnCommand::new("/bin/true")
+            .env_clear()
+            .env(name, &value)
+            .warn_on_large_env(true)
+            .output(),
+    )
+    .expect("large but valid environment should spawn");
 
     assert_eq!(output.status.return_code(), Some(0));
     let stats = output
@@ -149,7 +156,7 @@ fn owned_command_can_cross_a_worker_boundary() {
     let command = SpawnCommand::new("/usr/bin/printf")
         .args(["%s", "worker output"])
         .env_clear();
-    let output = std::thread::spawn(move || command.output())
+    let output = std::thread::spawn(move || block_on(command.output()))
         .join()
         .expect("worker did not panic")
         .expect("worker spawn");
@@ -224,11 +231,13 @@ fn fixed_command_tees_combined_output_to_a_logfile() {
     let logfile = dir.path().join("build.log");
     let mut log = File::create(&logfile).expect("create logfile");
 
-    let (output, stats) = SpawnCommand::new("/bin/sh")
-        .args(["-c", "printf 'hello '; printf 'world' >&2"])
-        .env_clear()
-        .output_tee(&mut log)
-        .expect("spawn with logfile tee");
+    let (output, stats) = block_on(
+        SpawnCommand::new("/bin/sh")
+            .args(["-c", "printf 'hello '; printf 'world' >&2"])
+            .env_clear()
+            .output_tee(&mut log),
+    )
+    .expect("spawn with logfile tee");
     drop(log);
 
     assert_eq!(output.status.return_code(), Some(0));
@@ -246,12 +255,13 @@ fn network_isolation_succeeds_or_fails_before_exec() {
     let marker = dir.path().join("executed");
     write_executable(&script, "#!/bin/sh\nprintf ran > \"$1\"\n");
 
-    match SpawnCommand::new(&script)
-        .arg(&marker)
-        .env_clear()
-        .unshare_net(true)
-        .output()
-    {
+    match block_on(
+        SpawnCommand::new(&script)
+            .arg(&marker)
+            .env_clear()
+            .unshare_net(true)
+            .output(),
+    ) {
         Ok(output) => {
             assert_eq!(output.status.return_code(), Some(0));
             assert_eq!(fs::read(&marker).expect("isolated command ran"), b"ran");

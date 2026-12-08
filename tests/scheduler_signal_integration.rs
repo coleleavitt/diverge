@@ -21,6 +21,7 @@ use diverge::executor::{
     ScheduledTask,
     Scheduler,
 };
+use diverge::runtime::block_on;
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -54,7 +55,7 @@ struct WaitingSpawner {
 
 impl PhaseSpawner for WaitingSpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
-        let status = self.process.wait().expect("wait for package worker");
+        let status = block_on(self.process.wait()).expect("wait for package worker");
         let rendered = match (status.code(), status.signal()) {
             (Some(code), _) => format!("code:{code}"),
             (_, Some(signal)) => format!("signal:{signal}"),
@@ -91,11 +92,11 @@ fn pending_cancellation_is_applied_when_the_process_group_registers() {
     let mut command = Command::new("/bin/sleep");
     command.arg("30");
     let mut process = control
-        .spawn_command(&mut command)
+        .spawn_command(command)
         .expect("spawn controlled worker");
 
     assert_eq!(
-        process.wait().expect("wait for worker").signal(),
+        block_on(process.wait()).expect("wait for worker").signal(),
         Some(SIGTERM)
     );
 }
@@ -106,11 +107,13 @@ fn controlled_commands_capture_output_and_release_the_slot() {
     for expected in ["first", "second"] {
         let mut command = Command::new("/bin/printf");
         command.arg(expected).stdout(Stdio::piped());
-        let output = control
-            .spawn_command(&mut command)
-            .expect("spawn controlled output worker")
-            .wait_with_output()
-            .expect("collect controlled output");
+        let output = block_on(
+            control
+                .spawn_command(command)
+                .expect("spawn controlled output worker")
+                .wait_with_output(),
+        )
+        .expect("collect controlled output");
         assert!(output.status.success());
         assert_eq!(output.stdout, expected.as_bytes());
     }

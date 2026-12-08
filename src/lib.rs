@@ -24,6 +24,7 @@ pub mod quickpkg;
 pub mod repository;
 mod repository_bash;
 pub mod resolver;
+pub mod runtime;
 pub mod runtime_baseline;
 mod search;
 pub mod session;

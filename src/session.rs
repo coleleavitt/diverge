@@ -156,11 +156,12 @@ impl PostTransactionCommandRunner for ProcessPostTransactionCommandRunner {
         if !command.program.is_file() {
             return Ok(());
         }
-        let output = std::process::Command::new(&command.program)
+        let mut process = std::process::Command::new(&command.program);
+        process
             .args(&command.args)
             .env_clear()
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
-            .output()
+            .envs(command.env.iter().map(|(key, value)| (key, value)));
+        let output = crate::runtime::block_on(crate::executor::spawn::output(process))
             .map_err(|error| format!("{}: {error}", command.program.display()))?;
         if output.status.success() {
             Ok(())
@@ -3343,12 +3344,13 @@ impl Session {
             .map(|path| root.join(path.trim_start_matches('/')))
             .collect();
         for paths in physical.chunks(256) {
-            let output = std::process::Command::new(scanelf)
+            let mut command = std::process::Command::new(scanelf);
+            command
                 .arg("-BF")
                 .arg("%a;%F;%S;%r;%n")
                 .args(paths)
-                .env_clear()
-                .output()
+                .env_clear();
+            let output = crate::runtime::block_on(crate::executor::spawn::output(command))
                 .map_err(|error| SessionError::Io(format!("{}: {error}", scanelf.display())))?;
             if !output.status.success() {
                 return Err(SessionError::Io(format!(
@@ -4785,7 +4787,7 @@ impl Session {
             for second in (1..=delay).rev() {
                 print!(" {second}");
                 let _ = std::io::stdout().flush();
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                crate::runtime::sleep(std::time::Duration::from_secs(1));
             }
             println!();
         }
@@ -7941,7 +7943,7 @@ impl Session {
                     for second in (1..=delay).rev() {
                         print!(" {second}");
                         let _ = std::io::stdout().flush();
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        crate::runtime::sleep(std::time::Duration::from_secs(1));
                     }
                     println!();
                 }
@@ -10194,11 +10196,12 @@ fn run_configured_sync_jobs(
     let mut results = Vec::with_capacity(slots.len());
     let limit = max_jobs.max(1).min(slots.len());
 
-    std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut running = 0usize;
-        while !pending.is_empty() || running > 0 {
-            while running < limit && !pending.is_empty() {
+    // Each repository sync is a blocking task: the backends are synchronous
+    // and wait on their git/rsync children through the runtime.
+    crate::runtime::block_on(async {
+        let mut workers = tokio::task::JoinSet::new();
+        while !pending.is_empty() || !workers.is_empty() {
+            while workers.len() < limit && !pending.is_empty() {
                 let ready = pending.iter().copied().find(|index| {
                     metadata[*index]
                         .1
@@ -10206,32 +10209,27 @@ fn run_configured_sync_jobs(
                         .all(|master| !selected.contains(master) || completed.contains(master))
                 });
                 let Some(index) =
-                    ready.or_else(|| (running == 0).then(|| *pending.first().unwrap()))
+                    ready.or_else(|| workers.is_empty().then(|| *pending.first().unwrap()))
                 else {
                     break;
                 };
                 pending.remove(&index);
                 let job = slots[index].take().expect("pending sync job exists");
-                let sender = sender.clone();
-                scope.spawn(move || {
+                workers.spawn_blocking(move || {
                     let name = job.name.clone();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut backend = crate::sync::SyncDispatcher::configured(job.options);
                         backend.sync(&job.config).map_err(|error| error.to_string())
                     }))
                     .unwrap_or_else(|_| Err("sync worker panicked".to_string()));
-                    let _ = sender.send((job.index, name, result));
+                    (job.index, name, result)
                 });
-                running += 1;
             }
 
-            if running > 0 {
-                let (index, name, result) = receiver
-                    .recv()
-                    .expect("running sync worker reports completion");
+            if let Some(finished) = workers.join_next().await {
+                let (index, name, result) = finished.expect("a sync worker catches its own panic");
                 completed.insert(name);
                 results.push((index, result));
-                running -= 1;
             }
         }
     });
@@ -10244,13 +10242,13 @@ fn available_space_bytes(path: &Path) -> Option<u128> {
     while !existing.exists() {
         existing = existing.parent()?;
     }
-    let output = std::process::Command::new("df")
+    let mut command = std::process::Command::new("df");
+    command
         .arg("-Pk")
         .arg(existing)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .ok()?;
+        .env("PATH", "/usr/bin:/bin");
+    let output = crate::runtime::block_on(crate::executor::spawn::output(command)).ok()?;
     if !output.status.success() {
         return None;
     }
