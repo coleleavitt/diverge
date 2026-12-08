@@ -2168,7 +2168,7 @@ struct GraphBuilder<'a> {
     /// The packages the argument atoms select under this pass's pins, which
     /// depgraph._resolve adds to the graph before _create_graph expands any
     /// dependency; computed once per pass, on the first || ( ) group.
-    argument_packages: Option<Vec<String>>,
+    argument_packages: Option<Rc<[String]>>,
     /// cpv -> dependency cpv -> every relationship between the pair.
     edges: DependencyEdges,
     /// cpvs selected for merge (available packages chosen).
@@ -6122,8 +6122,7 @@ impl GraphBuilder<'_> {
                             kind: dependency.kind,
                             satisfied: !self
                                 .resolver
-                                .installed
-                                .match_atom(&dependency.atom)
+                                .installed_matches(&dependency.atom)
                                 .is_empty(),
                             slot_operator: dependency.atom.slot_operator().is_some(),
                         },
@@ -7121,9 +7120,9 @@ impl GraphBuilder<'_> {
     /// The packages the arguments select in this pass (see
     /// `argument_packages`); pins and rejections are fixed for a pass, so
     /// the selection is computed once.
-    fn argument_packages(&mut self) -> Vec<String> {
+    fn argument_packages(&mut self) -> Rc<[String]> {
         if let Some(packages) = &self.argument_packages {
-            return packages.clone();
+            return Rc::clone(packages);
         }
         let packages: Vec<String> = self
             .argument_atoms
@@ -7134,7 +7133,8 @@ impl GraphBuilder<'_> {
             })
             .filter_map(|atom| self.select_available(atom))
             .collect();
-        self.argument_packages = Some(packages.clone());
+        let packages: Rc<[String]> = packages.into();
+        self.argument_packages = Some(Rc::clone(&packages));
         packages
     }
 
@@ -7154,6 +7154,12 @@ impl GraphBuilder<'_> {
         out: &mut Vec<DependencyAtom>,
         depth: usize,
     ) {
+        if or_choices.is_empty() {
+            // Selects the argument packages when this is the pass's first
+            // dependency walk, as before, without building the committed set.
+            self.argument_packages();
+            return;
+        }
         let mut committed: BTreeSet<String> = self
             .selected
             .iter()
@@ -7164,7 +7170,12 @@ impl GraphBuilder<'_> {
         // _create_graph expands any dependency, so dep_zapdeps already finds
         // a later argument's package in the graph.
         let argument_packages = self.argument_packages();
-        committed.extend(argument_packages.into_iter().filter(|cpv| cpv != owner));
+        committed.extend(
+            argument_packages
+                .iter()
+                .filter(|cpv| cpv.as_str() != owner)
+                .cloned(),
+        );
         for (index, branches) in or_choices.iter().enumerate() {
             let key = (owner.to_string(), index);
             let viable = self.viable_branch_indices(branches);
