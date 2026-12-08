@@ -1862,14 +1862,60 @@ impl PreparedAtoms {
     }
 }
 
+/// Per-ebuild answers that depend only on the package and the resolution's
+/// configuration (`ResolveParams` without its autounmask USE overrides),
+/// keyed by cpv. Portage computes them once per `Package` in
+/// `_frozen_depgraph_config._pkg_cache` and reuses them in every backtrack
+/// run; the resolvers of one resolution share them the same way.
+#[derive(Debug, Default)]
+struct PackageCaches {
+    /// `Resolver::effective_use_for` of an available ebuild.
+    uses: RefCell<HashMap<String, Rc<BTreeSet<String>>>>,
+    /// `Resolver::policy_rejection`.
+    rejections: RefCell<HashMap<String, Option<PolicyRejection>>>,
+}
+
+/// Caches the resolvers of one resolution share: every resolver built
+/// with a clone of one cache must use the same available packages (up to
+/// runtime masks, which only remove packages) and the same params apart
+/// from their autounmask USE overrides, argument cps, dependency keys,
+/// complete-graph and backtrack settings. Answers for a package one of the
+/// resolver's USE overrides changes stay in that resolver.
+#[derive(Debug, Clone, Default)]
+pub struct ResolverCache {
+    /// `ResolveParams::package_use_policy` per package: the profile layers
+    /// are scanned once per package instead of on every USE query.
+    use_policies: Rc<RefCell<HashMap<UsePolicyKey, Rc<PackageUsePolicy>>>>,
+    /// Effective USE and policy rejections, which do not depend on the
+    /// accepted keywords.
+    packages: Rc<PackageCaches>,
+    /// `Resolver::ebuild_visible`, which does.
+    visibility: Rc<RefCell<HashMap<String, bool>>>,
+}
+
+impl ResolverCache {
+    /// A cache sharing everything but visibility, for a resolver whose
+    /// accepted keywords differ.
+    fn with_own_visibility(&self) -> Self {
+        Self {
+            use_policies: Rc::clone(&self.use_policies),
+            packages: Rc::clone(&self.packages),
+            visibility: Rc::default(),
+        }
+    }
+}
+
 pub struct Resolver<'a> {
     available: &'a PackageDb,
     installed: &'a PackageDb,
     params: ResolveParams,
-    policy_rejections: RefCell<BTreeMap<String, Option<PolicyRejection>>>,
-    /// `ResolveParams::package_use_policy` per package: the profile layers
-    /// are scanned once per package instead of on every USE query.
-    use_policies: RefCell<HashMap<UsePolicyKey, Rc<PackageUsePolicy>>>,
+    /// Per-package answers shared with the other resolvers of the same
+    /// resolution (see [`ResolverCache`]).
+    cache: ResolverCache,
+    /// The per-ebuild answers of the packages this resolver's autounmask
+    /// USE overrides change, which the shared cache does not hold.
+    overridden: PackageCaches,
+    overridden_visibility: RefCell<HashMap<String, bool>>,
     /// `RepositoryPolicySet::effective_masks` per repository, atoms parsed.
     repository_masks: RefCell<HashMap<String, Option<Rc<PreparedMasks>>>>,
     /// The params' own package.mask/package.unmask, atoms parsed.
@@ -1878,10 +1924,8 @@ pub struct Resolver<'a> {
     /// and the params are fixed for a resolver, so the answer is too
     /// (Portage memoizes selection the same way in `_highest_pkg_cache`).
     visible_matches: RefCell<HashMap<(Atom, BTreeSet<String>), Rc<[String]>>>,
-    /// `ebuild_visible` per available cpv.
-    ebuild_visibility: RefCell<HashMap<String, bool>>,
-    /// `effective_use_for` per available ebuild, keyed by cpv.
-    available_uses: RefCell<HashMap<String, Rc<BTreeSet<String>>>>,
+    /// `installed_satisfies_for` per (atom, required IUSE).
+    installed_satisfied: RefCell<HashMap<(Atom, BTreeSet<String>), bool>>,
     /// The slot of every installed package (`installed_slot_keys`).
     installed_slot_keys: std::cell::OnceCell<BTreeSet<SlotKey>>,
 }
@@ -2179,17 +2223,28 @@ enum PassResult {
 
 impl<'a> Resolver<'a> {
     pub fn new(available: &'a PackageDb, installed: &'a PackageDb, params: ResolveParams) -> Self {
+        Self::with_cache(available, installed, params, ResolverCache::default())
+    }
+
+    /// [`Self::new`] sharing `cache` with the other resolvers of the same
+    /// resolution (see [`ResolverCache`] for what they must have in common).
+    pub fn with_cache(
+        available: &'a PackageDb,
+        installed: &'a PackageDb,
+        params: ResolveParams,
+        cache: ResolverCache,
+    ) -> Self {
         Self {
             available,
             installed,
             params_masks: PreparedMasks::new(&params.masks, &params.unmasks),
             params,
-            policy_rejections: RefCell::new(BTreeMap::new()),
-            use_policies: RefCell::new(HashMap::new()),
+            cache,
+            overridden: PackageCaches::default(),
+            overridden_visibility: RefCell::default(),
             repository_masks: RefCell::new(HashMap::new()),
             visible_matches: RefCell::new(HashMap::new()),
-            ebuild_visibility: RefCell::new(HashMap::new()),
-            available_uses: RefCell::new(HashMap::new()),
+            installed_satisfied: RefCell::default(),
             installed_slot_keys: std::cell::OnceCell::new(),
         }
     }
@@ -2220,7 +2275,8 @@ impl<'a> Resolver<'a> {
                 self.params.use_overrides.get(cpv),
             ));
         }
-        if let Some(cached) = self.available_uses.borrow().get(cpv) {
+        let uses = &self.package_caches(cpv).uses;
+        if let Some(cached) = uses.borrow().get(cpv) {
             return Rc::clone(cached);
         }
         let flags = Rc::new(self.effective_use_with_overrides(
@@ -2228,10 +2284,18 @@ impl<'a> Resolver<'a> {
             metadata,
             self.params.use_overrides.get(cpv),
         ));
-        self.available_uses
-            .borrow_mut()
-            .insert(cpv.to_string(), Rc::clone(&flags));
+        uses.borrow_mut().insert(cpv.to_string(), Rc::clone(&flags));
         flags
+    }
+
+    /// Where the per-ebuild answers for `cpv` are kept: the shared cache,
+    /// unless one of this resolver's USE overrides changes the package.
+    fn package_caches(&self, cpv: &str) -> &PackageCaches {
+        if self.params.use_overrides.contains_key(cpv) {
+            &self.overridden
+        } else {
+            &self.cache.packages
+        }
     }
 
     /// `effective_use_for` with `overrides` in place of the params'
@@ -2257,11 +2321,12 @@ impl<'a> Resolver<'a> {
 
     fn package_use_policy(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<PackageUsePolicy> {
         let key = UsePolicyKey::new(cpv, metadata);
-        if let Some(policy) = self.use_policies.borrow().get(&key) {
+        if let Some(policy) = self.cache.use_policies.borrow().get(&key) {
             return Rc::clone(policy);
         }
         let policy = Rc::new(self.params.package_use_policy(cpv, metadata));
-        self.use_policies
+        self.cache
+            .use_policies
             .borrow_mut()
             .insert(key, Rc::clone(&policy));
         policy
@@ -2808,6 +2873,20 @@ impl<'a> Resolver<'a> {
     }
 
     fn installed_satisfies_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
+        let key = (atom.clone(), required_iuse.clone());
+        if let Some(satisfied) = self.installed_satisfied.borrow().get(&key) {
+            return *satisfied;
+        }
+        let satisfied = self.compute_installed_satisfies_for(atom, required_iuse);
+        self.installed_satisfied.borrow_mut().insert(key, satisfied);
+        satisfied
+    }
+
+    fn compute_installed_satisfies_for(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> bool {
         self.package_provided_satisfies(atom)
             || (!self.params.emptytree
                 && self.installed.match_atom(atom).into_iter().any(|cpv| {
@@ -3149,12 +3228,13 @@ impl<'a> Resolver<'a> {
     }
 
     fn policy_rejection(&self, cpv: &str) -> Option<PolicyRejection> {
-        if let Some(cached) = self.policy_rejections.borrow().get(cpv).cloned() {
-            return cached;
-        }
         let metadata = self.available.metadata(cpv)?;
+        let rejections = &self.package_caches(cpv).rejections;
+        if let Some(cached) = rejections.borrow().get(cpv) {
+            return cached.clone();
+        }
         let rejection = self.metadata_policy_rejection(cpv, metadata);
-        self.policy_rejections
+        rejections
             .borrow_mut()
             .insert(cpv.to_string(), rejection.clone());
         rejection
@@ -3260,18 +3340,21 @@ impl<'a> Resolver<'a> {
     /// keywords, no policy rejection (EAPI, invalid metadata, CHOST,
     /// PROPERTIES, RESTRICT, LICENSE) and not package.mask'ed.
     pub(crate) fn ebuild_visible(&self, cpv: &str) -> bool {
-        if let Some(visible) = self.ebuild_visibility.borrow().get(cpv) {
+        let Some(metadata) = self.available.metadata(cpv) else {
+            return false;
+        };
+        let visibility = if self.params.use_overrides.contains_key(cpv) {
+            &self.overridden_visibility
+        } else {
+            &*self.cache.visibility
+        };
+        if let Some(visible) = visibility.borrow().get(cpv) {
             return *visible;
         }
-        let visible = self
-            .available
-            .metadata(cpv)
-            .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
+        let visible = self.params.keyword_visible(cpv, metadata)
             && self.policy_rejection(cpv).is_none()
             && !self.is_masked(cpv);
-        self.ebuild_visibility
-            .borrow_mut()
-            .insert(cpv.to_string(), visible);
+        visibility.borrow_mut().insert(cpv.to_string(), visible);
         visible
     }
 
@@ -4442,7 +4525,7 @@ impl<'a> Resolver<'a> {
         if self.params.autounmask_keep_keywords {
             return None;
         }
-        let relaxed = Resolver::new(
+        let relaxed = Resolver::with_cache(
             self.available,
             self.installed,
             ResolveParams {
@@ -4455,6 +4538,7 @@ impl<'a> Resolver<'a> {
                 autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
                 ..self.params.clone()
             },
+            self.cache.with_own_visibility(),
         );
 
         let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();

@@ -769,8 +769,19 @@ impl PackageDb {
 
     /// Removes a package by cpv (mirrors `fakedbapi.cpv_remove`).
     pub fn remove(&mut self, cpv: &str) {
-        self.entries.retain(|entry| entry.identity().cpv != cpv);
-        self.cpv_order.retain(|candidate| candidate != cpv);
+        self.remove_all([cpv]);
+    }
+
+    /// [`Self::remove`] for each of `cpvs`, re-indexing once.
+    pub fn remove_all<'c>(&mut self, cpvs: impl IntoIterator<Item = &'c str>) {
+        let cpvs: std::collections::HashSet<&str> = cpvs.into_iter().collect();
+        if cpvs.is_empty() {
+            return;
+        }
+        self.entries
+            .retain(|entry| !cpvs.contains(entry.identity().cpv.as_str()));
+        self.cpv_order
+            .retain(|candidate| !cpvs.contains(candidate.as_str()));
         self.rebuild_indexes();
     }
 
