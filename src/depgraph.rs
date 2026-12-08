@@ -5314,9 +5314,8 @@ impl<'a> Resolver<'a> {
     /// and `select_available_search_for` takes them in that level order.
     /// None without autounmask or when neither level is enabled.
     fn autounmask_resolver(&self) -> Option<Resolver<'a>> {
-        let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
-        let allow_package_masks = !self.params.autounmask_keep_masks;
-        if !self.params.autounmask || (!allow_unstable_keywords && !allow_package_masks) {
+        let levels = self.unmask_levels();
+        if !self.params.autounmask || (!levels.unstable_keywords && !levels.package_masks) {
             return None;
         }
         Some(Resolver::with_cache(
@@ -5325,18 +5324,57 @@ impl<'a> Resolver<'a> {
             ResolveParams {
                 accept_keywords: {
                     let mut kw = self.params.accept_keywords.clone();
-                    if allow_unstable_keywords {
+                    if levels.unstable_keywords {
                         kw.push(self.params.unstable_arch());
                     }
                     kw
                 },
                 autounmask: false,
-                autounmask_package_masks: allow_package_masks,
+                autounmask_package_masks: levels.package_masks,
                 autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
                 ..self.params.clone()
             },
             self.cache.with_own_visibility(),
         ))
+    }
+
+    /// Which unmasking levels `depgraph._autounmask_levels` yields: the
+    /// `allow_unstable_keywords` ones unless --autounmask-keep-keywords, the
+    /// `allow_package_masks` ones unless --autounmask-keep-masks.
+    fn unmask_levels(&self) -> UnmaskLevels {
+        UnmaskLevels {
+            unstable_keywords: !self.params.autounmask_keep_keywords,
+            package_masks: !self.params.autounmask_keep_masks,
+        }
+    }
+
+    /// The cpvs of `cpvs` that `needs` says took an unmask change, each once,
+    /// in order; none when the level is not `enabled`.
+    fn unmask_changes(
+        &self,
+        cpvs: &[String],
+        enabled: bool,
+        needs: impl Fn(&str, &PackageMetadata) -> bool,
+    ) -> Vec<String> {
+        if !enabled {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        cpvs.iter()
+            .filter(|cpv| {
+                self.available
+                    .metadata(cpv)
+                    .is_some_and(|metadata| needs(cpv, metadata))
+            })
+            .filter(|cpv| seen.insert((*cpv).clone()))
+            .cloned()
+            .collect()
+    }
+
+    /// `--update-if-installed`: an argument with no installed match is
+    /// skipped.
+    fn argument_skipped_by_update(&self, atom: &Atom) -> bool {
+        self.params.update_if_installed && self.installed.match_atom(atom).is_empty()
     }
 
     /// Attempts to resolve `targets` by also accepting the unstable arch. On
@@ -5355,47 +5393,10 @@ impl<'a> Resolver<'a> {
     /// `p_mask_changes` (`_needed_p_mask_changes`).
     fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolvePlanOutcome> {
         let relaxed = self.autounmask_resolver()?;
-        let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
-        let allow_package_masks = !self.params.autounmask_keep_masks;
+        let levels = self.unmask_levels();
         let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();
         let target_refs: Vec<&str> = target_strings.iter().map(String::as_str).collect();
         let mut relaxed_outcome = relaxed.resolve_core(&target_refs);
-        // Flag the cpvs that are only visible because of the unstable arch.
-        let unstable_only = |cpvs: &[String]| -> Vec<String> {
-            if !allow_unstable_keywords {
-                return Vec::new();
-            }
-            let mut seen = BTreeSet::new();
-            cpvs.iter()
-                .filter(|cpv| {
-                    self.available
-                        .metadata(cpv)
-                        .map(|m| {
-                            !self.params.keyword_visible(cpv, m)
-                                && self.params.keyword_visible_with_unstable(cpv, m)
-                        })
-                        .unwrap_or(false)
-                })
-                .filter(|cpv| seen.insert((*cpv).clone()))
-                .cloned()
-                .collect()
-        };
-        // Flag the cpvs package.mask hides (the "p_mask" unmask hint).
-        let p_masked_only = |cpvs: &[String]| -> Vec<String> {
-            if !allow_package_masks {
-                return Vec::new();
-            }
-            let mut seen = BTreeSet::new();
-            cpvs.iter()
-                .filter(|cpv| {
-                    self.available
-                        .metadata(cpv)
-                        .is_some_and(|m| self.package_mask_matches(cpv, m))
-                })
-                .filter(|cpv| seen.insert((*cpv).clone()))
-                .cloned()
-                .collect()
-        };
         // Portage records each change in _pkg_visibility_check as soon as
         // autounmask selects the package, so the changes are still reported
         // when the resolution then fails on something else (a missing
@@ -5413,8 +5414,17 @@ impl<'a> Resolver<'a> {
         } else {
             relaxed_outcome.selected_before_failure.clone()
         };
-        let unstable_keywords = unstable_only(&selected);
-        let p_mask_changes = p_masked_only(&selected);
+        // The cpvs only visible because of the unstable arch, and those
+        // package.mask hides (the "p_mask" unmask hint).
+        let unstable_keywords =
+            self.unmask_changes(&selected, levels.unstable_keywords, |cpv, metadata| {
+                !self.params.keyword_visible(cpv, metadata)
+                    && self.params.keyword_visible_with_unstable(cpv, metadata)
+            });
+        let p_mask_changes =
+            self.unmask_changes(&selected, levels.package_masks, |cpv, metadata| {
+                self.package_mask_matches(cpv, metadata)
+            });
         if unstable_keywords.is_empty() && p_mask_changes.is_empty() {
             return None;
         }
@@ -5485,9 +5495,7 @@ impl<'a> Resolver<'a> {
         // _have_autounmask_changes counts its change.
         let no_iuse = BTreeSet::new();
         for atom in targets {
-            if atom.blocker.is_some()
-                || (self.params.update_if_installed && self.installed.match_atom(atom).is_empty())
-            {
+            if atom.blocker.is_some() || self.argument_skipped_by_update(atom) {
                 continue;
             }
             if let Some(cpv) = builder.unmask_change_selection(atom, &no_iuse) {
@@ -5500,7 +5508,7 @@ impl<'a> Resolver<'a> {
         builder.deferred = Some(Vec::new());
         let mut argument_expansions: Vec<(Atom, bool, DeferredExpansion)> = Vec::new();
         for atom in targets {
-            if self.params.update_if_installed && self.installed.match_atom(atom).is_empty() {
+            if self.argument_skipped_by_update(atom) {
                 continue;
             }
             builder.current_target = Some(atom.clone());
@@ -5991,6 +5999,13 @@ impl<'a> Resolver<'a> {
         // cpv_all is sorted ascending; the best shared version is the highest.
         candidates.pop()
     }
+}
+
+/// The unmasking autounmask levels a request enables (`Resolver::unmask_levels`).
+#[derive(Debug, Clone, Copy)]
+struct UnmaskLevels {
+    unstable_keywords: bool,
+    package_masks: bool,
 }
 
 /// Whether a run that failed this way leaves Backtracker._feedback_missing_dep
