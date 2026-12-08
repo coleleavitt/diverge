@@ -1467,6 +1467,15 @@ pub struct ResolveOutcome {
 }
 
 /// A typed resolver plan plus its legacy [`ResolveOutcome`] projection.
+/// The package whose dependency failed, as `_add_dep` names the Package
+/// instance that `_feedback_missing_dep` masks: an ebuild, or the installed
+/// (nomerge) package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedParent {
+    pub cpv: String,
+    pub installed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvePlanOutcome {
     pub outcome: ResolveOutcome,
@@ -1475,7 +1484,7 @@ pub struct ResolvePlanOutcome {
     /// failure is a missing (or masked) dependency rather than a missing
     /// argument. Portage's backtracker masks this parent and retries
     /// (`_emerge/depgraph.py` "missing dependency" backtrack info).
-    pub missing_parent: Option<String>,
+    pub missing_parent: Option<FailedParent>,
     /// For an unsatisfied atom: the packages and argument that pulled it in.
     pub missing_chain: MissingChain,
     /// For a failure on a dependency reached from an argument: the packages
@@ -1702,7 +1711,7 @@ impl ResolvePlanOutcome {
         self
     }
 
-    fn with_missing_parent(mut self, parent: Option<String>) -> Self {
+    fn with_missing_parent(mut self, parent: Option<FailedParent>) -> Self {
         self.missing_parent = parent;
         self
     }
@@ -2349,7 +2358,7 @@ struct SearchTrace {
     forced_soname_rebuild_missing: bool,
     forced_rebuild_required_use: bool,
     /// The selected package whose dependency failed first (innermost).
-    missing_parent: Option<String>,
+    missing_parent: Option<FailedParent>,
     /// The dependency path to the unsatisfied atom of `use_chain_failure`.
     use_chain: MissingChain,
     use_chain_failure: Option<ResolveFailure>,
@@ -5034,7 +5043,7 @@ impl<'a> Resolver<'a> {
         // Portage runs a single depgraph per backtrack step, so the parent it
         // masks is the one whose dependency failed first, before this
         // resolver's own version retries.
-        let mut missing_parent: Option<String> = None;
+        let mut missing_parent: Option<FailedParent> = None;
         // The first run's failure when it was a missing dependency of a
         // selected package: Portage backtracks by masking that parent, and
         // when the later runs fail too it reruns with the backtracker's best
@@ -7227,7 +7236,10 @@ impl GraphBuilder<'_> {
             )
         {
             if !required_use && self.trace.missing_parent.is_none() {
-                self.trace.missing_parent = Some(cpv.to_string());
+                self.trace.missing_parent = Some(FailedParent {
+                    cpv: cpv.to_string(),
+                    installed,
+                });
             }
             if self.trace.missing_chain.is_empty()
                 && !self.trace.missing_chain_broken

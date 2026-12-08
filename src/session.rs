@@ -382,8 +382,10 @@ struct SessionResolveOutcome {
     outcome: ResolveOutcome,
     plan: Vec<ResolverPlanItem>,
     missing_targets: Vec<crate::session_targets::MissingSetTarget>,
-    /// The package whose dependency failed, for Portage's backtrack count.
-    missing_parent: Option<String>,
+    /// The package whose dependency failed, for Portage's backtrack count:
+    /// an ebuild or the installed (nomerge) package, which runtime_pkg_mask
+    /// masks by separate backtrack steps (it holds Package instances).
+    missing_parent: Option<crate::depgraph::FailedParent>,
     /// The packages and argument that pulled in an unsatisfied atom.
     missing_chain: crate::depgraph::MissingChain,
     /// The path from the failed dependency back to its argument.
@@ -395,10 +397,6 @@ struct SessionResolveOutcome {
     has_mergelist: bool,
     /// Portage's backtrack count for this result (`backtrack: N/20`).
     backtracked: usize,
-    /// Whether `missing_parent` is the installed (nomerge) package rather
-    /// than an ebuild selected for merge: Portage's runtime_pkg_mask holds
-    /// Package instances, so the two are masked by separate backtrack steps.
-    missing_parent_installed: bool,
     /// Updates a successful run reached only by masking them for a missing
     /// dependency (`depgraph._get_missed_updates`).
     missed_updates: Vec<MissedUpdate>,
@@ -1108,9 +1106,9 @@ impl Session {
             && !resolved.outcome.needs_autounmask()
             && !Self::needs_config_change(request, &resolved)
         {
-            let first_parent = resolved.missing_parent.clone().map(|cpv| RuntimeMask {
-                cpv,
-                installed: resolved.missing_parent_installed,
+            let first_parent = resolved.missing_parent.clone().map(|parent| RuntimeMask {
+                cpv: parent.cpv,
+                installed: parent.installed,
             });
             let (backtracked, rerun) = self.portage_backtrack(
                 request,
@@ -1235,7 +1233,6 @@ impl Session {
                     unsatisfied_chain: None,
                     has_mergelist: false,
                     backtracked: 0,
-                    missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
                     missing_dep_masks: Vec::new(),
@@ -1268,7 +1265,6 @@ impl Session {
                     unsatisfied_chain: None,
                     has_mergelist: false,
                     backtracked: 0,
-                    missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
                     missing_dep_masks: Vec::new(),
@@ -1342,10 +1338,6 @@ impl Session {
         {
             masked_installed.extend(resolved.masked_installed_complete.iter().cloned());
         }
-        let missing_parent_installed = resolved
-            .missing_parent
-            .as_ref()
-            .is_some_and(|parent| !resolved.selected_before_failure.contains(parent));
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
@@ -1427,7 +1419,6 @@ impl Session {
             plan,
             missing_targets: targets.missing,
             missing_parent,
-            missing_parent_installed,
             missed_updates: Vec::new(),
             masked_installed,
             missing_dep_masks,
@@ -1513,9 +1504,9 @@ impl Session {
             parent = rerun
                 .missing_parent
                 .clone()
-                .map(|cpv| RuntimeMask {
-                    cpv,
-                    installed: rerun.missing_parent_installed,
+                .map(|parent| RuntimeMask {
+                    cpv: parent.cpv,
+                    installed: parent.installed,
                 })
                 .or_else(|| {
                     self.unrecorded_missing_parent(
