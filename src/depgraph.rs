@@ -1553,6 +1553,8 @@ pub struct ResolvePlanOutcome {
     /// pulls into the graph; they join `masked_installed` when that mode
     /// runs, which the caller decides from the plan.
     pub masked_installed_complete: Vec<MaskedCandidate>,
+    /// For a success under --tree: the digraph `_tree_display` walks.
+    pub display_graph: DisplayGraph,
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -1705,6 +1707,7 @@ impl ResolvePlanOutcome {
             autounmask_change_recorded: false,
             masked_installed: Vec::new(),
             masked_installed_complete: Vec::new(),
+            display_graph: DisplayGraph::default(),
         }
     }
 
@@ -1726,6 +1729,7 @@ impl ResolvePlanOutcome {
             autounmask_change_recorded: false,
             masked_installed: Vec::new(),
             masked_installed_complete: Vec::new(),
+            display_graph: DisplayGraph::default(),
         }
     }
 
@@ -2493,6 +2497,34 @@ struct GraphInstalled {
     complete: Vec<String>,
 }
 
+/// `GraphBuilder::dep_stack_walk`'s replay of `_create_graph`.
+struct DepStackWalk {
+    /// The order the digraph first meets each package.
+    order: BTreeMap<String, usize>,
+    /// The order `_create_graph` pops each package off `_dep_stack`.
+    popped: BTreeMap<String, usize>,
+    /// Every (parent, child) dependency edge, in the order `_add_pkg` adds
+    /// it to the digraph.
+    edges: Vec<(String, String)>,
+}
+
+/// The package nodes of a resolved pass's digraph as `depgraph._tree_display`
+/// reads them (`GraphBuilder::display_graph`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayGraph {
+    /// Each package node's package parents, in `parent_nodes` order.
+    pub parents: BTreeMap<String, Vec<String>>,
+    /// Each package node's package children, in `child_nodes` order (the
+    /// order the edges joined the digraph).
+    pub children: BTreeMap<String, Vec<String>>,
+    /// The package nodes in the order they joined the digraph.
+    pub nodes: Vec<String>,
+    /// The nodes that are installed (nomerge) packages.
+    pub installed: BTreeSet<String>,
+    /// `_dynamic_config._set_nodes`: the packages the arguments selected.
+    pub set_nodes: BTreeSet<String>,
+}
+
 /// A package whose dependencies wait on Portage's `_dep_stack`: `_add_pkg`
 /// pushes a package it newly adds to the graph, and `_create_graph` pops it
 /// (last in, first out) and calls `_add_pkg_deps` on it.
@@ -2510,9 +2542,10 @@ enum DeferredExpansion {
 /// The result of one resolution pass: either a finished merge list or a slot
 /// conflict that backtracking may be able to resolve by pinning a version.
 enum PassResult {
-    /// The plan, and the installed (nomerge) packages of the final graph
-    /// (`GraphBuilder::graph_installed_packages`).
-    Resolved(Vec<ResolverPlanItem>, GraphInstalled),
+    /// The plan, the installed (nomerge) packages of the final graph
+    /// (`GraphBuilder::graph_installed_packages`) and the graph --tree
+    /// displays (`GraphBuilder::display_graph`).
+    Resolved(Vec<ResolverPlanItem>, GraphInstalled, DisplayGraph),
     /// A cp+slot had conflicting selections and needs a narrower pin.
     Conflict {
         slot_key: SlotKey,
@@ -5147,8 +5180,9 @@ impl<'a> Resolver<'a> {
                 merge_use_changes(&mut carried_use_changes, &recorded);
             }
             match result {
-                PassResult::Resolved(plan, graph_installed) => {
+                PassResult::Resolved(plan, graph_installed, display_graph) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
+                    outcome.display_graph = display_graph;
                     outcome.masked_installed = self.masked_installed(&graph_installed.main);
                     outcome.masked_installed_complete =
                         self.masked_installed(&graph_installed.complete);
@@ -5865,8 +5899,14 @@ impl<'a> Resolver<'a> {
 
         let mut trace = builder.trace.clone();
         let graph_installed = builder.graph_installed_packages();
+        // Only display() under --tree reads it.
+        let display_graph = if self.params.tree_mode {
+            builder.display_graph(&graph_installed.main.iter().cloned().collect())
+        } else {
+            DisplayGraph::default()
+        };
         match builder.finish() {
-            Ok(mergelist) => PassResult::Resolved(mergelist, graph_installed),
+            Ok(mergelist) => PassResult::Resolved(mergelist, graph_installed, display_graph),
             Err((failure, blocked_mergelist)) => {
                 trace.blocked_mergelist = blocked_mergelist;
                 PassResult::Failed { failure, trace }
@@ -9364,19 +9404,62 @@ impl GraphBuilder<'_> {
     /// package's dependencies in RDEPEND, PDEPEND, DEPEND, BDEPEND order,
     /// pushing each package it meets for the first time.
     fn digraph_insertion_order(&self) -> BTreeMap<String, usize> {
-        self.dep_stack_walk().0
+        self.dep_stack_walk().order
     }
 
     /// The order `_create_graph` pops packages off `_dep_stack` (and so
     /// runs their `_add_pkg_deps`, which records their blockers in
     /// `_blocker_parents`).
     fn dep_stack_pop_order(&self) -> BTreeMap<String, usize> {
-        self.dep_stack_walk().1
+        self.dep_stack_walk().popped
+    }
+
+    /// The package nodes of the final digraph and their package parents,
+    /// for `depgraph._tree_display` (--tree). `_add_pkg` records each
+    /// dependency edge with `digraph.add(pkg, myparent)` when
+    /// `_add_pkg_deps` runs on the popped parent (a queued `|| ( )` edge
+    /// when `_pop_disjunction` handles it), so each node's `parent_nodes`
+    /// list the parents in that order. `_set_nodes` holds the packages the
+    /// arguments selected: `_add_pkg` adds a package to it when
+    /// `_iter_atoms_for_pkg` yields an argument atom for it.
+    fn display_graph(&self, nomerge: &BTreeSet<String>) -> DisplayGraph {
+        let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
+        let walk = self.dep_stack_walk();
+        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (owner, child) in walk.edges {
+            if owner == child || !in_graph(&owner) || !in_graph(&child) {
+                continue;
+            }
+            let list = parents.entry(child.clone()).or_default();
+            if !list.contains(&owner) {
+                list.push(owner.clone());
+            }
+            let list = children.entry(owner).or_default();
+            if !list.contains(&child) {
+                list.push(child);
+            }
+        }
+        let mut nodes: Vec<(usize, String)> = walk
+            .order
+            .into_iter()
+            .filter(|(cpv, _)| in_graph(cpv))
+            .map(|(cpv, index)| (index, cpv))
+            .collect();
+        nodes.sort();
+        DisplayGraph {
+            parents,
+            children,
+            nodes: nodes.into_iter().map(|(_, cpv)| cpv).collect(),
+            installed: nomerge.clone(),
+            set_nodes: self.roots.iter().cloned().collect(),
+        }
     }
 
     /// Replays `_dep_stack` (see `digraph_insertion_order`): the digraph
-    /// insertion order and the pop order.
-    fn dep_stack_walk(&self) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
+    /// insertion order, the pop order and the dependency edges in the order
+    /// they join the digraph.
+    fn dep_stack_walk(&self) -> DepStackWalk {
         fn kind_rank(kind: DependencyKind) -> u8 {
             match kind {
                 DependencyKind::Rdepend => 0,
@@ -9400,8 +9483,9 @@ impl GraphBuilder<'_> {
         // (_queue_disjunctive_deps) instead of adding them right away, one
         // entry per dependency string (_queue_disjunction), whose chosen
         // packages _add_pkg_dep_string adds (and pushes) together.
-        let mut disjunctions: Vec<Vec<&String>> = Vec::new();
+        let mut disjunctions: Vec<(String, Vec<&String>)> = Vec::new();
         let mut popped: BTreeMap<String, usize> = BTreeMap::new();
+        let mut edges: Vec<(String, String)> = Vec::new();
         loop {
             while let Some(node) = stack.pop() {
                 let next = popped.len();
@@ -9417,21 +9501,25 @@ impl GraphBuilder<'_> {
                     {
                         if entry_kind != Some(*kind) {
                             entry_kind = Some(*kind);
-                            disjunctions.push(Vec::new());
+                            disjunctions.push((node.clone(), Vec::new()));
                         }
-                        if let Some(entry) = disjunctions.last_mut() {
+                        if let Some((_, entry)) = disjunctions.last_mut() {
                             entry.push(child);
                         }
-                    } else if !order.contains_key(child) {
+                        continue;
+                    }
+                    edges.push((node.clone(), child.clone()));
+                    if !order.contains_key(child) {
                         order.insert(child.clone(), order.len());
                         stack.push(child.clone());
                     }
                 }
             }
-            let Some(entry) = disjunctions.pop() else {
+            let Some((owner, entry)) = disjunctions.pop() else {
                 break;
             };
             for child in entry {
+                edges.push((owner.clone(), child.clone()));
                 if !order.contains_key(child) {
                     order.insert(child.clone(), order.len());
                     stack.push(child.clone());
@@ -9444,10 +9532,19 @@ impl GraphBuilder<'_> {
             if !order.contains_key(cpv) {
                 order.insert(cpv.clone(), order.len());
             }
-            let next = popped.len();
-            popped.entry(cpv.clone()).or_insert(next);
+            if popped.contains_key(cpv) {
+                continue;
+            }
+            popped.insert(cpv.clone(), popped.len());
+            for (_, child) in self.children.get(cpv).into_iter().flatten() {
+                edges.push((cpv.clone(), child.clone()));
+            }
         }
-        (order, popped)
+        DepStackWalk {
+            order,
+            popped,
+            edges,
+        }
     }
 
     /// The installed (nomerge) packages Portage's digraph holds once this

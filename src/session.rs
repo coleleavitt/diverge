@@ -468,6 +468,8 @@ struct SessionResolveOutcome {
     /// over from the runs backtracking went through
     /// (`ResolvePlanOutcome::use_changes_recorded`).
     use_changes_recorded: crate::depgraph::UseChanges,
+    /// The digraph --tree displays (`ResolvePlanOutcome::display_graph`).
+    display_graph: crate::depgraph::DisplayGraph,
 }
 
 /// A package `runtime_pkg_mask` masked for a "missing dependency" that the
@@ -1306,6 +1308,7 @@ impl Session {
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    display_graph: crate::depgraph::DisplayGraph::default(),
                 };
             }
         }
@@ -1340,6 +1343,7 @@ impl Session {
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    display_graph: crate::depgraph::DisplayGraph::default(),
                 };
             }
         };
@@ -1453,6 +1457,7 @@ impl Session {
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
         let mut masked_installed = resolved.masked_installed.clone();
+        let display_graph = resolved.display_graph.clone();
         if resolved.error.is_none()
             && self.portage_complete_mode(request, available, installed, &params, &resolved.plan)
         {
@@ -1556,6 +1561,7 @@ impl Session {
             unsatisfied_chain,
             has_mergelist,
             backtracked: 0,
+            display_graph,
         }
     }
 
@@ -3248,6 +3254,7 @@ impl Session {
                     stats,
                     None,
                     None,
+                    Some(&resolved.display_graph),
                 )
                 .0
             };
@@ -3271,6 +3278,7 @@ impl Session {
             stats,
             unsatisfied,
             None,
+            Some(&resolved.display_graph),
         );
         if resolved.outcome.error.is_none() {
             // depgraph.display_problems runs _show_missed_update before it
@@ -8521,7 +8529,7 @@ impl Session {
             p_mask_changes: Vec::new(),
         };
         let (stdout, stderr) =
-            render_plan_streams(request, &outcome, self, &[], None, stats, None, None);
+            render_plan_streams(request, &outcome, self, &[], None, stats, None, None, None);
         let stderr = render_dropped_resume_tasks(self, &dropped) + &stderr;
         (stdout, stderr, Some(i32::from(outcome.error.is_some())))
     }
@@ -12858,6 +12866,7 @@ fn render_plan_with_missing_targets(
         ResolutionStats::default(),
         None,
         None,
+        None,
     );
     stdout + &stderr
 }
@@ -13080,6 +13089,7 @@ fn render_plan_streams(
     stats: ResolutionStats,
     unsatisfied: Option<&UnsatisfiedParents>,
     display_params: Option<&ResolveParams>,
+    display_graph: Option<&crate::depgraph::DisplayGraph>,
 ) -> (String, String) {
     let mut out = String::new();
 
@@ -13129,7 +13139,43 @@ fn render_plan_streams(
     let mut display = MergeListDisplay::new(options);
     // The repository copy of each package the resolution selected.
     let available = session.resolver_available(request);
-    if let Some(plan) = plan {
+    // action_build drops --tree under --nodeps.
+    let tree_graph = display_graph.filter(|_| options.tree && !options.nodeps);
+    if let (Some(plan), Some(graph)) = (plan, tree_graph) {
+        for (node, depth, ordered) in tree_display(plan, graph, options.unordered_display) {
+            match node {
+                TreeNode::Package(cpv) => {
+                    let installed = graph.installed.contains(&cpv);
+                    if !installed {
+                        session.record_display_aux_gets(request, &cpv);
+                    }
+                    display.package_line(
+                        &mut out,
+                        &cpv,
+                        session,
+                        &available,
+                        &params,
+                        options,
+                        TreePosition {
+                            depth,
+                            ordered,
+                            installed,
+                        },
+                    );
+                }
+                TreeNode::Uninstall(cpv) => {
+                    display.uninstall_line(&mut out, &cpv, session, options, depth);
+                }
+                TreeNode::Blocker(blocker) => {
+                    let parent = tree_blocker_parents(plan, &blocker)
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    display.satisfied_blocker_line(&mut out, &blocker, &parent, options, depth);
+                }
+            }
+        }
+    } else if let Some(plan) = plan {
         for item in plan {
             match item {
                 ResolverPlanItem::Merge(item) => {
@@ -13142,8 +13188,8 @@ fn render_plan_streams(
                     blocker_parent,
                     ..
                 } => {
-                    display.uninstall_line(&mut out, cpv, session, options);
-                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options);
+                    display.uninstall_line(&mut out, cpv, session, options, 0);
+                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options, 0);
                 }
             }
         }
@@ -13291,6 +13337,7 @@ fn render_use_change_streams(
                 stats,
                 None,
                 Some(params),
+                Some(&resolved.display_graph),
             );
             problems.push_str(&missing);
             render_masked_installed(&mut problems, session, &resolved.masked_installed);
@@ -13424,6 +13471,39 @@ struct PackageCounters {
     totalsize: u64,
 }
 
+impl PackageCounters {
+    /// Adds the package counts of one entry.
+    fn add(&mut self, other: &Self) {
+        self.upgrades += other.upgrades;
+        self.downgrades += other.downgrades;
+        self.new += other.new;
+        self.newslot += other.newslot;
+        self.reinst += other.reinst;
+        self.interactive += other.interactive;
+        self.restrict_fetch += other.restrict_fetch;
+        self.restrict_fetch_satisfied += other.restrict_fetch_satisfied;
+    }
+}
+
+/// Where `Display.__call__` shows an entry: `depgraph._tree_display`'s
+/// (node, depth, ordered) tuple, plus whether a package node is an
+/// installed (nomerge) package.
+#[derive(Debug, Clone, Copy)]
+struct TreePosition {
+    depth: usize,
+    ordered: bool,
+    installed: bool,
+}
+
+impl TreePosition {
+    /// Every entry outside --tree: `(x, 0, True)`.
+    const FLAT: Self = Self {
+        depth: 0,
+        ordered: true,
+        installed: false,
+    };
+}
+
 impl std::fmt::Display for PackageCounters {
     /// `PackageCounters.__str__`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -13516,6 +13596,350 @@ fn display_slot(metadata: Option<&crate::dbapi::PackageMetadata>) -> (String, St
     (slot, sub_slot)
 }
 
+/// A node of `depgraph._tree_display`'s graph: a package (merged, or a
+/// nomerge parent), an uninstall task, or a blocker.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TreeNode {
+    Package(String),
+    Uninstall(String),
+    Blocker(String),
+}
+
+/// The packages whose dependencies hold `blocker`
+/// (`_blocker_parents.parent_nodes(blocker)`), in plan order.
+fn tree_blocker_parents(plan: &[ResolverPlanItem], blocker: &str) -> Vec<String> {
+    let mut parents: Vec<String> = Vec::new();
+    for item in plan {
+        if let ResolverPlanItem::Uninstall {
+            blocker: other,
+            blocker_parent,
+            ..
+        } = item
+            && other == blocker
+            && !parents.contains(blocker_parent)
+        {
+            parents.push(blocker_parent.clone());
+        }
+    }
+    parents
+}
+
+/// `depgraph._tree_display`'s copy of the digraph (`mygraph`), as parent
+/// lists in `parent_nodes` order.
+struct TreeGraph {
+    parents: HashMap<TreeNode, Vec<TreeNode>>,
+    children: HashMap<TreeNode, Vec<TreeNode>>,
+    nodes: Vec<TreeNode>,
+    set_nodes: BTreeSet<String>,
+}
+
+impl TreeGraph {
+    /// `mygraph = self._dynamic_config.digraph.copy()`, then for each
+    /// uninstall task with blocker parents in `_blocker_uninstalls`:
+    /// `mygraph.remove(inst_pkg)` (the installed package it removes),
+    /// `mygraph.remove(uninstall)`, and "Expand Package -> Uninstall edges
+    /// into Package -> Blocker -> Uninstall edges": `mygraph.add(uninstall,
+    /// blocker)` for each blocker it solves and `mygraph.add(blocker,
+    /// parent)` for each `_blocker_parents.parent_nodes(blocker)` other
+    /// than inst_pkg.
+    ///
+    /// Two branches of that loop add nothing here. `inst_pkg_blockers`
+    /// (`_blocker_parents.child_nodes(inst_pkg)`, the uninstalled package's
+    /// own blockers) are not in the plan, which holds only the blockers
+    /// an uninstall solves. "display Blocker -> Upgrade edges" runs only
+    /// when `uninstall not in executed_uninstalls`, and every uninstall of
+    /// the plan is an entry of mylist, so executed.
+    fn new(plan: &[ResolverPlanItem], graph: &crate::depgraph::DisplayGraph) -> Self {
+        let uninstalled: BTreeSet<&String> = plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv),
+                ResolverPlanItem::Merge(_) => None,
+            })
+            .collect();
+        let mut parents: HashMap<TreeNode, Vec<TreeNode>> = HashMap::new();
+        let mut order: Vec<TreeNode> = Vec::new();
+        for (child, owners) in &graph.parents {
+            if uninstalled.contains(child) {
+                continue;
+            }
+            let node = TreeNode::Package(child.clone());
+            order.push(node.clone());
+            parents.insert(
+                node,
+                owners
+                    .iter()
+                    .filter(|owner| !uninstalled.contains(owner))
+                    .map(|owner| TreeNode::Package(owner.clone()))
+                    .collect(),
+            );
+        }
+        let add = |parents: &mut HashMap<TreeNode, Vec<TreeNode>>,
+                   order: &mut Vec<TreeNode>,
+                   node: TreeNode,
+                   parent: TreeNode| {
+            let list = parents.entry(node.clone()).or_insert_with(|| {
+                order.push(node);
+                Vec::new()
+            });
+            if !list.contains(&parent) {
+                list.push(parent);
+            }
+        };
+        for item in plan {
+            if let ResolverPlanItem::Uninstall { cpv, blocker, .. } = item {
+                let uninstall = TreeNode::Uninstall(cpv.clone());
+                let blocker_node = TreeNode::Blocker(blocker.clone());
+                add(&mut parents, &mut order, uninstall, blocker_node.clone());
+                for parent in tree_blocker_parents(plan, blocker) {
+                    if parent != *cpv {
+                        add(
+                            &mut parents,
+                            &mut order,
+                            blocker_node.clone(),
+                            TreeNode::Package(parent),
+                        );
+                    }
+                }
+            }
+        }
+        // child_nodes order: the package edges in the order they joined the
+        // digraph, then the Package -> Blocker -> Uninstall edges added
+        // above.
+        let mut children: HashMap<TreeNode, Vec<TreeNode>> = HashMap::new();
+        for (owner, owned) in &graph.children {
+            if uninstalled.contains(owner) {
+                continue;
+            }
+            children.insert(
+                TreeNode::Package(owner.clone()),
+                owned
+                    .iter()
+                    .filter(|child| !uninstalled.contains(child))
+                    .map(|child| TreeNode::Package(child.clone()))
+                    .collect(),
+            );
+        }
+        for node in order
+            .iter()
+            .filter(|node| !matches!(node, TreeNode::Package(_)))
+        {
+            for parent in parents.get(node).into_iter().flatten() {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(node.clone());
+            }
+        }
+        // The node order: the digraph's packages, then the blockers and
+        // uninstall tasks `mygraph.add` appended.
+        let nodes = graph
+            .nodes
+            .iter()
+            .filter(|cpv| !uninstalled.contains(cpv))
+            .map(|cpv| TreeNode::Package(cpv.clone()))
+            .chain(
+                order
+                    .iter()
+                    .filter(|node| !matches!(node, TreeNode::Package(_)))
+                    .cloned(),
+            )
+            .collect();
+        Self {
+            parents,
+            children,
+            nodes,
+            set_nodes: graph.set_nodes.clone(),
+        }
+    }
+
+    /// `digraph.root_nodes()`: the nodes without parents, in node order.
+    fn root_nodes(&self) -> Vec<TreeNode> {
+        self.nodes
+            .iter()
+            .filter(|node| self.parents.get(*node).is_none_or(Vec::is_empty))
+            .cloned()
+            .collect()
+    }
+
+    fn is_child(&self, node: &TreeNode, parent: &TreeNode) -> bool {
+        self.children
+            .get(parent)
+            .is_some_and(|children| children.contains(node))
+    }
+}
+
+/// `depgraph._tree_display` then `_prune_tree_display`: the merge list
+/// reversed ("in reverse order"), each entry placed under the previous
+/// entry it is a child of, or else shown under a chain of parents
+/// (`add_parents`, which shows them unordered), then the unordered and
+/// trailing entries that lead to no merge pruned.
+fn tree_display(
+    plan: &[ResolverPlanItem],
+    graph: &crate::depgraph::DisplayGraph,
+    unordered: bool,
+) -> Vec<(TreeNode, usize, bool)> {
+    let mygraph = TreeGraph::new(plan, graph);
+    // output_helpers.py:400-403: `conf.unordered_display` (--unordered-display)
+    // walks the graph from its roots instead of the merge list.
+    if unordered {
+        return prune_tree_display(unordered_tree_display(&mygraph), &graph.installed);
+    }
+    let mut mylist: Vec<TreeNode> = Vec::new();
+    for item in plan {
+        match item {
+            ResolverPlanItem::Merge(item) => mylist.push(TreeNode::Package(item.cpv.clone())),
+            ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
+                mylist.push(TreeNode::Uninstall(cpv.clone()));
+                mylist.push(TreeNode::Blocker(blocker.clone()));
+            }
+        }
+    }
+    mylist.reverse();
+
+    struct Walk<'g> {
+        graph: &'g TreeGraph,
+        shown_edges: HashSet<(TreeNode, TreeNode)>,
+        traversed_nodes: HashSet<TreeNode>,
+        tree_nodes: Vec<TreeNode>,
+        display_list: Vec<(TreeNode, usize, bool)>,
+    }
+
+    impl Walk<'_> {
+        /// `add_parents`: "Do not traverse to parents if this node is an
+        /// an argument or a direct member of a set that has been specified
+        /// as an argument"; otherwise pick the first parent not yet
+        /// traversed that is not also a child ("First, try to avoid a
+        /// direct cycle"), else the first one not traversed ("A direct
+        /// cycle is unavoidable"), skipping shown edges, and show it first.
+        fn add_parents(&mut self, current: &TreeNode, ordered: bool) {
+            let is_set_node =
+                matches!(current, TreeNode::Package(cpv) if self.graph.set_nodes.contains(cpv));
+            let parent_nodes: Vec<TreeNode> = if is_set_node {
+                Vec::new()
+            } else {
+                self.graph.parents.get(current).cloned().unwrap_or_default()
+            };
+            let pick = |walk: &Self, avoid_children: bool| {
+                parent_nodes
+                    .iter()
+                    .find(|node| {
+                        !walk.traversed_nodes.contains(*node)
+                            && !(avoid_children && walk.graph.is_child(node, current))
+                            && !walk
+                                .shown_edges
+                                .contains(&(current.clone(), (*node).clone()))
+                    })
+                    .cloned()
+            };
+            let selected = pick(self, true).or_else(|| pick(self, false));
+            if let Some(parent) = selected {
+                self.shown_edges.insert((current.clone(), parent.clone()));
+                self.traversed_nodes.insert(parent.clone());
+                self.add_parents(&parent, false);
+            }
+            self.display_list
+                .push((current.clone(), self.tree_nodes.len(), ordered));
+            self.tree_nodes.push(current.clone());
+        }
+    }
+
+    let mut walk = Walk {
+        graph: &mygraph,
+        shown_edges: HashSet::new(),
+        traversed_nodes: HashSet::new(),
+        tree_nodes: Vec::new(),
+        display_list: Vec::new(),
+    };
+    for node in mylist {
+        let mut depth = walk.tree_nodes.len();
+        while depth > 0 && !mygraph.is_child(&node, &walk.tree_nodes[depth - 1]) {
+            depth -= 1;
+        }
+        if depth > 0 {
+            walk.tree_nodes.truncate(depth);
+            walk.tree_nodes.push(node.clone());
+            walk.display_list.push((node.clone(), depth, true));
+            let parent = walk.tree_nodes[depth - 1].clone();
+            walk.shown_edges.insert((node, parent));
+        } else {
+            walk.traversed_nodes = HashSet::from([node.clone()]);
+            walk.tree_nodes = Vec::new();
+            walk.add_parents(&node, true);
+        }
+    }
+    prune_tree_display(walk.display_list, &graph.installed)
+}
+
+/// `_unordered_tree_display` (output_helpers.py:410-431): each node once,
+/// depth-first from every root node through `child_nodes`, every entry
+/// ordered (a Package or Blocker node is shown; the graph holds no other
+/// kind here).
+fn unordered_tree_display(mygraph: &TreeGraph) -> Vec<(TreeNode, usize, bool)> {
+    fn print_node(
+        mygraph: &TreeGraph,
+        node: &TreeNode,
+        depth: usize,
+        seen: &mut HashSet<TreeNode>,
+        display_list: &mut Vec<(TreeNode, usize, bool)>,
+    ) {
+        if !seen.insert(node.clone()) {
+            return;
+        }
+        display_list.push((node.clone(), depth, true));
+        for child in mygraph.children.get(node).into_iter().flatten() {
+            print_node(mygraph, child, depth + 1, seen, display_list);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut display_list = Vec::new();
+    for root in mygraph.root_nodes() {
+        print_node(mygraph, &root, 0, &mut seen, &mut display_list);
+    }
+    display_list
+}
+
+/// `depgraph._prune_tree_display`: walking backwards, drop an unordered
+/// depth-0 node that repeats the entry before it, keep ordered merges and
+/// uninstalls (not installed nomerge packages, which only
+/// _unordered_tree_display lists as ordered), and drop any other entry at or below the last merge's depth
+/// or not followed by a deeper entry.
+fn prune_tree_display(
+    mut display_list: Vec<(TreeNode, usize, bool)>,
+    nomerge: &BTreeSet<String>,
+) -> Vec<(TreeNode, usize, bool)> {
+    let mut last_merge_depth = 0;
+    for index in (0..display_list.len()).rev() {
+        let (node, depth, ordered) = display_list[index].clone();
+        if !ordered
+            && depth == 0
+            && index > 0
+            && display_list[index - 1].0 == node
+            && display_list[index - 1].1 == 0
+        {
+            display_list.remove(index);
+            continue;
+        }
+        // `isinstance(node, Package) and node.operation in ("merge",
+        // "uninstall")`: an installed (nomerge) package does not count.
+        let merge_or_uninstall = match &node {
+            TreeNode::Package(cpv) => !nomerge.contains(cpv),
+            TreeNode::Uninstall(_) => true,
+            TreeNode::Blocker(_) => false,
+        };
+        if ordered && merge_or_uninstall {
+            last_merge_depth = depth;
+            continue;
+        }
+        if depth >= last_merge_depth
+            || (index + 1 < display_list.len() && depth >= display_list[index + 1].1)
+        {
+            display_list.remove(index);
+        }
+    }
+    display_list
+}
+
 /// `resolver/output.py` `Display`: renders merge-list entries one by one
 /// and keeps its `PackageCounters` and fetch list (`self.myfetchlist`).
 struct MergeListDisplay {
@@ -13557,6 +13981,7 @@ impl MergeListDisplay {
         cpv: &str,
         session: &Session,
         options: &crate::cli::EmergeOptions,
+        depth: usize,
     ) {
         if options.columns {
             return;
@@ -13588,7 +14013,11 @@ impl MergeListDisplay {
             }
         }
         // `pkg_info.operation.ljust(13)`.
-        let mut line = format!("[uninstall    {}] {pkg_str} ", Self::mask_space(options));
+        let mut line = format!(
+            "[uninstall    {}] {}{pkg_str} ",
+            Self::mask_space(options),
+            " ".repeat(depth)
+        );
         if !verboseadd.is_empty() {
             line.push(' ');
             line.push_str(&verboseadd);
@@ -13607,6 +14036,7 @@ impl MergeListDisplay {
         blocker: &str,
         parent: &str,
         options: &crate::cli::EmergeOptions,
+        depth: usize,
     ) {
         self.counters.blocks += 1;
         self.counters.blocks_satisfied += 1;
@@ -13620,8 +14050,9 @@ impl MergeListDisplay {
             "soft blocking"
         };
         out.push_str(&format!(
-            "[blocks b     {}] {resolved} (\"{resolved}\" is {desc} {parent})\n",
-            Self::mask_space(options)
+            "[blocks b     {}] {}{resolved} (\"{resolved}\" is {desc} {parent})\n",
+            Self::mask_space(options),
+            " ".repeat(depth)
         ));
     }
 
@@ -13637,9 +14068,44 @@ impl MergeListDisplay {
         params: &ResolveParams,
         options: &crate::cli::EmergeOptions,
     ) {
+        self.package_line(
+            out,
+            cpv,
+            session,
+            available,
+            params,
+            options,
+            TreePosition::FLAT,
+        );
+    }
+
+    /// A package entry of `Display.__call__` at a `--tree` position:
+    /// `self.indent = " " * depth` goes after the bracket column, and
+    /// `set_pkg_info` makes `pkg_info.merge = ordered and operation ==
+    /// "merge"`; a package that is not merged prints as `operation.ljust(13)`
+    /// "nomerge" without attributes or `verbose_size`, and
+    /// `_get_installed_best` counts only ordered packages.
+    fn package_line(
+        &mut self,
+        out: &mut String,
+        cpv: &str,
+        session: &Session,
+        available: &PackageDb,
+        params: &ResolveParams,
+        options: &crate::cli::EmergeOptions,
+        position: TreePosition,
+    ) {
         let verbosity = self.verbosity;
         let quiet = options.quiet.is_yes();
-        let metadata = available.metadata(cpv);
+        let merge = position.ordered && !position.installed;
+        let indent = " ".repeat(position.depth);
+        // An installed nomerge node is the installed Package: its own vdb
+        // entry, with nothing to fetch.
+        let metadata = if position.installed {
+            session.installed.metadata(cpv)
+        } else {
+            available.metadata(cpv)
+        };
         let (cp, version) = crate::version::split_cpv(cpv);
         let version = version.unwrap_or_default();
         // Display reads the depgraph's FakeVartree (`_frozen_config.trees`),
@@ -13678,7 +14144,9 @@ impl MergeListDisplay {
             .filter(|other| installed_slot(other).0 == pkg_slot.0)
             .collect();
 
-        // `_get_installed_best`; every entry is `ordered` outside --tree.
+        // `_get_installed_best`; it counts only `ordered` packages (every
+        // entry outside --tree).
+        let mut counters = PackageCounters::default();
         let replace = installed.iter().any(|other| other == cpv);
         let (mut new, mut new_slot, mut new_version, mut downgrade) = (false, false, false, false);
         let mut old_best: Vec<&String> = Vec::new();
@@ -13688,50 +14156,56 @@ impl MergeListDisplay {
             if installed_slot(cpv) != pkg_slot || installed_repo(cpv) != pkg_repo {
                 old_best = installed.iter().filter(|other| *other == cpv).collect();
             }
-            self.counters.reinst += 1;
+            counters.reinst += 1;
         } else if installed.is_empty() {
             new = true;
-            self.counters.new += 1;
+            counters.new += 1;
         } else if let Some(best) = in_slot.last() {
             new_version = true;
             let best_version = crate::version::split_cpv(best).1.unwrap_or_default();
             downgrade = crate::version::vercmp(&version, &best_version).is_lt();
             if downgrade {
-                self.counters.downgrades += 1;
+                counters.downgrades += 1;
             } else {
-                self.counters.upgrades += 1;
+                counters.upgrades += 1;
             }
             old_best = in_slot.clone();
         } else {
             new = true;
             new_slot = true;
-            self.counters.newslot += 1;
+            counters.newslot += 1;
             old_best = installed.iter().collect();
         }
         let old_slots: Vec<(String, String)> =
             old_best.iter().map(|other| installed_slot(other)).collect();
 
-        let fetch = crate::session_fetch::display_fetch_info(session, params, cpv);
-        if fetch.interactive {
-            self.counters.interactive += 1;
+        let fetch = (!position.installed)
+            .then(|| crate::session_fetch::display_fetch_info(session, params, cpv));
+        let interactive = fetch.as_ref().is_some_and(|fetch| fetch.interactive);
+        if interactive {
+            counters.interactive += 1;
         }
         // 'f' when nothing is left to fetch (getfetchsizes is empty), 'F'
         // otherwise.
-        let fetch_symbol = if fetch.fetch_restrict {
-            self.counters.restrict_fetch += 1;
-            if fetch.sizes.is_empty() {
-                self.counters.restrict_fetch_satisfied += 1;
-                'f'
-            } else {
-                'F'
+        let fetch_symbol = match &fetch {
+            Some(fetch) if fetch.fetch_restrict => {
+                counters.restrict_fetch += 1;
+                if fetch.sizes.is_empty() {
+                    counters.restrict_fetch_satisfied += 1;
+                    'f'
+                } else {
+                    'F'
+                }
             }
-        } else {
-            ' '
+            _ => ' ',
         };
+        if merge {
+            self.counters.add(&counters);
+        }
         // `AttributeDisplay.__str__`.
         let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
         let mut attrs = String::new();
-        attrs.push(flag(fetch.interactive, 'I'));
+        attrs.push(flag(interactive, 'I'));
         attrs.push(flag(new, 'N'));
         attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
         attrs.push(fetch_symbol);
@@ -13778,6 +14252,11 @@ impl MergeListDisplay {
         if options.columns {
             // `Display._set_root_columns`: `get_ver_str` (the version without
             // `-r0`) in its own column, and the old versions in the next.
+            // Its `self.indent` is always empty here: run_action refuses
+            // --tree with --columns (`if "--tree" in emerge_config.opts and
+            // "--columns" in emerge_config.opts: print('emerge: can't
+            // specify both of "--tree" and "--columns".')`, actions.py:
+            // 4166-4168), and only a tree walk shows nomerge entries.
             let ver_str = format!(
                 "{}{verbose_suffix}",
                 version.strip_suffix("-r0").unwrap_or(&version)
@@ -13797,8 +14276,14 @@ impl MergeListDisplay {
             line.push_str(&format!(" [{ver_str}] "));
             pad_to_column(&mut line, DISPLAY_OLD_COLUMN);
             line.push_str(&old_best);
+        } else if merge {
+            line = format!("[ebuild {attrs}] {indent}{cpv}{verbose_suffix} {old_best}");
         } else {
-            line = format!("[ebuild {attrs}] {cpv}{verbose_suffix} {old_best}");
+            // `_set_no_columns` for a package that is not merged.
+            line = format!(
+                "[nomerge      {}] {indent}{cpv}{verbose_suffix} {old_best}",
+                Self::mask_space(options)
+            );
         }
 
         let mut verboseadd = String::new();
@@ -13812,8 +14297,19 @@ impl MergeListDisplay {
                 .copied()
                 .or_else(|| installed.last())
                 .and_then(|other| session.installed.metadata(other));
-            let forced = params.forced_flags_for(cpv, metadata);
-            let cur_use = params.effective_use_for(cpv, metadata);
+            // A built package's USE is its own; forced flags as the
+            // uninstall entry reads them.
+            let (forced, cur_use) = if position.installed {
+                (
+                    BTreeSet::new(),
+                    metadata.use_enabled.iter().cloned().collect(),
+                )
+            } else {
+                (
+                    params.forced_flags_for(cpv, metadata),
+                    params.effective_use_for(cpv, metadata),
+                )
+            };
             // `self.conf.reinstall_nodes.get(pkg)`: `_select_pkg_highest_available_imp`
             // stores `_reinstall_for_flags` for an ebuild whose cpv is
             // installed when `reinstall_use` ("--newuse" or "--reinstall" in
@@ -13861,8 +14357,12 @@ impl MergeListDisplay {
                 reinstall_for_flags.as_ref(),
             ));
         }
-        // `verbose_size`: the distfiles no earlier entry listed.
-        if verbosity == 3 {
+        // `verbose_size`: the distfiles no earlier entry listed, for a
+        // package that is merged.
+        if verbosity == 3
+            && merge
+            && let Some(fetch) = &fetch
+        {
             let mut size = 0;
             for (file, bytes) in &fetch.sizes {
                 if self.myfetchlist.insert(file.clone()) {
