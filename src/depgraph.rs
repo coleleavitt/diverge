@@ -1924,6 +1924,11 @@ pub struct Resolver<'a> {
     /// and the params are fixed for a resolver, so the answer is too
     /// (Portage memoizes selection the same way in `_highest_pkg_cache`).
     visible_matches: RefCell<HashMap<(Atom, BTreeSet<String>), Rc<[String]>>>,
+    /// `match_atom` of the available and installed dbs per atom.
+    available_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
+    installed_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
+    /// `installed_slot_op_bindings` per dependency cp.
+    slot_op_bindings: RefCell<HashMap<String, Rc<[(String, String, String)]>>>,
     /// `installed_satisfies_for` per (atom, required IUSE).
     installed_satisfied: RefCell<HashMap<(Atom, BTreeSet<String>), bool>>,
     /// The slot of every installed package (`installed_slot_keys`).
@@ -2170,6 +2175,12 @@ struct GraphBuilder<'a> {
     /// OR branches and package versions already rejected by earlier passes.
     rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>>,
     rejected_versions: BTreeMap<SlotKey, BTreeSet<String>>,
+    /// `select_available_search_for` under this pass's pins and rejected
+    /// versions, which stay fixed for the pass (Portage's
+    /// `_highest_pkg_cache`).
+    selections: RefCell<HashMap<(Atom, BTreeSet<String>), Option<String>>>,
+    /// `wants_reinstall` under the same pins and rejected versions.
+    reinstalls: RefCell<HashMap<(Atom, BTreeSet<String>), bool>>,
     /// Portage's BacktrackParameter.slot_operator_replace_installed: the
     /// installed parents earlier passes' probes chose to rebuild. The
     /// backtracker copies it into every later run, which rebuilds them too.
@@ -2244,9 +2255,22 @@ impl<'a> Resolver<'a> {
             overridden_visibility: RefCell::default(),
             repository_masks: RefCell::new(HashMap::new()),
             visible_matches: RefCell::new(HashMap::new()),
+            available_atom_matches: RefCell::default(),
+            installed_atom_matches: RefCell::default(),
+            slot_op_bindings: RefCell::default(),
             installed_satisfied: RefCell::default(),
             installed_slot_keys: std::cell::OnceCell::new(),
         }
+    }
+
+    /// `self.available.match_atom(atom)`, once per atom.
+    fn available_matches(&self, atom: &Atom) -> Rc<[String]> {
+        cached_matches(&self.available_atom_matches, self.available, atom)
+    }
+
+    /// `self.installed.match_atom(atom)`, once per atom.
+    fn installed_matches(&self, atom: &Atom) -> Rc<[String]> {
+        cached_matches(&self.installed_atom_matches, self.installed, atom)
     }
 
     /// The (cp, SLOT) of every installed package.
@@ -2638,7 +2662,7 @@ impl<'a> Resolver<'a> {
         for (identity, corrupt) in self.available.corrupt_matches(&structural) {
             self.available.depend_phase_log().aux_get(identity, corrupt);
         }
-        let mut matches = self.available.match_atom(&structural);
+        let mut matches = self.available_matches(&structural).to_vec();
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
                 self.available.metadata(cpv).is_some_and(|metadata| {
@@ -3789,14 +3813,14 @@ impl<'a> Resolver<'a> {
             return false;
         };
         let installed: Vec<String> = self
-            .installed
-            .match_atom(atom)
-            .into_iter()
+            .installed_matches(atom)
+            .iter()
             .filter(|cpv| {
                 self.installed.metadata(cpv).is_some_and(|metadata| {
                     metadata_has_required_iuse(metadata, required_iuse, true)
                 })
             })
+            .cloned()
             .collect();
 
         if self.params.changed_deps && self.installed_deps_changed(atom) {
@@ -3987,7 +4011,19 @@ impl<'a> Resolver<'a> {
     /// Installed deps record the bound sub-slot literally, e.g.
     /// `app-misc/A:0/1=`. This scans the installed packages' dependency strings
     /// for such tokens.
-    fn installed_slot_op_bindings(&self, dep_cp: &str) -> Vec<(String, String, String)> {
+    fn installed_slot_op_bindings(&self, dep_cp: &str) -> Rc<[(String, String, String)]> {
+        if let Some(bindings) = self.slot_op_bindings.borrow().get(dep_cp) {
+            return Rc::clone(bindings);
+        }
+        let bindings: Rc<[(String, String, String)]> =
+            self.scan_installed_slot_op_bindings(dep_cp).into();
+        self.slot_op_bindings
+            .borrow_mut()
+            .insert(dep_cp.to_string(), Rc::clone(&bindings));
+        bindings
+    }
+
+    fn scan_installed_slot_op_bindings(&self, dep_cp: &str) -> Vec<(String, String, String)> {
         let mut bindings = Vec::new();
         for inst_cpv in self.installed.cpv_all() {
             let Some(meta) = self.installed.metadata(&inst_cpv) else {
@@ -4671,6 +4707,8 @@ impl<'a> Resolver<'a> {
             pins: pins.clone(),
             rejected_choices: rejected_choices.clone(),
             rejected_versions: rejected_versions.clone(),
+            selections: RefCell::default(),
+            reinstalls: RefCell::default(),
             replace_installed: replace_installed.clone(),
             constraints_by_slot: BTreeMap::new(),
             soname_requirements: Vec::new(),
@@ -5600,8 +5638,24 @@ fn dependency_depth(cpv: &str, depth: usize) -> usize {
 
 impl GraphBuilder<'_> {
     fn select_available(&self, atom: &Atom) -> Option<String> {
-        self.resolver
-            .select_available_search(atom, &self.pins, &self.rejected_versions)
+        self.select_with_iuse(atom, &BTreeSet::new())
+    }
+
+    /// `Resolver::select_available_search_for` under this pass's pins and
+    /// rejected versions, once per (atom, required IUSE).
+    fn select_with_iuse(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Option<String> {
+        let key = (atom.clone(), required_iuse.clone());
+        if let Some(selected) = self.selections.borrow().get(&key) {
+            return selected.clone();
+        }
+        let selected = self.resolver.select_available_search_for(
+            atom,
+            required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+        );
+        self.selections.borrow_mut().insert(key, selected.clone());
+        selected
     }
 
     /// Records that this pass selected `cpv` only with the USE `changes`;
@@ -5620,13 +5674,22 @@ impl GraphBuilder<'_> {
             .extend(changes);
     }
 
+    /// `Resolver::wants_reinstall` under this pass's pins and rejected
+    /// versions, once per (atom, required IUSE).
+    fn wants_reinstall(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
+        let key = (atom.clone(), required_iuse.clone());
+        if let Some(wanted) = self.reinstalls.borrow().get(&key) {
+            return *wanted;
+        }
+        let wanted =
+            self.resolver
+                .wants_reinstall(atom, required_iuse, &self.pins, &self.rejected_versions);
+        self.reinstalls.borrow_mut().insert(key, wanted);
+        wanted
+    }
+
     fn select_dependency(&self, dependency: &DependencyAtom) -> Option<String> {
-        self.resolver.select_available_search_for(
-            &dependency.atom,
-            &dependency.required_iuse,
-            &self.pins,
-            &self.rejected_versions,
-        )
+        self.select_with_iuse(&dependency.atom, &dependency.required_iuse)
     }
 
     /// Appends `child` to `owner`'s ordering children, once per dependency
@@ -5667,12 +5730,12 @@ impl GraphBuilder<'_> {
         bare.blocker = None;
         let child = self
             .resolver
-            .available
-            .match_atom(&bare)
-            .into_iter()
-            .filter(|candidate| self.selected.contains(candidate))
+            .available_matches(&bare)
+            .iter()
+            .filter(|candidate| self.selected.contains(*candidate))
             .max_by(|left, right| crate::version::cpv_cmp(left, right))
-            .or_else(|| self.resolver.installed.match_atom(&bare).pop());
+            .cloned()
+            .or_else(|| self.resolver.installed_matches(&bare).last().cloned());
         let child = child?;
         if child == owner {
             return None;
@@ -5714,12 +5777,7 @@ impl GraphBuilder<'_> {
             && !self.resolver.params.newuse
             && !self.resolver.params.changed_deps
             && !self.resolver.params.rebuilt_binaries
-            && let Some(cpv) = self.resolver.select_available_search_for(
-                atom,
-                required_iuse,
-                &self.pins,
-                &self.rejected_versions,
-            )
+            && let Some(cpv) = self.select_with_iuse(atom, required_iuse)
             && self
                 .resolver
                 .installed
@@ -5761,19 +5819,14 @@ impl GraphBuilder<'_> {
             && (!is_target || self.resolver.selective_target())
             && !installed_rejected
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
-                || !self.resolver.wants_reinstall(
-                    atom,
-                    required_iuse,
-                    &self.pins,
-                    &self.rejected_versions,
-                ))
+                || !self.wants_reinstall(atom, required_iuse))
         {
             // Portage's _resolve adds an argument's installed (nomerge)
             // package to the digraph like any other argument package, so its
             // dependencies enter the digraph (and leaf_nodes order) in
             // _add_pkg_deps order, in argument order with the other roots.
             if is_target
-                && let Some(installed_cpv) = self.resolver.installed.match_atom(atom).pop()
+                && let Some(installed_cpv) = self.resolver.installed_matches(atom).last().cloned()
                 && !self.roots.contains(&installed_cpv)
             {
                 self.roots.push(installed_cpv);
@@ -5805,12 +5858,7 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
 
-        let Some(cpv) = self.resolver.select_available_search_for(
-            atom,
-            required_iuse,
-            &self.pins,
-            &self.rejected_versions,
-        ) else {
+        let Some(cpv) = self.select_with_iuse(atom, required_iuse) else {
             // If an installed package satisfies it, accept that silently,
             // unless Portage's autounmask pass would select a higher ebuild
             // with a USE change instead. An argument outside selective mode
@@ -6287,7 +6335,7 @@ impl GraphBuilder<'_> {
         atom: &Atom,
         depth: usize,
     ) -> Result<(), ResolveFailure> {
-        let Some(installed_cpv) = self.resolver.installed.match_atom(atom).pop() else {
+        let Some(installed_cpv) = self.resolver.installed_matches(atom).last().cloned() else {
             return Ok(());
         };
         self.expand_installed_dependencies(&installed_cpv, depth)
@@ -7003,14 +7051,7 @@ impl GraphBuilder<'_> {
                 !self.resolver.params.update_if_installed
                     || !self.resolver.installed.match_atom(atom).is_empty()
             })
-            .filter_map(|atom| {
-                self.resolver.select_available_search_for(
-                    atom,
-                    &BTreeSet::new(),
-                    &self.pins,
-                    &self.rejected_versions,
-                )
-            })
+            .filter_map(|atom| self.select_available(atom))
             .collect();
         self.argument_packages = Some(packages.clone());
         packages
@@ -8589,12 +8630,7 @@ impl GraphBuilder<'_> {
                         continue;
                     }
 
-                    let Some(child) = self.resolver.select_available_search_for(
-                        &source_atom,
-                        &required_iuse,
-                        &self.pins,
-                        &self.rejected_versions,
-                    ) else {
+                    let Some(child) = self.select_with_iuse(&source_atom, &required_iuse) else {
                         continue;
                     };
                     let (selected_slot, selected_sub_slot) =
@@ -8794,9 +8830,9 @@ impl GraphBuilder<'_> {
                 .filter(|old_slot| *old_slot != new_slot.as_str())
                 .map(str::to_string);
             for (inst_cpv, bound_slot, bound_sub) in
-                self.resolver.installed_slot_op_bindings(&dep_cp)
+                self.resolver.installed_slot_op_bindings(&dep_cp).iter()
             {
-                if bound_slot != new_slot
+                if *bound_slot != new_slot
                     && replaced_slot.as_deref() != Some(bound_slot.as_str())
                     && !self
                         .slot_replacements
@@ -8804,7 +8840,7 @@ impl GraphBuilder<'_> {
                 {
                     continue;
                 }
-                if bound_sub == new_sub {
+                if *bound_sub == new_sub {
                     continue; // Already built against this sub-slot.
                 }
                 let (inst_cp, _) = crate::version::split_cpv(&inst_cpv);
@@ -9767,6 +9803,19 @@ fn cp_only_atom(atom: &Atom) -> Atom {
         repo: None,
         build_id: None,
     }
+}
+
+fn cached_matches(
+    cache: &RefCell<HashMap<Atom, Rc<[String]>>>,
+    db: &PackageDb,
+    atom: &Atom,
+) -> Rc<[String]> {
+    if let Some(matches) = cache.borrow().get(atom) {
+        return Rc::clone(matches);
+    }
+    let matches: Rc<[String]> = db.match_atom(atom).into();
+    cache.borrow_mut().insert(atom.clone(), Rc::clone(&matches));
+    matches
 }
 
 fn package_slot_key(db: &PackageDb, cpv: &str) -> SlotKey {
