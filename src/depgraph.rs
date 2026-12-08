@@ -9109,7 +9109,7 @@ impl GraphBuilder<'_> {
         tasks: &[UninstallTask],
     ) -> Result<Serialized, ResolveFailure> {
         let (nomerge, edges) = self.ordering_graph();
-        let insertion = self.serialization_order(&nomerge);
+        let insertion = self.serialization_order(&nomerge, &edges);
         let mut nodes = self.selected.clone();
         nodes.extend(nomerge.iter().cloned());
         let built: BTreeSet<String> = nomerge
@@ -9493,13 +9493,74 @@ impl GraphBuilder<'_> {
         (nomerge, edges)
     }
 
+    /// `_find_deep_system_runtime_deps(mygraph)` with the default "deep"
+    /// scope (_emerge/_find_deep_system_runtime_deps.py:31-82): the graph's
+    /// packages an @system atom matches (`findAtomForPackage`), and
+    /// everything they reach through runtime or runtime_post edges.
+    /// `_merge_order_bias` runs it when implicit_system_deps is on, which
+    /// diverge does not let the user turn off (`--implicit-system-deps` is
+    /// reported unwired).
+    fn deep_system_runtime_deps(
+        &self,
+        nomerge: &BTreeSet<String>,
+        edges: &DependencyEdges,
+    ) -> BTreeSet<String> {
+        let atoms: Vec<Atom> = self
+            .resolver
+            .params
+            .system_atoms
+            .iter()
+            .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
+            .collect();
+        let db_of = |cpv: &String| {
+            if nomerge.contains(cpv) {
+                self.resolver.installed
+            } else {
+                self.resolver.available
+            }
+        };
+        let mut stack: Vec<String> = self
+            .selected
+            .iter()
+            .chain(nomerge)
+            .filter(|cpv| {
+                atoms
+                    .iter()
+                    .any(|atom| package_matches_atom(db_of(cpv), cpv, atom))
+            })
+            .cloned()
+            .collect();
+        let mut deep = BTreeSet::new();
+        while let Some(node) = stack.pop() {
+            if !deep.insert(node.clone()) {
+                continue;
+            }
+            for (child, priorities) in edges.get(&node).into_iter().flatten() {
+                if priorities.iter().any(|priority| {
+                    matches!(
+                        priority.kind,
+                        DependencyKind::Rdepend | DependencyKind::Pdepend
+                    )
+                }) && (self.selected.contains(child) || nomerge.contains(child))
+                {
+                    stack.push(child.clone());
+                }
+            }
+        }
+        deep
+    }
+
     /// The order `_serialize_tasks` lists ready packages in: before
     /// serializing it sorts `mygraph.order` (the digraph's insertion order,
     /// see `digraph_insertion_order`) stably with
     /// `cmp_sort_key(cmp_merge_preference)`, whose final rule puts the node
     /// with more `parent_nodes` first; `leaf_nodes` then yields leaves in
     /// that order.
-    fn serialization_order(&self, nomerge: &BTreeSet<String>) -> BTreeMap<String, usize> {
+    fn serialization_order(
+        &self,
+        nomerge: &BTreeSet<String>,
+        edges: &DependencyEdges,
+    ) -> BTreeMap<String, usize> {
         let insertion = self.digraph_insertion_order();
         // Parents in the graph: the selected packages that depend on it and
         // the installed (nomerge) packages that do (argument nodes are pruned
@@ -9526,10 +9587,14 @@ impl GraphBuilder<'_> {
                 }
             }
         }
+        let deep_system = self.deep_system_runtime_deps(nomerge, edges);
         let mut nodes: Vec<(&String, usize)> =
             insertion.iter().map(|(cpv, index)| (cpv, *index)).collect();
+        // cmp_merge_preference (depgraph.py:9330-9348): deep system runtime
+        // dependencies first, then more parents first.
         nodes.sort_by_key(|(cpv, index)| {
             (
+                !deep_system.contains(*cpv),
                 std::cmp::Reverse(parents.get(cpv.as_str()).copied().unwrap_or(0)),
                 *index,
             )

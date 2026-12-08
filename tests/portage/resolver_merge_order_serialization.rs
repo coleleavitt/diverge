@@ -502,3 +502,28 @@ fn an_installed_package_in_the_childs_slot_satisfies_a_slot_operator_edge() {
         outcome.error
     );
 }
+
+#[test]
+fn deep_system_runtime_dependencies_are_listed_first() {
+    // _merge_order_bias (depgraph.py:9317-9350) sorts the digraph with
+    // cmp_merge_preference: a package in _find_deep_system_runtime_deps
+    // (an @system package and its runtime dependencies) comes before the
+    // others, so of A's two ready dependencies the @system one merges first.
+    let available = db(&[
+        ("app-misc/a-1", pkg(&[("RDEPEND", "app-misc/x app-misc/y")])),
+        ("app-misc/x-1", pkg(&[])),
+        ("app-misc/y-1", pkg(&[])),
+    ]);
+    assert_eq!(
+        mergelist(&available, &["app-misc/a"], ResolveParams::default()),
+        ["app-misc/x-1", "app-misc/y-1", "app-misc/a-1"]
+    );
+    assert_eq!(
+        mergelist(
+            &available,
+            &["app-misc/a"],
+            ResolveParams::default().with_system_atoms(["app-misc/y"])
+        ),
+        ["app-misc/y-1", "app-misc/x-1", "app-misc/a-1"]
+    );
+}
