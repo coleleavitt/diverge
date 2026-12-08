@@ -213,14 +213,21 @@ impl EvaluatedMetadata {
 #[derive(Debug)]
 pub(super) struct MetadataCache {
     repo_root: PathBuf,
+    /// `PORTAGE_REPO_NAME` in the depend phase.
+    repo_name: String,
+    /// `PORTAGE_TMPDIR`, under which the depend phase's build directories
+    /// are named.
+    portage_tmpdir: PathBuf,
     canonical_root: Mutex<Option<PathBuf>>,
     lookup: Mutex<Option<EclassLookup>>,
 }
 
 impl MetadataCache {
-    pub(super) fn new(repo_root: &Path) -> Self {
+    pub(super) fn new(repo_root: &Path, repo_name: &str, portage_tmpdir: &Path) -> Self {
         Self {
             repo_root: repo_root.to_path_buf(),
+            repo_name: repo_name.to_string(),
+            portage_tmpdir: portage_tmpdir.to_path_buf(),
             canonical_root: Mutex::new(None),
             lookup: Mutex::new(None),
         }
@@ -358,9 +365,9 @@ fn evaluate_bash(
     let canonical_ebuild = ebuild_path
         .canonicalize()
         .map_err(|error| RepositoryError::Io(format!("{}: {error}", ebuild_path.display())))?;
-    let relative_ebuild = canonical_ebuild
-        .strip_prefix(&canonical_root)
-        .map_err(|_| RepositoryError::UnsafePath(canonical_ebuild.clone()))?;
+    if !canonical_ebuild.starts_with(&canonical_root) {
+        return Err(RepositoryError::UnsafePath(canonical_ebuild));
+    }
     let ebuild = read_contained(&canonical_root, &canonical_ebuild)?;
     let ebuild_md5 = md5(&ebuild.content);
     let ebuild_text = String::from_utf8_lossy(&ebuild.content);
@@ -371,24 +378,36 @@ fn evaluate_bash(
         .iter()
         .map(|root| root.path.clone())
         .collect::<Vec<_>>();
-    let current_root = roots
-        .iter()
-        .position(|root| root == &canonical_root)
-        .ok_or_else(|| metadata_error(&canonical_ebuild, 0, "repository root is not mounted"))?;
+    if !roots.contains(&canonical_root) {
+        return Err(metadata_error(
+            &canonical_ebuild,
+            0,
+            "repository root is not mounted",
+        ));
+    }
     let portdir_root = roots
         .iter()
         .position(|root| root == &lookup.portdir)
         .ok_or_else(|| metadata_error(&canonical_ebuild, 0, "PORTDIR root is not mounted"))?;
+    // doebuild_environment: PORTAGE_BUILDDIR is
+    // realpath(PORTAGE_TMPDIR)/portage/CATEGORY/PF.
+    let builddir = cache
+        .portage_tmpdir
+        .canonicalize()
+        .unwrap_or_else(|_| cache.portage_tmpdir.clone())
+        .join("portage")
+        .join(category)
+        .join(format!("{package}-{version}"));
     let mut vars = crate::repository_bash::evaluate(crate::repository_bash::BashRequest {
         roots: &roots,
-        current_root,
         portdir_root,
-        ebuild_relative: relative_ebuild,
         ebuild_path: &canonical_ebuild,
         category,
         package,
         version,
         eapi: &eapi,
+        repo_name: &cache.repo_name,
+        builddir: &builddir,
     })?
     .vars;
 
@@ -926,6 +945,10 @@ struct Evaluator {
     function_bodies: BTreeMap<String, ShellFunction>,
     active_functions: Vec<String>,
     local_frames: Vec<BTreeMap<String, SavedVariable>>,
+    /// Variables marked `readonly`. Bash refuses to assign or unset them
+    /// (bash prints "NAME: readonly variable" and discards the current
+    /// command), so this evaluator leaves such code to the Bash backend.
+    readonly: BTreeSet<String>,
     sourced_eclasses: usize,
     sourced_eclass_bytes: u64,
     total_statements: usize,
@@ -1077,6 +1100,7 @@ impl Evaluator {
             function_bodies: BTreeMap::new(),
             active_functions: Vec::new(),
             local_frames: Vec::new(),
+            readonly: BTreeSet::new(),
             sourced_eclasses: 0,
             sourced_eclass_bytes: 0,
             total_statements: 0,
@@ -2013,6 +2037,19 @@ impl Evaluator {
         Ok(())
     }
 
+    /// Bash's assignment to (or unset of) a readonly variable fails, which
+    /// this evaluator does not model: it hands the ebuild to the Bash backend.
+    fn check_writable(&self, name: &str, path: &Path, line: usize) -> Result<(), RepositoryError> {
+        if self.readonly.contains(name) {
+            return Err(metadata_error(
+                path,
+                line,
+                format!("unsupported write to readonly variable '{name}'"),
+            ));
+        }
+        Ok(())
+    }
+
     fn handle_assignment(
         &mut self,
         text: &str,
@@ -2022,6 +2059,7 @@ impl Evaluator {
     ) -> Result<bool, RepositoryError> {
         let Some((key, append, rhs)) = assignment(text) else {
             if let Some((name, index, rhs)) = array_element_assignment(text) {
+                self.check_writable(name, path, line)?;
                 let value = assignment_value(rhs, &mut self.vars, &self.arrays, path, line)?
                     .unwrap_or_default();
                 if self.arrays.associative.contains_key(name) {
@@ -2040,6 +2078,10 @@ impl Evaluator {
             }
             return Ok(false);
         };
+        self.check_writable(key, path, line)?;
+        if declares_readonly(text) {
+            self.readonly.insert(key.to_string());
+        }
         if rhs.trim_start().starts_with('(') {
             let values = array_assignment_value(rhs, &mut self.vars, &self.arrays, path, line)?;
             self.assign_array(key, append, values, path, line)?;
@@ -2448,6 +2490,7 @@ impl Evaluator {
                     self.function_bodies.remove(&name);
                     continue;
                 }
+                self.check_writable(&name, path, line)?;
                 self.vars.remove(&name);
                 self.arrays.remove(&name);
                 self.arrays.associative.remove(&name);
@@ -2465,6 +2508,9 @@ impl Evaluator {
                             line,
                             format!("unsupported {command} target '{name}'"),
                         ));
+                    }
+                    if command == "readonly" {
+                        self.readonly.insert(name);
                     }
                 }
                 return Ok(true);
@@ -4760,6 +4806,21 @@ fn restore_literal_dollars(value: &str) -> String {
     value
         .replace(QUOTED_WORD, "")
         .replace([LITERAL_DOLLAR, QUOTED_DOLLAR], "$")
+}
+
+/// True when an assignment statement carries the `readonly` builtin among the
+/// prefixes [`assignment`] skips.
+fn declares_readonly(statement: &str) -> bool {
+    let mut statement = statement.trim_start();
+    loop {
+        if statement.starts_with("readonly ") {
+            return true;
+        }
+        match statement.strip_prefix("export ") {
+            Some(rest) => statement = rest.trim_start(),
+            None => return false,
+        }
+    }
 }
 
 fn assignment(statement: &str) -> Option<(&str, bool, &str)> {
