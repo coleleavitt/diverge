@@ -1,0 +1,121 @@
+[
+  {
+    "thread": "T115",
+    "root_cause": "diverge answered emerge -s/-S with a stub that listed cps by a name substring in its own format ('Installed: no', 'No packages found'), so every search output differed from search.py's header, DESCRIPTION/set matching, fuzzy and regex keys and per-package entries.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "DESCRIPTION": "a foo library"
+        },
+        "app-misc/bar-2": {
+          "DESCRIPTION": "bar tool using foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--searchdesc",
+        "foo"
+      ]
+    }
+  },
+  {
+    "thread": "T115",
+    "root_cause": "diverge answered emerge -s/-S with a stub that listed cps by a name substring in its own format ('Installed: no', 'No packages found'), so every search output differed from search.py's header, DESCRIPTION/set matching, fuzzy and regex keys and per-package entries.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "DESCRIPTION": "a foo library",
+          "HOMEPAGE": "https://foo.example",
+          "SRC_URI": "https://x/foo-1.tar.gz"
+        },
+        "dev-libs/foo-2": {
+          "DESCRIPTION": "a foo library v2",
+          "KEYWORDS": "~x86"
+        },
+        "app-misc/bar-2-r1": {
+          "DESCRIPTION": "bar tool using FOO"
+        },
+        "app-misc/masked-1": {
+          "DESCRIPTION": "all masked foo",
+          "KEYWORDS": "~x86"
+        },
+        "app-misc/fop-1": {
+          "DESCRIPTION": "fuzzy"
+        },
+        "sys-apps/inst-1": {
+          "DESCRIPTION": "old"
+        }
+      },
+      "installed": {
+        "sys-apps/inst-3": {
+          "DESCRIPTION": "installed only foo"
+        },
+        "sys-apps/gone-1": {
+          "DESCRIPTION": "gone foo pkg"
+        },
+        "app-misc/bar-1": {
+          "DESCRIPTION": "x"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-s",
+        "@app-misc/ba"
+      ]
+    }
+  },
+  {
+    "thread": "T115",
+    "root_cause": "diverge answered emerge -s/-S with a stub that listed cps by a name substring in its own format ('Installed: no', 'No packages found'), so every search output differed from search.py's header, DESCRIPTION/set matching, fuzzy and regex keys and per-package entries.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "DESCRIPTION": "a foo library",
+          "HOMEPAGE": "https://foo.example",
+          "SRC_URI": "https://x/foo-1.tar.gz"
+        },
+        "dev-libs/foo-2": {
+          "DESCRIPTION": "a foo library v2",
+          "KEYWORDS": "~x86"
+        },
+        "app-misc/bar-2-r1": {
+          "DESCRIPTION": "bar tool using FOO"
+        },
+        "app-misc/masked-1": {
+          "DESCRIPTION": "all masked foo",
+          "KEYWORDS": "~x86"
+        },
+        "app-misc/fop-1": {
+          "DESCRIPTION": "fuzzy"
+        },
+        "sys-apps/inst-1": {
+          "DESCRIPTION": "old"
+        }
+      },
+      "installed": {
+        "sys-apps/inst-3": {
+          "DESCRIPTION": "installed only foo"
+        },
+        "sys-apps/gone-1": {
+          "DESCRIPTION": "gone foo pkg"
+        },
+        "app-misc/bar-1": {
+          "DESCRIPTION": "x"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-S",
+        "--quiet",
+        "%gone"
+      ]
+    }
+  }
+]
