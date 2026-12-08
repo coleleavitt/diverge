@@ -470,7 +470,13 @@ impl Session {
         } else {
             RootRole::Running
         };
-        let available = load_repositories(&repos, root_role)?;
+        // doebuild_environment names the depend phase's build directories
+        // under PORTAGE_TMPDIR, realpath'd.
+        let portage_tmpdir = config.variables.values.get("PORTAGE_TMPDIR").map_or_else(
+            || PathBuf::from(crate::repository::DEFAULT_PORTAGE_TMPDIR),
+            PathBuf::from,
+        );
+        let available = load_repositories(&repos, root_role, &portage_tmpdir)?;
         let installed = vardb::load(vardb::vdb_path(&eroot))
             .map(|db| package_db_for_root(&db, root_role, crate::dbapi::DbKind::Installed))
             .map_err(|e| SessionError::Vardb(e.to_string()))?;
@@ -2719,10 +2725,21 @@ impl Session {
         (stdout, stderr, status)
     }
 
-    /// The pretend report's streams and whether the resolution failed.
+    /// The pretend report's streams and whether the resolution failed, with
+    /// what the depend phases printed during the resolution first on stderr.
     fn pretend_streams_resolved(&self, request: &EmergeRequest) -> (String, String, bool) {
+        let (stdout, stderr, failed, runs) = self.pretend_streams_planned(request);
+        let depend_phase = self.depend_phase_output(request, runs);
+        (stdout, format!("{depend_phase}{stderr}"), failed)
+    }
+
+    /// The pretend report's streams, whether the resolution failed, and how
+    /// many depgraph runs Portage made for it.
+    fn pretend_streams_planned(&self, request: &EmergeRequest) -> (String, String, bool, usize) {
         let started = std::time::Instant::now();
         let (resolved, use_changes, use_overrides) = self.resolve_with_autounmask_use(request);
+        let runs =
+            crate::session_depend_phase::depgraph_runs(resolved.backtracked, &resolved.outcome);
         if !use_changes.is_empty() {
             let stats = ResolutionStats {
                 elapsed: started.elapsed(),
@@ -2744,7 +2761,7 @@ impl Session {
             let (stdout, problems) =
                 render_use_change_streams(request, &resolved, self, &params, &use_changes, stats);
             stderr.push_str(&problems);
-            return (stdout, stderr, resolved.outcome.error.is_some());
+            return (stdout, stderr, resolved.outcome.error.is_some(), runs);
         }
         let stats = ResolutionStats {
             elapsed: started.elapsed(),
@@ -2772,7 +2789,7 @@ impl Session {
                 &resolved.missed_updates,
             );
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
-            return (resolution_preamble(request, stats), stderr, false);
+            return (resolution_preamble(request, stats), stderr, false, runs);
         }
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
@@ -2800,7 +2817,7 @@ impl Session {
             stderr.insert_str(0, &missed);
         }
         stdout.push_str(&self.changed_deps_report(request));
-        (stdout, stderr, resolved.outcome.error.is_some())
+        (stdout, stderr, resolved.outcome.error.is_some(), runs)
     }
 
     /// Portage's autounmask USE path: when an atom with USE dependencies
@@ -7854,13 +7871,13 @@ impl Session {
         }
 
         if !quiet {
-            out.push_str("\nCalculating dependencies  ");
+            out.push_str("\nCalculating dependencies ...");
         }
         let params = self.resolve_params(request);
         let resolver = Resolver::new(&self.available, &self.installed, params);
         let graph = self.depclean_graph(request, &resolver, &arg_atoms);
         if !quiet {
-            out.push_str("\u{8}\u{8}... done!\n");
+            out.push_str(" done!\n");
         }
 
         // unresolved_deps(): missing runtime dependencies abort a global
@@ -10160,6 +10177,14 @@ fn unsupported_real_merge_options(
     if options.ask.is_yes() {
         unsupported.push("--ask");
     }
+    // Scheduler merge-wait scopes (`_find_deep_system_runtime_deps`) are not
+    // ported; the scheduler merges in merge-list order, one at a time.
+    if options
+        .merge_wait_scope
+        .is_some_and(|scope| scope != crate::cli::MergeWaitScope::Deep)
+    {
+        unsupported.push("--merge-wait-scope");
+    }
     unsupported.extend(session_option_unwired(options));
     unsupported
 }
@@ -10180,6 +10205,18 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             options.with_bdeps_auto != crate::cli::YesNo::Unset,
         ),
         ("--sysroot", options.sysroot.is_some()),
+        // Neither the binary package user-patch check (depgraph
+        // `_select_pkg_highest_available_imp`, bug #917047) nor the JSON
+        // circular dependency report (`_show_circular_deps_json`) is ported;
+        // `=n` and the text report select only what the port already does.
+        (
+            "--binpkg-respect-user-patches",
+            options.binpkg_respect_user_patches.is_yes(),
+        ),
+        (
+            "--circular-deps-report",
+            options.circular_deps_report == Some(crate::cli::CircularDepsReport::Json),
+        ),
     ] {
         if specified {
             unsupported.push(name);
@@ -10480,7 +10517,11 @@ const MOO: &str = concat!(
 
 /// Loads every configured repository into one combined [`PackageDb`]. A
 /// malformed/foreign tree is skipped rather than aborting the run.
-fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<PackageDb, SessionError> {
+fn load_repositories(
+    repos: &[RepoConfig],
+    root_role: RootRole,
+    portage_tmpdir: &Path,
+) -> Result<PackageDb, SessionError> {
     let indexed = repos.iter().enumerate().collect::<Vec<_>>();
     let loaded = crate::parallel::parallel_map(&indexed, |(index, repo)| {
         repo.location
@@ -10490,6 +10531,7 @@ fn load_repositories(repos: &[RepoConfig], root_role: RootRole) -> Result<Packag
                     &repo.location,
                     root_role,
                     i32::try_from(*index).unwrap_or(i32::MAX),
+                    portage_tmpdir,
                 )
                 .ok()
                 .map(|repository| repository.db)
@@ -10965,9 +11007,10 @@ fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
 }
 
 /// What emerge writes to stdout before the dependency calculation finishes:
-/// the "These are the packages that would be ..." header, then the spinner's
-/// "... done!" and the resolution timing (`_spinner_start`/`_spinner_stop` in
-/// Portage's depgraph.py, non-tty spinner).
+/// the "These are the packages that would be ..." header, then the static
+/// spinner notice and the resolution timing (depgraph.py
+/// `_start_resolution_display` and `_show_resolution_report`;
+/// stdout_spinner's STATIC mode, which a non-tty stdout gets).
 fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
     let options = &request.options;
     let mut out = String::new();
@@ -10997,7 +11040,7 @@ fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> Strin
     }
     if shows_dependency_spinner(options) {
         let max_retries = options.backtrack.unwrap_or(20);
-        out.push_str("Calculating dependencies  ... done!\n");
+        out.push_str("Calculating dependencies ... done!\n");
         out.push_str(&format!(
             "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
             stats.elapsed.as_secs_f64(),
@@ -11054,6 +11097,7 @@ fn render_plan_streams(
         .unwrap_or_else(|| session.resolve_params(request));
     let verbose_params = full_verbosity.then_some(&params);
     let render_line = |out: &mut String, cpv: &str| {
+        session.record_display_aux_gets(request, cpv);
         if full_verbosity {
             render_merge_plan_line(out, cpv, session, verbose_params);
         } else {

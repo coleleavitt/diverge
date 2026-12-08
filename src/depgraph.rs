@@ -2632,6 +2632,12 @@ impl<'a> Resolver<'a> {
     fn matching_available_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
         let mut structural = atom.clone();
         structural.use_deps = None;
+        // _iter_match_pkgs_atom calls _pkg -> aux_get for every cpv of the
+        // atom's package that matches its version; a corrupt one raises and
+        // is skipped (its first aux_get prints the failed depend phase).
+        for (identity, corrupt) in self.available.corrupt_matches(&structural) {
+            self.available.depend_phase_log().aux_get(identity, corrupt);
+        }
         let mut matches = self.available.match_atom(&structural);
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
@@ -2842,6 +2848,30 @@ impl<'a> Resolver<'a> {
             .iter()
             .chain(installed_matching.iter())
             .any(|cpv| crate::version::cpv_cmp(cpv, &adjustable) != std::cmp::Ordering::Less)
+    }
+
+    /// Whether `_select_pkg_highest_available` passes over the installed
+    /// matches of `atom` under --update: `_wrapped_select_pkg_highest_available_imp`
+    /// skips every candidate below an ebuild rejected only for its USE
+    /// (higher_version_rejected, with dont_miss_updates covering the
+    /// installed packages; see `use_change_preferred`). When the autounmask
+    /// levels can change USE, the installed match is passed over only where
+    /// the selection is `reconsidered` (the autounmask level then selects the
+    /// ebuild with the USE change); beyond the update depth that level
+    /// matches the ebuild and the installed match is kept. Without autounmask
+    /// USE changes no level selects anything: the installed match is passed
+    /// over whatever the depth.
+    fn update_passes_over_installed(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+        reconsidered: bool,
+    ) -> bool {
+        self.params.update
+            && (!self.params.autounmask_use_changes || reconsidered)
+            && self.use_change_preferred(atom, required_iuse, pins, rejected)
     }
 
     /// Selects the best visible built package that provides a SONAME.
@@ -3061,7 +3091,9 @@ impl<'a> Resolver<'a> {
         // must match the whole atom.
         let mut cpv_only = structural.clone();
         cpv_only.slot = None;
+        let corrupt = self.available.corrupt_matches(&cpv_only);
         let mut cpvs = self.available.match_atom(&cpv_only);
+        cpvs.extend(corrupt.iter().map(|(identity, _)| identity.cpv.clone()));
         cpvs.sort_by(|left, right| {
             let left = crate::version::split_cpv(left).1.unwrap_or_default();
             let right = crate::version::split_cpv(right).1.unwrap_or_default();
@@ -3070,6 +3102,20 @@ impl<'a> Resolver<'a> {
         cpvs.dedup();
         let mut candidates = Vec::new();
         for cpv in cpvs {
+            // get_mask_info: `db.aux_get` raises KeyError for a corrupt
+            // ebuild, so `mreasons = ["corruption"]`. corrupt_matches lists a
+            // cpv only when the atom's repository scope has no usable
+            // candidate for it.
+            for (identity, corrupt) in corrupt.iter().filter(|(identity, _)| identity.cpv == cpv) {
+                self.available.depend_phase_log().aux_get(identity, corrupt);
+                candidates.push(MaskedCandidate {
+                    cpv: cpv.clone(),
+                    repo: identity.repository.clone().unwrap_or_default(),
+                    reasons: vec!["corruption".to_string()],
+                    mask_atom: None,
+                    eapi_masked: false,
+                });
+            }
             let Some(metadata) = self.available.metadata(&cpv) else {
                 continue;
             };
@@ -3556,6 +3602,17 @@ impl<'a> Resolver<'a> {
             || self.params.changed_deps
             || self.params.rebuilt_binaries
             || self.params.binary.buildpkg_proactive
+    }
+
+    /// Whether an installed package may stand in for argument `atom`.
+    /// Outside selective mode Portage reinstalls command-line arguments:
+    /// depgraph._want_installed_pkg returns False for a package that
+    /// _iter_atoms_for_pkg matches to an argument when "selective" is not in
+    /// the depgraph params, so only an ebuild can satisfy the argument.
+    /// Both the argument selection in `resolve_core` and
+    /// `GraphBuilder::expand_atom` decide with this one rule.
+    fn installed_may_satisfy_argument(&self, atom: &Atom) -> bool {
+        self.selective_target() || !self.params.argument_cps.contains(&atom.cp())
     }
 
     fn within_depth(&self, depth: usize) -> bool {
@@ -4165,13 +4222,16 @@ impl<'a> Resolver<'a> {
         // depgraph._resolve selects a package for every argument before
         // _create_graph adds any dependency, so an argument nothing satisfies
         // fails the run (`return 0`) before a dependency of an earlier
-        // argument can fail or record backtrack info.
+        // argument can fail or record backtrack info. An installed package
+        // selects the argument only where expand_atom would accept it
+        // (installed_may_satisfy_argument: _want_installed_pkg).
         if parsed.len() > 1 {
             let no_iuse = BTreeSet::new();
             for (target, atom) in targets.iter().zip(&parsed) {
                 if atom.blocker.is_none()
                     && self.matching_visible(atom).is_empty()
-                    && !self.installed_satisfies_for(atom, &no_iuse)
+                    && !(self.installed_may_satisfy_argument(atom)
+                        && self.installed_satisfies_for(atom, &no_iuse))
                 {
                     let alone = self.resolve_core(&[*target]);
                     if alone.outcome.error.is_some() {
@@ -4303,7 +4363,9 @@ impl<'a> Resolver<'a> {
                             &mut pins,
                             &mut rejected_versions,
                             &mut rejected_choices,
-                            false,
+                            ParentRetry::FailurePath {
+                                include_targets: false,
+                            },
                         )
                     {
                         continue;
@@ -4365,21 +4427,17 @@ impl<'a> Resolver<'a> {
                             &mut pins,
                             &mut rejected_versions,
                             &mut rejected_choices,
-                            true,
+                            ParentRetry::FailurePath {
+                                include_targets: true,
+                            },
                         )
                     {
-                        if let ResolveFailure::Unsatisfied(atom) = &failure {
-                            for (slot_key, versions) in &rejected_versions {
-                                for cpv in versions {
-                                    if !rejected_before
-                                        .get(slot_key)
-                                        .is_some_and(|before| before.contains(cpv))
-                                    {
-                                        missing_dep_masks.push((cpv.clone(), atom.clone()));
-                                    }
-                                }
-                            }
-                        }
+                        record_missing_dep_masks(
+                            &failure,
+                            &rejected_before,
+                            &rejected_versions,
+                            &mut missing_dep_masks,
+                        );
                         continue;
                     }
                     // Every attempt failed: with only missing-dependency
@@ -4445,7 +4503,9 @@ impl<'a> Resolver<'a> {
                                     &mut pins,
                                     &mut rejected_versions,
                                     &mut rejected_choices,
-                                    true,
+                                    ParentRetry::FailurePath {
+                                        include_targets: true,
+                                    },
                                 )
                             {
                                 // _feedback_slot_conflict: the conflict, not a
@@ -5006,7 +5066,7 @@ impl<'a> Resolver<'a> {
         pins: &mut BTreeMap<SlotKey, String>,
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
-        include_targets: bool,
+        scope: ParentRetry,
     ) -> bool {
         // Portage's Backtracker._feedback_missing_dep masks the parent whose
         // dependency is missing (runtime_pkg_mask "missing dependency"); a
@@ -5018,6 +5078,7 @@ impl<'a> Resolver<'a> {
             && !trace.missing_chain_broken)
             .then(|| trace.missing_chain.iter().collect());
         for choice in trace.versions.iter().rev() {
+            let ParentRetry::FailurePath { include_targets } = scope;
             if !include_targets && choice.is_target {
                 continue;
             }
@@ -5091,6 +5152,39 @@ impl<'a> Resolver<'a> {
         });
         // cpv_all is sorted ascending; the best shared version is the highest.
         candidates.pop()
+    }
+}
+
+/// Which version choices `DepGraph::retry_parent_version` may mask.
+#[derive(Debug, Clone, Copy)]
+enum ParentRetry {
+    /// Any version choice on the failure path, innermost first (the masks
+    /// walking up the dependency path over several backtrack steps), with or
+    /// without the argument packages.
+    FailurePath { include_targets: bool },
+}
+
+/// Records each version a missing-dependency mask step added to
+/// `rejected_versions`, with the unsatisfied atom, for
+/// _show_missed_update_unsatisfied_dep.
+fn record_missing_dep_masks(
+    failure: &ResolveFailure,
+    before: &BTreeMap<SlotKey, BTreeSet<String>>,
+    after: &BTreeMap<SlotKey, BTreeSet<String>>,
+    masks: &mut Vec<(String, String)>,
+) {
+    let ResolveFailure::Unsatisfied(atom) = failure else {
+        return;
+    };
+    for (slot_key, versions) in after {
+        for cpv in versions {
+            if !before
+                .get(slot_key)
+                .is_some_and(|previous| previous.contains(cpv))
+            {
+                masks.push((cpv.clone(), atom.clone()));
+            }
+        }
     }
 }
 
@@ -5653,15 +5747,13 @@ impl GraphBuilder<'_> {
         //   match is kept as for any too-deep dependency. Only when the
         //   autounmask levels cannot change USE does the run end on the
         //   rejected installed match: the dependency is unsatisfied.
-        let installed_rejected = self.resolver.params.update
-            && (!self.resolver.params.autounmask_use_changes
-                || self.resolver.reconsider_at_depth(atom, is_target, depth))
-            && self.resolver.use_change_preferred(
-                atom,
-                required_iuse,
-                &self.pins,
-                &self.rejected_versions,
-            );
+        let installed_rejected = self.resolver.update_passes_over_installed(
+            atom,
+            required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+            self.resolver.reconsider_at_depth(atom, is_target, depth),
+        );
         // A transitive dependency already satisfied by an installed package is
         // normally not re-merged. With --deep/--update/--newuse we look deeper:
         // recurse to consider an upgrade or a USE-driven reinstall.
@@ -5725,9 +5817,7 @@ impl GraphBuilder<'_> {
             // never falls back to an installed package: Portage reinstalls
             // arguments, so with no visible ebuild it reports the atom as
             // missing (or masked) instead.
-            if (!is_target
-                || self.resolver.selective_target()
-                || !self.resolver.params.argument_cps.contains(&atom.cp()))
+            if (!is_target || self.resolver.installed_may_satisfy_argument(atom))
                 && self.resolver.installed_satisfies_for(atom, required_iuse)
                 && !self.resolver.use_change_preferred(
                     atom,
@@ -7298,9 +7388,24 @@ impl GraphBuilder<'_> {
     /// (_equiv_ebuild_visible fails) is passed over by
     /// _select_pkg_highest_available_imp, so the choice is not available
     /// through it; one whose ebuild is gone is still returned when no visible
-    /// ebuild matches.
+    /// ebuild matches. And when _select_pkg_highest_available passes over the
+    /// installed matches for a higher ebuild that fails the atom's USE deps
+    /// (`update_passes_over_installed`), the composite db gets no installed
+    /// package for the atom. Its match_pkgs (`_visible`, `_pkg_use_enabled`
+    /// without an autounmask level) never takes the ebuild with a USE
+    /// change either, so every --update selection counts as reconsidered
+    /// here, at any depth and autounmask setting: the choice is not
+    /// all_available and dep_zapdeps takes a later one.
     fn choice_installed_matches(&self, dependency: &DependencyAtom) -> Vec<String> {
-        if self.resolver.params.emptytree {
+        if self.resolver.params.emptytree
+            || self.resolver.update_passes_over_installed(
+                &dependency.atom,
+                &dependency.required_iuse,
+                &self.pins,
+                &self.rejected_versions,
+                true,
+            )
+        {
             return Vec::new();
         }
         self.resolver
