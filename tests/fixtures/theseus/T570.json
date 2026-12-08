@@ -1,0 +1,78 @@
+[
+  {
+    "thread": "T570",
+    "root_cause": "When the resolution failed on a blocker between two merges, the port built the failure merge list from a second copy of the unsolved rule (no [uninstall] tasks for weak blockers against installed packages, and no wait for their owners), and it merged a package whose blocker hits an installed package Portage refuses to uninstall (strong, or needed by a required set) as early as an unblocked one, while _validate_blockers still gives it an uninstall task and _serialize_tasks merges it last.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "RDEPEND": "!cat/b !cat/c"
+        },
+        "cat/b-1": {},
+        "cat/c-1": {}
+      },
+      "installed": {
+        "cat/c-1": {}
+      },
+      "world": [],
+      "args": [
+        "cat/a",
+        "cat/b"
+      ]
+    }
+  },
+  {
+    "thread": "T570",
+    "root_cause": "When the resolution failed on a blocker between two merges, the port built the failure merge list from a second copy of the unsolved rule (no [uninstall] tasks for weak blockers against installed packages, and no wait for their owners), and it merged a package whose blocker hits an installed package Portage refuses to uninstall (strong, or needed by a required set) as early as an unblocked one, while _validate_blockers still gives it an uninstall task and _serialize_tasks merges it last.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "2",
+          "RDEPEND": "!!net-misc/ss"
+        },
+        "net-misc/rr-1": {},
+        "net-misc/ss-1": {},
+        "net-misc/tt-1": {
+          "RDEPEND": "!net-misc/uu"
+        },
+        "net-misc/uu-1": {}
+      },
+      "installed": {
+        "net-misc/ss-1": {},
+        "net-misc/uu-1": {}
+      },
+      "world": [],
+      "args": [
+        "net-misc/qq",
+        "net-misc/rr",
+        "net-misc/tt"
+      ]
+    }
+  },
+  {
+    "thread": "T570",
+    "root_cause": "When the resolution failed on a blocker between two merges, the port built the failure merge list from a second copy of the unsolved rule (no [uninstall] tasks for weak blockers against installed packages, and no wait for their owners), and it merged a package whose blocker hits an installed package Portage refuses to uninstall (strong, or needed by a required set) as early as an unblocked one, while _validate_blockers still gives it an uninstall task and _serialize_tasks merges it last.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "EAPI": "2",
+          "RDEPEND": "!net-misc/ss"
+        },
+        "net-misc/rr-1": {},
+        "net-misc/ss-1": {}
+      },
+      "installed": {
+        "net-misc/ss-1": {}
+      },
+      "world": [
+        "net-misc/ss"
+      ],
+      "args": [
+        "net-misc/qq",
+        "net-misc/rr"
+      ]
+    }
+  }
+]

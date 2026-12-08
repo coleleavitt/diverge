@@ -607,6 +607,110 @@ fn every_owner_of_a_blocker_resolved_by_an_uninstall_waits() {
     }
 }
 
+/// `_validate_blockers` plans the uninstalls of weak blockers against
+/// installed packages even when another blocker (two merges blocking each
+/// other) stays unsolvable, and `_serialize_tasks` serializes the graph as
+/// usual: the owner waits, the uninstall and its solved blocker follow it,
+/// and the unsolvable blockers come last (checked against emerge with
+/// local_check).
+#[test]
+fn failure_merge_list_keeps_the_uninstalls_of_weak_blockers() {
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg(&[("RDEPEND", "!dev-libs/B !dev-libs/C")]),
+        ),
+        ("dev-libs/B-1", pkg(&[])),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/C-1", pkg(&[]))]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/A", "dev-libs/B"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/B-1",
+            "app-misc/A-1",
+            "[uninstall]dev-libs/C-1",
+            "!dev-libs/C",
+            "!dev-libs/B",
+        ]
+    );
+}
+
+/// `_validate_blockers` gives a merge whose blocker matches an installed
+/// package nothing replaces an uninstall task (depends_on_order) even when
+/// `_serialize_tasks` refuses it (a strong blocker, or a package a required
+/// set needs). Such a merge waits until everything else, including the
+/// owners of uninstalls that go ahead, is merged; a blocker between two
+/// merges does not make its owner wait (checked against emerge with
+/// local_check).
+#[test]
+fn owner_of_a_refused_uninstall_is_merged_last() {
+    let available = db(&[
+        (
+            "app-misc/S-1",
+            pkg(&[("EAPI", "2"), ("RDEPEND", "!!dev-libs/X")]),
+        ),
+        ("app-misc/W-1", pkg(&[("RDEPEND", "!dev-libs/X")])),
+        ("app-misc/T-1", pkg(&[("RDEPEND", "!dev-libs/Y")])),
+        ("app-misc/R-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/X-1", pkg(&[])), ("dev-libs/Y-1", pkg(&[]))]);
+
+    // Strong blocker: refused, merged after T and its uninstall.
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default()).resolve(&[
+        "app-misc/S",
+        "app-misc/R",
+        "app-misc/T",
+    ]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "app-misc/R-1",
+            "app-misc/T-1",
+            "[uninstall]dev-libs/Y-1",
+            "!dev-libs/Y",
+            "app-misc/S-1",
+            "!!dev-libs/X",
+        ]
+    );
+
+    // Weak blocker against a world package: refused the same way.
+    let params = ResolveParams::default().with_protected_atoms(["dev-libs/X"]);
+    let outcome =
+        Resolver::new(&available, &installed, params).resolve(&["app-misc/W", "app-misc/R"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(
+        outcome.mergelist,
+        ["app-misc/R-1", "app-misc/W-1", "!dev-libs/X"]
+    );
+
+    // Two merges blocking each other: no wait.
+    let available = db(&[
+        ("app-misc/S-1", pkg(&[("RDEPEND", "!app-misc/R")])),
+        ("app-misc/R-1", pkg(&[])),
+    ]);
+    let installed = db(&[]);
+    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
+        .resolve(&["app-misc/S", "app-misc/R"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["app-misc/S-1", "app-misc/R-1", "!app-misc/R"]
+    );
+}
+
 fn with_iuse(
     mut meta: diverge::dbapi::PackageMetadata,
     iuse: &[&str],
