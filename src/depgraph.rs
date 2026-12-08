@@ -5190,9 +5190,8 @@ impl<'a> Resolver<'a> {
                     // Portage's _add_dep does not record "missing dependency"
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
-                    if records_missing_dep_mask(&failure)
+                    if self.records_missing_dep_mask(&failure)
                         && may_backtrack(attempt, &trace)
-                        && !self.fails_only_on_use_deps(&failure)
                         && let Some(masked) = self.retry_parent_version(
                             &trace,
                             &mut pins,
@@ -5845,6 +5844,34 @@ impl<'a> Resolver<'a> {
         atoms
     }
 
+    /// Whether a run that failed this way leaves Backtracker._feedback_missing_dep
+    /// a parent to mask (runtime_pkg_mask "missing dependency"); every failure
+    /// kind is decided here, so a new one has to choose. Two failures never
+    /// do. An unbreakable cycle is found by _serialize_tasks, which records
+    /// only the circular_dependency config feedback (the || ( ) choice that
+    /// closed the cycle; retry_or_choice). An unmet REQUIRED_USE of a selected
+    /// ebuild is kept in _dynamic_config._unsatisfied_deps_for_display,
+    /// reported by _show_unsatisfied_dep ("has unmet requirements") and
+    /// records no backtrack_infos. And a dependency that fails only on its
+    /// USE deps records none either (`fails_only_on_use_deps`). Portage
+    /// reports such failures as they are instead of retrying an older or
+    /// installed parent.
+    fn records_missing_dep_mask(&self, failure: &ResolveFailure) -> bool {
+        match failure {
+            ResolveFailure::CircularDependency(_)
+            | ResolveFailure::RequiredUseUnsatisfied { .. } => false,
+            ResolveFailure::Unsatisfied(_) => !self.fails_only_on_use_deps(failure),
+            ResolveFailure::Blocked { .. }
+            | ResolveFailure::Unsolved { .. }
+            | ResolveFailure::InvalidDependency(_)
+            | ResolveFailure::AutounmaskRequired
+            | ResolveFailure::AutounmaskUseRequired
+            | ResolveFailure::PolicyRejected { .. }
+            | ResolveFailure::InvalidPolicy(_)
+            | ResolveFailure::CompleteGraphBreakage { .. } => true,
+        }
+    }
+
     /// Whether an unsatisfied dependency atom fails only on its USE deps:
     /// `_add_dep` in Portage's depgraph.py selects `dep.atom.without_use`
     /// and skips the "missing dependency" backtrack when that finds a
@@ -6018,22 +6045,6 @@ impl<'a> Resolver<'a> {
 struct UnmaskLevels {
     unstable_keywords: bool,
     package_masks: bool,
-}
-
-/// Whether a run that failed this way leaves Backtracker._feedback_missing_dep
-/// a parent to mask (runtime_pkg_mask "missing dependency"). Two failures
-/// never do. An unbreakable cycle is found by _serialize_tasks, which records
-/// only the circular_dependency config feedback (the || ( ) choice that closed
-/// the cycle; retry_or_choice). An unmet REQUIRED_USE of a selected ebuild is
-/// kept in _dynamic_config._unsatisfied_deps_for_display, reported by
-/// _show_unsatisfied_dep ("has unmet requirements") and records no
-/// backtrack_infos. So Portage reports either failure as it is instead of
-/// retrying an older or installed parent.
-fn records_missing_dep_mask(failure: &ResolveFailure) -> bool {
-    !matches!(
-        failure,
-        ResolveFailure::CircularDependency(_) | ResolveFailure::RequiredUseUnsatisfied { .. }
-    )
 }
 
 fn retry_or_choice(
