@@ -73,4 +73,8 @@ if [ -z "$found_distdir" ]; then
     if [ -d "$mc" ]; then target="$mc/zz-host-snapshot"; else target="$mc"; fi
     printf 'DISTDIR="%s"\n' "$dest$distdir" >>"$target"
 fi
+# Host cases run on an overlay of this copy (theseus/legacy/private_trees.py),
+# so the depcache entries they write are not kept. After a refresh, run one
+# `emerge -p @world` on the copy (as a host case would) to warm its cache, or
+# every adapter regenerates the uncached ebuilds on its own.
 echo "host snapshot: $dest ($(find "$dest/var/db/pkg" -mindepth 2 -maxdepth 2 | wc -l) installed packages, ${#locations[@]} repositories)"
