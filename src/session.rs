@@ -12941,12 +12941,17 @@ impl MergeListDisplay {
             if let Some(metadata) = metadata {
                 let iuse: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
                 let used: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
-                verboseadd = create_use_string(
+                verboseadd = display_use(
+                    UseStringConfig {
+                        all_flags: true,
+                        alphabetical: options.alphabetical,
+                    },
+                    &UseExpandConfig::for_session(session),
                     &iuse,
                     &BTreeSet::new(),
                     &used,
                     Some((iuse.clone(), used.clone())),
-                    true,
+                    None,
                 );
             }
         }
@@ -13163,10 +13168,42 @@ impl MergeListDisplay {
                 .copied()
                 .or_else(|| installed.last())
                 .and_then(|other| session.installed.metadata(other));
-            verboseadd.push_str(&create_use_string(
+            let forced = params.forced_flags_for(cpv, metadata);
+            let cur_use = params.effective_use_for(cpv, metadata);
+            // `self.conf.reinstall_nodes.get(pkg)`: `_select_pkg_highest_available_imp`
+            // stores `_reinstall_for_flags` for an ebuild whose cpv is
+            // installed when `reinstall_use` ("--newuse" or "--reinstall" in
+            // myopts) holds and --newrepo did not already decide the
+            // reinstall (depgraph.py:8354-8373, 8383-8384).
+            let reinstall_for_flags = (replace
+                && (options.newuse || reinstall_changed_use(options))
+                && !(options.newrepo
+                    && session
+                        .installed
+                        .metadata(cpv)
+                        .and_then(|inst| inst.repo.as_deref())
+                        != metadata.repo.as_deref()))
+            .then(|| session.installed.metadata(cpv))
+            .flatten()
+            .map(|inst| {
+                crate::depgraph::reinstall_flags(
+                    &inst.iuse,
+                    &inst.use_enabled,
+                    &metadata.iuse,
+                    &cur_use,
+                    &forced,
+                    !options.newuse,
+                )
+            });
+            verboseadd.push_str(&display_use(
+                UseStringConfig {
+                    all_flags: quiet || verbosity == 3,
+                    alphabetical: options.alphabetical,
+                },
+                &UseExpandConfig::for_session(session),
                 &metadata.iuse.iter().cloned().collect(),
-                &params.forced_flags_for(cpv, metadata),
-                &params.effective_use_for(cpv, metadata),
+                &forced,
+                &cur_use,
                 previous.map(|previous| {
                     (
                         previous.iuse.iter().cloned().collect::<BTreeSet<String>>(),
@@ -13177,7 +13214,7 @@ impl MergeListDisplay {
                             .collect::<BTreeSet<String>>(),
                     )
                 }),
-                quiet || verbosity == 3,
+                reinstall_for_flags.as_ref(),
             ));
         }
         // `verbose_size`: the distfiles no earlier entry listed.
@@ -13262,33 +13299,229 @@ fn pad_to_column(line: &mut String, column: usize) {
     }
 }
 
-/// `resolver/output_helpers.py` `_create_use_string` for `USE` (not
-/// alphabetical): the enabled flags, then the disabled, then the removed
-/// ones, each marked against the previous installed version (`*` changed,
-/// `%` new or removed from IUSE, parentheses for forced flags).
-/// `previous` is that version's (IUSE, USE); `all_flags` shows unchanged
-/// flags of a reinstall or upgrade too.
+/// The `_DisplayConfig` fields `_create_use_string` reads
+/// (resolver/output_helpers.py:194-196): `alphabetical` is
+/// `"--alphabetical" in myopts`, `all_flags` is `verbosity == 3 or quiet`.
+#[derive(Clone, Copy)]
+struct UseStringConfig {
+    all_flags: bool,
+    alphabetical: bool,
+}
+
+/// The package's USE_EXPAND variables as `Package._use._init_force_mask`
+/// reads them (Package.py:677-682): `pkgsettings["USE_EXPAND"].lower()`
+/// and `pkgsettings["USE_EXPAND_HIDDEN"].lower()`, each a frozenset.
+struct UseExpandConfig {
+    /// `pkg.use.expand` in frozenset iteration order (src/pyset.rs).
+    expand: Vec<String>,
+    hidden: BTreeSet<String>,
+}
+
+impl UseExpandConfig {
+    fn for_session(session: &Session) -> Self {
+        let lower = |name: &str| -> Vec<String> {
+            session
+                .configured_tokens(name)
+                .iter()
+                .map(|token| token.to_lowercase())
+                .collect()
+        };
+        Self {
+            expand: crate::pyset::str_set_order(&lower("USE_EXPAND")),
+            hidden: lower("USE_EXPAND_HIDDEN").into_iter().collect(),
+        }
+    }
+
+    /// `Display.map_to_use_expand` (resolver/output.py:156-183): each flag
+    /// goes to the first variable (in `self.use_expand` order) whose
+    /// `exp.lower() + "_"` prefixes it, with the prefix cut off
+    /// (`val[len(exp) + 1:]`); the rest stay under "USE". Forced flags
+    /// (`val in self.forced_flags`) are collected per variable the same way.
+    /// `remove_hidden` popping the USE_EXPAND_HIDDEN keys is left to the
+    /// caller: `_display_use` skips those keys anyway (:248-250).
+    fn map(
+        &self,
+        flags: impl IntoIterator<Item = String>,
+        forced_flags: &BTreeSet<String>,
+    ) -> (
+        BTreeMap<String, Vec<String>>,
+        BTreeMap<String, BTreeSet<String>>,
+    ) {
+        let mut ret: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut forced: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut rest: Vec<String> = flags.into_iter().collect();
+        for exp in &self.expand {
+            let values = ret.entry(exp.clone()).or_default();
+            let forced_values = forced.entry(exp.clone()).or_default();
+            let prefix = format!("{exp}_");
+            rest.retain(|val| {
+                let Some(stripped) = val.strip_prefix(&prefix) else {
+                    return true;
+                };
+                if forced_flags.contains(val) {
+                    forced_values.insert(stripped.to_string());
+                }
+                values.push(stripped.to_string());
+                false
+            });
+        }
+        forced.insert(
+            "USE".to_string(),
+            rest.iter()
+                .filter(|val| forced_flags.contains(*val))
+                .cloned()
+                .collect(),
+        );
+        ret.insert("USE".to_string(), rest);
+        (ret, forced)
+    }
+}
+
+/// `Display._display_use` (resolver/output.py:185-261): the `_create_use_string`
+/// of "USE" and then of each USE_EXPAND variable in `sorted(self.use_expand)`
+/// order, skipping USE_EXPAND_HIDDEN ones. `forced_flags` is
+/// `pkg.use.force | pkg.use.mask`, `cur_use` `_pkg_use_enabled(pkg)`,
+/// `previous` the previous package's (IUSE, USE) and `reinstall_for_flags`
+/// `self.conf.reinstall_nodes.get(pkg)`.
+fn display_use(
+    conf: UseStringConfig,
+    expand: &UseExpandConfig,
+    cur_iuse: &BTreeSet<String>,
+    forced_flags: &BTreeSet<String>,
+    cur_use: &BTreeSet<String>,
+    previous: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    reinstall_for_flags: Option<&BTreeSet<String>>,
+) -> String {
+    // :198-200 `cur_use = [flag for flag in pkg_use_enabled(pkg) if flag in
+    // pkg.iuse.all]`.
+    let cur_use: Vec<String> = cur_use
+        .iter()
+        .filter(|flag| cur_iuse.contains(*flag))
+        .cloned()
+        .collect();
+    let is_new = previous.is_none();
+    let (old_iuse, old_use) = previous.unwrap_or_default();
+    // :213 `old_use = [flag for flag in old_use if flag in old_iuse]`.
+    let old_use: Vec<String> = old_use
+        .into_iter()
+        .filter(|flag| old_iuse.contains(flag))
+        .collect();
+
+    // :218-238 "Prevent USE_EXPAND_HIDDEN flags from being hidden if they
+    // are the only thing that triggered reinstallation."
+    let mut hidden = expand.hidden.clone();
+    let mut reinst_flags_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(flags) = reinstall_for_flags.filter(|flags| !flags.is_empty()) {
+        reinst_flags_map = expand.map(flags.iter().cloned(), &BTreeSet::new()).0;
+        reinst_flags_map.retain(|_, values| !values.is_empty());
+        if !reinst_flags_map.contains_key("USE") {
+            let reinst_expand: Vec<&String> = reinst_flags_map.keys().collect();
+            if !reinst_expand.is_empty() && reinst_expand.iter().all(|key| hidden.contains(*key)) {
+                for key in reinst_expand {
+                    hidden.remove(key);
+                }
+            }
+        }
+    }
+
+    let (cur_iuse_map, iuse_forced) = expand.map(cur_iuse.iter().cloned(), forced_flags);
+    let (cur_use_map, _) = expand.map(cur_use, forced_flags);
+    let (old_iuse_map, _) = expand.map(old_iuse.iter().cloned(), forced_flags);
+    let (old_use_map, _) = expand.map(old_use, forced_flags);
+
+    let mut keys: Vec<&String> = expand.expand.iter().collect();
+    keys.sort();
+    let use_key = "USE".to_string();
+    let mut out = String::new();
+    for key in std::iter::once(&use_key).chain(keys) {
+        if hidden.contains(key) {
+            continue;
+        }
+        let empty = Vec::new();
+        let get = |map: &BTreeMap<String, Vec<String>>| -> BTreeSet<String> {
+            map.get(key).unwrap_or(&empty).iter().cloned().collect()
+        };
+        out.push_str(&create_use_string(
+            conf,
+            &key.to_uppercase(),
+            &get(&cur_iuse_map),
+            iuse_forced.get(key).unwrap_or(&BTreeSet::new()),
+            &get(&cur_use_map),
+            &get(&old_iuse_map),
+            &get(&old_use_map),
+            is_new,
+            reinst_flags_map
+                .get(key)
+                .map(|values| values.iter().cloned().collect::<BTreeSet<String>>())
+                .as_ref(),
+        ));
+    }
+    out
+}
+
+/// One element of output_helpers.py:249-259 `_alnum_sort_key`: the
+/// `re.split(r"(\d+)")` pieces, the odd ones converted with `int()`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum AlnumPiece<'a> {
+    Text(&'a str),
+    /// `int(digits)`: compared by value (leading zeros dropped, then length,
+    /// then digits).
+    Number(usize, &'a str),
+}
+
+fn alnum_sort_key(flag: &str) -> Vec<AlnumPiece<'_>> {
+    let mut pieces = Vec::new();
+    let mut rest = flag;
+    loop {
+        let start = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        pieces.push(AlnumPiece::Text(&rest[..start]));
+        if start == rest.len() {
+            break;
+        }
+        let digits = &rest[start..];
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        let value = digits[..end].trim_start_matches('0');
+        pieces.push(AlnumPiece::Number(value.len(), value));
+        rest = &digits[end..];
+    }
+    pieces
+}
+
+/// resolver/output_helpers.py:262-338 `_create_use_string` for one variable
+/// (`name` is "USE" or the upper-cased USE_EXPAND name): the enabled
+/// flags, then the disabled, then the removed ones (all in one list under
+/// --alphabetical), in `_alnum_sort_key` order, each marked against the
+/// previous installed version (`*` changed, `%` new or removed from IUSE,
+/// parentheses for forced flags). A flag in `reinst_flags` is shown as if
+/// `all_flags` were set.
+#[allow(clippy::too_many_arguments)]
 fn create_use_string(
+    conf: UseStringConfig,
+    name: &str,
     cur_iuse: &BTreeSet<String>,
     iuse_forced: &BTreeSet<String>,
     cur_use: &BTreeSet<String>,
-    previous: Option<(BTreeSet<String>, BTreeSet<String>)>,
-    all_flags: bool,
+    old_iuse: &BTreeSet<String>,
+    old_use: &BTreeSet<String>,
+    is_new: bool,
+    reinst_flags: Option<&BTreeSet<String>>,
 ) -> String {
-    let is_new = previous.is_none();
-    let (old_iuse, old_use) = previous.unwrap_or_default();
-    let old_use: BTreeSet<&String> = old_use
-        .iter()
-        .filter(|flag| old_iuse.contains(*flag))
-        .collect();
     let mut enabled = Vec::new();
     let mut disabled = Vec::new();
     let mut removed = Vec::new();
-    for flag in cur_iuse.union(&old_iuse) {
+    let mut any_iuse: Vec<&String> = cur_iuse.union(old_iuse).collect();
+    any_iuse.sort_by(|a, b| alnum_sort_key(a).cmp(&alnum_sort_key(b)));
+    for (position, flag) in any_iuse.into_iter().enumerate() {
         let mut flag_str = None;
+        let reinst_flag = reinst_flags.is_some_and(|flags| flags.contains(flag));
+        let shown_unchanged = conf.all_flags || reinst_flag;
         let is_enabled = cur_iuse.contains(flag) && cur_use.contains(flag);
         if is_enabled {
-            if is_new || (old_use.contains(flag) && all_flags) {
+            if is_new || (old_use.contains(flag) && shown_unchanged) {
                 flag_str = Some(flag.clone());
             } else if !old_iuse.contains(flag) {
                 flag_str = Some(format!("{flag}%*"));
@@ -13296,15 +13529,16 @@ fn create_use_string(
                 flag_str = Some(format!("{flag}*"));
             }
         } else if !cur_iuse.contains(flag) {
-            if all_flags {
+            if shown_unchanged {
                 let mut text = format!("-{flag}%");
                 if old_use.contains(flag) {
                     text.push('*');
                 }
-                removed.push(format!("({text})"));
+                removed.push((position, format!("({text})")));
             }
             continue;
-        } else if is_new || (old_iuse.contains(flag) && !old_use.contains(flag) && all_flags) {
+        } else if is_new || (old_iuse.contains(flag) && !old_use.contains(flag) && shown_unchanged)
+        {
             flag_str = Some(format!("-{flag}"));
         } else if !old_iuse.contains(flag) {
             let mut text = format!("-{flag}");
@@ -13320,17 +13554,26 @@ fn create_use_string(
                 text = format!("({text})");
             }
             if is_enabled {
-                enabled.push(text);
+                enabled.push((position, text));
             } else {
-                disabled.push(text);
+                disabled.push((position, text));
             }
         }
     }
-    let flags: Vec<String> = enabled.into_iter().chain(disabled).chain(removed).collect();
+    // :332-335 `" ".join(enabled + disabled + removed)`; under
+    // --alphabetical (:277-279) `disabled` and `removed` are `enabled`
+    // itself, so the flags stay in `any_iuse` order: each entry carries its
+    // position there.
+    let mut flags: Vec<(usize, String)> =
+        enabled.into_iter().chain(disabled).chain(removed).collect();
+    if conf.alphabetical {
+        flags.sort_by_key(|(position, _)| *position);
+    }
+    let flags: Vec<String> = flags.into_iter().map(|(_, text)| text).collect();
     if flags.is_empty() {
         String::new()
     } else {
-        format!("USE=\"{}\" ", flags.join(" "))
+        format!("{name}=\"{}\" ", flags.join(" "))
     }
 }
 
@@ -14355,43 +14598,195 @@ pub(crate) fn matching_characters(a: &[char], b: &[char]) -> usize {
 mod use_string_tests {
     use std::collections::BTreeSet;
 
-    use super::create_use_string;
+    use super::{UseExpandConfig, UseStringConfig, display_use};
 
     fn set(flags: &[&str]) -> BTreeSet<String> {
         flags.iter().map(|flag| flag.to_string()).collect()
+    }
+
+    fn conf(all_flags: bool) -> UseStringConfig {
+        UseStringConfig {
+            all_flags,
+            alphabetical: false,
+        }
+    }
+
+    fn expand(names: &[&str], hidden: &[&str]) -> UseExpandConfig {
+        UseExpandConfig {
+            expand: crate::pyset::str_set_order(names),
+            hidden: set(hidden),
+        }
     }
 
     // resolver/output_helpers.py `_create_use_string`, as `emerge -p` shows
     // it for a new package and for an upgrade over an installed version.
     #[test]
     fn marks_flags_against_the_previous_version() {
+        let none = expand(&[], &[]);
         assert_eq!(
-            create_use_string(
+            display_use(
+                conf(false),
+                &none,
                 &set(&["foo", "bar"]),
                 &set(&[]),
                 &set(&["bar"]),
                 None,
-                false
+                None
             ),
             "USE=\"bar -foo\" "
         );
         let previous = Some((set(&["foo", "bar", "qux"]), set(&["foo", "qux"])));
         let current = set(&["foo", "bar", "baz"]);
         assert_eq!(
-            create_use_string(&current, &set(&[]), &set(&["bar"]), previous.clone(), false),
+            display_use(
+                conf(false),
+                &none,
+                &current,
+                &set(&[]),
+                &set(&["bar"]),
+                previous.clone(),
+                None
+            ),
             "USE=\"bar* -baz% -foo*\" "
         );
         // --quiet --verbose (or verbosity 3) lists unchanged and removed flags.
         assert_eq!(
-            create_use_string(&current, &set(&[]), &set(&["bar"]), previous, true),
+            display_use(
+                conf(true),
+                &none,
+                &current,
+                &set(&[]),
+                &set(&["bar"]),
+                previous.clone(),
+                None
+            ),
+            "USE=\"bar* -baz% -foo* (-qux%*)\" "
+        );
+        // A flag in reinst_flags is shown as under all_flags (:293-316).
+        assert_eq!(
+            display_use(
+                conf(false),
+                &none,
+                &current,
+                &set(&[]),
+                &set(&["bar"]),
+                previous,
+                Some(&set(&["qux"]))
+            ),
             "USE=\"bar* -baz% -foo* (-qux%*)\" "
         );
         // An unchanged reinstall shows nothing at verbosity 2.
         let same = Some((set(&["foo"]), set(&["foo"])));
         assert_eq!(
-            create_use_string(&set(&["foo"]), &set(&[]), &set(&["foo"]), same, false),
+            display_use(
+                conf(false),
+                &none,
+                &set(&["foo"]),
+                &set(&[]),
+                &set(&["foo"]),
+                same,
+                None
+            ),
             ""
         );
+    }
+
+    // Display._display_use / map_to_use_expand (resolver/output.py:156-261):
+    // USE_EXPAND flags leave USE for their own upper-cased variable, in
+    // sorted variable order, and USE_EXPAND_HIDDEN variables are not shown.
+    #[test]
+    fn splits_use_expand_variables() {
+        let iuse = set(&[
+            "test",
+            "python_targets_python3_13",
+            "python_targets_python3_14",
+            "llvm_slot_18",
+            "elibc_glibc",
+        ]);
+        let previous = Some((
+            iuse.clone(),
+            set(&["python_targets_python3_13", "elibc_glibc"]),
+        ));
+        let config = expand(&["python_targets", "llvm_slot", "elibc"], &["elibc"]);
+        assert_eq!(
+            display_use(
+                conf(true),
+                &config,
+                &iuse,
+                &set(&["llvm_slot_18"]),
+                &set(&["python_targets_python3_13", "elibc_glibc"]),
+                previous,
+                None
+            ),
+            "USE=\"-test\" LLVM_SLOT=\"(-18)\" PYTHON_TARGETS=\"python3_13 -python3_14\" "
+        );
+        // Removed flags stay with their variable: python's `(-jit%)` and
+        // `LLVM_SLOT="(-18%)"`.
+        let old_iuse = set(&["jit", "llvm_slot_18"]);
+        assert_eq!(
+            display_use(
+                conf(true),
+                &expand(&["llvm_slot"], &[]),
+                &set(&["ssl"]),
+                &set(&[]),
+                &set(&["ssl"]),
+                Some((old_iuse, set(&[]))),
+                None
+            ),
+            "USE=\"ssl%* (-jit%)\" LLVM_SLOT=\"(-18%)\" "
+        );
+    }
+
+    // :218-238: a hidden variable is shown when only its flags triggered the
+    // --newuse reinstall, and stays hidden when a USE flag did too.
+    #[test]
+    fn reinstall_flags_unhide_hidden_variables() {
+        let config = expand(&["elibc"], &["elibc"]);
+        let iuse = set(&["foo", "elibc_glibc", "elibc_musl"]);
+        let previous = Some((iuse.clone(), set(&["elibc_musl"])));
+        let shown = |reinst: &[&str]| {
+            display_use(
+                conf(false),
+                &config,
+                &iuse,
+                &set(&[]),
+                &set(&["elibc_glibc"]),
+                previous.clone(),
+                Some(&set(reinst)),
+            )
+        };
+        assert_eq!(
+            shown(&["elibc_glibc", "elibc_musl"]),
+            "ELIBC=\"glibc* -musl*\" "
+        );
+        // `foo` is a reinst flag of USE, so it is listed as under all_flags.
+        assert_eq!(shown(&["elibc_glibc", "foo"]), "USE=\"-foo\" ");
+    }
+
+    // output_helpers.py:249-259 `_alnum_sort_key` compares digit runs as
+    // numbers, and --alphabetical (:277-279) keeps that one order for
+    // enabled, disabled and removed flags.
+    #[test]
+    fn sorts_flags_by_alnum_key() {
+        let none = expand(&[], &[]);
+        let iuse = set(&["a10", "a9", "b", "c"]);
+        let previous = Some((set(&["a10", "a9", "b", "c", "aa"]), set(&["a9"])));
+        let run = |alphabetical| {
+            display_use(
+                UseStringConfig {
+                    all_flags: true,
+                    alphabetical,
+                },
+                &none,
+                &iuse,
+                &set(&[]),
+                &set(&["a9", "c"]),
+                previous.clone(),
+                None,
+            )
+        };
+        assert_eq!(run(false), "USE=\"a9 c* -a10 -b (-aa%)\" ");
+        assert_eq!(run(true), "USE=\"a9 -a10 (-aa%) -b c*\" ");
     }
 }
 
