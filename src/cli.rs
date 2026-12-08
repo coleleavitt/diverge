@@ -36,6 +36,9 @@ pub enum EmergeAction {
     Version,
     Help,
     Moo,
+    /// `--status`: report what running emerge processes are building
+    /// (`_emerge.main.emerge_main`, Portage 3.0.83).
+    Status,
 }
 
 impl EmergeAction {
@@ -62,6 +65,7 @@ impl EmergeAction {
             Self::Version => "version",
             Self::Help => "help",
             Self::Moo => "moo",
+            Self::Status => "status",
         }
     }
 
@@ -78,13 +82,19 @@ impl EmergeAction {
             .unwrap_or(usize::MAX)
     }
 
-    /// True for actions whose positional arguments `_emerge.actions.run_action`
-    /// never looks at (`--version`, `--list-sets`, `--help`, `--moo`,
-    /// `--check-news`): emerge ignores them, it does not reject them.
+    /// True for actions whose positional arguments emerge never looks at
+    /// (`--version`, `--list-sets`, `--help`, `--moo`, `--check-news`, and
+    /// `--status`, which emerge_main answers before run_action): emerge
+    /// ignores them, it does not reject them.
     fn ignores_targets(self) -> bool {
         matches!(
             self,
-            Self::Version | Self::ListSets | Self::Help | Self::Moo | Self::CheckNews
+            Self::Version
+                | Self::ListSets
+                | Self::Help
+                | Self::Moo
+                | Self::CheckNews
+                | Self::Status
         )
     }
 
@@ -173,6 +183,26 @@ pub enum RootDeps {
     Runtime,
 }
 
+/// `--circular-deps-report` (main.py, Portage 3.0.83): the format of the
+/// circular dependency report. A bare option stores argparse's "True", which
+/// depgraph `_show_circular_deps` treats as the default (text) format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircularDepsReport {
+    Text,
+    Json,
+}
+
+/// `--merge-wait-scope` (main.py, Portage 3.0.83): which packages
+/// `_find_deep_system_runtime_deps` treats as system packages for
+/// merge-wait. Unset means Scheduler's default, `deep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeWaitScope {
+    Deep,
+    System,
+    Toolchain,
+    None,
+}
+
 /// Valid names from Portage's `_SUBMODULE_PATH_MAP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncSubmodule {
@@ -229,6 +259,7 @@ pub struct EmergeOptions {
     pub ask: YesNo,
     pub binpkg_changed_deps: YesNo,
     pub binpkg_respect_use: YesNo,
+    pub binpkg_respect_user_patches: YesNo,
     pub buildpkg_value: YesNo,
     pub changed_deps: YesNo,
     pub changed_deps_report: YesNo,
@@ -316,6 +347,8 @@ pub struct EmergeOptions {
     pub quickpkg_direct_root: Option<String>,
     pub root: Option<String>,
     pub root_deps: Option<RootDeps>,
+    pub circular_deps_report: Option<CircularDepsReport>,
+    pub merge_wait_scope: Option<MergeWaitScope>,
     pub sysroot: Option<String>,
     // Repeatable package-list controls (`argparse` action="append").
     pub buildpkg_exclude: Vec<String>,
@@ -382,6 +415,11 @@ pub enum CliError {
     /// [`Self::InvalidOptionValue`] with an empty value, which is argparse's
     /// own "expected one argument".
     EmptyParameter(String),
+    /// An empty value (`--color=`) for an option with `choices`, which
+    /// argparse's `_check_value` rejects as "invalid choice: ''". Kept apart
+    /// from an [`Self::InvalidOptionValue`] with an empty value, which is a
+    /// missing value.
+    EmptyChoice(String),
 }
 
 impl std::fmt::Display for CliError {
@@ -412,13 +450,7 @@ impl std::fmt::Display for CliError {
             Self::InvalidOptionValue { option, value } => match usage_choices(option) {
                 // argparse's _check_value: "argument <option strings>: invalid
                 // choice: <repr> (choose from <repr>, ...)".
-                Some(choices) => write!(
-                    f,
-                    "argument {}: invalid choice: {} (choose from {})",
-                    argument_label(option),
-                    python_str_repr(value),
-                    choices.map(python_str_repr).collect::<Vec<_>>().join(", ")
-                ),
+                Some(choices) => write_invalid_choice(f, option, value, choices),
                 // Checks `_emerge.main.parse_opts` makes after argparse, each
                 // reported through parser.error with a trailing newline.
                 None => match option.as_str() {
@@ -465,6 +497,10 @@ impl std::fmt::Display for CliError {
                 "--pkg-format is not set correctly. Format '{format}' is not supported."
             ),
             Self::EmptyParameter(option) => writeln!(f, "Invalid {option} parameter: ''"),
+            Self::EmptyChoice(option) => match usage_choices(option) {
+                Some(choices) => write_invalid_choice(f, option, "", choices),
+                None => write!(f, "argument {option}: invalid choice: ''"),
+            },
         }
     }
 }
@@ -500,6 +536,7 @@ impl CliError {
                 | Self::MissingOptionValue { .. }
                 | Self::InvalidOptionValue { .. }
                 | Self::EmptyParameter(_)
+                | Self::EmptyChoice(_)
         )
     }
 
@@ -530,22 +567,23 @@ const INVALID_ATOM_MAN_PAGE: &str = "ebuild";
 /// registration order. Exact matches win; otherwise argparse accepts only a
 /// unique prefix and reports every matching registered spelling.
 const LONG_OPTIONS: &[&str] = &[
-    "--clean",
-    "--check-news",
     "--config",
-    "--depclean",
-    "--help",
-    "--info",
+    "--status",
     "--list-sets",
-    "--metadata",
-    "--moo",
-    "--prune",
-    "--rage-clean",
     "--regen",
-    "--search",
-    "--sync",
-    "--unmerge",
+    "--moo",
+    "--depclean",
+    "--rage-clean",
+    "--help",
+    "--metadata",
     "--version",
+    "--unmerge",
+    "--check-news",
+    "--clean",
+    "--sync",
+    "--search",
+    "--prune",
+    "--info",
     "--alphabetical",
     "--ask-enter-invalid",
     "--buildpkgonly",
@@ -595,11 +633,14 @@ const LONG_OPTIONS: &[&str] = &[
     "--accept-restrict",
     "--backtrack",
     "--binpkg-changed-deps",
+    "--binpkg-respect-use",
+    "--binpkg-respect-user-patches",
     "--buildpkg",
     "--buildpkg-exclude",
     "--changed-deps",
     "--changed-deps-report",
     "--changed-slot",
+    "--circular-deps-report",
     "--config-root",
     "--color",
     "--complete-graph",
@@ -620,12 +661,12 @@ const LONG_OPTIONS: &[&str] = &[
     "--jobs-tmpdir-require-free-gb",
     "--keep-going",
     "--load-average",
+    "--merge-wait-scope",
     "--misspell-suggestions",
     "--with-bdeps",
     "--with-bdeps-auto",
     "--reinstall",
     "--reinstall-atoms",
-    "--binpkg-respect-use",
     "--getbinpkg",
     "--getbinpkgonly",
     "--getbinpkg-exclude",
@@ -679,6 +720,7 @@ const LONG_OPTIONS: &[&str] = &[
 /// metavar argparse shows after it (empty for store_true flags).
 const USAGE_ACTIONS: &[(&str, &str)] = &[
     ("--config", ""),
+    ("--status", ""),
     ("--list-sets", ""),
     ("--regen", ""),
     ("--moo", ""),
@@ -765,11 +807,14 @@ const USAGE_ACTIONS: &[(&str, &str)] = &[
     ("--accept-restrict", "ACCEPT_RESTRICT"),
     ("--backtrack", "BACKTRACK"),
     ("--binpkg-changed-deps", "{True,y,n}"),
+    ("--binpkg-respect-use", "{True,y,n}"),
+    ("--binpkg-respect-user-patches", "{True,y,n}"),
     ("--buildpkg", "{True,y,n}"),
     ("--buildpkg-exclude", "BUILDPKG_EXCLUDE"),
     ("--changed-deps", "{True,y,n}"),
     ("--changed-deps-report", "{True,y,n}"),
     ("--changed-slot", "{True,y,n}"),
+    ("--circular-deps-report", "{True,text,json}"),
     ("--config-root", "CONFIG_ROOT"),
     ("--color", "{y,n}"),
     ("--complete-graph", "{True,y,n}"),
@@ -793,12 +838,12 @@ const USAGE_ACTIONS: &[(&str, &str)] = &[
     ),
     ("--keep-going", "{True,y,n}"),
     ("--load-average", "LOAD_AVERAGE"),
+    ("--merge-wait-scope", "{deep,system,toolchain,none}"),
     ("--misspell-suggestions", "{y,n}"),
     ("--with-bdeps", "{y,n}"),
     ("--with-bdeps-auto", "{y,n}"),
     ("--reinstall", "{changed-use}"),
     ("--reinstall-atoms", "REINSTALL_ATOMS"),
-    ("--binpkg-respect-use", "{True,y,n}"),
     ("--getbinpkg", "{True,y,n}"),
     ("--getbinpkgonly", "{True,y,n}"),
     ("--getbinpkg-exclude", "GETBINPKG_EXCLUDE"),
@@ -868,6 +913,23 @@ pub fn usage_parts(indent: usize) -> String {
         indent,
     ));
     lines.join(&format!("\n{pad}"))
+}
+
+/// argparse's `_check_value`: "argument <option strings>: invalid choice:
+/// <repr> (choose from <repr>, ...)".
+fn write_invalid_choice(
+    f: &mut std::fmt::Formatter<'_>,
+    option: &str,
+    value: &str,
+    choices: impl Iterator<Item = &'static str>,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "argument {}: invalid choice: {} (choose from {})",
+        argument_label(option),
+        python_str_repr(value),
+        choices.map(python_str_repr).collect::<Vec<_>>().join(", ")
+    )
 }
 
 /// The `choices` of an argparse option, read back from its `{a,b}` metavar.
@@ -1250,6 +1312,9 @@ impl Parser {
     }
 
     fn apply_long_value(&mut self, name: &str, value: Option<&str>) -> Result<(), CliError> {
+        if value == Some("") && usage_choices(name).is_some() {
+            return Err(CliError::EmptyChoice(name.to_string()));
+        }
         if let Some(value) = value
             && (action_for(name).is_some() || is_switch(name))
         {
@@ -1431,6 +1496,36 @@ impl Parser {
             }
             "--binpkg-changed-deps" => opt.binpkg_changed_deps = upstream_yes_no(value)?,
             "--binpkg-respect-use" => opt.binpkg_respect_use = upstream_yes_no(value)?,
+            "--binpkg-respect-user-patches" => {
+                opt.binpkg_respect_user_patches = upstream_yes_no(value)?
+            }
+            "--circular-deps-report" => {
+                opt.circular_deps_report = Some(match value {
+                    None | Some("True" | "text") => CircularDepsReport::Text,
+                    Some("json") => CircularDepsReport::Json,
+                    Some(other) => {
+                        return Err(CliError::InvalidOptionValue {
+                            option: name.to_string(),
+                            value: other.to_string(),
+                        });
+                    }
+                })
+            }
+            "--merge-wait-scope" => {
+                let value = required_string(value)?;
+                opt.merge_wait_scope = Some(match value.as_str() {
+                    "deep" => MergeWaitScope::Deep,
+                    "system" => MergeWaitScope::System,
+                    "toolchain" => MergeWaitScope::Toolchain,
+                    "none" => MergeWaitScope::None,
+                    _ => {
+                        return Err(CliError::InvalidOptionValue {
+                            option: name.to_string(),
+                            value,
+                        });
+                    }
+                })
+            }
             "--buildpkg-exclude" => opt
                 .buildpkg_exclude
                 .push(atom_list_value(name, value, true)?),
@@ -1864,6 +1959,9 @@ enum ValueKind {
     /// One of the names in Portage's `_SUBMODULE_PATH_MAP`.
     SyncSubmodule,
     Reinstall,
+    /// `text` or `json`, the formats insert_optional_args takes for
+    /// `--circular-deps-report`.
+    CircularDepsReport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1891,6 +1989,7 @@ fn value_spec(name: &str) -> Option<ValueSpec> {
         "--binpkg-changed-deps"
         | "--alert"
         | "--binpkg-respect-use"
+        | "--binpkg-respect-user-patches"
         | "--buildpkg"
         | "--changed-deps"
         | "--changed-deps-report"
@@ -1937,6 +2036,8 @@ fn value_spec(name: &str) -> Option<ValueSpec> {
         | "--with-bdeps"
         | "--with-bdeps-auto" => Some(ValueSpec::Required(ValueKind::UpstreamYesNo)),
         "--root-deps" => Some(ValueSpec::Optional(ValueKind::RootDeps)),
+        "--circular-deps-report" => Some(ValueSpec::Optional(ValueKind::CircularDepsReport)),
+        "--merge-wait-scope" => Some(ValueSpec::Required(ValueKind::Text)),
         "--accept-properties"
         | "--accept-restrict"
         | "--config-root"
@@ -2207,6 +2308,7 @@ fn plausible_value(kind: ValueKind, value: &str) -> bool {
         ValueKind::RootDeps => value == "rdeps",
         ValueKind::SyncSubmodule => matches!(value, "glsa" | "news" | "profiles"),
         ValueKind::Reinstall => value == "changed-use",
+        ValueKind::CircularDepsReport => matches!(value, "text" | "json"),
     }
 }
 
@@ -2229,6 +2331,7 @@ fn action_for(name: &str) -> Option<EmergeAction> {
         "--version" => EmergeAction::Version,
         "--help" => EmergeAction::Help,
         "--moo" => EmergeAction::Moo,
+        "--status" => EmergeAction::Status,
         _ => return None,
     })
 }
@@ -2420,14 +2523,17 @@ impl Parser {
     fn finish(mut self) -> Result<EmergeRequest, CliError> {
         normalize_options(&mut self.options);
         let action = self.parse_opts_checks(false)?;
-        // _emerge.main.emerge_main answers --help and --moo before it loads the
-        // config; every other action reaches run_action, which rejects a
+        // _emerge.main.emerge_main answers --help, --moo and --status before
+        // it loads the config; every other action reaches run_action, which rejects a
         // --pkg-format not in portage.const.SUPPORTED_BINPKG_FORMATS
         // before the search terms or the atoms are looked at.
         // parse_opts stores an argument option only when its value is
         // non-empty, so `--pkg-format=` leaves it unset.
         if self.run_action_checks
-            && !matches!(action, EmergeAction::Help | EmergeAction::Moo)
+            && !matches!(
+                action,
+                EmergeAction::Help | EmergeAction::Moo | EmergeAction::Status
+            )
             && let Some(format) = self.options.pkg_format.as_deref()
             && !format.is_empty()
             && !SUPPORTED_BINPKG_FORMATS.contains(&format)

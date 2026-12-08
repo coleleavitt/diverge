@@ -56,7 +56,7 @@ fn run(root: &Path, args: &[&str]) -> (String, String, Option<i32>) {
 
 const NO_SYSTEM: &str = "!!! You have no system list.\n";
 const BANNER_START: &str = "\n * Always study the list of packages to be cleaned for any obvious\n";
-const CALCULATING: &str = "\nCalculating dependencies  \u{8}\u{8}... done!\n";
+const CALCULATING: &str = "\nCalculating dependencies ... done!\n";
 
 /// _calc_depclean: with @world empty (no selected atoms, no system or
 /// profile set) the set check aborts after the bare depclean's banner.

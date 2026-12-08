@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{ConfigLoadError, ParseError, RootedReader, validate_mirror_map};
 use crate::dbapi::{
+    CorruptMetadata,
     DbKind,
     LazyCandidate,
     PackageCandidate,
@@ -49,6 +50,10 @@ pub enum RepositoryError {
     },
     /// An inherited eclass does not exist in this repository.
     MissingEclass { name: String, path: PathBuf },
+    /// The sandboxed depend phase exited with an error; `output` is its
+    /// stderr, the report Portage's depend phase prints (bash's own
+    /// messages, the `die` banner and eerror lines).
+    DependPhase { path: PathBuf, output: String },
     /// A repository input resolved outside the explicit repository root.
     UnsafePath(PathBuf),
     /// An I/O error reading the tree.
@@ -81,6 +86,14 @@ impl fmt::Display for RepositoryError {
             Self::MissingEclass { name, path } => {
                 write!(f, "eclass '{name}' not found: '{}'", path.display())
             }
+            Self::DependPhase { path, output } => {
+                write!(
+                    f,
+                    "{}: depend phase failed: {}",
+                    path.display(),
+                    output.trim()
+                )
+            }
             Self::UnsafePath(path) => {
                 write!(f, "repository path escapes its root: '{}'", path.display())
             }
@@ -90,6 +103,10 @@ impl fmt::Display for RepositoryError {
 }
 
 impl std::error::Error for RepositoryError {}
+
+/// `PORTAGE_TMPDIR` when the configuration sets none (Portage's
+/// `cnf/make.globals`).
+pub const DEFAULT_PORTAGE_TMPDIR: &str = "/var/tmp";
 
 /// Selects how uncached ebuild and eclass metadata is evaluated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,17 +164,34 @@ impl Repository {
         priority: i32,
         backend: MetadataBackend,
     ) -> Result<Self, RepositoryError> {
-        Self::load_for_with_mode(root, root_role, priority, backend, false)
+        Self::load_for_with_mode(
+            root,
+            root_role,
+            priority,
+            backend,
+            false,
+            Path::new(DEFAULT_PORTAGE_TMPDIR),
+        )
     }
 
     /// Loads all usable candidates, retrying unsupported bounded metadata in
-    /// the sandboxed Bash evaluator and isolating failures to their ebuild.
+    /// the sandboxed Bash evaluator and isolating failures to their ebuild
+    /// (kept as [`CorruptMetadata`]). `portage_tmpdir` is `PORTAGE_TMPDIR`,
+    /// which names the depend phase's build directories.
     pub fn load_best_effort(
         root: impl AsRef<Path>,
         root_role: RootRole,
         priority: i32,
+        portage_tmpdir: &Path,
     ) -> Result<Self, RepositoryError> {
-        Self::load_for_with_mode(root, root_role, priority, MetadataBackend::Bounded, true)
+        Self::load_for_with_mode(
+            root,
+            root_role,
+            priority,
+            MetadataBackend::Bounded,
+            true,
+            portage_tmpdir,
+        )
     }
 
     fn load_for_with_mode(
@@ -166,6 +200,7 @@ impl Repository {
         priority: i32,
         backend: MetadataBackend,
         tolerate_metadata_errors: bool,
+        portage_tmpdir: &Path,
     ) -> Result<Self, RepositoryError> {
         let root = root.as_ref();
         if !root.is_dir() {
@@ -180,7 +215,11 @@ impl Repository {
         let mut db = PackageDb::new();
         // The eclass-resolved metadata cache, if the repo ships one.
         let cache_root = root.join("metadata").join("md5-cache");
-        let metadata_cache = std::sync::Arc::new(metadata_eval::MetadataCache::new(root));
+        let metadata_cache = std::sync::Arc::new(metadata_eval::MetadataCache::new(
+            root,
+            &name,
+            portage_tmpdir,
+        ));
 
         // List the package directories in order first (a listing error ends
         // the walk where the sequential loader stopped), evaluate the
@@ -300,9 +339,10 @@ pub fn regen_md5_cache_with_backend(
     if !root.is_dir() {
         return Err(RepositoryError::MissingRoot(root.to_path_buf()));
     }
-    repository_name(root)?;
+    let name = repository_name(root)?;
     let cache_root = root.join("metadata").join("md5-cache");
-    let metadata_cache = metadata_eval::MetadataCache::new(root);
+    let metadata_cache =
+        metadata_eval::MetadataCache::new(root, &name, Path::new(DEFAULT_PORTAGE_TMPDIR));
     let mut count = 0usize;
 
     for category in read_dir_sorted(root)? {
@@ -449,8 +489,8 @@ fn list_ebuilds(
 /// Reads one ebuild's metadata: the eclass-resolved md5-cache entry when it is
 /// current, else the `backend` evaluator. With `tolerate_metadata_errors` a
 /// failure of the bounded evaluator falls back to the sandboxed Bash
-/// evaluator, and an ebuild nothing can read yields `None` (left out of the
-/// tree); otherwise the error is returned.
+/// evaluator, and an ebuild nothing can read yields its [`CorruptMetadata`]
+/// (Portage's failed `aux_get`); otherwise the error is returned.
 #[allow(clippy::too_many_arguments)]
 fn read_ebuild_metadata(
     metadata_cache: &metadata_eval::MetadataCache,
@@ -462,7 +502,7 @@ fn read_ebuild_metadata(
     repo_name: &str,
     backend: MetadataBackend,
     tolerate_metadata_errors: bool,
-) -> Result<Option<PackageMetadata>, RepositoryError> {
+) -> Result<Result<PackageMetadata, CorruptMetadata>, RepositoryError> {
     match load_metadata(
         metadata_cache,
         ebuild_path,
@@ -473,7 +513,7 @@ fn read_ebuild_metadata(
         repo_name,
         backend,
     ) {
-        Ok(metadata) => Ok(Some(metadata)),
+        Ok(metadata) => Ok(Ok(metadata)),
         Err(error) if !tolerate_metadata_errors => Err(error),
         Err(_) if backend == MetadataBackend::Bounded => Ok(metadata_cache
             .evaluate(
@@ -483,9 +523,20 @@ fn read_ebuild_metadata(
                 version,
                 MetadataBackend::SandboxedBash,
             )
-            .ok()
-            .map(|evaluated| metadata_from_vars(&evaluated.vars(), repo_name))),
-        Err(_) => Ok(None),
+            .map(|evaluated| metadata_from_vars(&evaluated.vars(), repo_name))
+            .map_err(corrupt_metadata)),
+        Err(error) => Ok(Err(corrupt_metadata(error))),
+    }
+}
+
+/// The [`CorruptMetadata`] of an ebuild whose metadata evaluation failed:
+/// a failed depend phase keeps what it printed.
+fn corrupt_metadata(error: RepositoryError) -> CorruptMetadata {
+    match error {
+        RepositoryError::DependPhase { output, .. } => CorruptMetadata {
+            depend_phase_output: output,
+        },
+        _ => CorruptMetadata::default(),
     }
 }
 
@@ -505,7 +556,7 @@ fn load_package(
 ) -> Result<Vec<PackageCandidate>, RepositoryError> {
     let mut candidates = Vec::new();
     for ebuild in list_ebuilds(pkg_path, cache_root, category, package, candidate_context)? {
-        let Some(metadata) = read_ebuild_metadata(
+        let Ok(metadata) = read_ebuild_metadata(
             metadata_cache,
             &ebuild.ebuild_path,
             &ebuild.cache_entry,
@@ -530,7 +581,8 @@ fn load_package(
 
 /// Lists the ebuilds of one package directory as lazy candidates whose
 /// metadata is read on first use by [`read_ebuild_metadata`] in best-effort
-/// bounded mode (an ebuild nothing can read is left out).
+/// bounded mode (an ebuild nothing can read loads as its
+/// [`CorruptMetadata`]).
 fn lazy_package(
     pkg_path: &Path,
     cache_root: &Path,
@@ -569,9 +621,9 @@ fn lazy_package(
                     MetadataBackend::Bounded,
                     true,
                 )
-                .ok()
-                .flatten()?;
-                Some(PackageCandidate::new(
+                .unwrap_or_else(|error| Err(corrupt_metadata(error)))
+                .map_err(std::sync::Arc::new)?;
+                Ok(PackageCandidate::new(
                     loaded_identity.clone(),
                     metadata,
                     priority,

@@ -66,16 +66,24 @@ pub(crate) struct BashMetadata {
     pub(crate) vars: BTreeMap<String, String>,
 }
 
+/// One depend-phase run. Every root is mounted read-only at its own path, so
+/// bash's own messages and the `die` report name the real files, as Portage's
+/// do.
 pub(crate) struct BashRequest<'a> {
+    /// The eclass roots, searched from the last to the first.
     pub(crate) roots: &'a [PathBuf],
-    pub(crate) current_root: usize,
     pub(crate) portdir_root: usize,
-    pub(crate) ebuild_relative: &'a Path,
+    /// The canonical ebuild path, inside one of `roots`.
     pub(crate) ebuild_path: &'a Path,
     pub(crate) category: &'a str,
     pub(crate) package: &'a str,
     pub(crate) version: &'a str,
     pub(crate) eapi: &'a str,
+    /// `PORTAGE_REPO_NAME`, which the `die` report names.
+    pub(crate) repo_name: &'a str,
+    /// doebuild_environment's `PORTAGE_BUILDDIR`, from which `WORKDIR`, `T`,
+    /// `D` and `S` derive; it is only named, never created.
+    pub(crate) builddir: &'a Path,
 }
 
 pub(crate) fn evaluate(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
@@ -92,14 +100,19 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
 
 #[cfg(target_os = "linux")]
 fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
+    let mountable = |path: &Path| {
+        let mut components = path.components();
+        components.next() == Some(std::path::Component::RootDir)
+            && components.clone().next().is_some()
+            && components.all(|component| matches!(component, std::path::Component::Normal(_)))
+    };
     if request.roots.is_empty()
-        || request.current_root >= request.roots.len()
         || request.portdir_root >= request.roots.len()
-        || request.ebuild_relative.is_absolute()
-        || request
-            .ebuild_relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        || !request.roots.iter().all(|root| mountable(root))
+        || !request
+            .roots
+            .iter()
+            .any(|root| request.ebuild_path.starts_with(root))
     {
         return Err(metadata_error(
             request.ebuild_path,
@@ -110,8 +123,6 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
     let bwrap = required_executable(&["bwrap"], request.ebuild_path)?;
     let bash = required_executable(&["bash"], request.ebuild_path)?;
     let script = TempScript::create(request.ebuild_path)?;
-    let sandbox_ebuild =
-        PathBuf::from(format!("/repos/{}", request.current_root)).join(request.ebuild_relative);
 
     let mut args = vec![
         OsString::from("--die-with-parent"),
@@ -146,14 +157,12 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
         OsString::from("/run"),
         OsString::from("--dir"),
         OsString::from("/tools"),
-        OsString::from("--dir"),
-        OsString::from("/repos"),
         OsString::from("--ro-bind"),
         bash.into_os_string(),
         OsString::from("/bin/bash"),
         OsString::from("--ro-bind"),
         script.path().as_os_str().to_owned(),
-        OsString::from("/run/diverge-metadata.sh"),
+        OsString::from("/run/ebuild.sh"),
     ];
 
     for destination in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
@@ -177,14 +186,14 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
             ]);
         }
     }
-    for (index, root) in request.roots.iter().enumerate() {
+    for root in request.roots {
         args.extend([
             OsString::from("--ro-bind"),
             root.as_os_str().to_owned(),
-            OsString::from(format!("/repos/{index}")),
+            root.as_os_str().to_owned(),
         ]);
     }
-    for (key, value) in [
+    let mut environment: Vec<(OsString, OsString)> = [
         ("HOME", "/tmp"),
         ("LC_ALL", "C"),
         ("PATH", "/tools:/bin"),
@@ -194,12 +203,32 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
         ("TMPDIR", "/tmp"),
         ("USER", "nobody"),
         ("LOGNAME", "nobody"),
-    ] {
-        args.extend([
-            OsString::from("--setenv"),
-            OsString::from(key),
-            OsString::from(value),
-        ]);
+        ("CATEGORY", request.category),
+        ("PN", request.package),
+        ("PVR", request.version),
+        ("PORTAGE_REPO_NAME", request.repo_name),
+        ("__dv_expected_eapi", request.eapi),
+    ]
+    .into_iter()
+    .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+    .collect();
+    environment.extend([
+        (OsString::from("EBUILD"), request.ebuild_path.into()),
+        (OsString::from("PORTAGE_BUILDDIR"), request.builddir.into()),
+        (
+            OsString::from("__dv_portdir"),
+            request.roots[request.portdir_root].clone().into(),
+        ),
+        (
+            OsString::from("__dv_root_count"),
+            request.roots.len().to_string().into(),
+        ),
+    ]);
+    for (index, root) in request.roots.iter().enumerate() {
+        environment.push((format!("__dv_root_{index}").into(), root.clone().into()));
+    }
+    for (key, value) in environment {
+        args.extend([OsString::from("--setenv"), key, value]);
     }
     args.extend([
         OsString::from("--hostname"),
@@ -216,14 +245,8 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
         OsString::from("/bin/bash"),
         OsString::from("--noprofile"),
         OsString::from("--norc"),
-        OsString::from("/run/diverge-metadata.sh"),
-        sandbox_ebuild.into_os_string(),
-        OsString::from(request.category),
-        OsString::from(request.package),
-        OsString::from(request.version),
-        OsString::from(request.eapi),
-        OsString::from(request.roots.len().to_string()),
-        OsString::from(request.portdir_root.to_string()),
+        OsString::from("/run/ebuild.sh"),
+        OsString::from("depend"),
     ]);
 
     let output = SpawnCommand::new(bwrap)
@@ -242,19 +265,10 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
             metadata_error(request.ebuild_path, message)
         })?;
     if !output.status.success() {
-        let diagnostics = String::from_utf8_lossy(&output.stderr);
-        let diagnostics = diagnostics.trim();
-        return Err(metadata_error(
-            request.ebuild_path,
-            if diagnostics.is_empty() {
-                format!(
-                    "sandboxed Bash metadata evaluator exited with status {:?}",
-                    output.status.return_code()
-                )
-            } else {
-                format!("sandboxed Bash metadata evaluator failed: {diagnostics}")
-            },
-        ));
+        return Err(RepositoryError::DependPhase {
+            path: request.ebuild_path.to_path_buf(),
+            output: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
     }
     if output.stdout.len() > MAX_PROTOCOL_BYTES {
         return Err(metadata_error(
@@ -482,6 +496,10 @@ impl Drop for TempScript {
 }
 
 const BASH_DRIVER: &str = r#"#!/bin/bash
+# diverge's depend phase: the part of Portage's bin/ebuild.sh and
+# bin/isolated-functions.sh that sources an ebuild for its metadata. A
+# failure reports like Portage's `die` (the same banner, eerror lines, call
+# stack and snippet), so the caller can replay the report as emerge prints it.
 
 __dv_limit() {
     ulimit -S "$1" "$2" && ulimit -H "$1" "$2" || {
@@ -499,16 +517,18 @@ __dv_limit -v 262144
 unset -f __dv_limit
 
 umask 077
-shopt -s expand_aliases extglob
+shopt -s expand_aliases extglob extdebug
 FUNCNEST=64
 
-EBUILD=$1
-CATEGORY=$2
-PN=$3
-PVR=$4
-__dv_expected_eapi=$5
-__dv_root_count=$6
-__dv_portdir_root=$7
+# The request arrives in the environment, as Portage passes it to ebuild.sh;
+# the only argument is the phase.
+declare -a __dv_roots=()
+for (( __dv_index=0; __dv_index<__dv_root_count; __dv_index++ )); do
+    __dv_var=__dv_root_${__dv_index}
+    __dv_roots+=("${!__dv_var}")
+    unset "${__dv_var}"
+done
+unset __dv_index __dv_var __dv_root_count
 PV=${PVR}
 PR=r0
 if [[ ${PVR} =~ ^(.+)-r([0-9]+)$ ]]; then
@@ -520,11 +540,12 @@ PF=${PN}-${PVR}
 FILESDIR=${EBUILD%/*}/files
 EBUILD_PHASE=depend
 MERGE_TYPE=source
-T=/tmp
-WORKDIR=/tmp
-D=/tmp
-ED=/tmp
-S=/tmp
+# doebuild_environment's build directories: named, never created here.
+WORKDIR=${PORTAGE_BUILDDIR}/work
+T=${PORTAGE_BUILDDIR}/temp
+D=${PORTAGE_BUILDDIR}/image/
+ED=${D}
+S=${WORKDIR}/${P}
 USE=
 
 case ${__dv_expected_eapi} in
@@ -540,13 +561,14 @@ esac
 
 if (( __dv_eapi_number <= 6 )); then
     ROOT=/
-    PORTDIR=/repos/${__dv_portdir_root}
+    PORTDIR=${__dv_portdir}
     ECLASSDIR=${PORTDIR}/eclass
 else
     ROOT=
     BROOT=
     SYSROOT=
 fi
+unset __dv_portdir
 if (( __dv_eapi_number >= 3 )); then
     EPREFIX=
     EROOT=${ROOT}
@@ -555,19 +577,179 @@ fi
 readonly EBUILD CATEGORY PN PVR PV PR P PF FILESDIR EBUILD_PHASE MERGE_TYPE
 readonly T WORKDIR D ED
 
+export EBUILD_MASTER_PID=${BASHPID}
+trap 'exit 1' SIGTERM
+
 __dv_die() {
     printf '%s\n' "${*:-metadata evaluation failed}" >&2
     exit 125
 }
-die() { __dv_die "$@"; }
+
+# isolated-functions.sh: __dump_trace, die and the elog functions.
+__dump_trace() {
+	local strip=${1:-1} filespacing=$2 linespacing=$3
+	local sourcefile funcname lineno n p
+
+	(( n = ${#FUNCNAME[@]} - 1 ))
+	(( p = ${#BASH_ARGV[@]} ))
+	while (( n > 0 )) ; do
+		[[ "${FUNCNAME[${n}]}" == "__qa_call" ]] && break
+		(( p -= ${BASH_ARGC[${n}]} ))
+		(( n-- ))
+	done
+	if (( n == 0 )) ; then
+		(( n = ${#FUNCNAME[@]} - 1 ))
+		(( p = ${#BASH_ARGV[@]} ))
+	fi
+
+	eerror "Call stack:"
+	while (( n > ${strip} )) ; do
+		funcname=${FUNCNAME[${n} - 1]}
+		sourcefile=$(basename "${BASH_SOURCE[${n}]}")
+		lineno=${BASH_LINENO[${n} - 1]}
+		# Display function arguments
+		args=
+		if [[ ${#BASH_ARGV[@]} -gt 0 ]]; then
+			for (( j = 1 ; j <= ${BASH_ARGC[${n} - 1]} ; ++j )); do
+				newarg=${BASH_ARGV[$(( p - j - 1 ))]}
+				args="${args:+${args} }'${newarg}'"
+			done
+			(( p -= ${BASH_ARGC[${n} - 1]} ))
+		fi
+		eerror "  $(printf "%${filespacing}s" "${sourcefile}"), line $(printf "%${linespacing}s" "${lineno}"):  Called ${funcname}${args:+ ${args}}"
+		(( n-- ))
+	done
+}
+
+die() {
+	local retval=$?
+
+	set +x # tracing only produces useless noise here
+	local IFS=$' \t\n'
+
+	if (( __dv_eapi_number >= 6 )) && [[ $1 == -n ]]; then
+		shift
+	fi
+
+	set +e
+	local n filespacing=0 linespacing=0
+	# setup spacing to make output easier to read
+	(( n = ${#FUNCNAME[@]} - 1 ))
+	while (( n > 0 )) ; do
+		[[ "${FUNCNAME[${n}]}" == "__qa_call" ]] && break
+		(( n-- ))
+	done
+	(( n == 0 )) && (( n = ${#FUNCNAME[@]} - 1 ))
+	while (( n > 0 )); do
+		sourcefile=${BASH_SOURCE[${n}]} sourcefile=${sourcefile##*/}
+		lineno=${BASH_LINENO[${n}]}
+		((filespacing < ${#sourcefile})) && filespacing=${#sourcefile}
+		((linespacing < ${#lineno}))     && linespacing=${#lineno}
+		(( n-- ))
+	done
+
+	local phase_str=
+	[[ -n ${EBUILD_PHASE} ]] && phase_str=" (${EBUILD_PHASE} phase)"
+	eerror "ERROR: ${CATEGORY}/${PF}::${PORTAGE_REPO_NAME} failed${phase_str}:"
+	eerror "  ${*:-(no error message)}"
+	eerror
+	local main_index
+	(( main_index = ${#BASH_SOURCE[@]} - 1 ))
+	if [[ ${BASH_SOURCE[main_index]##*/} == @(ebuild|misc-functions).sh ]]; then
+	__dump_trace 2 "${filespacing}" "${linespacing}"
+	eerror "  $(printf "%${filespacing}s" "${BASH_SOURCE[1]##*/}"), line $(printf "%${linespacing}s" "${BASH_LINENO[0]}"):  Called die"
+	eerror "The specific snippet of code:"
+	local -a sed_args=(
+		-n -e "${BASH_LINENO[0]}{H;g;p;q}"
+		-e '/\\$/H'
+		-e '/[^\]$/{s:^.*$::;h}'
+	)
+	sed "${sed_args[@]}" "${BASH_SOURCE[1]}" \
+	| sed -e '1d' -e 's:^:RETAIN-LEADING-SPACE:' \
+	| while read -r n; do
+		eerror "  ${n#RETAIN-LEADING-SPACE}"
+	done
+	eerror
+	fi
+	eerror "If you need support, post the output of \`emerge --info '=${CATEGORY}/${PF}::${PORTAGE_REPO_NAME}'\`,"
+	eerror "the complete build log and the output of \`emerge -pqv '=${CATEGORY}/${PF}::${PORTAGE_REPO_NAME}'\`."
+
+	if [[ -f "${T}/environment" ]]; then
+		eerror "The ebuild environment file is located at '${T}/environment'."
+	elif [[ -d "${T}" ]]; then
+		{
+			set
+			export
+		} > "${T}/die.env"
+		eerror "The ebuild environment file is located at '${T}/die.env'."
+	fi
+	eerror "Working directory: '$(pwd)'"
+	[[ -n ${S} ]] && eerror "S: '${S}'"
+
+	# subshell die support
+	if [[ -n ${EBUILD_MASTER_PID} && ${BASHPID} != "${EBUILD_MASTER_PID}" ]] ; then
+		kill -s SIGTERM "${EBUILD_MASTER_PID}"
+	fi
+	exit "$(( retval ? retval : 1 ))"
+}
+
 assert() { (( $1 == 0 )) || __dv_die "${2:-assertion failed}"; }
 debug-print() { :; }
 debug-print-function() { :; }
-einfo() { :; }
-elog() { :; }
-ewarn() { :; }
-eerror() { printf '%s\n' "$*" >&2; }
-eqawarn() { :; }
+
+__elog_base() {
+	local messagetype=$1
+	shift
+
+	if [[ ${EBUILD_PHASE} == depend && -z ${__PORTAGE_ELOG_BANNER_OUTPUT} ]]; then
+		# in depend phase, we want to output a banner indicating which
+		# package emitted the message
+		printf >&2 '\nMessages for package %s%s%s:\n' \
+			"${PORTAGE_COLOR_INFO}" "${CATEGORY}/${PF}::${PORTAGE_REPO_NAME}" "${PORTAGE_COLOR_NORMAL}"
+		__PORTAGE_ELOG_BANNER_OUTPUT=1
+	fi
+	return 1
+}
+
+eqawarn() {
+	__elog_base QA "$*"
+	echo -e "$@" | while read -r ; do
+		echo " ${PORTAGE_COLOR_QAWARN}*${PORTAGE_COLOR_NORMAL} ${REPLY}"
+	done >&2
+	return 0
+}
+
+elog() {
+	__elog_base LOG "$*"
+	echo -e "$@" | while read -r ; do
+		echo " ${PORTAGE_COLOR_LOG}*${PORTAGE_COLOR_NORMAL} ${REPLY}"
+	done >&2
+	return 0
+}
+
+einfo() {
+	__elog_base INFO "$*"
+	echo -e "$@" | while read -r ; do
+		echo " ${PORTAGE_COLOR_INFO}*${PORTAGE_COLOR_NORMAL} ${REPLY}"
+	done >&2
+	return 0
+}
+
+ewarn() {
+	__elog_base WARN "$*"
+	echo -e "$@" | while read -r ; do
+		echo " ${PORTAGE_COLOR_WARN}*${PORTAGE_COLOR_NORMAL} ${RC_INDENTATION}${REPLY}"
+	done >&2
+	return 0
+}
+
+eerror() {
+	__elog_base ERROR "$*"
+	echo -e "$@" | while read -r ; do
+		echo " ${PORTAGE_COLOR_ERR}*${PORTAGE_COLOR_NORMAL} ${RC_INDENTATION}${REPLY}"
+	done >&2
+	return 0
+}
 
 has() {
     local needle=$1 item
@@ -630,86 +812,109 @@ __dv_append_unique() {
     array+=("${value}")
 }
 
+# ebuild.sh: __qa_source, inherit and EXPORT_FUNCTIONS.
+__qa_source() {
+	local bashopts="${BASHOPTS:?}" OLDIFS="${IFS}"
+	local retval
+	builtin source "$@"
+	retval=$?
+	set +e
+	[[ "${BASHOPTS}" != "${bashopts}" ]] &&
+		eqawarn "QA Notice: Global shell options changed and were not restored while sourcing '$*'"
+	[[ "${IFS}" != "${OLDIFS}" ]] &&
+		eqawarn "QA Notice: Global IFS changed and was not restored while sourcing '$*'"
+	return ${retval}
+}
+
 EXPORT_FUNCTIONS() {
-    [[ -n ${ECLASS-} ]] || __dv_die 'EXPORT_FUNCTIONS without ECLASS'
-    local phase
-    for phase; do
-        [[ ${phase} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || __dv_die "invalid exported phase: ${phase}"
-        __dv_export_functions+=" ${phase}"
-    done
+	if [[ -z "${ECLASS}" ]]; then
+		die "EXPORT_FUNCTIONS without a defined ECLASS"
+	fi
+	local phase
+	for phase; do
+		[[ ${phase} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || __dv_die "invalid exported phase: ${phase}"
+		__dv_export_functions+=" ${phase}"
+	done
 }
 
 inherit() {
-    local requested name location active key value phase size index probe
-    local -A saved=() saved_set=()
-    local -a incremental=(IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND)
-    (( __dv_eapi_number >= 8 )) && incremental+=(PROPERTIES RESTRICT)
-    for requested; do
-        name=${requested}
-        [[ ${name} =~ ^[[:alnum:]][[:alnum:]_+.-]*$ ]] || __dv_die "invalid eclass name: ${name}"
-        (( ECLASS_DEPTH < 64 )) || __dv_die 'eclass inheritance depth exceeds 64'
-        for active in "${__dv_active[@]}"; do
-            [[ ${active} == "${name}" ]] && __dv_die "cyclic eclass inheritance: ${name}"
-        done
-        location=
-        for (( index=__dv_root_count-1; index>=0; index-- )); do
-            if [[ -f /repos/${index}/eclass/${name}.eclass ]]; then
-                location=/repos/${index}/eclass/${name}.eclass
-                break
-            fi
-        done
-        [[ -n ${location} ]] || __dv_die "missing eclass: ${name}"
-        probe=
-        IFS= read -r -N 4194305 probe < "${location}" || :
-        size=${#probe}
-        probe=
-        (( size <= 4194304 )) || __dv_die "eclass exceeds 4194304-byte limit: ${name}"
-        (( ++__dv_source_count <= 1024 )) || __dv_die 'eclass source count exceeds 1024'
-        (( __dv_source_bytes += size, __dv_source_bytes <= 67108864 )) || __dv_die 'eclass source bytes exceed 67108864'
+	local location x size index probe active key value
+	local -A saved=() saved_set=()
+	local -a incremental=(IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND)
+	(( __dv_eapi_number >= 8 )) && incremental+=(PROPERTIES RESTRICT)
+	local -x ECLASS
+	local __dv_export_functions
+	while [[ "${1}" ]]; do
+		location=""
+		ECLASS="${1}"
+		__dv_export_functions=
+		[[ ${ECLASS} =~ ^[[:alnum:]][[:alnum:]_+.-]*$ ]] || __dv_die "invalid eclass name: ${ECLASS}"
+		(( ECLASS_DEPTH < 64 )) || __dv_die 'eclass inheritance depth exceeds 64'
+		for active in "${__dv_active[@]}"; do
+			[[ ${active} == "${ECLASS}" ]] && __dv_die "cyclic eclass inheritance: ${ECLASS}"
+		done
+		for (( index=${#__dv_roots[@]}-1; index>=0; index-- )); do
+			if [[ -f ${__dv_roots[index]}/eclass/${1}.eclass ]]; then
+				location=${__dv_roots[index]}/eclass/${1}.eclass
+				break
+			fi
+		done
+		[[ -z ${location} ]] && die "${1}.eclass could not be found by inherit()"
+		probe=
+		IFS= read -r -N 4194305 probe < "${location}" || :
+		size=${#probe}
+		probe=
+		(( size <= 4194304 )) || __dv_die "eclass exceeds 4194304-byte limit: ${ECLASS}"
+		(( ++__dv_source_count <= 1024 )) || __dv_die 'eclass source count exceeds 1024'
+		(( __dv_source_bytes += size, __dv_source_bytes <= 67108864 )) || __dv_die 'eclass source bytes exceed 67108864'
 
-        saved=()
-        saved_set=()
-        for key in "${incremental[@]}"; do
-            if [[ -v ${key} ]]; then
-                saved_set[${key}]=1
-                saved[${key}]=${!key}
-            fi
-            unset "${key}"
-        done
+		saved=()
+		saved_set=()
+		for key in "${incremental[@]}"; do
+			if [[ -v ${key} ]]; then
+				saved_set[${key}]=1
+				saved[${key}]=${!key}
+			fi
+			unset "${key}"
+		done
 
-        local -x ECLASS=${name}
-        local __dv_export_functions=
-        (( ECLASS_DEPTH++ ))
-        __dv_active+=("${name}")
-        builtin source "${location}" || __dv_die "failed sourcing eclass: ${name}"
-        unset '__dv_active[-1]'
-        (( ECLASS_DEPTH-- ))
+		(( ECLASS_DEPTH++ ))
+		__dv_active+=("${ECLASS}")
+		__qa_source "${location}" || die "died sourcing ${location} in inherit()"
+		unset '__dv_active[-1]'
+		(( ECLASS_DEPTH-- ))
 
-        for key in "${incremental[@]}"; do
-            if [[ -v ${key} ]]; then
-                value=${!key}
-                [[ -z ${value} ]] || __dv_accum[${key}]+="${__dv_accum[${key}]:+ }${value}"
-            fi
-            if [[ ${saved_set[${key}]-} ]]; then
-                printf -v "${key}" %s "${saved[${key}]}"
-            else
-                unset "${key}"
-            fi
-        done
+		for key in "${incremental[@]}"; do
+			if [[ -v ${key} ]]; then
+				value=${!key}
+				[[ -z ${value} ]] || __dv_accum[${key}]+="${__dv_accum[${key}]:+ }${value}"
+			fi
+			if [[ ${saved_set[${key}]-} ]]; then
+				printf -v "${key}" %s "${saved[${key}]}"
+			else
+				unset "${key}"
+			fi
+		done
 
-        for phase in ${__dv_export_functions}; do
-            declare -F "${name}_${phase}" >/dev/null || __dv_die "missing exported function: ${name}_${phase}"
-            eval "${phase}() { ${name}_${phase} \"\$@\"; }"
-        done
-        __dv_append_unique __dv_inherited "${name}"
-        (( ECLASS_DEPTH == 0 )) && __dv_append_unique __dv_explicit "${name}"
-    done
-    return 0
+		if [[ -n ${__dv_export_functions} ]] ; then
+			for x in ${__dv_export_functions} ; do
+				debug-print "EXPORT_FUNCTIONS: ${x} -> ${ECLASS}_${x}"
+					declare -F "${ECLASS}_${x}" >/dev/null || \
+						die "EXPORT_FUNCTIONS: ${ECLASS}_${x} is not defined"
+				eval "$x() { ${ECLASS}_${x} \"\$@\" ; }" > /dev/null
+			done
+		fi
+		__dv_append_unique __dv_inherited "${ECLASS}"
+		(( ECLASS_DEPTH == 0 )) && __dv_append_unique __dv_explicit "${ECLASS}"
+
+		shift
+	done
+	return 0
 }
 
 unset EAPI DEPEND RDEPEND PDEPEND BDEPEND IDEPEND PROPERTIES RESTRICT
 unset INHERITED IUSE REQUIRED_USE ECLASS
-builtin source "${EBUILD}" >&2 || __dv_die 'failed sourcing ebuild'
+source "${EBUILD}" >&2 || die "error sourcing ebuild"
 [[ -v EAPI ]] || EAPI=0
 [[ ${EAPI} == "${__dv_expected_eapi}" ]] || __dv_die "EAPI changed during metadata evaluation"
 

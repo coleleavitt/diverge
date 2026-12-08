@@ -2514,6 +2514,12 @@ impl<'a> Resolver<'a> {
     fn matching_available_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
         let mut structural = atom.clone();
         structural.use_deps = None;
+        // _iter_match_pkgs_atom calls _pkg -> aux_get for every cpv of the
+        // atom's package that matches its version; a corrupt one raises and
+        // is skipped (its first aux_get prints the failed depend phase).
+        for (identity, corrupt) in self.available.corrupt_matches(&structural) {
+            self.available.depend_phase_log().aux_get(identity, corrupt);
+        }
         let mut matches = self.available.match_atom(&structural);
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
@@ -2930,7 +2936,9 @@ impl<'a> Resolver<'a> {
         // must match the whole atom.
         let mut cpv_only = structural.clone();
         cpv_only.slot = None;
+        let corrupt = self.available.corrupt_matches(&cpv_only);
         let mut cpvs = self.available.match_atom(&cpv_only);
+        cpvs.extend(corrupt.iter().map(|(identity, _)| identity.cpv.clone()));
         cpvs.sort_by(|left, right| {
             let left = crate::version::split_cpv(left).1.unwrap_or_default();
             let right = crate::version::split_cpv(right).1.unwrap_or_default();
@@ -2939,6 +2947,20 @@ impl<'a> Resolver<'a> {
         cpvs.dedup();
         let mut candidates = Vec::new();
         for cpv in cpvs {
+            // get_mask_info: `db.aux_get` raises KeyError for a corrupt
+            // ebuild, so `mreasons = ["corruption"]`. corrupt_matches lists a
+            // cpv only when the atom's repository scope has no usable
+            // candidate for it.
+            for (identity, corrupt) in corrupt.iter().filter(|(identity, _)| identity.cpv == cpv) {
+                self.available.depend_phase_log().aux_get(identity, corrupt);
+                candidates.push(MaskedCandidate {
+                    cpv: cpv.clone(),
+                    repo: identity.repository.clone().unwrap_or_default(),
+                    reasons: vec!["corruption".to_string()],
+                    mask_atom: None,
+                    eapi_masked: false,
+                });
+            }
             let Some(metadata) = self.available.metadata(&cpv) else {
                 continue;
             };
