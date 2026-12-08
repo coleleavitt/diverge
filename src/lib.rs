@@ -37,6 +37,7 @@ mod session_phase_env;
 mod session_resume;
 mod session_slot_conflict;
 mod session_targets;
+mod session_unmerge;
 pub mod sets;
 pub mod slot_conflict;
 pub mod socks5;
