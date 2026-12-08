@@ -46,25 +46,14 @@ fn run(args: &[&str]) -> (String, String, Option<i32>) {
     )
 }
 
-/// The program name emerge prints before its own messages, as the usage
-/// banner (`--help`) shows it.
-fn program() -> String {
-    let (stdout, _, _) = run(&["--help"]);
-    stdout.split(':').next().unwrap_or_default().to_string()
-}
-
+// run_action writes these with a literal "emerge:" prefix, whatever name
+// the program runs under.
 fn tree_columns() -> String {
-    format!(
-        "{}: can't specify both of \"--tree\" and \"--columns\".\n",
-        program()
-    )
+    "emerge: can't specify both of \"--tree\" and \"--columns\".\n".to_string()
 }
 
 fn emptytree_noreplace() -> String {
-    format!(
-        "{}: can't specify both of \"--emptytree\" and \"--noreplace\".\n",
-        program()
-    )
+    "emerge: can't specify both of \"--emptytree\" and \"--noreplace\".\n".to_string()
 }
 
 #[test]
@@ -111,10 +100,7 @@ fn pretend_is_refused_for_config_metadata_regen_and_sync() {
         assert_eq!(stdout, "", "{action}");
         assert_eq!(
             stderr,
-            format!(
-                "{}: The '{action}' action does not support '--pretend'.\n",
-                program()
-            ),
+            format!("emerge: The '{action}' action does not support '--pretend'.\n"),
             "{action}"
         );
         assert_eq!(code, Some(1), "{action}");
@@ -139,10 +125,7 @@ fn resume_with_arguments_comes_first_and_writes_stderr() {
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        format!(
-            "{}: unexpected argument(s) for --resume: app-misc/hello\n",
-            program()
-        )
+        "emerge: unexpected argument(s) for --resume: app-misc/hello\n"
     );
     assert_eq!(code, Some(1));
 }

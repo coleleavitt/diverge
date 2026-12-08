@@ -11045,13 +11045,12 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
         return None;
     }
     let options = &request.options;
-    let program = crate::cli::program_name();
     if request.action == EmergeAction::Merge && is_resume_with_arguments(request) {
         return Some((String::new(), resume_unexpected_arguments(request), 1));
     }
     if options.tree && options.columns {
         return Some((
-            format!("{program}: can't specify both of \"--tree\" and \"--columns\".\n"),
+            "emerge: can't specify both of \"--tree\" and \"--columns\".\n".to_string(),
             String::new(),
             1,
         ));
@@ -11059,7 +11058,7 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
     if options.emptytree && options.noreplace {
         return Some((
             String::new(),
-            format!("{program}: can't specify both of \"--emptytree\" and \"--noreplace\".\n"),
+            "emerge: can't specify both of \"--emptytree\" and \"--noreplace\".\n".to_string(),
             1,
         ));
     }
@@ -11075,7 +11074,7 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
         return Some((
             String::new(),
             format!(
-                "{program}: The '{}' action does not support '--pretend'.\n",
+                "emerge: The '{}' action does not support '--pretend'.\n",
                 request.action.option_name()
             ),
             1,
