@@ -4293,10 +4293,17 @@ impl<'a> Resolver<'a> {
             trace: SearchTrace::default(),
         };
 
-        for atom in targets {
+        // depgraph._resolve adds every argument's package to the graph and
+        // pushes it on _dep_stack in argument order; _create_graph then pops
+        // the stack last in, first out, so the last argument's dependencies
+        // are walked (and fail) first. The roots keep argument order: the
+        // digraph met the argument packages in that order.
+        let mut argument_roots: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
+        for (index, atom) in targets.iter().enumerate().rev() {
             if self.params.update_if_installed && self.installed.match_atom(atom).is_empty() {
                 continue;
             }
+            let roots_before = builder.roots.len();
             builder.current_target = Some(atom.clone());
             if let Err(failure) = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0) {
                 if matches!(failure, ResolveFailure::Unsatisfied(_)) {
@@ -4368,6 +4375,12 @@ impl<'a> Resolver<'a> {
                         };
                     }
                 }
+            }
+            argument_roots[index] = builder.roots.split_off(roots_before);
+        }
+        for root in argument_roots.into_iter().flatten() {
+            if !builder.roots.contains(&root) {
+                builder.roots.push(root);
             }
         }
 
@@ -5563,8 +5576,7 @@ impl GraphBuilder<'_> {
         }
         let child_depth = dependency_depth(cpv, depth);
         for dependency in dep_atoms {
-            if let Some(strong) = dependency.blocker {
-                let _ = strong;
+            if dependency.blocker.is_some() {
                 // Portage never merges an --onlydeps argument package, so
                 // _validate_blockers has no blocker of its to resolve.
                 if !(self.resolver.params.onlydeps && is_target && depth == 0) {

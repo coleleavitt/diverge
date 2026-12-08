@@ -478,3 +478,53 @@ fn a_blocker_after_slot_conflict_steps_reports_the_root_run() {
          (dependency required by \"app-office/suite\" [argument])\n"
     );
 }
+
+/// depgraph._resolve pushes every argument's package on _dep_stack in
+/// argument order and _create_graph pops it last in, first out, so the last
+/// argument's dependencies are added (and fail) first. Here core's
+/// `dev-libs/ncurses:1` is missing (a "missing dependency" backtrack) and
+/// ncurses' `<media-libs/core-3[-static-libs]` fails only on its USE deps
+/// (no backtrack, _add_dep): which one is reported depends on the order.
+#[test]
+fn the_last_argument_s_dependencies_fail_first() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "media-libs/core-1.5", "dev-libs/ncurses:1");
+    add_ebuild(
+        dir.path(),
+        "dev-libs/ncurses-1.5",
+        "<media-libs/core-3[-static-libs]",
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "media-libs/core", "dev-libs/ncurses"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies  ... done!\n\
+             Dependency resolution took ? s (backtrack: 0/20).\n\n"
+        )
+    );
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"<media-libs/core-3[-static-libs]\".\n\
+         !!! One of the following packages is required to complete your request:\n\
+         - media-libs/core-1.5::gentoo (Missing IUSE: static-libs)\n\
+         (dependency required by \"dev-libs/ncurses-1.5::gentoo\" [ebuild])\n\
+         (dependency required by \"dev-libs/ncurses\" [argument])\n"
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/ncurses", "media-libs/core"]);
+    assert_eq!(
+        stdout,
+        format!(
+            "{HEADER}Calculating dependencies  ... done!\n\
+             Dependency resolution took ? s (backtrack: 1/20).\n\n"
+        )
+    );
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"dev-libs/ncurses:1\".\n\
+         (dependency required by \"media-libs/core-1.5::gentoo\" [ebuild])\n\
+         (dependency required by \"media-libs/core\" [argument])\n"
+    );
+}

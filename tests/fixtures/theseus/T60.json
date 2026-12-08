@@ -768,5 +768,31 @@
       "world": [],
       "user_config": {}
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "With two or more arguments, Portage's depgraph._resolve pushes every argument package on _dep_stack in argument order and _create_graph pops it last in, first out, so the last argument's dependencies fail first. The port expanded arguments in order, so it reported the first argument's missing dependency (with a backtrack) instead of the last argument's USE-only failure (backtrack 0/20, 'built with USE flags' report).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-2": {
+          "EAPI": "5",
+          "RDEPEND": "sys-apps/zz:3"
+        },
+        "net-misc/qq-1": {
+          "EAPI": "5"
+        },
+        "sys-apps/zz-2": {
+          "EAPI": "5",
+          "RDEPEND": "<net-misc/qq-4[-pic]"
+        }
+      },
+      "args": [
+        "-p",
+        "--fetch-all-uri",
+        "net-misc/qq",
+        "sys-apps/zz"
+      ]
+    }
   }
 ]
