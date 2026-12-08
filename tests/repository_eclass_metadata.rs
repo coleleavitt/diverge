@@ -1491,6 +1491,33 @@ fn inherited_lists_each_eclass_once_it_is_sourced() {
 }
 
 #[test]
+fn one_local_command_may_assign_several_arrays() {
+    // llvm-r1.eclass: `local stable=() unstable=()`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    let ebuild = dir.path().join("app-misc/demo/demo-1.ebuild");
+    write(
+        &ebuild,
+        "EAPI=8\nset_globals() {\n\tlocal stable=() unstable=( \"b c\" ) x=1\n\tstable+=( a )\n\tIUSE=\"${stable[*]} ${unstable[*]} x${x}\"\n}\nset_globals\n",
+    );
+    regen_md5_cache(dir.path()).expect("regen");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(fields.get("IUSE").map(String::as_str), Some("a b c x1"));
+
+    // A literal that closes before the end of the assignment is never read
+    // as more elements.
+    write(
+        &ebuild,
+        "EAPI=8\nFIRST=( a ) SECOND=( b )\nIUSE=${FIRST[*]}\n",
+    );
+    let error = regen_md5_cache(dir.path()).expect_err("two literals in one assignment");
+    assert!(
+        format!("{error}").contains("invalid indexed array assignment"),
+        "{error}"
+    );
+}
+
+#[test]
 fn case_attribute_and_array_wide_transforms_accumulate_metadata() {
     // Gentoo nginx.eclass uses ${array[*]#+}; LLVM eclasses use array prefix/suffix transforms.
     let dir = tempfile::tempdir().expect("tempdir");

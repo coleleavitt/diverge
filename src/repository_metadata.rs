@@ -2012,12 +2012,24 @@ impl Evaluator {
             self.save_local(&name);
             return self.handle_declaration(arguments, path, line);
         }
-        if let Some((name, append, rhs)) = assignment(arguments)
-            && rhs.trim_start().starts_with('(')
-        {
-            self.save_local(name);
-            let values = array_assignment_value(rhs, &mut self.vars, &self.arrays, path, line)?;
-            self.assign_array(name, append, values, path, line)?;
+        let raw_words = top_level_words(arguments)
+            .ok_or_else(|| metadata_error(path, line, "unbalanced local arguments"))?;
+        let is_array = |raw: &str| assignment(raw).is_some_and(|(_, _, rhs)| rhs.starts_with('('));
+        if raw_words.iter().any(|raw| is_array(raw)) {
+            // `local stable=() unstable=()` (llvm-r1.eclass): one assignment
+            // per word, each array literal kept whole.
+            for raw in raw_words {
+                if let Some((name, append, rhs)) = assignment(raw)
+                    && rhs.starts_with('(')
+                {
+                    self.save_local(name);
+                    let values =
+                        array_assignment_value(rhs, &mut self.vars, &self.arrays, path, line)?;
+                    self.assign_array(name, append, values, path, line)?;
+                } else {
+                    self.handle_local(raw, path, line)?;
+                }
+            }
             return Ok(true);
         }
         let words = shell_words(arguments, path, line)?;
@@ -5038,6 +5050,69 @@ fn array_index(
     Ok(index as usize)
 }
 
+/// `input` split at unquoted whitespace outside parentheses, so an array
+/// literal stays one word; `None` when quotes or parentheses do not balance.
+fn top_level_words(input: &str) -> Option<Vec<&str>> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (index, current) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        let boundary = quote.is_none() && depth == 0 && current.is_whitespace();
+        if boundary {
+            if let Some(begin) = start.take() {
+                words.push(&input[begin..index]);
+            }
+            continue;
+        }
+        start.get_or_insert(index);
+        match (quote, current) {
+            (Some(open), _) if current == open => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(current),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.checked_sub(1)?,
+            (None, _) => {}
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&input[begin..]);
+    }
+    (quote.is_none() && depth == 0 && !escaped).then_some(words)
+}
+
+/// The inside of an array literal `( ... )` that spans all of `rhs`. `None`
+/// when the literal closes before the end, as in `local a=() b=()`, whose
+/// rest is a second assignment, not more elements.
+fn array_literal_inner(rhs: &str) -> Option<&str> {
+    let inner = rhs.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for current in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, current) {
+            (Some(open), _) if current == open => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(current),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.checked_sub(1)?,
+            (None, _) => {}
+        }
+    }
+    (quote.is_none() && depth == 0).then_some(inner)
+}
+
 fn array_assignment_value(
     rhs: &str,
     vars: &mut BTreeMap<String, String>,
@@ -5045,8 +5120,7 @@ fn array_assignment_value(
     path: &Path,
     line: usize,
 ) -> Result<Vec<String>, RepositoryError> {
-    let rhs = rhs.trim();
-    let Some(inner) = rhs.strip_prefix('(').and_then(|rhs| rhs.strip_suffix(')')) else {
+    let Some(inner) = array_literal_inner(rhs) else {
         return Err(metadata_error(
             path,
             line,
@@ -5074,8 +5148,7 @@ fn associative_array_assignment_value(
     path: &Path,
     line: usize,
 ) -> Result<BTreeMap<String, String>, RepositoryError> {
-    let rhs = rhs.trim();
-    let Some(inner) = rhs.strip_prefix('(').and_then(|rhs| rhs.strip_suffix(')')) else {
+    let Some(inner) = array_literal_inner(rhs) else {
         return Err(metadata_error(
             path,
             line,
