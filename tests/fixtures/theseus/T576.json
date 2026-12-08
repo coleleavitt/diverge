@@ -1,0 +1,105 @@
+[
+  {
+    "thread": "T576",
+    "root_cause": "The port queued one disjunction entry per package and resolved all its || groups together, and resolved an installed parent's || groups inline before its plain deps, while Portage's _queue_disjunctive_deps queues one _dep_disjunctive_stack entry per dependency string (for every package walked) and _create_graph pops one entry, then drains _dep_stack, so a BDEPEND/DEPEND group's choice (and what it pulls in) is in the graph before an RDEPEND group is chosen, and a string's picks join the digraph in order.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/p-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( cat/a cat/b )",
+          "DEPEND": "|| ( cat/c cat/d )"
+        },
+        "cat/a-1": {
+          "EAPI": "7"
+        },
+        "cat/b-1": {
+          "EAPI": "7"
+        },
+        "cat/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "cat/b"
+        },
+        "cat/d-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "cat/p"
+      ]
+    }
+  },
+  {
+    "thread": "T576",
+    "root_cause": "The port queued one disjunction entry per package and resolved all its || groups together, and resolved an installed parent's || groups inline before its plain deps, while Portage's _queue_disjunctive_deps queues one _dep_disjunctive_stack entry per dependency string (for every package walked) and _create_graph pops one entry, then drains _dep_stack, so a BDEPEND/DEPEND group's choice (and what it pulls in) is in the graph before an RDEPEND group is chosen, and a string's picks join the digraph in order.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/p-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( cat/a cat/b ) cat/c"
+        },
+        "cat/a-1": {
+          "EAPI": "7"
+        },
+        "cat/b-1": {
+          "EAPI": "7"
+        },
+        "cat/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "cat/b"
+        }
+      },
+      "installed": {
+        "cat/p-1": {
+          "EAPI": "7",
+          "KEYWORDS": "x86",
+          "RDEPEND": "|| ( cat/a cat/b ) cat/c"
+        }
+      },
+      "world": [
+        "cat/p"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T576",
+    "root_cause": "The port queued one disjunction entry per package and resolved all its || groups together, and resolved an installed parent's || groups inline before its plain deps, while Portage's _queue_disjunctive_deps queues one _dep_disjunctive_stack entry per dependency string (for every package walked) and _create_graph pops one entry, then drains _dep_stack, so a BDEPEND/DEPEND group's choice (and what it pulls in) is in the graph before an RDEPEND group is chosen, and a string's picks join the digraph in order.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/p-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( cat/a cat/x ) || ( cat/b cat/y )"
+        },
+        "cat/a-1": {
+          "EAPI": "7"
+        },
+        "cat/b-1": {
+          "EAPI": "7"
+        },
+        "cat/x-1": {
+          "EAPI": "7"
+        },
+        "cat/y-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "cat/p"
+      ]
+    }
+  }
+]
