@@ -116,6 +116,7 @@ fn phase_environment_has_all_keys() {
         cpv: "cat/p-1".to_string(),
         eapi: "7".to_string(),
         root: PathBuf::from("/root"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(PathBuf::from("/b/cat/p-1"), PathBuf::from("/r/cat/p")),
         use_flags: vec!["a".to_string(), "b".to_string()],
     };
@@ -150,6 +151,7 @@ fn run_build_phases_stops_on_failure() {
         cpv: "c/p-1".to_string(),
         eapi: "7".to_string(),
         root: PathBuf::from("/r"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(PathBuf::from("/b"), PathBuf::from("/r")),
         use_flags: vec![],
     };
@@ -169,6 +171,7 @@ impl PackagePlan for Plan {
             cpv: cpv.to_string(),
             eapi: "7".to_string(),
             root: PathBuf::from("/r"),
+            eprefix: String::new(),
             dirs: BuildDirs::new(PathBuf::from("/b"), PathBuf::from("/r")),
             use_flags: vec![],
         }

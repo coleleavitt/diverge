@@ -173,8 +173,12 @@ pub struct PhaseContext {
     pub cpv: String,
     /// The EAPI (gates phase availability).
     pub eapi: String,
-    /// The target install root (`ROOT`).
+    /// The target install root with the prefix (`EROOT`): `ROOT` followed
+    /// by [`Self::eprefix`].
     pub root: PathBuf,
+    /// Portage's `EPREFIX` (`PORTAGE_OVERRIDE_EPREFIX`), empty without a
+    /// prefix: the image installs under `${D}${EPREFIX}` (`ED`).
+    pub eprefix: String,
     /// Build directory layout.
     pub dirs: BuildDirs,
     /// Enabled USE flags, space-joined into `USE`.
@@ -220,17 +224,26 @@ impl PhaseContext {
         env.insert("PR".to_string(), pr.to_string());
         env.insert("PVR".to_string(), pvr.to_string());
         env.insert("EAPI".to_string(), self.eapi.clone());
-        env.insert("ROOT".to_string(), phase_path(&self.root, trailing_slash));
+        // config.py:774-785 sets ROOT, EPREFIX, EROOT (ROOT + EPREFIX),
+        // SYSROOT, ESYSROOT and BROOT (the running prefix, which
+        // PORTAGE_OVERRIDE_EPREFIX also sets); doebuild.py:557-561 sets
+        // ED = D + EPREFIX; config.environ (config.py:3355-3364) strips the
+        // trailing slash of D ED ROOT EROOT ESYSROOT BROOT in EAPIs without
+        // path_variables_end_with_trailing_slash, and of SYSROOT always.
+        env.insert(
+            "ROOT".to_string(),
+            phase_path(&self.target_root(), trailing_slash),
+        );
         if eapi.is_some_and(|eapi| eapi >= 3) {
             env.insert("EROOT".to_string(), phase_path(&self.root, trailing_slash));
-            env.insert("EPREFIX".to_string(), String::new());
+            env.insert("EPREFIX".to_string(), self.eprefix.clone());
             env.insert(
                 "ED".to_string(),
-                phase_path(&self.dirs.image_dir, trailing_slash),
+                phase_path(&self.image_prefix_dir(), trailing_slash),
             );
         }
         if eapi.is_some_and(|eapi| eapi >= 7) {
-            env.insert("BROOT".to_string(), String::new());
+            env.insert("BROOT".to_string(), self.eprefix.clone());
             env.insert("SYSROOT".to_string(), String::new());
             if phase == Phase::PkgSetup
                 || matches!(
@@ -243,12 +256,14 @@ impl PhaseContext {
                         | Phase::SrcInstall
                 )
             {
-                env.insert("ESYSROOT".to_string(), String::new());
+                env.insert("ESYSROOT".to_string(), self.eprefix.clone());
             }
         }
         set(&mut env, "PORTAGE_BUILDDIR", &self.dirs.build_dir);
         set(&mut env, "WORKDIR", &self.dirs.work_dir);
         set(&mut env, "T", &self.dirs.temp_dir);
+        // doebuild.py:548.
+        set(&mut env, "HOME", &self.dirs.build_dir.join("homedir"));
         env.insert(
             "D".to_string(),
             phase_path(&self.dirs.image_dir, trailing_slash),
@@ -257,6 +272,30 @@ impl PhaseContext {
         set(&mut env, "FILESDIR", &self.dirs.files_dir);
         env.insert("USE".to_string(), self.use_flags.join(" "));
         env
+    }
+
+    /// `ROOT`: [`Self::root`] (EROOT) without the `EPREFIX` at its end.
+    fn target_root(&self) -> PathBuf {
+        let prefix = Path::new(self.eprefix.trim_start_matches('/'));
+        if prefix.as_os_str().is_empty() {
+            return self.root.clone();
+        }
+        let mut root = self.root.clone();
+        let components = prefix.components().count();
+        if root.ends_with(prefix) {
+            for _ in 0..components {
+                root.pop();
+            }
+        }
+        root
+    }
+
+    /// `ED`: the image directory followed by `EPREFIX`, where the build
+    /// installs and from which the merge copies into EROOT.
+    pub fn image_prefix_dir(&self) -> PathBuf {
+        self.dirs
+            .image_dir
+            .join(self.eprefix.trim_start_matches('/'))
     }
 
     fn category(&self) -> String {
@@ -290,8 +329,12 @@ pub(super) fn eapi_number(eapi: &str) -> Option<u8> {
 
 fn phase_path(path: &Path, trailing_slash: bool) -> String {
     let mut value = path.to_string_lossy().into_owned();
-    if trailing_slash && !value.ends_with('/') {
-        value.push('/');
+    if trailing_slash {
+        if !value.ends_with('/') {
+            value.push('/');
+        }
+    } else {
+        value.truncate(value.trim_end_matches('/').len());
     }
     value
 }

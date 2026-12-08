@@ -47,6 +47,7 @@ fn ctx(eapi: &str) -> PhaseContext {
         cpv: "dev-libs/A-1".to_string(),
         eapi: eapi.to_string(),
         root: PathBuf::from("/test-root"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(build, ebuild_dir),
         use_flags: vec!["foo".to_string(), "bar".to_string()],
     }

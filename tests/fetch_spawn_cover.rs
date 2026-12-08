@@ -162,6 +162,7 @@ fn ctx(image: &Path) -> PhaseContext {
         cpv: "app/a-1".to_string(),
         eapi: "7".to_string(),
         root: image.join("root"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(image.to_path_buf(), image),
         use_flags: vec!["x".to_string()],
     }
