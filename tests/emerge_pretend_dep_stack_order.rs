@@ -284,3 +284,41 @@ fn an_argument_naming_a_repository_selects_that_repositorys_copy() {
         "{stdout}"
     );
 }
+
+#[test]
+fn an_unmet_required_use_is_shown_after_the_missing_world_atoms() {
+    // _resolve reports the failed _add_pkg of a set argument at once;
+    // display_problems then lists the missing world atoms before the
+    // _unsatisfied_deps_for_display entry (show_req_use).
+    let dir = tempfile::tempdir().unwrap();
+    root_with(dir.path(), &[("gentoo", 0)], &[]);
+    ebuild(
+        dir.path(),
+        "gentoo",
+        "dev-libs/r-1",
+        &[("IUSE", "a b"), ("REQUIRED_USE", "^^ ( a b )")],
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "dev-libs/r\ndev-libs/gone\n",
+    );
+
+    let (_, stderr) = streams(dir.path(), &["-p", "@world"]);
+    assert_eq!(
+        stderr,
+        "\n\n!!! Problem resolving dependencies for dev-libs/r from @selected\n\
+         \n!!! Problems have been detected with your world file\n\
+         !!! Please run emaint --check world\n\
+         \n\
+         \n!!! Ebuilds for the following packages are either all\n\
+         !!! masked or don't exist:\n\
+         dev-libs/gone\n\
+         \n!!! The ebuild selected to satisfy \"dev-libs/r\" has unmet requirements.\n\
+         - dev-libs/r-1::gentoo USE=\"-a -b\"\n\
+         \n  The following REQUIRED_USE flag constraints are unsatisfied:\n\
+         \x20   exactly-one-of ( a b )\n\
+         \n\
+         (dependency required by \"@selected\" [set])\n\
+         (dependency required by \"@world\" [argument])\n"
+    );
+}

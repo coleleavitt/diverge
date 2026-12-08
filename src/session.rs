@@ -11246,7 +11246,9 @@ fn render_plan_streams(
                     &params,
                     cpv,
                     unsatisfied,
+                    missing_targets,
                 );
+                return (resolution_preamble(request, stats), problems);
             }
             _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
         }
@@ -11462,7 +11464,9 @@ fn render_use_change_streams(
                         params,
                         cpv,
                         resolved.unsatisfied_chain.as_ref(),
+                        &resolved.missing_targets,
                     );
+                    return (resolution_preamble(request, stats), problems);
                 }
                 _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
             }
@@ -12443,6 +12447,7 @@ fn render_required_use_unsatisfied(
     params: &ResolveParams,
     cpv: &str,
     unsatisfied: Option<&UnsatisfiedParents>,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
 ) {
     let available = session.resolver_available(request);
     let installed = session.resolver_installed(request);
@@ -12454,6 +12459,7 @@ fn render_required_use_unsatisfied(
         out.push_str(&format!(
             "!!! Dependency resolution failed: {cpv}: REQUIRED_USE not satisfied\n"
         ));
+        render_missing_set_targets(out, request, missing_targets);
         return;
     };
     // xinfo: the dependency's unevaluated atom, or the argument atom.
@@ -12477,6 +12483,9 @@ fn render_required_use_unsatisfied(
             )),
         }
     }
+    // display_problems: the missing set atoms come before the
+    // _unsatisfied_deps_for_display entries.
+    render_missing_set_targets(out, request, missing_targets);
     out.push_str(&format!(
         "\n!!! The ebuild selected to satisfy \"{xinfo}\" has unmet requirements.\n"
     ));
