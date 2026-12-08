@@ -3374,12 +3374,25 @@ impl<'a> Resolver<'a> {
         required_iuse: &BTreeSet<String>,
     ) -> bool {
         self.package_provided_satisfies(atom)
-            || (!self.params.emptytree
-                && self.installed.match_atom(atom).into_iter().any(|cpv| {
-                    self.installed.metadata(&cpv).is_some_and(|metadata| {
-                        metadata_has_required_iuse(metadata, required_iuse, true)
-                    })
-                }))
+            || !self.installed_matches_for(atom, required_iuse).is_empty()
+    }
+
+    /// The installed packages matching `atom` whose IUSE allows every flag
+    /// in `required_iuse` (a built package also accepts its recorded USE);
+    /// none under --emptytree, which ignores the installed packages.
+    fn installed_matches_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
+        if self.params.emptytree {
+            return Vec::new();
+        }
+        self.installed_matches(atom)
+            .iter()
+            .filter(|cpv| {
+                self.installed.metadata(cpv).is_some_and(|metadata| {
+                    metadata_has_required_iuse(metadata, required_iuse, true)
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     fn package_provided_satisfies(&self, atom: &Atom) -> bool {
@@ -8555,8 +8568,10 @@ impl GraphBuilder<'_> {
     /// installed package whose ebuild still exists but is not visible
     /// (_equiv_ebuild_visible fails) is passed over by
     /// _select_pkg_highest_available_imp, so the choice is not available
-    /// through it; one whose ebuild is gone is still returned when no visible
-    /// ebuild matches. And when _select_pkg_highest_available passes over the
+    /// through it; one with no ebuild of its cpv at all (only binaries, or
+    /// nothing) is still returned. (Portage applies that visibility test
+    /// only once another visible package matched, `matched_packages`,
+    /// depgraph.py:8021-8076; this port does not track that.) And when _select_pkg_highest_available passes over the
     /// installed matches for a higher ebuild that fails the atom's USE deps
     /// (`update_passes_over_installed`), the composite db gets no installed
     /// package for the atom. Its match_pkgs (`_visible`, `_pkg_use_enabled`
@@ -8565,40 +8580,30 @@ impl GraphBuilder<'_> {
     /// here, at any depth and autounmask setting: the choice is not
     /// all_available and dep_zapdeps takes a later one.
     fn choice_installed_matches(&self, dependency: &DependencyAtom) -> Vec<String> {
-        if self.resolver.params.emptytree
-            || self.resolver.update_passes_over_installed(
-                &dependency.atom,
-                &dependency.required_iuse,
-                &self.pins,
-                &self.rejected_versions,
-                true,
-            )
-        {
+        if self.resolver.update_passes_over_installed(
+            &dependency.atom,
+            &dependency.required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+            true,
+        ) {
             return Vec::new();
         }
-        self.resolver
-            .installed_matches(&dependency.atom)
-            .iter()
-            .filter(|cpv| {
-                self.resolver
-                    .installed
-                    .metadata(cpv)
-                    .is_some_and(|metadata| {
-                        metadata_has_required_iuse(metadata, &dependency.required_iuse, true)
-                    })
-            })
-            .filter(|cpv| {
-                !self.resolver.params.update
-                    || self.resolver.equiv_ebuild_visible(cpv)
+        let mut matches = self
+            .resolver
+            .installed_matches_for(&dependency.atom, &dependency.required_iuse);
+        if self.resolver.params.update {
+            matches.retain(|cpv| {
+                self.resolver.equiv_ebuild_visible(cpv)
                     || self
                         .resolver
                         .available
                         .candidates_for_cpv(cpv)
                         .iter()
                         .all(|candidate| candidate.metadata.is_binary())
-            })
-            .cloned()
-            .collect()
+            });
+        }
+        matches
     }
 
     /// dep_zapdeps' `all_in_graph`: every atom of the choice has a match
