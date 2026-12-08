@@ -30,6 +30,10 @@ fn tree(root: &Path) {
         );
     }
     write(
+        &repo.join("app-misc/needy/needy-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"app-misc/absent\"\n",
+    );
+    write(
         &root.join("etc/portage/repos.conf"),
         &format!("[gentoo]\nlocation = {}\n", repo.display()),
     );
@@ -71,6 +75,24 @@ fn installed_only_argument_fails_without_selective() {
             assert!(resolve(&args).error.is_some(), "{args:?} should fail");
         }
     }
+}
+
+/// depgraph._resolve selects every argument before _create_graph adds any
+/// dependency, and _want_installed_pkg refuses the installed package for an
+/// argument outside selective mode. So with an installed-only later argument
+/// the run fails on that argument, before the earlier argument's missing
+/// dependency is reached; with --update the installed package selects the
+/// argument and the missing dependency is what fails.
+#[test]
+fn installed_only_argument_fails_before_earlier_argument_deps() {
+    let plain = resolve(&["--pretend", "app-misc/needy", "app-misc/orphan"]);
+    let plain_error = format!("{:?}", plain.error.expect("must fail"));
+    assert!(plain_error.contains("app-misc/orphan"), "{plain_error}");
+    assert!(!plain_error.contains("app-misc/absent"), "{plain_error}");
+
+    let update = resolve(&["--pretend", "--update", "app-misc/needy", "app-misc/orphan"]);
+    let update_error = format!("{:?}", update.error.expect("must fail"));
+    assert!(update_error.contains("app-misc/absent"), "{update_error}");
 }
 
 #[test]

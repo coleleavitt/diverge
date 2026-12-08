@@ -1,0 +1,58 @@
+[
+  {
+    "thread": "T173",
+    "root_cause": "Two guessed conditions: resolve_core's argument pre-check let an installed package select a non-selective command-line argument, so a later installed-only argument didn't fail first, and || choices counted an installed match that --update's higher_version_rejected passes over, so the port took the USE-rejected choice instead of the next one.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/aa-1": {
+          "RDEPEND": "dev-libs/zz"
+        }
+      },
+      "installed": {
+        "dev-libs/bb-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/aa",
+        "dev-libs/bb"
+      ]
+    }
+  },
+  {
+    "thread": "T173",
+    "root_cause": "Two guessed conditions: resolve_core's argument pre-check let an installed package select a non-selective command-line argument, so a later installed-only argument didn't fail first, and || choices counted an installed match that --update's higher_version_rejected passes over, so the port took the USE-rejected choice instead of the next one.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "2",
+          "RDEPEND": "|| ( dev-libs/B[foo] dev-libs/C )"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "2",
+          "IUSE": "foo"
+        },
+        "dev-libs/C-1": {}
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "2",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
