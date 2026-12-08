@@ -8308,13 +8308,10 @@ impl GraphBuilder<'_> {
         index: usize,
     ) -> (usize, Vec<DependencyAtom>) {
         let candidates = || {
-            branches.iter().enumerate().filter(|(branch, _)| {
-                viable.contains(branch)
-                    && self
-                        .rejected_choices
-                        .get(key)
-                        .is_none_or(|rejected| !rejected.contains(branch))
-            })
+            branches
+                .iter()
+                .enumerate()
+                .filter(|(branch, _)| viable.contains(branch) && !self.is_rejected(key, *branch))
         };
         // Identical choices share the first viable provider. This preserves
         // dependency order without pulling one slot for each repeated group.
@@ -8384,13 +8381,7 @@ impl GraphBuilder<'_> {
         if let Some((selected, branch, _)) = branches
             .iter()
             .enumerate()
-            .filter(|(branch, _)| {
-                !viable.contains(branch)
-                    && self
-                        .rejected_choices
-                        .get(key)
-                        .is_none_or(|rejected| !rejected.contains(branch))
-            })
+            .filter(|(branch, _)| !viable.contains(branch) && !self.is_rejected(key, *branch))
             .filter_map(|(index, atoms)| {
                 self.unsat_use_bin(atoms, committed)
                     .map(|bin| (index, atoms, bin))
@@ -8423,11 +8414,7 @@ impl GraphBuilder<'_> {
                 branches
                     .iter()
                     .enumerate()
-                    .filter(|(branch, _)| {
-                        self.rejected_choices
-                            .get(key)
-                            .is_none_or(|rejected| !rejected.contains(branch))
-                    })
+                    .filter(|(branch, _)| !self.is_rejected(key, *branch))
                     .min_by_key(|(_, atoms)| {
                         self.unsat_use_choice_bin(atoms, committed)
                             .unwrap_or_else(|| self.unavailable_choice_bin(atoms))
@@ -8610,6 +8597,14 @@ impl GraphBuilder<'_> {
                     .match_atom(&cp_only_atom(&dependency.atom))
                     .is_empty()
         })
+    }
+
+    /// Whether `branch` of the `|| ( )` group `key` was rejected by an
+    /// earlier backtracking pass.
+    fn is_rejected(&self, key: &ChoiceKey, branch: usize) -> bool {
+        self.rejected_choices
+            .get(key)
+            .is_some_and(|rejected| rejected.contains(&branch))
     }
 
     /// dep_zapdeps' `all_installed_slots`: `all_installed` and every
