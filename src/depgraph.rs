@@ -1874,6 +1874,14 @@ pub struct Resolver<'a> {
     repository_masks: RefCell<HashMap<String, Option<Rc<PreparedMasks>>>>,
     /// The params' own package.mask/package.unmask, atoms parsed.
     params_masks: PreparedMasks,
+    /// `matching_visible_for` per (atom, required IUSE): the available db
+    /// and the params are fixed for a resolver, so the answer is too
+    /// (Portage memoizes selection the same way in `_highest_pkg_cache`).
+    visible_matches: RefCell<HashMap<(Atom, BTreeSet<String>), Rc<[String]>>>,
+    /// `ebuild_visible` per available cpv.
+    ebuild_visibility: RefCell<HashMap<String, bool>>,
+    /// `selected_use` per available cpv.
+    selected_uses: RefCell<HashMap<String, Option<Rc<BTreeSet<String>>>>>,
 }
 
 struct PreparedCandidateResolution {
@@ -2177,6 +2185,9 @@ impl<'a> Resolver<'a> {
             policy_rejections: RefCell::new(BTreeMap::new()),
             use_policies: RefCell::new(HashMap::new()),
             repository_masks: RefCell::new(HashMap::new()),
+            visible_matches: RefCell::new(HashMap::new()),
+            ebuild_visibility: RefCell::new(HashMap::new()),
+            selected_uses: RefCell::new(HashMap::new()),
         }
     }
 
@@ -2498,13 +2509,25 @@ impl<'a> Resolver<'a> {
 
     /// Returns the effective USE set for one available package.
     pub fn selected_use(&self, cpv: &str) -> Option<BTreeSet<String>> {
-        self.available.metadata(cpv).map(|metadata| {
-            if is_binary_metadata(metadata) {
+        self.selected_use_shared(cpv).map(|flags| (*flags).clone())
+    }
+
+    /// [`Self::selected_use`], computed once per cpv.
+    fn selected_use_shared(&self, cpv: &str) -> Option<Rc<BTreeSet<String>>> {
+        if let Some(cached) = self.selected_uses.borrow().get(cpv) {
+            return cached.clone();
+        }
+        let flags = self.available.metadata(cpv).map(|metadata| {
+            Rc::new(if is_binary_metadata(metadata) {
                 metadata.use_enabled.iter().cloned().collect()
             } else {
                 self.effective_use_for(cpv, metadata)
-            }
-        })
+            })
+        });
+        self.selected_uses
+            .borrow_mut()
+            .insert(cpv.to_string(), flags.clone());
+        flags
     }
 
     fn matching_available(&self, atom: &Atom) -> Vec<String> {
@@ -2531,7 +2554,7 @@ impl<'a> Resolver<'a> {
         }
         if atom.use_deps.is_some() {
             matches.retain(|cpv| {
-                self.selected_use(cpv)
+                self.selected_use_shared(cpv)
                     .is_some_and(|use_enabled| self.matches_with_use(cpv, atom, &use_enabled))
             });
         }
@@ -2543,6 +2566,22 @@ impl<'a> Resolver<'a> {
     }
 
     fn matching_visible_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
+        let key = (atom.clone(), required_iuse.clone());
+        if let Some(cached) = self.visible_matches.borrow().get(&key) {
+            return cached.to_vec();
+        }
+        let matches = self.compute_matching_visible_for(atom, required_iuse);
+        self.visible_matches
+            .borrow_mut()
+            .insert(key, Rc::from(matches.as_slice()));
+        matches
+    }
+
+    fn compute_matching_visible_for(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> Vec<String> {
         let mut matches = self.matching_available_for(atom, required_iuse);
         matches.retain(|cpv| self.ebuild_visible(cpv));
         match self.params.binary.ebuild_visibility {
@@ -3184,11 +3223,19 @@ impl<'a> Resolver<'a> {
     /// keywords, no policy rejection (EAPI, invalid metadata, CHOST,
     /// PROPERTIES, RESTRICT, LICENSE) and not package.mask'ed.
     pub(crate) fn ebuild_visible(&self, cpv: &str) -> bool {
-        self.available
+        if let Some(visible) = self.ebuild_visibility.borrow().get(cpv) {
+            return *visible;
+        }
+        let visible = self
+            .available
             .metadata(cpv)
             .is_some_and(|metadata| self.params.keyword_visible(cpv, metadata))
             && self.policy_rejection(cpv).is_none()
-            && !self.is_masked(cpv)
+            && !self.is_masked(cpv);
+        self.ebuild_visibility
+            .borrow_mut()
+            .insert(cpv.to_string(), visible);
+        visible
     }
 
     /// `Package.visible` for an installed package. `Package._eval_visiblity`
