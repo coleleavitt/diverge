@@ -13495,8 +13495,16 @@ fn render_unsatisfied_target(
     };
     if let Some(candidates) = masked {
         out.truncate(message_start);
+        // _show_unsatisfied_dep writes the "\n!!! " lead of this line at
+        // writemsg's default noiselevel 0 and the rest at noiselevel=-1;
+        // actions.py run_action sets portage.util.noiselimit = -1 under
+        // --quiet and writemsg prints only when noiselevel <= noiselimit, so
+        // with --quiet the line starts at "All ebuilds" (legacy `-pq` output).
+        if !request.options.quiet.is_yes() {
+            out.push_str("\n!!! ");
+        }
         out.push_str(&format!(
-            "\n!!! All ebuilds that could satisfy \"{target}\" have been masked.\n"
+            "All ebuilds that could satisfy \"{target}\" have been masked.\n"
         ));
         out.push_str(
             "!!! One of the following masked packages is required to complete your request:\n",

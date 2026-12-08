@@ -1,0 +1,21 @@
+[
+  {
+    "thread": "T554",
+    "root_cause": "With --quiet, emerge drops the \"\\n!!! \" lead of _show_unsatisfied_dep's \"All ebuilds that could satisfy ... have been masked.\" line, because that lead is written at writemsg's default noiselevel 0 and run_action sets noiselimit=-1. The port always printed it, so its stderr was 5 bytes longer from byte 0.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/b-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pq",
+        "a/b"
+      ]
+    }
+  }
+]

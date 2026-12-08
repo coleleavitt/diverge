@@ -84,6 +84,33 @@ fn a_masked_argument_lists_every_version_with_its_reasons() {
     );
 }
 
+/// `_show_unsatisfied_dep` writes the "\n!!! " lead of the "All ebuilds ...
+/// have been masked" line at writemsg's default noiselevel 0, and run_action
+/// sets portage.util.noiselimit = -1 under --quiet, so only that lead is
+/// dropped; the rest of the report is written at noiselevel=-1 and stays.
+#[test]
+fn quiet_drops_only_the_lead_of_the_masked_line() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "sys-apps/top-1", "amd64", "", "sys-apps/low");
+    add_ebuild(dir.path(), "sys-apps/low-1", "~amd64", "", "");
+
+    let report = "All ebuilds that could satisfy \"sys-apps/low\" have been masked.\n\
+                  !!! One of the following masked packages is required to complete your request:\n\
+                  - sys-apps/low-1::gentoo (masked by: ~amd64 keyword)\n\
+                  \n\
+                  (dependency required by \"sys-apps/top-1::gentoo\" [ebuild])\n\
+                  (dependency required by \"sys-apps/top\" [argument])\n";
+    assert_eq!(
+        stderr(dir.path(), &["-pq", "sys-apps/top"]),
+        format!("{report}{MASK_DOCS}")
+    );
+    assert_eq!(
+        stderr(dir.path(), &["-p", "--quiet=n", "sys-apps/top"]),
+        format!("\n!!! {report}{MASK_DOCS}")
+    );
+}
+
 #[test]
 fn a_package_mask_comment_is_printed_under_the_package() {
     let dir = tempfile::tempdir().unwrap();
