@@ -10,6 +10,9 @@ The mix: version comparisons and atom parses (cheap, wide), and mostly
 resolver requests against small generated repositories, with installed
 packages, slots and sub-slots, keywords, IUSE defaults, USE-conditional and
 || deps, slot operators, USE deps, blockers, and emerge's update options.
+Merge cases install for real: plain merges, --jobs on a dependency chain,
+--resume after a broken build, emerge --sync from a local git repository,
+and real ::gentoo ebuilds copied from the host snapshot.
 """
 
 import json

@@ -507,8 +507,9 @@ def sync_source(spec, eprefix):
     """A case's synced repository: its source, a git repository built in the
     tree (one commit per entry of "commits", each a {path: content} change),
     and, when "cloned" is n > 0, a local copy already holding the first n
-    commits, with the local edits in "local" ({path: content}). Returns the repos.conf section that names it, sync-type=git with
-    a file:// sync-uri, plus the repos.conf keys in "conf"."""
+    commits, with the local edits in "local" ({path: content}). Returns the
+    repos.conf section that names it: sync-type=git, a file:// sync-uri and
+    the keys in "conf"."""
     name = spec["repo"]
     src = os.path.join(eprefix, "var", "cache", "theseus-sync", name)
     location = os.path.join(eprefix, "var", "db", "repos", name)
@@ -542,7 +543,12 @@ def materialize(case):
     pg = playground(case)
     repositories = pg.settings.repositories.config_string()
     if "sync" in case:
-        repositories += "\n" + sync_source(case["sync"], pg.eprefix)
+        section = sync_source(case["sync"], pg.eprefix)
+        repositories += "\n" + section
+        # The tree's repos.conf names it too, for a reader that does not take
+        # PORTAGE_REPOSITORIES.
+        with open(os.path.join(pg.eprefix, "etc", "portage", "repos.conf"), "a") as f:
+            f.write(section)
     # Keep the files; drop Portage's in-memory state. The port deletes the tree.
     portage.const.EPREFIX = pg._orig_eprefix
     # The playground links make.globals and sets/portage.conf into Portage's
