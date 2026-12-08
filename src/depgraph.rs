@@ -4913,15 +4913,15 @@ impl<'a> Resolver<'a> {
                     }
                     if trace.forced_soname_rebuild_missing
                         && may_backtrack(attempt, &trace)
-                        && self.retry_parent_version(
-                            &trace,
-                            &mut pins,
-                            &mut rejected_versions,
-                            &mut rejected_choices,
-                            ParentRetry::FailurePath {
-                                include_targets: false,
-                            },
-                        )
+                        && self
+                            .retry_parent_version(
+                                &trace,
+                                &mut pins,
+                                &mut rejected_versions,
+                                &mut rejected_choices,
+                                false,
+                            )
+                            .is_some()
                     {
                         continue;
                     }
@@ -4983,26 +4983,20 @@ impl<'a> Resolver<'a> {
                     // Portage's _add_dep does not record "missing dependency"
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
-                    let rejected_before = rejected_versions.clone();
                     if records_missing_dep_mask(&failure)
                         && may_backtrack(attempt, &trace)
                         && !self.fails_only_on_use_deps(&failure)
-                        && self.retry_parent_version(
+                        && let Some(masked) = self.retry_parent_version(
                             &trace,
                             &mut pins,
                             &mut rejected_versions,
                             &mut rejected_choices,
-                            ParentRetry::FailurePath {
-                                include_targets: true,
-                            },
+                            true,
                         )
                     {
-                        record_missing_dep_masks(
-                            &failure,
-                            &rejected_before,
-                            &rejected_versions,
-                            &mut missing_dep_masks,
-                        );
+                        if let ResolveFailure::Unsatisfied(atom) = &failure {
+                            missing_dep_masks.push((masked, atom.clone()));
+                        }
                         continue;
                     }
                     // Every attempt failed: with only missing-dependency
@@ -5063,15 +5057,15 @@ impl<'a> Resolver<'a> {
                                 continue;
                             }
                             if may_backtrack(attempt, &trace)
-                                && self.retry_parent_version(
-                                    &trace,
-                                    &mut pins,
-                                    &mut rejected_versions,
-                                    &mut rejected_choices,
-                                    ParentRetry::FailurePath {
-                                        include_targets: true,
-                                    },
-                                )
+                                && self
+                                    .retry_parent_version(
+                                        &trace,
+                                        &mut pins,
+                                        &mut rejected_versions,
+                                        &mut rejected_choices,
+                                        true,
+                                    )
+                                    .is_some()
                             {
                                 // _feedback_slot_conflict: the conflict, not a
                                 // missing atom, masks this parent version.
@@ -5743,8 +5737,8 @@ impl<'a> Resolver<'a> {
         pins: &mut BTreeMap<SlotKey, String>,
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
-        scope: ParentRetry,
-    ) -> bool {
+        include_targets: bool,
+    ) -> Option<String> {
         // Portage's Backtracker._feedback_missing_dep masks the parent whose
         // dependency is missing (runtime_pkg_mask "missing dependency"); a
         // parent masked that way leaves its own parent's dependency
@@ -5755,7 +5749,6 @@ impl<'a> Resolver<'a> {
             && !trace.missing_chain_broken)
             .then(|| trace.missing_chain.iter().collect());
         for choice in trace.versions.iter().rev() {
-            let ParentRetry::FailurePath { include_targets } = scope;
             if !include_targets && choice.is_target {
                 continue;
             }
@@ -5785,9 +5778,9 @@ impl<'a> Resolver<'a> {
                 .insert(choice.selected.clone());
             pins.remove(&choice.slot_key);
             rejected_choices.clear();
-            return true;
+            return Some(choice.selected.clone());
         }
-        false
+        None
     }
 
     /// Computes the highest visible version in `slot_key` that satisfies every
@@ -5832,15 +5825,6 @@ impl<'a> Resolver<'a> {
     }
 }
 
-/// Which version choices `DepGraph::retry_parent_version` may mask.
-#[derive(Debug, Clone, Copy)]
-enum ParentRetry {
-    /// Any version choice on the failure path, innermost first (the masks
-    /// walking up the dependency path over several backtrack steps), with or
-    /// without the argument packages.
-    FailurePath { include_targets: bool },
-}
-
 /// Whether a run that failed this way leaves Backtracker._feedback_missing_dep
 /// a parent to mask (runtime_pkg_mask "missing dependency"). Two failures
 /// never do. An unbreakable cycle is found by _serialize_tasks, which records
@@ -5855,30 +5839,6 @@ fn records_missing_dep_mask(failure: &ResolveFailure) -> bool {
         failure,
         ResolveFailure::CircularDependency(_) | ResolveFailure::RequiredUseUnsatisfied { .. }
     )
-}
-
-/// Records each version a missing-dependency mask step added to
-/// `rejected_versions`, with the unsatisfied atom, for
-/// _show_missed_update_unsatisfied_dep.
-fn record_missing_dep_masks(
-    failure: &ResolveFailure,
-    before: &BTreeMap<SlotKey, BTreeSet<String>>,
-    after: &BTreeMap<SlotKey, BTreeSet<String>>,
-    masks: &mut Vec<(String, String)>,
-) {
-    let ResolveFailure::Unsatisfied(atom) = failure else {
-        return;
-    };
-    for (slot_key, versions) in after {
-        for cpv in versions {
-            if !before
-                .get(slot_key)
-                .is_some_and(|previous| previous.contains(cpv))
-            {
-                masks.push((cpv.clone(), atom.clone()));
-            }
-        }
-    }
 }
 
 fn retry_or_choice(
