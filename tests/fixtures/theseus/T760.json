@@ -1,0 +1,106 @@
+[
+  {
+    "thread": "T760",
+    "root_cause": "Portage's display_problems prints 'The following installed packages are masked' on stderr when the final graph holds a package.mask'ed installed package: a dependency's installed match, one reached by --deep, or a world package that _complete_graph pulls in after a merge changes an installed version, USE or slot. The port never printed it.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {},
+        "net-misc/qq-2": {},
+        "app-misc/zz-1": {}
+      },
+      "installed": {
+        "net-misc/qq-1": {
+          "KEYWORDS": "x86"
+        },
+        "app-misc/zz-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "net-misc/qq",
+        "app-misc/zz"
+      ],
+      "user_config": {
+        "package.mask": [
+          "# masked for testing",
+          "app-misc/zz"
+        ]
+      },
+      "args": [
+        "-pu",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T760",
+    "root_cause": "Portage's display_problems prints 'The following installed packages are masked' on stderr when the final graph holds a package.mask'ed installed package: a dependency's installed match, one reached by --deep, or a world package that _complete_graph pulls in after a merge changes an installed version, USE or slot. The port never printed it.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "RDEPEND": "app-misc/zz"
+        },
+        "app-misc/zz-1": {}
+      },
+      "installed": {
+        "app-misc/zz-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/zz"
+      ],
+      "user_config": {
+        "package.mask": [
+          "# masked for testing",
+          "app-misc/zz"
+        ]
+      },
+      "args": [
+        "-p",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T760",
+    "root_cause": "Portage's display_problems prints 'The following installed packages are masked' on stderr when the final graph holds a package.mask'ed installed package: a dependency's installed match, one reached by --deep, or a world package that _complete_graph pulls in after a merge changes an installed version, USE or slot. The port never printed it.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {
+          "SLOT": "1"
+        },
+        "net-misc/qq-2": {
+          "SLOT": "2"
+        },
+        "app-misc/zz-1": {}
+      },
+      "installed": {
+        "net-misc/qq-1": {
+          "KEYWORDS": "x86",
+          "SLOT": "1"
+        },
+        "app-misc/zz-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "net-misc/qq",
+        "app-misc/zz"
+      ],
+      "user_config": {
+        "package.mask": [
+          "# masked for testing",
+          "app-misc/zz"
+        ]
+      },
+      "args": [
+        "-p",
+        "net-misc/qq:2"
+      ]
+    }
+  }
+]

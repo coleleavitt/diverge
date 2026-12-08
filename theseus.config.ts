@@ -68,6 +68,7 @@ export default commandTarget({
   ].join("\n"),
   paths: {
     legacy: [],
+    reference: ["research/portage"],
     port: ["src/", "tests/", "examples/theseus_adapter.rs", "docs/portage-test-inventory.md"],
     code: ["src/", "examples/theseus_adapter.rs"],
     tests: "tests/",

@@ -171,6 +171,10 @@ impl Materializer {
             .unwrap_or_default();
         // The host snapshot is shared: it is kept after the case.
         let keep = answer.get("keep").and_then(Value::as_bool).unwrap_or(false);
+        let lock = answer
+            .get("lock")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
         // A merge case runs inside the sandbox command the legacy uses.
         let wrap = answer
             .get("wrap")
@@ -186,6 +190,7 @@ impl Materializer {
             eprefix,
             env,
             keep,
+            lock,
             wrap,
         })
     }
@@ -230,6 +235,9 @@ struct Materialized {
     eprefix: PathBuf,
     env: Vec<(String, String)>,
     keep: bool,
+    /// The lock a host case holds while diverge runs on the shared snapshot,
+    /// the same one the legacy adapter holds around emerge.
+    lock: Option<PathBuf>,
     /// The sandbox command (bubblewrap) a merge runs under, if any.
     wrap: Vec<String>,
 }
@@ -401,6 +409,17 @@ fn case_args(case: &Value) -> Vec<String> {
 fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
     let tree = materializer.materialize(case)?;
     let _cleanup = (!tree.keep).then(|| Tree(tree.eprefix.clone()));
+    let _lock = tree
+        .lock
+        .as_ref()
+        .map(|path| {
+            let file =
+                std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            file.lock()
+                .map_err(|e| format!("lock {}: {e}", path.display()))?;
+            Ok::<_, String>(file)
+        })
+        .transpose()?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let output = Command::new(exe)
         .arg("--emerge")
