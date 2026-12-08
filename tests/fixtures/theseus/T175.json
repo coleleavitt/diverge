@@ -1,0 +1,64 @@
+[
+  {
+    "thread": "T175",
+    "root_cause": "With --rebuild-if-new-rev=y, --rebuild-if-new-ver=y or --rebuild-if-unbuilt=y the port left the complete-graph param off (it only read --complete-graph), while Portage's create_depgraph_params sets myparams[\"complete\"] for all four, so an update that breaks an installed reverse dependency was merged where emerge keeps the installed version.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "RDEPEND": "<app-misc/b-2"
+        },
+        "app-misc/b-1": {},
+        "app-misc/b-2": {}
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "RDEPEND": "<app-misc/b-2",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/b-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/a",
+        "app-misc/b"
+      ],
+      "args": [
+        "--rebuild-if-new-rev=y",
+        "app-misc/b"
+      ]
+    }
+  },
+  {
+    "thread": "T175",
+    "root_cause": "With --rebuild-if-new-rev=y, --rebuild-if-new-ver=y or --rebuild-if-unbuilt=y the port left the complete-graph param off (it only read --complete-graph), while Portage's create_depgraph_params sets myparams[\"complete\"] for all four, so an update that breaks an installed reverse dependency was merged where emerge keeps the installed version.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "RDEPEND": "<app-misc/b-2"
+        },
+        "app-misc/b-1": {},
+        "app-misc/b-2": {}
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "RDEPEND": "<app-misc/b-2",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/b-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/a",
+        "app-misc/b"
+      ],
+      "args": [
+        "--rebuild-if-unbuilt=y",
+        "app-misc/b"
+      ]
+    }
+  }
+]

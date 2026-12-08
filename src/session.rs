@@ -730,7 +730,7 @@ impl Session {
             )
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
-            .with_complete_graph(request.options.complete_graph)
+            .with_complete_graph(complete_graph_param(&request.options))
             .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
             .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
             .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
@@ -10080,6 +10080,18 @@ fn built_build_deps(options: &EmergeOptions) -> bool {
             options.with_bdeps_auto != crate::cli::YesNo::No && !usepkg
         }
     }
+}
+
+/// create_depgraph_params' `complete` param: set by `--complete-graph`,
+/// `--rebuild-if-new-rev`, `--rebuild-if-new-ver` and `--rebuild-if-unbuilt`
+/// (each in myopts only for a "y" value, see main.py parse_opts), and popped
+/// again by `--nodeps` (`myparams.pop("complete", None)`).
+fn complete_graph_param(options: &EmergeOptions) -> bool {
+    (options.complete_graph
+        || options.rebuild_if_new_rev.is_yes()
+        || options.rebuild_if_new_ver.is_yes()
+        || options.rebuild_if_unbuilt.is_yes())
+        && !options.nodeps
 }
 
 /// create_depgraph_params' `autounmask_keep_keywords`: an explicit
