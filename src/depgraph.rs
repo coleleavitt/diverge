@@ -3344,19 +3344,23 @@ impl<'a> Resolver<'a> {
     /// (higher_version_rejected, with dont_miss_updates covering the
     /// installed packages; see `use_change_preferred`). When the autounmask
     /// levels can change USE, the installed match is passed over only where
-    /// the selection is `reconsidered` (the autounmask level then selects the
-    /// ebuild with the USE change); beyond the update depth that level
-    /// matches the ebuild and the installed match is kept. Without autounmask
-    /// USE changes no level selects anything: the installed match is passed
-    /// over whatever the depth.
+    /// the selection is reconsidered (the autounmask level then selects the
+    /// ebuild with the USE change); `caller` says whether the depth limit
+    /// can keep the installed match (see [`SelectionCaller`]). Without
+    /// autounmask USE changes no level selects anything: the installed match
+    /// is passed over whatever the depth.
     fn update_passes_over_installed(
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
         pins: &BTreeMap<SlotKey, String>,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
-        reconsidered: bool,
+        caller: SelectionCaller,
     ) -> bool {
+        let reconsidered = match caller {
+            SelectionCaller::DepCheckDb => true,
+            SelectionCaller::Dependency { reconsidered } => reconsidered,
+        };
         self.params.update
             && (!self.params.autounmask_use_changes || reconsidered)
             && self.use_change_preferred(atom, required_iuse, pins, rejected)
@@ -6069,6 +6073,23 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// Who asks `_select_pkg_highest_available` for a package, which decides
+/// whether the update depth limit applies.
+#[derive(Debug, Clone, Copy)]
+enum SelectionCaller {
+    /// `_dep_check_composite_db.match_pkgs` (dep_check's || choices) calls
+    /// `self._depgraph._select_package(self._root, atom)` with no parent
+    /// (depgraph.py:11964-11975), so the `parent is not None and not
+    /// self._want_update_pkg(parent, pkg)` depth guards (:8016-8020,
+    /// :8496-8501) never keep the installed package: it is always
+    /// reconsidered.
+    DepCheckDb,
+    /// A dependency of a package in the graph: `reconsidered` is whether
+    /// `_want_update_pkg(parent, pkg)` holds at its depth
+    /// (`Resolver::reconsider_at_depth`).
+    Dependency { reconsidered: bool },
+}
+
 /// The unmasking autounmask levels a request enables (`Resolver::unmask_levels`).
 #[derive(Debug, Clone, Copy)]
 struct UnmaskLevels {
@@ -6703,7 +6724,9 @@ impl GraphBuilder<'_> {
             required_iuse,
             &self.pins,
             &self.rejected_versions,
-            self.resolver.reconsider_at_depth(atom, is_target, depth),
+            SelectionCaller::Dependency {
+                reconsidered: self.resolver.reconsider_at_depth(atom, is_target, depth),
+            },
         );
         // A transitive dependency already satisfied by an installed package is
         // normally not re-merged. With --deep/--update/--newuse we look deeper:
@@ -8578,21 +8601,23 @@ impl GraphBuilder<'_> {
     /// through it; one with no ebuild of its cpv at all (only binaries, or
     /// nothing) is still returned. (Portage applies that visibility test
     /// only once another visible package matched, `matched_packages`,
-    /// depgraph.py:8021-8076; this port does not track that.) And when _select_pkg_highest_available passes over the
-    /// installed matches for a higher ebuild that fails the atom's USE deps
+    /// depgraph.py:8021-8076; this port does not track that.) And when
+    /// _select_pkg_highest_available passes over the installed matches for
+    /// a higher ebuild that fails the atom's USE deps
     /// (`update_passes_over_installed`), the composite db gets no installed
-    /// package for the atom. Its match_pkgs (`_visible`, `_pkg_use_enabled`
+    /// package for the atom. It selects with no parent
+    /// ([`SelectionCaller::DepCheckDb`]), so the depth limit never keeps the
+    /// installed match, and its match_pkgs (`_visible`, `_pkg_use_enabled`
     /// without an autounmask level) never takes the ebuild with a USE
-    /// change either, so every --update selection counts as reconsidered
-    /// here, at any depth and autounmask setting: the choice is not
-    /// all_available and dep_zapdeps takes a later one.
+    /// change: the choice is not all_available and dep_zapdeps takes a
+    /// later one.
     fn choice_installed_matches(&self, dependency: &DependencyAtom) -> Vec<String> {
         if self.resolver.update_passes_over_installed(
             &dependency.atom,
             &dependency.required_iuse,
             &self.pins,
             &self.rejected_versions,
-            true,
+            SelectionCaller::DepCheckDb,
         ) {
             return Vec::new();
         }
