@@ -1942,6 +1942,8 @@ pub struct Resolver<'a> {
     equiv_visible: RefCell<HashMap<String, bool>>,
     /// `installed_satisfies_for` per (atom, required IUSE).
     installed_satisfied: RefCell<HashMap<AtomKey, bool>>,
+    /// `package_provided_by_cp`.
+    provided_by_cp: std::cell::OnceCell<HashMap<(String, String), Vec<String>>>,
     /// The slot of every installed package (`installed_slot_keys`).
     installed_slot_keys: std::cell::OnceCell<BTreeSet<SlotKey>>,
 }
@@ -2297,6 +2299,7 @@ impl<'a> Resolver<'a> {
             dependency_parts: RefCell::default(),
             equiv_visible: RefCell::default(),
             installed_satisfied: RefCell::default(),
+            provided_by_cp: std::cell::OnceCell::new(),
             installed_slot_keys: std::cell::OnceCell::new(),
         }
     }
@@ -3014,20 +3017,46 @@ impl<'a> Resolver<'a> {
             return false;
         }
         let wildcard = atom.category.contains('*') || atom.package.contains('*');
-        let cp = (atom.category.as_str(), atom.package.as_str());
-        let mut candidates = self.params.package_provided.iter().filter(|cpv| {
-            wildcard || crate::version::split_cpv_str(cpv).0.split_once('/') == Some(cp)
-        });
-        let Some(first) = candidates.next() else {
-            return false;
+        let candidates: Vec<&str> = if wildcard {
+            self.params
+                .package_provided
+                .iter()
+                .map(String::as_str)
+                .collect()
+        } else {
+            self.package_provided_by_cp()
+                .get(&(atom.category.clone(), atom.package.clone()))
+                .map(|cpvs| cpvs.iter().map(String::as_str).collect())
+                .unwrap_or_default()
         };
+        if candidates.is_empty() {
+            return false;
+        }
         let mut atom = atom.clone();
         atom.slot = None;
         atom.use_deps = None;
         atom.repo = None;
-        std::iter::once(first)
-            .chain(candidates)
+        candidates
+            .into_iter()
             .any(|cpv| PackageMetadata::default().matches_atom(cpv, &atom))
+    }
+
+    /// The params' package.provided cpvs by (category, package).
+    fn package_provided_by_cp(&self) -> &HashMap<(String, String), Vec<String>> {
+        self.provided_by_cp.get_or_init(|| {
+            let mut by_cp: HashMap<(String, String), Vec<String>> = HashMap::new();
+            for cpv in &self.params.package_provided {
+                if let Some((category, package)) =
+                    crate::version::split_cpv_str(cpv).0.split_once('/')
+                {
+                    by_cp
+                        .entry((category.to_string(), package.to_string()))
+                        .or_default()
+                        .push(cpv.clone());
+                }
+            }
+            by_cp
+        })
     }
 
     /// The packages Portage's `_show_unsatisfied_dep` lists under "there are
@@ -8764,16 +8793,22 @@ impl GraphBuilder<'_> {
                         continue;
                     }
 
-                    let old_child = self.resolver.installed.cpv_all().into_iter().rfind(|cpv| {
-                        crate::version::split_cpv(cpv).0 == source_atom.cp()
-                            && self
-                                .resolver
+                    // The highest installed package of the cp in that slot:
+                    // the last match in cpv_all's ascending order.
+                    let old_child = self
+                        .resolver
+                        .installed
+                        .cp_list(&source_atom.cp())
+                        .filter(|cpv| {
+                            self.resolver
                                 .installed
                                 .metadata(cpv)
                                 .and_then(|metadata| metadata.slot.as_deref())
                                 .unwrap_or("0")
                                 == installed_slot
-                    });
+                        })
+                        .max_by(|left, right| crate::version::cpv_cmp(left, right))
+                        .map(str::to_string);
                     let child_downgrade = old_child.as_ref().is_some_and(|old| {
                         crate::version::cpv_cmp(&child, old) == std::cmp::Ordering::Less
                             && !self.resolver.is_masked(old)

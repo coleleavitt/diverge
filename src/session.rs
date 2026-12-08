@@ -20,6 +20,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::atom::{Atom, AtomParseOptions};
 use crate::cli::{EmergeAction, EmergeOptions, EmergeRequest};
@@ -106,7 +107,10 @@ pub struct Session {
 struct ResolutionCache {
     resolver: ResolverCache,
     params: std::cell::OnceCell<(ResolveParams, Option<String>)>,
-    dbs: std::cell::OnceCell<(PackageDb, PackageDb)>,
+    dbs: std::cell::OnceCell<Rc<(PackageDb, PackageDb)>>,
+    /// The last runtime masks `masked_dbs` applied, with the result: a
+    /// backtrack step asks for the same masks up to three times.
+    masked_dbs: std::cell::RefCell<Option<(Vec<RuntimeMask>, Rc<(PackageDb, PackageDb)>)>>,
 }
 
 /// One repository's configuration from `repos.conf`: its name, on-disk
@@ -1555,22 +1559,27 @@ impl Session {
         (params.clone(), error.clone())
     }
 
-    fn masked_dbs<'c>(
+    fn masked_dbs(
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
-        cache: &'c ResolutionCache,
-    ) -> std::borrow::Cow<'c, (PackageDb, PackageDb)> {
+        cache: &ResolutionCache,
+    ) -> Rc<(PackageDb, PackageDb)> {
         let dbs = cache.dbs.get_or_init(|| {
-            (
+            Rc::new((
                 self.resolver_available(request),
                 self.resolver_installed(request),
-            )
+            ))
         });
         if runtime_masks.is_empty() {
-            return std::borrow::Cow::Borrowed(dbs);
+            return Rc::clone(dbs);
         }
-        let (mut available, mut installed) = dbs.clone();
+        if let Some((masks, masked)) = &*cache.masked_dbs.borrow()
+            && masks.as_slice() == runtime_masks
+        {
+            return Rc::clone(masked);
+        }
+        let (mut available, mut installed) = (**dbs).clone();
         let masked = |installed: bool| {
             runtime_masks
                 .iter()
@@ -1579,7 +1588,9 @@ impl Session {
         };
         installed.remove_all(masked(true));
         available.remove_all(masked(false));
-        std::borrow::Cow::Owned((available, installed))
+        let masked = Rc::new((available, installed));
+        *cache.masked_dbs.borrow_mut() = Some((runtime_masks.to_vec(), Rc::clone(&masked)));
+        masked
     }
 
     fn missing_world_node_blocks_plan(
