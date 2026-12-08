@@ -196,6 +196,27 @@ fn fetch_cpv(
     Ok(())
 }
 
+/// doebuild's `A` (doebuild.py:604-624): the distfile names of
+/// `_parse_uri_map(cpv, metadata, use=PORTAGE_USE)`, the SRC_URI evaluated
+/// for `enabled_use`, `->` renames applied, each name once in its first
+/// position; empty when SRC_URI is invalid (InvalidDependString).
+pub(crate) fn distfile_names(
+    src_uri: &str,
+    enabled_use: &BTreeSet<String>,
+    iuse: &[String],
+    eapi: &str,
+) -> String {
+    parse_sources(src_uri, enabled_use, iuse, eapi)
+        .map(|sources| {
+            sources
+                .iter()
+                .map(|source| source.filename.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
 /// The directory distfiles are fetched into (DISTDIR, inside the root).
 pub(crate) fn distdir_path(session: &Session) -> Result<PathBuf, SessionError> {
     prepare_distdir(session).map_err(fetch_session_error)

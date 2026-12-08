@@ -339,6 +339,17 @@ pub(crate) struct SessionPhaseEnvironment {
     pub(crate) config: BTreeMap<String, String>,
     pub(crate) session: BTreeMap<String, String>,
     pub(crate) packages: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    /// Each ebuild's SRC_URI, for doebuild's `A`.
+    pub(crate) sources: BTreeMap<String, PackageSources>,
+}
+
+/// What doebuild reads to compute a package's `A`: its SRC_URI, IUSE and
+/// EAPI.
+#[derive(Clone, Debug)]
+pub(crate) struct PackageSources {
+    pub(crate) src_uri: String,
+    pub(crate) iuse: Vec<String>,
+    pub(crate) eapi: String,
 }
 
 impl SessionPhaseEnvironment {
@@ -367,6 +378,29 @@ impl SessionPhaseEnvironment {
         configured.extend(environment.clone());
         configured.extend(self.session.clone());
         crate::session::apply_package_phase_environment(&mut configured, &self.packages)?;
+        // doebuild (doebuild.py:604-624) puts A in the package's config layer
+        // for every phase but depend: the distfiles of SRC_URI under the
+        // package's USE.
+        if phase != Phase::Depend
+            && let (Some(category), Some(pf)) = (configured.get("CATEGORY"), configured.get("PF"))
+        {
+            let distfiles = self
+                .sources
+                .get(&format!("{category}/{pf}"))
+                .map(|sources| {
+                    let enabled_use = configured
+                        .get("USE")
+                        .map(|value| value.split_whitespace().map(str::to_string).collect())
+                        .unwrap_or_default();
+                    crate::session_fetch::distfile_names(
+                        &sources.src_uri,
+                        &enabled_use,
+                        &sources.iuse,
+                        &sources.eapi,
+                    )
+                });
+            configured.insert("A".to_string(), distfiles.unwrap_or_default());
+        }
         // EbuildPhase._setup_locale (EbuildPhase.py:51-56) for EAPIs with
         // posixish_locale (6 on): split_LC_ALL (util/locale.py:164-176) sets
         // every locale category to LC_ALL, and config.environ drops the
@@ -568,6 +602,7 @@ mod tests {
             ]),
             session: BTreeMap::from([("FEATURES".to_string(), "sandbox".to_string())]),
             packages: Ok(BTreeMap::new()),
+            sources: BTreeMap::new(),
         };
         let phase = BTreeMap::from([("T".to_string(), temp.to_string_lossy().into_owned())]);
 
@@ -594,6 +629,7 @@ mod tests {
             config: BTreeMap::from([("LC_ALL".to_string(), "C.UTF-8".to_string())]),
             session: BTreeMap::new(),
             packages: Ok(BTreeMap::new()),
+            sources: BTreeMap::new(),
         };
         let phase = |eapi: &str| BTreeMap::from([("EAPI".to_string(), eapi.to_string())]);
 
@@ -655,5 +691,41 @@ mod tests {
         let other = queries.query("has_version", "/elsewhere", "dev-build/cmake");
         assert_eq!(other.code, 3);
         assert_eq!(other.stderr, "has_version: Invalid ROOT: /elsewhere/\n");
+    }
+
+    /// doebuild's A (doebuild.py:604-624) is `" ".join(uri_map)` of
+    /// _parse_uri_map (porttree.py:1720-1765): each distfile once, in first
+    /// position, renames applied, USE conditionals evaluated; none for
+    /// depend.
+    #[test]
+    fn a_lists_each_distfile_once_with_renames() {
+        let environment = SessionPhaseEnvironment {
+            config: BTreeMap::new(),
+            session: BTreeMap::new(),
+            packages: Ok(BTreeMap::new()),
+            sources: BTreeMap::from([(
+                "app-misc/p-1".to_string(),
+                super::PackageSources {
+                    src_uri: "http://h/a.tgz http://h/b.tgz http://m/a.tgz -> c.tgz \
+                              doc? ( http://h/d.tgz )"
+                        .to_string(),
+                    iuse: vec!["doc".to_string()],
+                    eapi: "8".to_string(),
+                },
+            )]),
+        };
+        let context = BTreeMap::from([
+            ("CATEGORY".to_string(), "app-misc".to_string()),
+            ("PF".to_string(), "p-1".to_string()),
+            ("USE".to_string(), String::new()),
+        ]);
+        let configured = environment
+            .configure(crate::executor::Phase::SrcUnpack, &context)
+            .unwrap();
+        assert_eq!(configured["A"], "a.tgz b.tgz c.tgz");
+        let configured = environment
+            .configure(crate::executor::Phase::Depend, &context)
+            .unwrap();
+        assert!(!configured.contains_key("A"));
     }
 }

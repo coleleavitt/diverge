@@ -4515,6 +4515,21 @@ impl Session {
             packages: self
                 .package_phase_environments()
                 .map_err(|error| error.to_string()),
+            sources: self
+                .available
+                .iter()
+                .filter_map(|(cpv, metadata)| {
+                    let src_uri = metadata.deps.get("SRC_URI")?;
+                    Some((
+                        cpv.to_string(),
+                        crate::session_phase_env::PackageSources {
+                            src_uri: src_uri.clone(),
+                            iuse: metadata.iuse.clone(),
+                            eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
+                        },
+                    ))
+                })
+                .collect(),
         }
     }
 
