@@ -8380,9 +8380,11 @@ impl GraphBuilder<'_> {
         }) {
             return (selected, branch.clone());
         }
-        // Portage dep_zapdeps promotes a choice in front of an earlier one
-        // when it upgrades a package they share (e.g. `|| ( B:1 B:2 )`).
-        let ordered = self.promote_upgrades(candidates().collect());
+        // dep_zapdeps runs the same promotion loop over every bin
+        // (dep_check.py:744-810): a choice moves in front of an earlier one
+        // when it upgrades a package they share (e.g. `|| ( B:1 B:2 )`), or
+        // by the all_installed_slots / all_in_graph rules.
+        let ordered = self.promote_preferred(candidates().collect(), committed, owner, depth);
         // 4. Avoid replacing an unmasked installed package with an older one
         // when another available branch does not require a downgrade.
         if let Some((selected, branch)) = ordered
@@ -8552,59 +8554,6 @@ impl GraphBuilder<'_> {
         } else {
             2
         })
-    }
-
-    /// Portage `dep_zapdeps`: within a bin of satisfiable choices, each
-    /// choice (in order) is moved in front of the first earlier choice it
-    /// shares a package with when its selected versions of the shared
-    /// packages only upgrade (vercmp > 0) and never downgrade.
-    fn promote_upgrades<'b>(
-        &self,
-        mut choices: Vec<(usize, &'b Vec<DependencyAtom>)>,
-    ) -> Vec<(usize, &'b Vec<DependencyAtom>)> {
-        let cp_map = |branch: &[DependencyAtom]| -> BTreeMap<String, String> {
-            let mut map = BTreeMap::new();
-            for dependency in branch {
-                if dependency.blocker.is_some() {
-                    continue;
-                }
-                if let Some(cpv) = self.select_dependency(dependency) {
-                    map.insert(dependency.atom.cp(), cpv);
-                }
-            }
-            map
-        };
-        let originals: Vec<usize> = choices.iter().skip(1).map(|(index, _)| *index).collect();
-        for choice_1 in originals {
-            let position_1 = choices
-                .iter()
-                .position(|(index, _)| *index == choice_1)
-                .expect("choice present");
-            let map_1 = cp_map(choices[position_1].1);
-            for position_2 in 0..choices.len() {
-                if choices[position_2].0 == choice_1 {
-                    break;
-                }
-                let map_2 = cp_map(choices[position_2].1);
-                let mut has_upgrade = false;
-                let mut has_downgrade = false;
-                for (cp, version_1) in &map_1 {
-                    if let Some(version_2) = map_2.get(cp) {
-                        match crate::version::cpv_cmp(version_1, version_2) {
-                            std::cmp::Ordering::Greater => has_upgrade = true,
-                            std::cmp::Ordering::Less => has_downgrade = true,
-                            std::cmp::Ordering::Equal => {}
-                        }
-                    }
-                }
-                if has_upgrade && !has_downgrade {
-                    let moved = choices.remove(position_1);
-                    choices.insert(position_2, moved);
-                    break;
-                }
-            }
-        }
-        choices
     }
 
     /// Installed packages `_dep_check_composite_db.match_pkgs` can return for
@@ -13027,5 +12976,52 @@ mod conditional_use_dep_tests {
             "REQUIRED_USE",
             "?? ( foo bar )"
         ));
+    }
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+
+    fn facts(cp_map: &[(&str, &str)], all_in_graph: bool) -> ChoiceFacts {
+        ChoiceFacts {
+            cp_map: cp_map
+                .iter()
+                .map(|(cp, cpv)| (cp.to_string(), cpv.to_string()))
+                .collect(),
+            all_installed_slots: false,
+            all_in_graph,
+            want_update: false,
+        }
+    }
+
+    // dep_check.py:795-805: a choice whose packages are all in the graph
+    // moves in front of one that is not, in any bin, unless that only
+    // downgrades a package they share.
+    #[test]
+    fn all_in_graph_choice_is_promoted_unless_it_only_downgrades() {
+        let choices = vec![
+            (0, ("cat/a", "cat/a-1", false)),
+            (1, ("cat/b", "cat/b-1", true)),
+        ];
+        let order = promote_preferred_choices(choices, |(cp, cpv, in_graph)| {
+            facts(&[(cp, cpv)], *in_graph)
+        });
+        assert_eq!(
+            order.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [1, 0]
+        );
+
+        let choices = vec![
+            (0, ("cat/a", "cat/a-2", false)),
+            (1, ("cat/a", "cat/a-1", true)),
+        ];
+        let order = promote_preferred_choices(choices, |(cp, cpv, in_graph)| {
+            facts(&[(cp, cpv)], *in_graph)
+        });
+        assert_eq!(
+            order.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1]
+        );
     }
 }
