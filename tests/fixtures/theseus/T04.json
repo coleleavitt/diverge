@@ -194,5 +194,60 @@
         "x/d"
       ]
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "With --autounmask=y (or --autounmask-keep-masks=n), a dependency that only a package.mask'ed ebuild satisfies is selected by Portage's allow_package_masks autounmask levels: the change goes into _needed_p_mask_changes and the run keeps its merge list. The port had no p_mask level, so the atom stayed unsatisfied and the merge list was None.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "cat/b"
+        },
+        "cat/b-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "cat/b"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "cat/a"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "With --autounmask=y (or --autounmask-keep-masks=n), a dependency that only a package.mask'ed ebuild satisfies is selected by Portage's allow_package_masks autounmask levels: the change goes into _needed_p_mask_changes and the run keeps its merge list. The port had no p_mask level, so the atom stayed unsatisfied and the merge list was None.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "cat/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "cat/b"
+        },
+        "cat/b-1": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "cat/b"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "cat/a"
+      ]
+    }
   }
 ]

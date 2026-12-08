@@ -288,12 +288,14 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
     steps.push(step("mergelist", vec![piece("mergelist", mergelist)]));
     let mut unstable = outcome.unstable_keywords.clone();
     unstable.sort();
+    let mut p_mask = outcome.p_mask_changes.clone();
+    p_mask.sort();
     steps.push(step(
         "autounmask",
         vec![
             piece("unstable_keywords", lines(&unstable)),
             piece("use_changes", use_change_lines(&state.use_changes)),
-            piece("p_mask_changes", ""),
+            piece("p_mask_changes", lines(&p_mask)),
         ],
     ));
     Ok(steps)

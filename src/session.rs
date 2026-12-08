@@ -764,6 +764,7 @@ impl Session {
             .with_complete_graph(complete_graph_param(&request.options))
             .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
             .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
+            .with_autounmask_keep_masks(autounmask_keep_masks(&request.options))
             .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
             .with_autounmask_use_changes(
                 request.options.autounmask != crate::cli::YesNo::No
@@ -1014,13 +1015,13 @@ impl Session {
 
     /// `depgraph.need_config_change` for one run: `_have_autounmask_changes`
     /// (a USE change this run's passes recorded, or a keyword change in
-    /// `_needed_unstable_keywords`), unless --autounmask-backtrack=y. Only
+    /// `_needed_unstable_keywords`, or a package.mask change in
+    /// `_needed_p_mask_changes`), unless --autounmask-backtrack=y. Only
     /// what this run recorded counts, never the USE overrides earlier runs
     /// accumulated.
     fn needs_config_change(request: &EmergeRequest, resolved: &SessionResolveOutcome) -> bool {
         !request.options.autounmask_backtrack.is_yes()
-            && (resolved.autounmask_change_recorded
-                || !resolved.outcome.unstable_keywords.is_empty())
+            && (resolved.autounmask_change_recorded || resolved.outcome.has_unmask_changes())
     }
 
     /// The run `_backtrack_depgraph` ends with after `masks`
@@ -1108,6 +1109,7 @@ impl Session {
                         mergelist: Vec::new(),
                         error: Some(ResolveFailure::InvalidPolicy(error)),
                         unstable_keywords: Vec::new(),
+                        p_mask_changes: Vec::new(),
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
@@ -1139,6 +1141,7 @@ impl Session {
                         mergelist: Vec::new(),
                         error: Some(error),
                         unstable_keywords: Vec::new(),
+                        p_mask_changes: Vec::new(),
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
@@ -6595,6 +6598,7 @@ impl Session {
                     mergelist,
                     error: None,
                     unstable_keywords: Vec::new(),
+                    p_mask_changes: Vec::new(),
                 },
                 plan,
                 HashMap::new(),
@@ -6631,6 +6635,7 @@ impl Session {
                     mergelist,
                     error: None,
                     unstable_keywords: outcome.unstable_keywords,
+                    p_mask_changes: outcome.p_mask_changes,
                 },
             );
         }
@@ -6810,6 +6815,7 @@ impl Session {
                     mergelist: source_mergelist,
                     error: None,
                     unstable_keywords: Vec::new(),
+                    p_mask_changes: Vec::new(),
                 },
             )?
         };
@@ -7229,6 +7235,7 @@ impl Session {
             mergelist: cpvs,
             error: None,
             unstable_keywords: Vec::new(),
+            p_mask_changes: Vec::new(),
         };
         let resolve_params = self.resolve_params(request);
         crate::session_fetch::fetch_only(self, &resolve_params, outcome)
@@ -7254,6 +7261,7 @@ impl Session {
             mergelist: cpvs,
             error: None,
             unstable_keywords: Vec::new(),
+            p_mask_changes: Vec::new(),
         };
         render_plan(request, &outcome, self)
     }
@@ -10198,6 +10206,19 @@ fn complete_graph_param(options: &EmergeOptions) -> bool {
 /// never yields its `allow_unstable_keywords` level.
 fn autounmask_keep_keywords(options: &EmergeOptions) -> bool {
     match options.autounmask_keep_keywords {
+        crate::cli::YesNo::Yes => true,
+        crate::cli::YesNo::No => false,
+        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
+    }
+}
+
+/// create_depgraph_params' `autounmask_keep_masks`, decided like
+/// [`autounmask_keep_keywords`]: an explicit `--autounmask-keep-masks`
+/// decides; left unset, package.mask changes (the `allow_package_masks`
+/// levels of depgraph._autounmask_levels) are only proposed under an
+/// explicit `--autounmask=y`.
+fn autounmask_keep_masks(options: &EmergeOptions) -> bool {
+    match options.autounmask_keep_masks {
         crate::cli::YesNo::Yes => true,
         crate::cli::YesNo::No => false,
         crate::cli::YesNo::Unset => !options.autounmask.is_yes(),

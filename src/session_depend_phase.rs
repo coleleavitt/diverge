@@ -124,6 +124,7 @@ mod tests {
             mergelist: Vec::new(),
             error,
             unstable_keywords: Vec::new(),
+            p_mask_changes: Vec::new(),
         }
     }
 

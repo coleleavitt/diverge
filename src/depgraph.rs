@@ -329,6 +329,15 @@ pub struct ResolveParams {
     /// changes (Portage's depgraph only adds `allow_unstable_keywords`
     /// autounmask levels when this option is off).
     pub autounmask_keep_keywords: bool,
+    /// `--autounmask-keep-masks`: autounmask may not propose package.mask
+    /// changes (depgraph._autounmask_levels only yields its
+    /// `allow_package_masks` levels when this option is off).
+    pub autounmask_keep_masks: bool,
+    /// Set only on the relaxed resolver `try_autounmask` runs when
+    /// `allow_package_masks` levels exist: package.mask no longer hides an
+    /// ebuild, and a selected ebuild it masks is a recorded
+    /// `_needed_p_mask_changes` entry.
+    pub autounmask_package_masks: bool,
     /// Set only on the keyword-relaxed resolver `try_autounmask` runs: the
     /// `ACCEPT_KEYWORDS` before `~arch` was added. Portage's autounmask only
     /// unmasks a package when no visible one matches the atom
@@ -457,6 +466,8 @@ impl Default for ResolveParams {
             selective_dropped: false,
             autounmask: false,
             autounmask_keep_keywords: false,
+            autounmask_keep_masks: false,
+            autounmask_package_masks: false,
             autounmask_strict_accept_keywords: None,
             update: false,
             update_if_installed: false,
@@ -546,6 +557,11 @@ impl ResolveParams {
 
     pub fn with_autounmask_keep_keywords(mut self, keep: bool) -> Self {
         self.autounmask_keep_keywords = keep;
+        self
+    }
+
+    pub fn with_autounmask_keep_masks(mut self, keep: bool) -> Self {
+        self.autounmask_keep_masks = keep;
         self
     }
 
@@ -1399,6 +1415,10 @@ pub struct ResolveOutcome {
     /// merge list to be installable (mirrors emerge's `unstable_keywords`).
     /// Non-empty only when autounmask is enabled and keyword changes are needed.
     pub unstable_keywords: Vec<String>,
+    /// Autounmask suggestions: cpvs that would need a package.unmask entry
+    /// (Portage's `_needed_p_mask_changes`). Non-empty only when the
+    /// `allow_package_masks` autounmask levels are enabled and used.
+    pub p_mask_changes: Vec<String>,
 }
 
 /// A typed resolver plan plus its legacy [`ResolveOutcome`] projection.
@@ -1535,6 +1555,7 @@ impl ResolvePlanOutcome {
                 mergelist,
                 error: None,
                 unstable_keywords: Vec::new(),
+                p_mask_changes: Vec::new(),
             },
             plan,
             missing_parent: None,
@@ -1553,6 +1574,7 @@ impl ResolvePlanOutcome {
                 mergelist: Vec::new(),
                 error: Some(failure),
                 unstable_keywords: Vec::new(),
+                p_mask_changes: Vec::new(),
             },
             plan: Vec::new(),
             missing_parent: None,
@@ -1601,6 +1623,17 @@ impl ResolvePlanOutcome {
 }
 
 pub type UseChanges = BTreeMap<String, BTreeMap<String, bool>>;
+
+/// The visibility changes a candidate needs on the relaxed autounmask
+/// resolver, ordered like depgraph._autounmask_levels yields them: ~arch
+/// (levels 2-3) before package.mask alone (level 4) before both (5-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AutounmaskLevel {
+    None,
+    UnstableKeywords,
+    PackageMasks,
+    UnstableKeywordsAndPackageMasks,
+}
 
 /// The USE change a sibling atom ahead of a missing one was selected with
 /// (GraphBuilder::unselectable_first).
@@ -1680,6 +1713,13 @@ impl ResolveOutcome {
     pub fn needs_autounmask(&self) -> bool {
         !self.unstable_keywords.is_empty()
             && matches!(self.error, None | Some(ResolveFailure::AutounmaskRequired))
+    }
+
+    /// True when autounmask recorded a keyword or package.mask change
+    /// (`_needed_unstable_keywords` / `_needed_p_mask_changes`, two of the
+    /// sets `_have_autounmask_changes` checks).
+    pub fn has_unmask_changes(&self) -> bool {
+        !self.unstable_keywords.is_empty() || !self.p_mask_changes.is_empty()
     }
 }
 
@@ -2840,12 +2880,16 @@ impl<'a> Resolver<'a> {
         // `if pkg is None and self._dynamic_config._autounmask is True` does
         // it loop over `self._autounmask_levels()`, re-selecting with each
         // level (allow_unstable_keywords among them) until a package is found.
+        // The levels come in _autounmask_levels' order: ~arch before
+        // package.mask ("4. USE + license + masks"), and both together last,
+        // so the candidates needing the earliest level win.
         if self.params.autounmask_strict_accept_keywords.is_some()
-            && matches
+            && let Some(level) = matches
                 .iter()
-                .any(|cpv| self.visible_without_autounmask(cpv))
+                .map(|cpv| self.autounmask_level_needed(cpv))
+                .min()
         {
-            matches.retain(|cpv| self.visible_without_autounmask(cpv));
+            matches.retain(|cpv| self.autounmask_level_needed(cpv) == level);
         }
         // match_atom already returns cpvs sorted ascending, so the best
         // (highest version) visible candidate is the last one.
@@ -2856,13 +2900,31 @@ impl<'a> Resolver<'a> {
         Some(best)
     }
 
-    /// True when `cpv`'s keywords are accepted without the autounmask pass's
-    /// `~arch`.
+    /// True when `cpv` is visible without the autounmask pass's changes: its
+    /// keywords are accepted without the added `~arch` and package.mask does
+    /// not mask it.
     fn visible_without_autounmask(&self, cpv: &str) -> bool {
-        self.available.metadata(cpv).is_some_and(|metadata| {
-            self.params
-                .keyword_visible_without_autounmask(cpv, metadata)
-        })
+        self.autounmask_level_needed(cpv) == AutounmaskLevel::None
+    }
+
+    /// The first `_autounmask_levels` level whose changes make `cpv`
+    /// visible on the relaxed resolver.
+    fn autounmask_level_needed(&self, cpv: &str) -> AutounmaskLevel {
+        let Some(metadata) = self.available.metadata(cpv) else {
+            return AutounmaskLevel::None;
+        };
+        let keyword = !self
+            .params
+            .keyword_visible_without_autounmask(cpv, metadata)
+            && self.params.keyword_visible(cpv, metadata);
+        let p_mask =
+            self.params.autounmask_package_masks && self.package_mask_matches(cpv, metadata);
+        match (keyword, p_mask) {
+            (false, false) => AutounmaskLevel::None,
+            (true, false) => AutounmaskLevel::UnstableKeywords,
+            (false, true) => AutounmaskLevel::PackageMasks,
+            (true, true) => AutounmaskLevel::UnstableKeywordsAndPackageMasks,
+        }
     }
 
     /// Portage `depgraph._wrapped_select_pkg_highest_available_imp` collects
@@ -3324,7 +3386,7 @@ impl<'a> Resolver<'a> {
     /// The first `package.mask` atom masking `cpv` (Portage's
     /// `config._getMaskAtom`), when it is masked.
     fn mask_atom_for(&self, cpv: &str, metadata: &PackageMetadata) -> Option<String> {
-        if !self.metadata_is_masked(cpv, metadata) {
+        if !self.package_mask_matches(cpv, metadata) {
             return None;
         }
         let cp = crate::version::split_cpv(cpv).0;
@@ -3354,7 +3416,18 @@ impl<'a> Resolver<'a> {
             .is_some_and(|metadata| self.metadata_is_masked(cpv, metadata))
     }
 
+    /// Whether package.mask hides `cpv` for this resolver: on the relaxed
+    /// resolver of the `allow_package_masks` autounmask levels it does not
+    /// (`_pkg_visibility_check` accepts a p_mask'ed package and records it in
+    /// `_needed_p_mask_changes`).
     fn metadata_is_masked(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        !self.params.autounmask_package_masks && self.package_mask_matches(cpv, metadata)
+    }
+
+    /// True when a package.mask atom (not undone by package.unmask) matches
+    /// `cpv`: `config._getMaskAtom`, the "p_mask" unmask hint of
+    /// `_get_masking_status`.
+    fn package_mask_matches(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
         match self.repository_masks(metadata) {
             Some(masks) => masks.masked(cpv, metadata),
             None => self.params_masks.masked(cpv, metadata),
@@ -4446,7 +4519,7 @@ impl<'a> Resolver<'a> {
         };
         let recorded_autounmask_change = |trace: &SearchTrace| {
             recorded_use_change(trace)
-                || (!self.params.autounmask_backtrack && self.recorded_keyword_change(trace))
+                || (!self.params.autounmask_backtrack && self.recorded_unmask_change(trace))
         };
         let may_backtrack = |attempt: usize, trace: &SearchTrace| {
             !recorded_autounmask_change(trace) && attempt < self.params.backtrack_limit
@@ -4713,20 +4786,20 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Whether a pass of the keyword-relaxed resolver recorded a keyword
-    /// change: it selected a package that only the added `~arch` makes
-    /// visible (Portage's `_needed_unstable_keywords`, filled as soon as
-    /// autounmask selects the package). Always false outside that resolver.
-    fn recorded_keyword_change(&self, trace: &SearchTrace) -> bool {
-        let Some(strict) = &self.params.autounmask_strict_accept_keywords else {
+    /// Whether a pass of the relaxed autounmask resolver recorded a keyword
+    /// or package.mask change: it selected a package that only the added
+    /// `~arch` or the ignored package.mask makes visible (Portage's
+    /// `_needed_unstable_keywords` / `_needed_p_mask_changes`, filled in
+    /// `_pkg_visibility_check` as soon as autounmask selects the package).
+    /// Always false outside that resolver.
+    fn recorded_unmask_change(&self, trace: &SearchTrace) -> bool {
+        if self.params.autounmask_strict_accept_keywords.is_none() {
             return false;
-        };
-        trace.selected.iter().any(|cpv| {
-            self.available.metadata(cpv).is_some_and(|metadata| {
-                !self.params.keyword_visible_with(cpv, metadata, strict)
-                    && self.params.keyword_visible(cpv, metadata)
-            })
-        })
+        }
+        trace
+            .selected
+            .iter()
+            .any(|cpv| !self.visible_without_autounmask(cpv))
     }
 
     /// Attempts to resolve `targets` by also accepting the unstable arch. On
@@ -4739,8 +4812,19 @@ impl<'a> Resolver<'a> {
     /// keeps resolving, so the graph it serializes is the relaxed run's whole
     /// graph, including the `[uninstall]` tasks and unsolved blockers that
     /// `_validate_blockers` added (`_serialize_tasks`).
+    ///
+    /// depgraph._autounmask_levels yields the `allow_unstable_keywords`
+    /// levels unless --autounmask-keep-keywords, and the
+    /// `allow_package_masks` levels ("4. USE + license + masks" and the ones
+    /// after it) unless --autounmask-keep-masks; the relaxed resolver gets
+    /// the changes of the enabled levels, and `select_available_search_for`
+    /// takes them in that level order. A package selected only through
+    /// package.mask being ignored is reported in `p_mask_changes`
+    /// (`_needed_p_mask_changes`).
     fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolvePlanOutcome> {
-        if self.params.autounmask_keep_keywords {
+        let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
+        let allow_package_masks = !self.params.autounmask_keep_masks;
+        if !allow_unstable_keywords && !allow_package_masks {
             return None;
         }
         let relaxed = Resolver::with_cache(
@@ -4749,10 +4833,13 @@ impl<'a> Resolver<'a> {
             ResolveParams {
                 accept_keywords: {
                     let mut kw = self.params.accept_keywords.clone();
-                    kw.push(self.params.unstable_arch());
+                    if allow_unstable_keywords {
+                        kw.push(self.params.unstable_arch());
+                    }
                     kw
                 },
                 autounmask: false,
+                autounmask_package_masks: allow_package_masks,
                 autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
                 ..self.params.clone()
             },
@@ -4764,6 +4851,9 @@ impl<'a> Resolver<'a> {
         let mut relaxed_outcome = relaxed.resolve_core(&target_refs);
         // Flag the cpvs that are only visible because of the unstable arch.
         let unstable_only = |cpvs: &[String]| -> Vec<String> {
+            if !allow_unstable_keywords {
+                return Vec::new();
+            }
             let mut seen = BTreeSet::new();
             cpvs.iter()
                 .filter(|cpv| {
@@ -4779,30 +4869,49 @@ impl<'a> Resolver<'a> {
                 .cloned()
                 .collect()
         };
-        let unstable_keywords = if relaxed_outcome.outcome.error.is_none() {
-            let merged: Vec<String> = relaxed_outcome
+        // Flag the cpvs package.mask hides (the "p_mask" unmask hint).
+        let p_masked_only = |cpvs: &[String]| -> Vec<String> {
+            if !allow_package_masks {
+                return Vec::new();
+            }
+            let mut seen = BTreeSet::new();
+            cpvs.iter()
+                .filter(|cpv| {
+                    self.available
+                        .metadata(cpv)
+                        .is_some_and(|m| self.package_mask_matches(cpv, m))
+                })
+                .filter(|cpv| seen.insert((*cpv).clone()))
+                .cloned()
+                .collect()
+        };
+        // Portage records each change in _pkg_visibility_check as soon as
+        // autounmask selects the package, so the changes are still reported
+        // when the resolution then fails on something else (a missing
+        // dependency or an unsolved blocker, say): keep that failure and
+        // list the changes the final pass had made.
+        let selected: Vec<String> = if relaxed_outcome.outcome.error.is_none() {
+            relaxed_outcome
                 .plan
                 .iter()
                 .filter_map(|item| match item {
                     ResolverPlanItem::Merge(item) => Some(item.cpv.clone()),
                     ResolverPlanItem::Uninstall { .. } => None,
                 })
-                .collect();
-            relaxed_outcome.outcome.error = Some(ResolveFailure::AutounmaskRequired);
-            unstable_only(&merged)
+                .collect()
         } else {
-            // Portage records a keyword change in _needed_unstable_keywords
-            // as soon as autounmask selects the package, so the change is
-            // still reported when the resolution then fails on something
-            // else (a missing dependency or an unsolved blocker, say): keep
-            // that failure and list the keyword changes the final pass had
-            // made.
-            unstable_only(&relaxed_outcome.selected_before_failure)
+            relaxed_outcome.selected_before_failure.clone()
         };
-        if unstable_keywords.is_empty() {
+        let unstable_keywords = unstable_only(&selected);
+        let p_mask_changes = p_masked_only(&selected);
+        if unstable_keywords.is_empty() && p_mask_changes.is_empty() {
             return None;
         }
+        if relaxed_outcome.outcome.error.is_none() {
+            relaxed_outcome.outcome.error = Some(ResolveFailure::AutounmaskRequired);
+        }
         relaxed_outcome.outcome.unstable_keywords = unstable_keywords;
+        relaxed_outcome.outcome.p_mask_changes = p_mask_changes;
         Some(relaxed_outcome)
     }
 
