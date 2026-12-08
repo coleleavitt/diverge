@@ -1184,16 +1184,22 @@ impl ResolveParams {
                     .any(|prefix| flag.starts_with(prefix.as_str()))
         });
         let mut declared: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
-        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+        // config.setcpv: with EAPI 5's iuse_effective, USE is IUSE_EFFECTIVE
+        // (IUSE plus the profile's implicit IUSE) intersected with the
+        // configured flags, so a package with an empty IUSE_EFFECTIVE has no
+        // USE flags at all.
+        let iuse_effective = eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0"));
+        if iuse_effective {
             declared.extend(self.profile_policy.use_expand.implicit.iter().cloned());
         } else {
             declared.extend(self.profile_policy.use_expand.hidden.iter().cloned());
         }
+        let filtered = iuse_effective || !declared.is_empty();
         flags.extend(
             self.use_flags
                 .iter()
                 .chain(&self.use_expand_flags)
-                .filter(|flag| declared.is_empty() || declared.contains(flag.as_str()))
+                .filter(|flag| !filtered || declared.contains(flag.as_str()))
                 .cloned(),
         );
         apply_use_tokens(&mut flags, policy.flag_tokens.iter().map(String::as_str));
@@ -1214,7 +1220,7 @@ impl ResolveParams {
         }
         flags.extend(policy.force.iter().cloned());
         flags.retain(|flag| !policy.masked.contains(flag));
-        if !declared.is_empty() {
+        if filtered {
             flags.retain(|flag| declared.contains(flag));
         }
         flags
