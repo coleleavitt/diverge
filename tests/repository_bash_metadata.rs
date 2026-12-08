@@ -70,6 +70,27 @@ fn sandbox_supported() -> bool {
 }
 
 #[test]
+fn real_bash_lists_each_eclass_in_inherited_once_it_is_sourced() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        "EAPI=8\ninherit first second\n",
+        &[
+            ("first", "IUSE=first\n"),
+            (
+                "second",
+                "has first ${INHERITED} || die 'first is not inherited'\nif has second ${INHERITED}; then IUSE=too-early; fi\n",
+            ),
+        ],
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let fields = cache_fields(root.path());
+    assert_eq!(fields["IUSE"], "first");
+    assert_eq!(fields["INHERIT"], "first second");
+}
+
+#[test]
 fn real_bash_handles_full_global_eclass_syntax() {
     if !sandbox_supported() {
         return;

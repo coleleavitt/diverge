@@ -1468,6 +1468,29 @@ done
 }
 
 #[test]
+fn inherited_lists_each_eclass_once_it_is_sourced() {
+    // ebuild.sh inherit appends each eclass to INHERITED after sourcing it;
+    // dlang's dub.eclass dies unless `has dlang-single ${INHERITED}`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    write(&dir.path().join("eclass/first.eclass"), "IUSE=first\n");
+    write(
+        &dir.path().join("eclass/second.eclass"),
+        "if has first ${INHERITED}; then\n\tIUSE=seen-first\nfi\nif has second ${INHERITED}; then\n\tIUSE+=\" seen-self\"\nfi\n",
+    );
+    write(
+        &dir.path().join("app-misc/demo/demo-1.ebuild"),
+        "EAPI=8\ninherit first second\n",
+    );
+    regen_md5_cache(dir.path()).expect("regen");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(
+        fields.get("IUSE").map(String::as_str),
+        Some("first seen-first")
+    );
+}
+
+#[test]
 fn case_attribute_and_array_wide_transforms_accumulate_metadata() {
     // Gentoo nginx.eclass uses ${array[*]#+}; LLVM eclasses use array prefix/suffix transforms.
     let dir = tempfile::tempdir().expect("tempdir");

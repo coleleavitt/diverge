@@ -1122,6 +1122,9 @@ inherit() {
 			done
 		fi
 		__dv_append_unique __dv_inherited "${ECLASS}"
+		# ebuild.sh inherit: an eclass is in INHERITED as soon as it is
+		# sourced, so a later eclass of the chain can test for it.
+		contains_word "${ECLASS}" "${INHERITED-}" || INHERITED+=" ${ECLASS}"
 		(( ECLASS_DEPTH == 0 )) && __dv_append_unique __dv_explicit "${ECLASS}"
 
 		shift

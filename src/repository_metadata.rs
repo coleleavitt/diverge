@@ -2766,6 +2766,9 @@ impl Evaluator {
         result?;
 
         if self.loaded_eclasses.insert(name.to_string()) {
+            // ebuild.sh inherit: INHERITED lists each eclass as soon as it
+            // is sourced, so a later eclass of the chain can test for it.
+            append_word(self.vars.entry("INHERITED".to_string()).or_default(), name);
             self.inherited.push(EclassProvenance {
                 name: name.to_string(),
                 md5: digest,
