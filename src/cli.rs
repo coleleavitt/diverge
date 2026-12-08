@@ -1257,9 +1257,6 @@ struct Parser {
     /// given (argparse's "store") or, for the atom-list options, every value
     /// ("append"). [`Parser::parse_opts_checks`] validates them.
     stored_values: BTreeMap<&'static str, Vec<String>>,
-    /// Run the checks `_emerge.actions.run_action` makes before it looks at
-    /// the arguments (the `--pkg-format` check), as the emerge command does.
-    run_action_checks: bool,
     options: EmergeOptions,
     raw_targets: Vec<String>,
     sets: Vec<String>,
@@ -1272,7 +1269,6 @@ impl Parser {
             actions: Vec::new(),
             unrecognized: Vec::new(),
             stored_values: BTreeMap::new(),
-            run_action_checks: false,
             options: EmergeOptions {
                 regex_search_auto: YesNo::Yes,
                 ..EmergeOptions::default()
@@ -2349,52 +2345,20 @@ fn action_for(name: &str) -> Option<EmergeAction> {
 }
 
 impl EmergeRequest {
-    /// Parses an emerge-style argument list (excluding argv[0]). It rejects a
-    /// qualified target that is not a valid atom, since `targets` is built
-    /// from those; a name without a category is resolved later, so it is left
-    /// to `validate_targets`, which `run` applies after merging
-    /// `EMERGE_DEFAULT_OPTS`.
+    /// Parses an emerge-style argument list (excluding argv[0]) the way
+    /// `_emerge.main.parse_opts` does, then checks its arguments as
+    /// `run_action` does ([`Self::argument_checks`]). The emerge command also
+    /// makes run_action's --pkg-format check
+    /// ([`Self::parse_with_default_opts`]); this library entry point leaves
+    /// that configuration check out.
     pub fn parse<I, S>(args: I) -> Result<Self, CliError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let request = Self::parse_options(args)?;
-        if request.action.takes_targets() && !request.action.validates_own_targets(&request.options)
-        {
-            for target in &request.raw_targets {
-                if !is_deferred_package_name(target) {
-                    check_target(target)?;
-                }
-            }
-        }
+        let request = parse_args(args)?.finish()?;
+        request.argument_checks()?;
         Ok(request)
-    }
-
-    /// Parses an argument list the way `_emerge.main.parse_opts` does, without
-    /// the target check: emerge checks targets only in `actions.run_action`,
-    /// after `EMERGE_DEFAULT_OPTS` is merged and the options are validated.
-    /// A target that is not a valid atom is left out of `targets` (it stays in
-    /// `raw_targets`); call `validate_targets` before acting on the request.
-    pub fn parse_options<I, S>(args: I) -> Result<Self, CliError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        parse_args(args)?.finish()
-    }
-
-    /// Parses the arguments of the emerge command itself: as [`Self::parse`],
-    /// plus the checks `_emerge.actions.run_action` makes before it reads the
-    /// arguments (an unsupported `--pkg-format`).
-    pub fn parse_emerge_command<I, S>(args: I) -> Result<Self, CliError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut parser = parse_args(args)?;
-        parser.run_action_checks = true;
-        parser.finish()
     }
 
     /// emerge_main's first `parse_opts(args, silent=True)`, made before the
@@ -2424,36 +2388,72 @@ impl EmergeRequest {
     }
 
     /// Parses command-line arguments with an explicit `EMERGE_DEFAULT_OPTS`
-    /// value. Defaults are shell-split and prepended, unless the command line
-    /// enables `--ignore-default-opts` (including via an abbreviation). Like
-    /// `parse_options`, this leaves the target check to `validate_targets`.
+    /// value, as emerge_main's second parse does. Defaults are shell-split
+    /// and prepended, unless the command line enables `--ignore-default-opts`
+    /// (including via an abbreviation). `run_action`'s checks
+    /// ([`Self::run_action_checks`]) follow, as for [`Self::parse`].
     pub fn parse_with_default_opts<I, S>(args: I, default_opts: &str) -> Result<Self, CliError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        parse_with_default_opts(args, default_opts, false)
+        let request = parse_with_default_opts(args, default_opts)?;
+        request.run_action_checks()?;
+        Ok(request)
     }
 
-    /// [`Self::parse_with_default_opts`] for the emerge command, with the
-    /// checks of [`Self::parse_emerge_command`].
-    pub fn parse_emerge_command_with_default_opts<I, S>(
-        args: I,
-        default_opts: &str,
-    ) -> Result<Self, CliError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        parse_with_default_opts(args, default_opts, true)
+    /// The checks `_emerge.actions.run_action` makes on the parsed request
+    /// before it acts, in its order: an unsupported `--pkg-format`
+    /// (emerge_main answers --help, --moo and --status before run_action),
+    /// then [`Self::argument_checks`].
+    pub fn run_action_checks(&self) -> Result<(), CliError> {
+        // parse_opts stores an argument option only when its value is
+        // non-empty, so `--pkg-format=` leaves it unset.
+        if !matches!(
+            self.action,
+            EmergeAction::Help | EmergeAction::Moo | EmergeAction::Status
+        ) && let Some(format) = self.options.pkg_format.as_deref()
+            && !format.is_empty()
+            && !SUPPORTED_BINPKG_FORMATS.contains(&format)
+        {
+            return Err(CliError::UnsupportedPkgFormat(format.to_string()));
+        }
+        self.argument_checks()
+    }
+
+    /// run_action's argument checks, in its order: missing search terms,
+    /// the --info arguments, stray targets of actions that take none, then
+    /// the package targets ([`Self::validate_targets`]).
+    pub fn argument_checks(&self) -> Result<(), CliError> {
+        if self.action == EmergeAction::Search && self.raw_targets.is_empty() {
+            return Err(CliError::MissingSearchTerm);
+        }
+        // run_action checks every argument of --info with
+        // is_valid_package_atom and aborts on the first invalid one, as it
+        // does for the package actions.
+        if self.action == EmergeAction::Info {
+            for target in &self.raw_targets {
+                parse_target_atom(target)?;
+            }
+        }
+        // Actions that take neither atoms nor free terms reject stray
+        // targets, unless a package set was given (e.g. `--depclean @world`).
+        if !self.action.takes_targets()
+            && !self.action.takes_free_terms()
+            && !self.action.ignores_targets()
+            && let Some(target) = self.raw_targets.first()
+            && (self.sets.is_empty() || self.action == EmergeAction::Info)
+        {
+            return Err(CliError::UnexpectedTarget {
+                action: self.action,
+                target: target.clone(),
+            });
+        }
+        self.validate_targets()
     }
 }
 
-fn parse_with_default_opts<I, S>(
-    args: I,
-    default_opts: &str,
-    run_action_checks: bool,
-) -> Result<EmergeRequest, CliError>
+fn parse_with_default_opts<I, S>(args: I, default_opts: &str) -> Result<EmergeRequest, CliError>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -2472,9 +2472,7 @@ where
         tmpcmdline = split_default_opts(default_opts)?;
     }
     tmpcmdline.extend(args);
-    let mut parser = parse_args(tmpcmdline)?;
-    parser.run_action_checks = run_action_checks;
-    parser.finish()
+    parse_args(tmpcmdline)?.finish()
 }
 
 impl Parser {
@@ -2537,30 +2535,13 @@ impl Parser {
     fn finish(mut self) -> Result<EmergeRequest, CliError> {
         normalize_options(&mut self.options);
         let action = self.parse_opts_checks(false)?;
-        // _emerge.main.emerge_main answers --help, --moo and --status before
-        // it loads the config; every other action reaches run_action, which rejects a
-        // --pkg-format not in portage.const.SUPPORTED_BINPKG_FORMATS
-        // before the search terms or the atoms are looked at.
-        // parse_opts stores an argument option only when its value is
-        // non-empty, so `--pkg-format=` leaves it unset.
-        if self.run_action_checks
-            && !matches!(
-                action,
-                EmergeAction::Help | EmergeAction::Moo | EmergeAction::Status
-            )
-            && let Some(format) = self.options.pkg_format.as_deref()
-            && !format.is_empty()
-            && !SUPPORTED_BINPKG_FORMATS.contains(&format)
-        {
-            return Err(CliError::UnsupportedPkgFormat(format.to_string()));
-        }
-        finish(
+        Ok(finish(
             action,
             self.options,
             self.raw_targets,
             self.sets,
             self.raw_args,
-        )
+        ))
     }
 }
 
@@ -2660,7 +2641,7 @@ fn finish(
     raw_targets: Vec<String>,
     sets: Vec<String>,
     raw_args: Vec<String>,
-) -> Result<EmergeRequest, CliError> {
+) -> EmergeRequest {
     // action_search takes every positional argument as a search key: an
     // '@' key is a category search (search._iter_search), not a set.
     let (raw_targets, sets) = if action == EmergeAction::Search {
@@ -2668,32 +2649,6 @@ fn finish(
     } else {
         (raw_targets, sets)
     };
-    if action == EmergeAction::Search && raw_targets.is_empty() {
-        return Err(CliError::MissingSearchTerm);
-    }
-
-    // run_action checks every argument of --info with is_valid_package_atom
-    // and aborts on the first invalid one, as it does for the package actions.
-    if action == EmergeAction::Info {
-        for target in &raw_targets {
-            parse_target_atom(target)?;
-        }
-    }
-
-    // Actions that take neither atoms nor free terms reject stray targets,
-    // unless a package set was given (e.g. `--depclean @world`).
-    if !action.takes_targets()
-        && !action.takes_free_terms()
-        && !action.ignores_targets()
-        && let Some(target) = raw_targets.first()
-        && (sets.is_empty() || action == EmergeAction::Info)
-    {
-        return Err(CliError::UnexpectedTarget {
-            action,
-            target: target.clone(),
-        });
-    }
-
     let targets = if action.takes_targets() {
         // Invalid targets are reported by `validate_targets` alone.
         raw_targets
@@ -2704,14 +2659,14 @@ fn finish(
         Vec::new()
     };
 
-    Ok(EmergeRequest {
+    EmergeRequest {
         action,
         options,
         targets,
         raw_targets,
         sets,
         raw_args,
-    })
+    }
 }
 
 fn parse_target_atom(target: &str) -> Result<Option<Atom>, CliError> {

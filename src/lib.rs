@@ -175,16 +175,14 @@ where
         .variables
         .get("EMERGE_DEFAULT_OPTS")
         .map_or("", String::as_str);
-    // run_action: the --pkg-format check (in the parse), then action_search's
-    // missing search terms, then the target check.
-    let request =
-        match cli::EmergeRequest::parse_emerge_command_with_default_opts(argv, default_opts)
-            .and_then(|request| request.validate_targets().map(|()| request))
-        {
-            Ok(request) => request,
-            Err(cli::CliError::MissingSearchTerm) => return Ok(missing_search_terms()),
-            Err(error) => return cli_failure(error),
-        };
+    // The second parse_opts, then run_action's checks (EmergeRequest::
+    // run_action_checks): --pkg-format, action_search's missing search
+    // terms, then the targets.
+    let request = match cli::EmergeRequest::parse_with_default_opts(argv, default_opts) {
+        Ok(request) => request,
+        Err(cli::CliError::MissingSearchTerm) => return Ok(missing_search_terms()),
+        Err(error) => return cli_failure(error),
+    };
 
     let color_mode = match request.options.color {
         cli::YesNo::Yes => color::ColorMode::Always,

@@ -776,7 +776,7 @@ fn unsupported_pkg_format_aborts_the_emerge_command() {
         &["--pkg-format=foo", "--moo"],
     ] {
         assert!(
-            EmergeRequest::parse_emerge_command(args.iter().copied()).is_ok(),
+            EmergeRequest::parse(args.iter().copied()).is_ok(),
             "{args:?}"
         );
     }
