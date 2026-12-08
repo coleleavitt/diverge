@@ -1298,11 +1298,11 @@ impl Session {
         };
         params = params.with_argument_atoms(parsed_target_atoms(
             &targets.targets,
-            crate::session_targets::ExpandedTarget::from_argument,
+            crate::session_targets::ExpandedTarget::named_by_argument,
         ));
         params = params.with_set_argument_atoms(parsed_target_atoms(
             &targets.targets,
-            crate::session_targets::ExpandedTarget::from_any_set,
+            crate::session_targets::ExpandedTarget::named_by_any_set,
         ));
         let resolver =
             Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
@@ -11994,7 +11994,7 @@ fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
 fn set_target_atoms(targets: &[crate::session_targets::ExpandedTarget]) -> Vec<String> {
     targets
         .iter()
-        .filter(|target| target.from_any_set())
+        .filter(|target| target.named_by_any_set())
         .map(|target| target.atom.clone())
         .collect()
 }

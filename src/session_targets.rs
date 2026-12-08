@@ -53,12 +53,12 @@ impl ExpandedTarget {
     }
 
     /// Whether an atom argument (`AtomArg`) named this target.
-    pub fn from_argument(&self) -> bool {
+    pub fn named_by_argument(&self) -> bool {
         self.origins.contains(&TargetOrigin::Argument)
     }
 
     /// Whether an `@set` argument (`SetArg`) named this target.
-    pub fn from_any_set(&self) -> bool {
+    pub fn named_by_any_set(&self) -> bool {
         self.origins
             .iter()
             .any(|origin| matches!(origin, TargetOrigin::Set(_)))
