@@ -1271,11 +1271,7 @@ impl ResolveParams {
         cpv: &str,
         metadata: &crate::dbapi::PackageMetadata,
     ) -> BTreeSet<String> {
-        let PackageUsePolicy {
-            mut force, masked, ..
-        } = self.package_use_policy(cpv, metadata);
-        force.extend(masked);
-        force
+        self.package_use_policy(cpv, metadata).forced_flags()
     }
 
     /// The package.use tokens, forced flags and masked flags the repository
@@ -1957,6 +1953,14 @@ struct PackageUsePolicy {
     flag_tokens: Vec<String>,
     force: BTreeSet<String>,
     masked: BTreeSet<String>,
+}
+
+impl PackageUsePolicy {
+    /// The flags Portage treats as forced (`use.force` plus `use.mask`), the
+    /// `forced_flags` of `depgraph._reinstall_for_flags`.
+    fn forced_flags(&self) -> BTreeSet<String> {
+        self.force.union(&self.masked).cloned().collect()
+    }
 }
 
 /// Everything `ResolveParams::package_use_policy` reads from a package:
@@ -2651,8 +2655,7 @@ impl<'a> Resolver<'a> {
 
     /// `ResolveParams::forced_flags_for`, from the cached USE policy.
     fn forced_flags_for(&self, cpv: &str, metadata: &PackageMetadata) -> BTreeSet<String> {
-        let policy = self.package_use_policy(cpv, metadata);
-        policy.force.union(&policy.masked).cloned().collect()
+        self.package_use_policy(cpv, metadata).forced_flags()
     }
 
     fn package_use_policy(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<PackageUsePolicy> {
