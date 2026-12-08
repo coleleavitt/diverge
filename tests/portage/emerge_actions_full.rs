@@ -937,7 +937,9 @@ fn profile_set_packages_are_clean_and_depclean_roots_without_redefining_system()
     assert!(!preview.contains("app-misc/keep-1"), "{preview}");
     assert!(preview.contains("app-misc/drop-1"), "{preview}");
     assert_eq!(session.clean_action().unwrap(), ["app-misc/drop-1"]);
-    assert_eq!(session.list_sets(), "security\nselected\nsystem\nworld\n");
+    // No sets.conf in the root: SetConfig.getSets() is empty
+    // (_emerge/actions.py:4111-4115, _sets/__init__.py load_default_config).
+    assert_eq!(session.list_sets(), "");
 }
 
 #[test]

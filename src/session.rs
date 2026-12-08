@@ -10560,15 +10560,21 @@ impl Session {
         crate::sets::WorldFile::parse(&content).atoms().to_vec()
     }
 
-    /// Port of `emerge --list-sets`: lists the known package set names.
+    /// `emerge --list-sets` (_emerge/actions.py:4111-4115): the names of
+    /// `root_config.sets`, which is `setconfig.getSets()`, sorted.
     pub fn list_sets(&self) -> String {
-        let mut sets = vec!["security", "selected", "system", "world"];
-        sets.sort_unstable();
-        let mut out = String::new();
-        for s in sets {
-            out.push_str(&format!("{s}\n"));
-        }
-        out
+        let names = crate::sets_conf::set_names(&crate::sets_conf::SetConfigInputs {
+            config_root: &self.config_root,
+            eprefix: &self.eprefix,
+            eroot: &self.eroot,
+            repositories: self
+                .repos
+                .iter()
+                .map(|repo| (repo.name.clone(), repo.location.clone()))
+                .collect(),
+            installed: &self.installed,
+        });
+        names.into_iter().map(|name| format!("{name}\n")).collect()
     }
 
     /// Port of a minimal `emerge --info`: key configuration variables.

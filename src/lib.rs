@@ -36,6 +36,7 @@ mod session_phase_env;
 mod session_repo_revisions;
 mod session_targets;
 pub mod sets;
+mod sets_conf;
 pub mod socks5;
 pub mod status;
 pub mod sync;
