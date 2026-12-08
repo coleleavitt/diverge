@@ -1033,10 +1033,11 @@ impl Session {
         }
         let available = self.resolver_available(request);
         let params = self.resolve_params(request);
+        let set_atoms = set_target_atoms(&self.expand_request_targets_with_origin(request)?);
         let mut outcome = resolved.outcome;
         outcome.mergelist = resolver_plan_merges(&resolved.plan);
         Ok(crate::session_targets::package_identities(
-            self, request, &available, &params, &outcome,
+            self, request, &available, &params, &set_atoms, &outcome,
         ))
     }
 
@@ -1844,7 +1845,9 @@ impl Session {
         let mut resolved_plan = resolver.resolve_plan(&targets);
         let mut resolved = resolver.resolve_candidates(&targets);
         resolved_plan.outcome.mergelist = resolver_plan_merges(&resolved_plan.plan);
-        if request.options.onlydeps && resolved_plan.outcome.error.is_none() {
+        // Portage never merges an --onlydeps argument package, failed or not
+        // (as resolve_with_target_context removes them).
+        if request.options.onlydeps {
             crate::session_targets::remove_requested_targets(
                 request,
                 &set_atoms,

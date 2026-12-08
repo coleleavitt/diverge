@@ -236,6 +236,7 @@ pub(crate) fn package_identities(
     request: &EmergeRequest,
     available: &PackageDb,
     params: &ResolveParams,
+    set_atoms: &[String],
     outcome: &ResolveOutcome,
 ) -> Vec<PackageIdentity> {
     if !session.has_target_root() {
@@ -247,7 +248,7 @@ pub(crate) fn package_identities(
     }
 
     let planned: HashSet<&str> = outcome.mergelist.iter().map(String::as_str).collect();
-    let requested = requested_cpvs(request, &[], available, &outcome.mergelist);
+    let requested = requested_cpvs(request, set_atoms, available, &outcome.mergelist);
     let mut roles = BTreeMap::<String, BTreeSet<RootRole>>::new();
     let mut stack = Vec::new();
     for cpv in requested {

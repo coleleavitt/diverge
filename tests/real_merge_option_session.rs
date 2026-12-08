@@ -303,6 +303,33 @@ fn target_root_plans_running_dependencies_but_real_execution_fails_closed() {
     );
 }
 
+// select_files gives every argument, SetArg included, the same treatment,
+// so a package named by an @set argument is a requested package of the
+// target root and its BDEPEND goes to the running root, as for an atom
+// argument (depgraph.py _add_pkg_deps / --root-deps).
+#[test]
+fn target_root_set_argument_plans_running_dependencies() {
+    let config = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let repo = write_base(config.path());
+    write_package(&repo, "dev-libs/build-tool-1", "");
+    write_package(&repo, "app-misc/target-1", "BDEPEND=dev-libs/build-tool\n");
+    let sets = config.path().join("etc/portage/sets");
+    std::fs::create_dir_all(&sets).unwrap();
+    std::fs::write(sets.join("mine"), "app-misc/target\n").unwrap();
+    let session = diverge::session::Session::load(config.path(), target.path()).unwrap();
+    let request = diverge::parse(["--root-deps", "@mine"]).unwrap();
+
+    let identities = session.resolve_identities(&request).unwrap();
+    assert!(
+        identities.iter().any(|identity| {
+            identity.cpv == "dev-libs/build-tool-1"
+                && identity.root == diverge::dbapi::RootRole::Running
+        }),
+        "{identities:?}"
+    );
+}
+
 #[test]
 fn emptytree_fetchonly_treats_installed_dependencies_as_absent() {
     let dir = tempfile::tempdir().unwrap();
