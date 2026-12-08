@@ -1926,6 +1926,8 @@ pub struct Resolver<'a> {
     /// and the params are fixed for a resolver, so the answer is too
     /// (Portage memoizes selection the same way in `_highest_pkg_cache`).
     visible_matches: RefCell<HashMap<AtomKey, Rc<[String]>>>,
+    /// `matching_available_for` per (atom, required IUSE).
+    available_matches_for: RefCell<HashMap<AtomKey, Rc<[String]>>>,
     /// `match_atom` of the available and installed dbs per atom.
     available_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
     installed_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
@@ -1956,6 +1958,21 @@ const MAX_BACKTRACK: usize = 16;
 type SlotKey = (String, String);
 /// An atom with the IUSE its USE deps require, as selections are keyed.
 type AtomKey = (Atom, BTreeSet<String>);
+/// The packages `resolve_or_choices` counts as already in the graph: the
+/// selected packages other than the choices' owner, plus the argument
+/// packages and the providers earlier choices of the owner committed to.
+struct Committed<'s> {
+    selected: &'s BTreeSet<String>,
+    owner: &'s str,
+    added: BTreeSet<String>,
+}
+
+impl Committed<'_> {
+    fn contains(&self, cpv: &str) -> bool {
+        self.added.contains(cpv) || (cpv != self.owner && self.selected.contains(cpv))
+    }
+}
+
 /// A package's plain dependency atoms and the branches of each of its
 /// `|| ( ... )` groups (`GraphBuilder::dependency_parts`).
 type DependencyParts = (Vec<DependencyAtom>, Vec<Vec<Vec<DependencyAtom>>>);
@@ -2272,6 +2289,7 @@ impl<'a> Resolver<'a> {
             overridden_visibility: RefCell::default(),
             repository_masks: RefCell::new(HashMap::new()),
             visible_matches: RefCell::new(HashMap::new()),
+            available_matches_for: RefCell::default(),
             available_atom_matches: RefCell::default(),
             installed_atom_matches: RefCell::default(),
             slot_op_bindings: RefCell::default(),
@@ -2679,6 +2697,22 @@ impl<'a> Resolver<'a> {
     }
 
     fn matching_available_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
+        let key = (atom.clone(), required_iuse.clone());
+        if let Some(cached) = self.available_matches_for.borrow().get(&key) {
+            return cached.to_vec();
+        }
+        let matches = self.compute_matching_available_for(atom, required_iuse);
+        self.available_matches_for
+            .borrow_mut()
+            .insert(key, Rc::from(matches.as_slice()));
+        matches
+    }
+
+    fn compute_matching_available_for(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> Vec<String> {
         let mut structural = atom.clone();
         structural.use_deps = None;
         // _iter_match_pkgs_atom calls _pkg -> aux_get for every cpv of the
@@ -7160,22 +7194,19 @@ impl GraphBuilder<'_> {
             self.argument_packages();
             return;
         }
-        let mut committed: BTreeSet<String> = self
-            .selected
-            .iter()
-            .filter(|cpv| cpv.as_str() != owner)
-            .cloned()
-            .collect();
         // depgraph._resolve adds every argument's package to the graph before
         // _create_graph expands any dependency, so dep_zapdeps already finds
         // a later argument's package in the graph.
         let argument_packages = self.argument_packages();
-        committed.extend(
-            argument_packages
+        let mut committed = Committed {
+            selected: &self.selected,
+            owner,
+            added: argument_packages
                 .iter()
                 .filter(|cpv| cpv.as_str() != owner)
-                .cloned(),
-        );
+                .cloned()
+                .collect(),
+        };
         for (index, branches) in or_choices.iter().enumerate() {
             let key = (owner.to_string(), index);
             let viable = self.viable_branch_indices(branches);
@@ -7191,7 +7222,7 @@ impl GraphBuilder<'_> {
                 if dependency.blocker.is_none()
                     && let Some(cpv) = self.select_dependency(dependency)
                 {
-                    committed.insert(cpv);
+                    committed.added.insert(cpv);
                 }
             }
             out.extend(chosen);
@@ -7208,7 +7239,7 @@ impl GraphBuilder<'_> {
         depth: usize,
         branches: &[Vec<DependencyAtom>],
         viable: &BTreeSet<usize>,
-        committed: &BTreeSet<String>,
+        committed: &Committed<'_>,
         all_choices: &[Vec<Vec<DependencyAtom>>],
         index: usize,
     ) -> (usize, Vec<DependencyAtom>) {
@@ -7388,7 +7419,7 @@ impl GraphBuilder<'_> {
     /// dep needs a flag the highest match has in use.mask enabled (or in
     /// use.force, and not masked, disabled) clears all_use_unmasked and goes
     /// to `other` (None here, like a choice that is not all_available).
-    fn unsat_use_bin(&self, atoms: &[DependencyAtom], committed: &BTreeSet<String>) -> Option<u8> {
+    fn unsat_use_bin(&self, atoms: &[DependencyAtom], committed: &Committed<'_>) -> Option<u8> {
         let mut all_use_satisfied = true;
         let mut all_installed_slots = true;
         for dependency in atoms
@@ -7571,7 +7602,7 @@ impl GraphBuilder<'_> {
     /// new-style virtuals here, but it sees them expanded into their own
     /// dependencies (_expand_new_virtuals), which this port does not do, so
     /// a virtual atom is judged like any other package.
-    fn choice_in_graph(&self, branch: &[DependencyAtom], committed: &BTreeSet<String>) -> bool {
+    fn choice_in_graph(&self, branch: &[DependencyAtom], committed: &Committed<'_>) -> bool {
         branch.iter().all(|dependency| {
             dependency.blocker.is_some()
                 || self
@@ -7654,7 +7685,7 @@ impl GraphBuilder<'_> {
     fn promote_preferred<'b>(
         &self,
         mut choices: Vec<(usize, &'b Vec<DependencyAtom>)>,
-        committed: &BTreeSet<String>,
+        committed: &Committed<'_>,
         owner: &str,
         depth: usize,
     ) -> Vec<(usize, &'b Vec<DependencyAtom>)> {
@@ -7795,7 +7826,7 @@ impl GraphBuilder<'_> {
     fn unsat_use_choice_bin(
         &self,
         branch: &[DependencyAtom],
-        committed: &BTreeSet<String>,
+        committed: &Committed<'_>,
     ) -> Option<ChoiceBin> {
         let mut all_use_satisfied = true;
         let mut all_use_unmasked = true;
@@ -8889,13 +8920,31 @@ impl GraphBuilder<'_> {
     /// declare a `:=`/`:slot=` dep on its cp bound to a different sub-slot, and
     /// add the available rebuild of that dependent to the merge graph.
     fn apply_slot_operator_rebuilds(&mut self) -> Result<(), ResolveFailure> {
+        // Visits the lowest selected cpv not scanned yet, again after every
+        // step, as packages the rebuilds expand join `selected`. Every
+        // selected cpv up to `cursor` is scanned while `selected` keeps the
+        // size it had there (it only grows), so the search resumes after it.
         let mut scanned = BTreeSet::new();
-        while let Some(dep_cpv) = self
-            .selected
-            .iter()
-            .find(|cpv| !scanned.contains(*cpv))
-            .cloned()
-        {
+        let mut cursor: Option<(String, usize)> = None;
+        loop {
+            let resume = cursor
+                .as_ref()
+                .filter(|(_, size)| *size == self.selected.len())
+                .map(|(cpv, _)| cpv);
+            let next = match resume {
+                Some(last) => self
+                    .selected
+                    .range::<String, _>((
+                        std::ops::Bound::Excluded(last),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .find(|cpv| !scanned.contains(*cpv)),
+                None => self.selected.iter().find(|cpv| !scanned.contains(*cpv)),
+            };
+            let Some(dep_cpv) = next.cloned() else {
+                break;
+            };
+            cursor = Some((dep_cpv.clone(), self.selected.len()));
             scanned.insert(dep_cpv.clone());
             let Some(new_sub) = self.resolver.available_sub_slot(&dep_cpv) else {
                 continue;
