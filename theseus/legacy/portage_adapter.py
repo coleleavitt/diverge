@@ -25,6 +25,7 @@ very same files (the port adapter runs this mode; it never resolves here).
 """
 
 import base64
+import fcntl
 import grp
 import hashlib
 import json
@@ -455,6 +456,14 @@ def host_root():
     return root
 
 
+def host_lock(root):
+    """The lock every host case holds while it runs, legacy and port alike.
+    The snapshot is one writable tree: two emerge runs at once wait on each
+    other's vdb lock (FakeVartree.sync prints "waiting for lock on ...") and
+    write the same depcache, so concurrent cases change each other's output."""
+    return root.rstrip("/") + ".lock"
+
+
 def host_env(root):
     """emerge_env on the snapshot run as a prefix: its own repos.conf names the
     repositories (copied into it), and every cache Portage writes stays inside."""
@@ -466,14 +475,16 @@ def host_env(root):
 def run_host(case):
     """bin/emerge on the copy of this machine, read-only commands only."""
     root = host_root()
-    proc = subprocess.run(
-        [sys.executable, EMERGE, *case.get("args", [])],
-        cwd=root,
-        env=host_env(root),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=140,
-    )
+    with open(host_lock(root), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proc = subprocess.run(
+            [sys.executable, EMERGE, *case.get("args", [])],
+            cwd=root,
+            env=host_env(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=140,
+        )
     out = proc.stdout.decode("utf-8", "replace")
     err = proc.stderr.decode("utf-8", "replace")
     return [
@@ -589,7 +600,7 @@ def main():
                 elif mode_materialize and case.get("kind") == "host":
                     # The snapshot is shared and kept: the port must not delete it.
                     root = host_root()
-                    answer = {"eprefix": root, "env": host_env(root), "keep": True}
+                    answer = {"eprefix": root, "env": host_env(root), "keep": True, "lock": host_lock(root)}
                 elif mode_materialize:
                     eprefix, repositories = materialize(case)
                     answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
