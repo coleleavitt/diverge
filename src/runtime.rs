@@ -44,6 +44,11 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     handle().block_on(future)
 }
 
+/// Waits `duration` on the runtime's timer, from synchronous code.
+pub fn sleep(duration: std::time::Duration) {
+    block_on(async { tokio::time::sleep(duration).await });
+}
+
 /// Polls both futures on the current task until both finish (tokio's `join!`
 /// without the proc-macro feature). Neither needs to be `'static`, so a
 /// child's stdin writer can borrow the caller's buffer.
