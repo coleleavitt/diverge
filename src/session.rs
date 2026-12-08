@@ -7370,10 +7370,15 @@ impl Session {
             ));
         }
         self.prepare_quickpkg_direct(request)?;
+        // PORTAGE_REPO_REVISIONS is computed once per package for all of its
+        // phases (config.configdict["pkg"]); the session's own spawners hold
+        // that state, so this wrapper does not compute it a second time.
         let mut session_spawner = BorrowedSessionPhaseSpawner {
             inner: spawner,
-            environment: self
-                .session_phase_environment(self.phase_environment_for_request(request)),
+            environment: crate::session_phase_env::SessionPhaseEnvironment {
+                repo_revisions: Default::default(),
+                ..self.session_phase_environment(self.phase_environment_for_request(request))
+            },
         };
 
         let resolve_started = std::time::Instant::now();
