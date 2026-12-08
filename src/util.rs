@@ -129,6 +129,22 @@ pub fn grabdict(content: &str, incremental: bool, empty: bool) -> BTreeMap<Strin
     dict
 }
 
+/// Port of `prune_incremental` (package/ebuild/_config/helper.py:51-70):
+/// drops the tokens before the last `*` or `-*` and keeps the rest, negative
+/// tokens included, for a lazily evaluated incremental such as
+/// ACCEPT_LICENSE. A trailing `-*` stays, so an empty result still means
+/// "nothing configured".
+pub fn prune_incremental(tokens: &[String]) -> &[String] {
+    match tokens
+        .iter()
+        .rposition(|token| token == "*" || token == "-*")
+    {
+        Some(last) if tokens[last] == "-*" && last + 1 < tokens.len() => &tokens[last + 1..],
+        Some(last) => &tokens[last..],
+        None => tokens,
+    }
+}
+
 /// Port of `portage.util.stack_lists` (incremental): stacks lists with later
 /// entries preferred, supporting `-value` removal and `-*` clear. Preserves
 /// first-seen order of surviving tokens, matching upstream's dict semantics.

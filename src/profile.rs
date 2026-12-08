@@ -357,8 +357,6 @@ pub struct RepositoryPolicySet {
 /// Invalid license-group graph or reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LicenseGroupError {
-    Undefined(String),
-    Empty(String),
     Cycle { path: Vec<String> },
     NegativeMember { group: String, member: String },
 }
@@ -366,8 +364,6 @@ pub enum LicenseGroupError {
 impl fmt::Display for LicenseGroupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Undefined(name) => write!(f, "undefined license group @{name}"),
-            Self::Empty(name) => write!(f, "empty license group @{name}"),
             Self::Cycle { path } => write!(
                 f,
                 "circular license group {}",
@@ -641,12 +637,15 @@ fn expand_license_token(
         path.push(group.to_string());
         return Err(LicenseGroupError::Cycle { path });
     }
-    let members = groups
-        .get(group)
-        .ok_or_else(|| LicenseGroupError::Undefined(group.to_string()))?;
-    if members.is_empty() {
-        return Err(LicenseGroupError::Empty(group.to_string()));
-    }
+    // _expandLicenseToken (LicenseManager.py:110-116): an undefined or empty
+    // group stays the literal `@group` token, which names no license, so it
+    // accepts or refuses nothing (the default ACCEPT_LICENSE's `-@EULA` on a
+    // profile without @EULA). Portage also warns "Undefined license group"
+    // once when other groups exist; that warning is not ported.
+    let Some(members) = groups.get(group).filter(|members| !members.is_empty()) else {
+        expanded.push(token.to_string());
+        return Ok(());
+    };
     traversed.push(group.to_string());
     let start = expanded.len();
     for member in members {
