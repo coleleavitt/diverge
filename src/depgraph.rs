@@ -1871,6 +1871,8 @@ impl PreparedAtoms {
 struct PackageCaches {
     /// `Resolver::effective_use_for` of an available ebuild.
     uses: RefCell<HashMap<String, Rc<BTreeSet<String>>>>,
+    /// `Resolver::effective_use_for` of an installed package.
+    installed_uses: RefCell<HashMap<String, Rc<BTreeSet<String>>>>,
     /// `Resolver::policy_rejection`.
     rejections: RefCell<HashMap<String, Option<PolicyRejection>>>,
 }
@@ -1929,6 +1931,13 @@ pub struct Resolver<'a> {
     installed_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
     /// `installed_slot_op_bindings` per dependency cp.
     slot_op_bindings: RefCell<HashMap<String, Rc<[SlotOpBinding]>>>,
+    /// `installed_dependency_metadata` per installed cpv.
+    dynamic_metadata: RefCell<HashMap<String, Option<Rc<PackageMetadata>>>>,
+    /// `GraphBuilder::dependency_parts` per (cpv, whether it is the
+    /// installed package, whether argument test deps are included).
+    dependency_parts: RefCell<HashMap<(String, bool, bool), Rc<DependencyPartsResult>>>,
+    /// `equiv_ebuild_visible` per installed cpv.
+    equiv_visible: RefCell<HashMap<String, bool>>,
     /// `installed_satisfies_for` per (atom, required IUSE).
     installed_satisfied: RefCell<HashMap<AtomKey, bool>>,
     /// The slot of every installed package (`installed_slot_keys`).
@@ -1947,6 +1956,10 @@ const MAX_BACKTRACK: usize = 16;
 type SlotKey = (String, String);
 /// An atom with the IUSE its USE deps require, as selections are keyed.
 type AtomKey = (Atom, BTreeSet<String>);
+/// A package's plain dependency atoms and the branches of each of its
+/// `|| ( ... )` groups (`GraphBuilder::dependency_parts`).
+type DependencyParts = (Vec<DependencyAtom>, Vec<Vec<Vec<DependencyAtom>>>);
+type DependencyPartsResult = Result<DependencyParts, ResolveFailure>;
 /// An installed package's `:=` binding: (installed cpv, slot, sub-slot).
 type SlotOpBinding = (String, String, String);
 type ChoiceKey = (String, usize);
@@ -2262,6 +2275,9 @@ impl<'a> Resolver<'a> {
             available_atom_matches: RefCell::default(),
             installed_atom_matches: RefCell::default(),
             slot_op_bindings: RefCell::default(),
+            dynamic_metadata: RefCell::default(),
+            dependency_parts: RefCell::default(),
+            equiv_visible: RefCell::default(),
             installed_satisfied: RefCell::default(),
             installed_slot_keys: std::cell::OnceCell::new(),
         }
@@ -2288,22 +2304,27 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// `ResolveParams::effective_use_for`, with the package's USE policy
-    /// computed once per resolver, and the whole answer once per ebuild of
-    /// the available db (the resolver's params and db are fixed).
+    /// `ResolveParams::effective_use    /// `ResolveParams::effective_use_for`, with the package's USE policy
+    /// computed once per resolver, and the whole answer once per package of
+    /// the available or installed db (the resolution's params and the
+    /// packages' metadata are fixed).
     fn effective_use_for(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<BTreeSet<String>> {
-        let available = self
-            .available
-            .metadata(cpv)
-            .is_some_and(|stored| std::ptr::eq(stored, metadata));
-        if !available {
+        let stored_in = |db: &PackageDb| {
+            db.metadata(cpv)
+                .is_some_and(|stored| std::ptr::eq(stored, metadata))
+        };
+        let caches = self.package_caches(cpv);
+        let uses = if stored_in(self.available) {
+            &caches.uses
+        } else if stored_in(self.installed) {
+            &caches.installed_uses
+        } else {
             return Rc::new(self.effective_use_with_overrides(
                 cpv,
                 metadata,
                 self.params.use_overrides.get(cpv),
             ));
-        }
-        let uses = &self.package_caches(cpv).uses;
+        };
         if let Some(cached) = uses.borrow().get(cpv) {
             return Rc::clone(cached);
         }
@@ -3554,6 +3575,23 @@ impl<'a> Resolver<'a> {
     /// live EAPI has no slot operators, or either EAPI is unsupported, the
     /// installed metadata is kept.
     pub(crate) fn installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
+        self.installed_dependency_metadata_shared(cpv)
+            .map(|metadata| (*metadata).clone())
+    }
+
+    /// [`Self::installed_dependency_metadata`], computed once per cpv.
+    fn installed_dependency_metadata_shared(&self, cpv: &str) -> Option<Rc<PackageMetadata>> {
+        if let Some(metadata) = self.dynamic_metadata.borrow().get(cpv) {
+            return metadata.clone();
+        }
+        let metadata = self.compute_installed_dependency_metadata(cpv).map(Rc::new);
+        self.dynamic_metadata
+            .borrow_mut()
+            .insert(cpv.to_string(), metadata.clone());
+        metadata
+    }
+
+    fn compute_installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
         let installed = self.installed.metadata(cpv)?;
         if !self.params.dynamic_deps {
             return Some(installed.clone());
@@ -3912,6 +3950,17 @@ impl<'a> Resolver<'a> {
     /// of this resolver's params, which include ~arch in the relaxed
     /// resolver try_autounmask runs (the unstable autounmask level).
     fn equiv_ebuild_visible(&self, installed_cpv: &str) -> bool {
+        if let Some(visible) = self.equiv_visible.borrow().get(installed_cpv) {
+            return *visible;
+        }
+        let visible = self.compute_equiv_ebuild_visible(installed_cpv);
+        self.equiv_visible
+            .borrow_mut()
+            .insert(installed_cpv.to_string(), visible);
+        visible
+    }
+
+    fn compute_equiv_ebuild_visible(&self, installed_cpv: &str) -> bool {
         let repo = self
             .installed
             .metadata(installed_cpv)
@@ -5949,7 +5998,7 @@ impl GraphBuilder<'_> {
         self.edges.entry(cpv.to_string()).or_default();
 
         let (dep_atoms, choices) = match self.resolver.available.metadata(cpv) {
-            Some(metadata) => self.dependency_parts(cpv, metadata, is_target)?,
+            Some(metadata) => self.dependency_parts(cpv, metadata, false, is_target)?,
             None => (Vec::new(), Vec::new()),
         };
         if !choices.is_empty() {
@@ -6361,7 +6410,10 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         self.expanded_installed.insert(installed_cpv.clone(), depth);
-        let Some(metadata) = self.resolver.installed_dependency_metadata(&installed_cpv) else {
+        let Some(metadata) = self
+            .resolver
+            .installed_dependency_metadata_shared(&installed_cpv)
+        else {
             return Ok(());
         };
         if self.resolver.params.soname_deps
@@ -6373,7 +6425,7 @@ impl GraphBuilder<'_> {
         }
         let child_depth = dependency_depth(&installed_cpv, depth);
         let dependencies =
-            self.dependencies_from_metadata(&installed_cpv, &metadata, false, depth)?;
+            self.dependencies_from_metadata(&installed_cpv, &metadata, true, false, depth)?;
         // Portage's _add_pkg_deps sets ignore_build_time_deps for a built
         // package unless the "bdeps" param is "y" or "auto"; those deps get
         // `ignored=True` and _add_pkg_dep_string puts them in _ignored_deps
@@ -6876,11 +6928,12 @@ impl GraphBuilder<'_> {
         &mut self,
         cpv: &str,
         metadata: &PackageMetadata,
+        installed: bool,
         include_argument_test_deps: bool,
         depth: usize,
     ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
         let (mut atoms, or_choices) =
-            self.dependency_parts(cpv, metadata, include_argument_test_deps)?;
+            self.dependency_parts(cpv, metadata, installed, include_argument_test_deps)?;
         // Resolve the package's || ( ... ) choices together so overlapping
         // alternatives like "|| ( A B ) || ( B C )" share a provider (B).
         self.resolve_or_choices(cpv, &or_choices, &mut atoms, depth);
@@ -6890,13 +6943,38 @@ impl GraphBuilder<'_> {
     /// A package's plain dependency atoms and, separately, the branches of
     /// each of its `|| ( ... )` groups (what `_queue_disjunctive_deps` yields
     /// and what it queues).
-    #[allow(clippy::type_complexity)]
+    ///
+    /// `metadata` is the available ebuild's, or with `installed` the
+    /// installed package's `Resolver::installed_dependency_metadata`; the
+    /// answer depends only on that and the resolver, so it is kept per
+    /// resolver.
     fn dependency_parts(
-        &mut self,
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        installed: bool,
+        include_argument_test_deps: bool,
+    ) -> DependencyPartsResult {
+        let key = (cpv.to_string(), installed, include_argument_test_deps);
+        let cached = self.resolver.dependency_parts.borrow().get(&key).cloned();
+        let parts = cached.unwrap_or_else(|| {
+            let parts =
+                Rc::new(self.compute_dependency_parts(cpv, metadata, include_argument_test_deps));
+            self.resolver
+                .dependency_parts
+                .borrow_mut()
+                .insert(key, Rc::clone(&parts));
+            parts
+        });
+        (*parts).clone()
+    }
+
+    fn compute_dependency_parts(
+        &self,
         cpv: &str,
         metadata: &PackageMetadata,
         include_argument_test_deps: bool,
-    ) -> Result<(Vec<DependencyAtom>, Vec<Vec<Vec<DependencyAtom>>>), ResolveFailure> {
+    ) -> DependencyPartsResult {
         let selected_use = if is_binary_metadata(metadata) {
             Rc::new(metadata.use_enabled.iter().cloned().collect())
         } else {
@@ -7453,9 +7531,8 @@ impl GraphBuilder<'_> {
             return Vec::new();
         }
         self.resolver
-            .installed
-            .match_atom(&dependency.atom)
-            .into_iter()
+            .installed_matches(&dependency.atom)
+            .iter()
             .filter(|cpv| {
                 self.resolver
                     .installed
@@ -7474,6 +7551,7 @@ impl GraphBuilder<'_> {
                         .iter()
                         .all(|candidate| is_binary_metadata(&candidate.metadata))
             })
+            .cloned()
             .collect()
     }
 
