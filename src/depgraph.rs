@@ -4867,10 +4867,10 @@ impl<'a> Resolver<'a> {
         let installed_alternative = !self.params.emptytree
             && self
                 .installed
-                .cpv_all()
+                .cp_list(&slot_key.0)
                 .iter()
                 .any(|cpv| package_slot_key(self.installed, cpv) == *slot_key && other(cpv));
-        let available_alternative = self.available.cpv_all().iter().any(|cpv| {
+        let available_alternative = self.available.cp_list(&slot_key.0).iter().any(|cpv| {
             package_slot_key(self.available, cpv) == *slot_key
                 && other(cpv)
                 && self
@@ -4953,7 +4953,7 @@ impl<'a> Resolver<'a> {
         constraints: &[ProviderConstraint],
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) -> Option<String> {
-        let mut candidates = self.available.cpv_all();
+        let mut candidates = self.available.cp_list(&slot_key.0);
         candidates.retain(|cpv| package_slot_key(self.available, cpv) == *slot_key);
         candidates.retain(|cpv| {
             self.available

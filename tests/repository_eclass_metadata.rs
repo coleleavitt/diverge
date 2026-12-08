@@ -1440,9 +1440,7 @@ MAP["quoted-key"]=dev-libs/quoted
 DEPEND=${SELECTED}
 RDEPEND=${MAP["quoted-key"]}
 DESCRIPTION=${MAP@a}
-for key in "${!MAP[@]}"; do
-    IUSE+=" map_${key//-/_}"
-done
+IUSE="map_size_${#MAP[@]}"
 "#,
     );
     write(
@@ -1461,10 +1459,142 @@ done
         Some("dev-libs/quoted")
     );
     assert_eq!(fields.get("DESCRIPTION").map(String::as_str), Some("A"));
+    assert_eq!(fields.get("IUSE").map(String::as_str), Some("map_size_4"));
+}
+
+#[test]
+fn an_ebuild_without_slot_records_none() {
+    // Portage's depend phase gives no default SLOT: the cache entry has no
+    // SLOT line and Package marks the package SLOT.invalid. The resolver's
+    // view still defaults the slot to 0 (PackageMetadata::slot).
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    write(
+        &dir.path().join("app-misc/demo/demo-1.ebuild"),
+        "EAPI=8\nKEYWORDS=amd64\n",
+    );
+    regen_md5_cache(dir.path()).expect("regen");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(fields.get("SLOT"), None);
+    let repo = Repository::load(dir.path()).expect("load");
+    let metadata = repo.db.metadata("app-misc/demo-1").expect("metadata");
+    assert_eq!(metadata.slot.as_deref(), Some("0"));
+}
+
+#[test]
+fn inherited_lists_each_eclass_once_it_is_sourced() {
+    // ebuild.sh inherit appends each eclass to INHERITED after sourcing it;
+    // dlang's dub.eclass dies unless `has dlang-single ${INHERITED}`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    write(&dir.path().join("eclass/first.eclass"), "IUSE=first\n");
+    write(
+        &dir.path().join("eclass/second.eclass"),
+        "if has first ${INHERITED}; then\n\tIUSE=seen-first\nfi\nif has second ${INHERITED}; then\n\tIUSE+=\" seen-self\"\nfi\n",
+    );
+    write(
+        &dir.path().join("app-misc/demo/demo-1.ebuild"),
+        "EAPI=8\ninherit first second\n",
+    );
+    regen_md5_cache(dir.path()).expect("regen");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
     assert_eq!(
         fields.get("IUSE").map(String::as_str),
-        Some("map_app_misc map_dev_util map_extra_key map_quoted_key")
+        Some("first seen-first")
     );
+}
+
+#[test]
+fn one_local_command_may_assign_several_arrays() {
+    // llvm-r1.eclass: `local stable=() unstable=()`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    let ebuild = dir.path().join("app-misc/demo/demo-1.ebuild");
+    write(
+        &ebuild,
+        "EAPI=8\nset_globals() {\n\tlocal stable=() unstable=( \"b c\" ) x=1\n\tstable+=( a )\n\tIUSE=\"${stable[*]} ${unstable[*]} x${x}\"\n}\nset_globals\n",
+    );
+    regen_md5_cache(dir.path()).expect("regen");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(fields.get("IUSE").map(String::as_str), Some("a b c x1"));
+
+    // A literal that closes before the end of the assignment is never read
+    // as more elements.
+    write(
+        &ebuild,
+        "EAPI=8\nFIRST=( a ) SECOND=( b )\nIUSE=${FIRST[*]}\n",
+    );
+    let error = regen_md5_cache(dir.path()).expect_err("two literals in one assignment");
+    assert!(
+        format!("{error}").contains("invalid indexed array assignment"),
+        "{error}"
+    );
+}
+
+#[test]
+fn partly_quoted_patterns_are_left_to_bash() {
+    // bash matches `"9999"*` as the literal 9999 followed by a pattern
+    // (guru net-analyzer/ipv4-heatmap-9999); the bounded evaluator treats a
+    // word as all pattern or all literal, so it refuses the mix.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    let ebuild = dir.path().join("app-misc/demo/demo-9999.ebuild");
+    write(
+        &ebuild,
+        "EAPI=8\nif [[ \"${PV}\" == \"9999\"* ]]; then\n\tPROPERTIES=live\nfi\n",
+    );
+    let error = regen_md5_cache(dir.path()).expect_err("partly quoted pattern");
+    assert!(
+        format!("{error}").contains("partly quoted patterns are unsupported"),
+        "{error}"
+    );
+
+    for condition in [r#"[[ ${PV} == 9999* ]]"#, r#"[[ "${PV}" == "9999" ]]"#] {
+        write(
+            &ebuild,
+            &format!("EAPI=8\nif {condition}; then\n\tPROPERTIES=live\nfi\n"),
+        );
+        regen_md5_cache(dir.path()).expect(condition);
+        let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-9999"));
+        assert_eq!(fields.get("PROPERTIES").map(String::as_str), Some("live"));
+    }
+}
+
+#[test]
+fn listing_an_associative_array_is_left_to_bash() {
+    // Bash lists an associative array in its hash table's order (rhvoice and
+    // azahar in ::guru build IUSE and LICENSE that way); the bounded
+    // evaluator refuses every listing of more than one element.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    let ebuild = dir.path().join("app-misc/demo/demo-1.ebuild");
+    for listing in [
+        "for key in \"${!MAP[@]}\"; do\n\tIUSE+=\" ${key}\"\ndone",
+        "for value in \"${MAP[@]}\"; do\n\tIUSE+=\" ${value}\"\ndone",
+        r#"IUSE="${!MAP[*]}""#,
+        r#"IUSE="${MAP[*]}""#,
+        r#"IUSE="${MAP[@]/#/x}""#,
+    ] {
+        write(
+            &ebuild,
+            &format!("EAPI=8\ndeclare -A MAP=( [en]=a [ru]=b )\n{listing}\n"),
+        );
+        let error = regen_md5_cache(dir.path()).expect_err(listing);
+        assert!(
+            format!("{error}").contains("listing an associative array is unsupported"),
+            "{listing}: {error}"
+        );
+    }
+
+    // One element has a single order.
+    write(
+        &ebuild,
+        "EAPI=8\ndeclare -A MAP=( [en]=a )\nIUSE=\"${!MAP[*]}\"\nRESTRICT=\"${MAP[*]}\"\n",
+    );
+    regen_md5_cache(dir.path()).expect("one-element listing");
+    let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-1"));
+    assert_eq!(fields.get("IUSE").map(String::as_str), Some("en"));
+    assert_eq!(fields.get("RESTRICT").map(String::as_str), Some("a"));
 }
 
 #[test]

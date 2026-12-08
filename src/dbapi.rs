@@ -935,6 +935,22 @@ impl PackageDb {
         all
     }
 
+    /// The stored cpvs of one category/package, sorted like [`Self::cpv_all`]
+    /// but loading only that package's lazy entries (`portdbapi.cp_list`).
+    pub fn cp_list(&self, cp: &str) -> Vec<String> {
+        let Some(cpvs) = self.by_cp.get(cp) else {
+            return Vec::new();
+        };
+        self.preload(cpvs.iter().map(String::as_str));
+        let mut list = cpvs
+            .iter()
+            .filter(|cpv| self.selected_candidate(cpv).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        list.sort_by(|a, b| cpv_cmp(a, b));
+        list
+    }
+
     /// Reads a metadata key for a cpv (mirrors `dbapi.aux_get`).
     pub fn aux_get(&self, cpv: &str, key: &str) -> Option<String> {
         self.selected_candidate(cpv)

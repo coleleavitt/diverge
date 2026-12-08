@@ -70,6 +70,72 @@ fn sandbox_supported() -> bool {
 }
 
 #[test]
+fn real_bash_records_no_slot_for_an_ebuild_without_one() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository("EAPI=8\nKEYWORDS=amd64\n", &[]);
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    assert_eq!(cache_fields(root.path()).get("SLOT"), None);
+}
+
+#[test]
+fn real_bash_lists_associative_arrays_in_hash_order() {
+    // The bounded evaluator leaves these listings to Bash, whose order
+    // (here ru before en) is what Portage's depend phase records.
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        "EAPI=8\ndeclare -A VOICES=( [en]=a [ru]=b )\nIUSE=\"${!VOICES[@]}\"\nLICENSE=\"${VOICES[*]}\"\n",
+        &[],
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let fields = cache_fields(root.path());
+    assert_eq!(fields["IUSE"], "ru en");
+    assert_eq!(fields["LICENSE"], "b a");
+}
+
+#[test]
+fn real_bash_lists_each_eclass_in_inherited_once_it_is_sourced() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        "EAPI=8\ninherit first second\n",
+        &[
+            ("first", "IUSE=first\n"),
+            (
+                "second",
+                "has first ${INHERITED} || die 'first is not inherited'\nif has second ${INHERITED}; then IUSE=too-early; fi\n",
+            ),
+        ],
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let fields = cache_fields(root.path());
+    assert_eq!(fields["IUSE"], "first");
+    assert_eq!(fields["INHERIT"], "first second");
+}
+
+#[test]
+fn real_bash_matches_partly_quoted_patterns() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    write(&root.path().join("profiles/repo_name"), "sandbox-test\n");
+    write(
+        &root.path().join("app-misc/demo/demo-9999.ebuild"),
+        "EAPI=8\nif [[ \"${PV}\" == \"9999\"* ]]; then PROPERTIES=live; fi\nif [[ ${PV} == \"99*\" ]]; then RESTRICT=never; fi\n",
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let cache =
+        fs::read_to_string(root.path().join("metadata/md5-cache/app-misc/demo-9999")).unwrap();
+    assert!(cache.contains("PROPERTIES=live\n"), "{cache}");
+    assert!(!cache.contains("RESTRICT="), "{cache}");
+}
+
+#[test]
 fn real_bash_handles_full_global_eclass_syntax() {
     if !sandbox_supported() {
         return;
@@ -222,6 +288,22 @@ fi
 }
 
 #[test]
+fn a_depend_phase_longer_than_a_few_seconds_completes() {
+    // Portage has no time limit on the depend phase; a large go-module
+    // ebuild (inode64 app-admin/filebeat) takes several seconds on a loaded
+    // machine and must not be dropped for it.
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository(
+        "EAPI=8\nSECONDS=0\nwhile (( SECONDS < 6 )); do :; done\nDESCRIPTION=slow\n",
+        &[],
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    assert_eq!(cache_fields(root.path())["DESCRIPTION"], "slow");
+}
+
+#[test]
 fn fork_storm_is_killed_by_the_sandbox_deadline() {
     if !sandbox_supported() {
         return;
@@ -241,7 +323,9 @@ DESCRIPTION=unreachable
         .unwrap_err()
         .to_string();
 
-    assert!(started.elapsed() < Duration::from_secs(12), "{error}");
+    // 30 s of CPU per process (RLIMIT_CPU), with the 60 s wall-clock
+    // backstop for processes that wait instead of computing.
+    assert!(started.elapsed() < Duration::from_secs(70), "{error}");
     assert!(
         error.contains("exceeded")
             || error.contains("failed")
@@ -351,6 +435,7 @@ fn a_failed_depend_phase_keeps_the_ebuild_as_corrupt() {
         diverge::dbapi::RootRole::Running,
         0,
         Path::new("/var/tmp"),
+        None,
     )
     .unwrap();
     assert!(loaded.db.metadata("app-misc/demo-1").is_none());
