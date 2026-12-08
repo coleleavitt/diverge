@@ -31,6 +31,7 @@ pub mod session;
 mod session_binpkg;
 mod session_binpkg_archive;
 mod session_depend_phase;
+mod session_display;
 mod session_fetch;
 mod session_phase_env;
 mod session_resume;
