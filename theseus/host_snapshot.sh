@@ -49,4 +49,28 @@ if [ -d "$mc" ]; then files=("$mc"/*); else files=("$mc"); fi
 for f in "${files[@]}"; do
     [ -f "$f" ] && sed -i -E "s#^([[:space:]]*(export[[:space:]]+)?PORTDIR=[\"']?)/#\1$dest/#" "$f"
 done
+# Fetch sizes ("Size of downloads", porttree.getfetchsizes) stat the files in
+# DISTDIR, so an absolute DISTDIR would have emerge read this machine's real
+# distfiles. The copy gets its own: sparse files of the same sizes (tens of GB
+# of downloads cost no space), and make.conf points DISTDIR at it.
+distdir="$(portageq distdir 2>/dev/null || echo /var/cache/distfiles)"
+mkdir -p "$dest$distdir"
+find "$distdir" -maxdepth 1 -type f -printf '%s\t%f\n' 2>/dev/null | while IFS=$'\t' read -r size name; do
+    copy_file="$dest$distdir/$name"
+    [ -f "$copy_file" ] && [ "$(stat -c %s "$copy_file")" = "$size" ] && continue
+    rm -f "$copy_file" && truncate -s "$size" "$copy_file"
+done
+find "$dest$distdir" -maxdepth 1 -type f -printf '%f\n' | while read -r name; do
+    [ -e "$distdir/$name" ] || rm -f "$dest$distdir/$name"
+done
+found_distdir=
+for f in "${files[@]}"; do
+    [ -f "$f" ] || continue
+    grep -qE "^[[:space:]]*(export[[:space:]]+)?DISTDIR=" "$f" && found_distdir=1
+    sed -i -E "s#^([[:space:]]*(export[[:space:]]+)?DISTDIR=[\"']?)/#\1$dest/#" "$f"
+done
+if [ -z "$found_distdir" ]; then
+    if [ -d "$mc" ]; then target="$mc/zz-host-snapshot"; else target="$mc"; fi
+    printf 'DISTDIR="%s"\n' "$dest$distdir" >>"$target"
+fi
 echo "host snapshot: $dest ($(find "$dest/var/db/pkg" -mindepth 2 -maxdepth 2 | wc -l) installed packages, ${#locations[@]} repositories)"
