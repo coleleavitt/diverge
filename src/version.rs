@@ -1,5 +1,9 @@
 use std::cmp::Ordering;
 
+/// A parsed version. Equality is string equality of the version, as
+/// `_pkg_str` equality is, while ordering is Portage's `vercmp`, so two
+/// versions vercmp calls equal (`1.010` and `1.01`) compare `Equal` under
+/// `cmp` but are not `==`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version<'a> {
     raw: &'a str,
@@ -96,29 +100,6 @@ fn py_ascii_digits(s: &str) -> String {
         .collect()
 }
 
-/// Portage's `ver_regexp` (`^` + `_vr` + `$`) with Python's Unicode
-/// `\d`: `(\d+)((\.\d+)*)([a-z]?)((_(pre|p|beta|alpha|rc)\d*)*)(-r(\d+))?`.
-/// `[a-z]` stays ASCII. Atom parsing uses the ASCII [`is_version`]
-/// instead, because the legacy's atom regex rejects these digits.
-fn is_py_version(input: &str) -> bool {
-    let without_revision = match input.rsplit_once("-r") {
-        Some((base, rev)) if py_digits(rev) => base,
-        _ => input,
-    };
-    let mut parts = without_revision.split('_');
-    let base = parts.next().unwrap_or_default();
-    let base = match base.as_bytes().last() {
-        Some(b) if b.is_ascii_lowercase() => &base[..base.len() - 1],
-        _ => base,
-    };
-    base.split('.').all(py_digits)
-        && parts.all(|token| {
-            ["alpha", "beta", "pre", "rc", "p"]
-                .iter()
-                .any(|name| token.strip_prefix(name).is_some_and(py_digits_or_empty))
-        })
-}
-
 impl<'a> Version<'a> {
     pub fn parse(input: &'a str) -> Self {
         let (without_revision, revision) = strip_revision(input);
@@ -204,10 +185,11 @@ struct VerMatch<'a> {
     revision: Option<&'a str>,
 }
 
+/// Matches Portage's `ver_regexp` (`^` + `_vr` + `$`) with Python's
+/// Unicode `\d`: `(\d+)((\.\d+)*)([a-z]?)((_(pre|p|beta|alpha|rc)\d*)*)(-r(\d+))?`.
+/// `[a-z]` stays ASCII. Atom parsing uses the ASCII [`is_version`]
+/// instead, because the legacy's atom regex rejects these digits.
 fn ver_match(input: &str) -> Option<VerMatch<'_>> {
-    if !is_py_version(input) {
-        return None;
-    }
     let (without_revision, revision) = match input.rsplit_once("-r") {
         Some((base, rev)) if py_digits(rev) => (base, Some(rev)),
         _ => (input, None),
@@ -220,6 +202,14 @@ fn ver_match(input: &str) -> Option<VerMatch<'_>> {
         Some(b) if b.is_ascii_lowercase() => (&main[..main.len() - 1], Some(*b as char)),
         _ => (main, None),
     };
+    let suffixes_valid = suffixes.split('_').skip(1).all(|token| {
+        ["alpha", "beta", "pre", "rc", "p"]
+            .iter()
+            .any(|name| token.strip_prefix(name).is_some_and(py_digits_or_empty))
+    });
+    if !numbers.split('.').all(py_digits) || !suffixes_valid {
+        return None;
+    }
     let (first, dotted) = match numbers.find('.') {
         Some(index) => numbers.split_at(index),
         None => (numbers, ""),
