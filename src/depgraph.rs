@@ -5671,50 +5671,24 @@ impl<'a> Resolver<'a> {
         let mut closure_complete = false;
         for _ in 0..MAX_BACKTRACK {
             let selected_before = builder.selected.len();
-            if let Err(failure) = builder
-                .apply_slot_operator_update_probes()
-                .and_then(|()| builder.drain_disjunctions())
-            {
-                return PassResult::Failed {
-                    failure,
-                    trace: builder.trace,
-                };
-            }
-            if let Err(failure) = builder
-                .resolve_soname_requirements()
-                .and_then(|()| builder.drain_disjunctions())
-            {
-                return PassResult::Failed {
-                    failure,
-                    trace: builder.trace,
-                };
-            }
-            if let Err(failure) = builder
-                .apply_slot_operator_rebuilds()
-                .and_then(|()| builder.drain_disjunctions())
-            {
-                return PassResult::Failed {
-                    failure,
-                    trace: builder.trace,
-                };
-            }
-            if let Err(failure) = builder
-                .apply_soname_reverse_rebuilds()
-                .and_then(|()| builder.drain_disjunctions())
-            {
-                return PassResult::Failed {
-                    failure,
-                    trace: builder.trace,
-                };
-            }
-            if let Err(failure) = builder
-                .apply_build_dependency_rebuilds()
-                .and_then(|()| builder.drain_disjunctions())
-            {
-                return PassResult::Failed {
-                    failure,
-                    trace: builder.trace,
-                };
+            // Each step adds to _dep_stack, and _create_graph pops the
+            // disjunctions it queued once the stack is drained.
+            let steps = [
+                GraphBuilder::apply_slot_operator_update_probes
+                    as fn(&mut _) -> Result<(), ResolveFailure>,
+                GraphBuilder::resolve_soname_requirements,
+                GraphBuilder::apply_slot_operator_rebuilds,
+                GraphBuilder::apply_soname_reverse_rebuilds,
+                GraphBuilder::apply_build_dependency_rebuilds,
+            ];
+            for step in steps {
+                if let Err(failure) = step(&mut builder).and_then(|()| builder.drain_disjunctions())
+                {
+                    return PassResult::Failed {
+                        failure,
+                        trace: builder.trace,
+                    };
+                }
             }
             if builder.selected.len() == selected_before {
                 closure_complete = true;
