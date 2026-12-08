@@ -6429,9 +6429,8 @@ fn token_accepted(token: &str, policy: &[String]) -> Result<bool, String> {
         match item.as_str() {
             "*" => accepted = true,
             "-*" => accepted = false,
-            item if item.starts_with('@') || item.starts_with("-@") => {
-                return Err(format!("unsupported acceptance group {item}"));
-            }
+            // A group left after expansion is undefined: Portage keeps it as
+            // a literal token (LicenseManager.py:110-116) that names nothing.
             item if item == token => accepted = true,
             item if item.strip_prefix('-') == Some(token) => accepted = false,
             _ => {}

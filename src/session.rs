@@ -749,6 +749,30 @@ impl Session {
         operations
     }
 
+    /// ACCEPT_LICENSE, a lazily evaluated incremental (config.py:2721-2731):
+    /// every layer's tokens in order (profiles, then make.globals/make.conf),
+    /// pruned at the last `*` or `-*` with negative tokens kept for the
+    /// matcher, and `* -@EULA` when that leaves nothing.
+    fn accept_license(&self) -> Vec<String> {
+        let layers = [
+            self.profile
+                .as_ref()
+                .and_then(|profile| profile.variables.get("ACCEPT_LICENSE")),
+            self.variables.get("ACCEPT_LICENSE"),
+        ];
+        let tokens: Vec<String> = layers
+            .into_iter()
+            .flatten()
+            .flat_map(|value| value.split_whitespace().map(str::to_string))
+            .collect();
+        let pruned = crate::util::prune_incremental(&tokens);
+        if pruned.is_empty() {
+            vec!["*".to_string(), "-@EULA".to_string()]
+        } else {
+            pruned.to_vec()
+        }
+    }
+
     fn has_configured_value(&self, name: &str) -> bool {
         self.configured_value(name).is_some()
     }
@@ -919,9 +943,7 @@ impl Session {
         if let Some(chost) = self.configured_value("CHOST") {
             params = params.with_chost(chost);
         }
-        if self.has_configured_value("ACCEPT_LICENSE") {
-            params = params.with_accept_license(self.configured_tokens("ACCEPT_LICENSE"));
-        }
+        params = params.with_accept_license(self.accept_license());
         if let Some(value) = request.options.accept_properties.as_deref() {
             params = params.with_accept_properties(value.split_whitespace());
         } else if self.has_configured_value("ACCEPT_PROPERTIES") {
@@ -3263,15 +3285,19 @@ impl Session {
         image: &Path,
         oneshot: bool,
     ) -> Result<crate::executor::MergeResult, SessionError> {
-        self.install_image_with_options(cpv, image, oneshot, false)
+        self.install_image_with_options(cpv, image, oneshot, false, None)
     }
 
+    /// `built_use` is the USE the image was built with: the package database
+    /// records it (the build's PORTAGE_USE, IUSE_EFFECTIVE-filtered), not the
+    /// ebuild's IUSE defaults.
     fn install_image_with_options(
         &self,
         cpv: &str,
         image: &Path,
         oneshot: bool,
         noconfmem: bool,
+        built_use: Option<&[String]>,
     ) -> Result<crate::executor::MergeResult, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
@@ -3280,6 +3306,11 @@ impl Session {
         }
         let _lock = self.package_transaction_lock()?;
         let mut metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
+        if let Some(built_use) = built_use {
+            let mut enabled = built_use.to_vec();
+            enabled.sort();
+            metadata.use_enabled = enabled;
+        }
         self.add_image_soname_metadata(image, &mut metadata)?;
         let fresh_installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
@@ -8777,6 +8808,7 @@ impl Session {
             image,
             oneshot || !requested_cps.contains(&cp),
             noconfmem,
+            Some(&context.use_flags),
         )?;
         report.merged.push(cpv.to_string());
         if record_world {

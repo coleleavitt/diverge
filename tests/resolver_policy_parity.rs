@@ -284,17 +284,33 @@ fn unsupported_or_unwired_policy_fails_explicitly() {
         other => panic!("expected unwired-policy rejection, got {other:?}"),
     }
 
-    for params in [
+    // An undefined license group stays a literal token that names no license
+    // (LicenseManager.py:110-116), so ACCEPT_LICENSE="@FREE" without @FREE
+    // accepts nothing: the package is refused for its license.
+    match Resolver::new(
+        &available,
+        &installed,
         ResolveParams::default().with_accept_license(["@FREE"]),
-        ResolveParams::default().with_masks(["not-an-atom"]),
-    ] {
-        match Resolver::new(&available, &installed, params)
-            .resolve(&["dev-libs/A"])
-            .error
-        {
-            Some(ResolveFailure::InvalidPolicy(_)) => {}
-            other => panic!("expected invalid-policy failure, got {other:?}"),
+    )
+    .resolve(&["dev-libs/A"])
+    .error
+    {
+        Some(ResolveFailure::PolicyRejected { reason, .. }) => {
+            assert_eq!(reason, "LICENSE requires GPL-2");
         }
+        other => panic!("expected a license rejection, got {other:?}"),
+    }
+
+    match Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_masks(["not-an-atom"]),
+    )
+    .resolve(&["dev-libs/A"])
+    .error
+    {
+        Some(ResolveFailure::InvalidPolicy(_)) => {}
+        other => panic!("expected invalid-policy failure, got {other:?}"),
     }
 }
 
