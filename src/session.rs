@@ -4781,6 +4781,38 @@ impl Session {
         (format!("{cfg_notice}{pre_news}{output}"), stderr, failed)
     }
 
+    /// The Scheduler's "Emerging", "Installing" and "Completed" lines of each
+    /// merged package ("(i of total) cpv::repo"), with the world file update
+    /// between the last two.
+    fn merged_progress_lines(&self, report: &MergeReport, total: usize) -> String {
+        let mut out = String::new();
+        for (index, cpv) in report.merged.iter().enumerate() {
+            let repo = self.package_repo(cpv);
+            let n = index + 1;
+            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
+            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
+            for (_, atom) in report
+                .world_recorded
+                .iter()
+                .filter(|(merged, _)| merged == cpv)
+            {
+                out.push_str(&format!(
+                    ">>> Recording {atom} in \"world\" favorites file...\n"
+                ));
+            }
+            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
+        }
+        out
+    }
+
+    /// The repository of an available package, empty when unknown.
+    fn package_repo(&self, cpv: &str) -> String {
+        self.available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.repo.clone())
+            .unwrap_or_default()
+    }
+
     /// What emerge prints while it merges, after the run: the resolution
     /// preamble, then for each package the Scheduler's "Emerging",
     /// "Installing" and "Completed" lines ("(i of n) cpv::repo"), with the
@@ -4801,26 +4833,7 @@ impl Session {
         }
         out.push_str(">>> Verifying ebuild manifests\n");
         let total = report.total.max(report.merged.len());
-        for (index, cpv) in report.merged.iter().enumerate() {
-            let repo = self
-                .available
-                .metadata(cpv)
-                .and_then(|metadata| metadata.repo.clone())
-                .unwrap_or_default();
-            let n = index + 1;
-            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
-            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
-            for (_, atom) in report
-                .world_recorded
-                .iter()
-                .filter(|(merged, _)| merged == cpv)
-            {
-                out.push_str(&format!(
-                    ">>> Recording {atom} in \"world\" favorites file...\n"
-                ));
-            }
-            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
-        }
+        out.push_str(&self.merged_progress_lines(report, total));
         // The job status display ends with a newline.
         out.push('\n');
         out.push_str(&self.render_post_emerge(report));
@@ -4878,33 +4891,13 @@ impl Session {
         let mut out = merge_preamble(request, report);
         out.push_str(">>> Verifying ebuild manifests\n");
         let total = report.total.max(report.merged.len() + 1);
-        let repo_of = |cpv: &str| {
-            self.available
-                .metadata(cpv)
-                .and_then(|metadata| metadata.repo.clone())
-                .unwrap_or_default()
-        };
-        for (index, cpv) in report.merged.iter().enumerate() {
-            let repo = repo_of(cpv);
-            let n = index + 1;
-            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
-            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
-            for (_, atom) in report
-                .world_recorded
-                .iter()
-                .filter(|(merged, _)| merged == cpv)
-            {
-                out.push_str(&format!(
-                    ">>> Recording {atom} in \"world\" favorites file...\n"
-                ));
-            }
-            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
-        }
+        out.push_str(&self.merged_progress_lines(report, total));
         if let Some(failed) = &report.failed {
             let n = report.merged.len() + 1;
-            let repo = repo_of(failed);
+            let repo = self.package_repo(failed);
             out.push_str(&format!(">>> Emerging ({n} of {total}) {failed}::{repo}\n"));
-            let log_path = locate_failure_log(report.failed_log.as_deref()); // Scheduler._build_exit: self._failed_pkg_msg(failed_pkg,
+            let log_path = locate_failure_log(report.failed_log.as_deref());
+            // Scheduler._build_exit: self._failed_pkg_msg(failed_pkg,
             // "emerge", "for"). The action is emerge's own name, which
             // program_name() reads from the usage banner.
             out.push_str(&failed_pkg_msg(
