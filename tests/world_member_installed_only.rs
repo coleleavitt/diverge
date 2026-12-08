@@ -99,3 +99,68 @@ fn without_deep_the_installed_world_member_adds_nothing() {
         "{stderr}"
     );
 }
+
+/// find_existing_node (depgraph.py:8223-8260): app-misc/core's
+/// `media-libs/libpng` is satisfied by the libpng-2 node already in the
+/// graph (slot 0, the highest visible ebuild's slot), not by the installed
+/// libpng-2-r1 in slot 2, so --deep never walks libpng-2-r1's dependencies.
+#[test]
+fn a_graph_node_in_another_slot_wins_over_the_installed_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    for (cpv, metadata) in [
+        ("media-libs/libpng-2", "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n"),
+        (
+            "media-libs/libpng-2-r1",
+            "EAPI=8\nSLOT=2\nKEYWORDS=~amd64\nRDEPEND=sys-apps/qux\n",
+        ),
+        (
+            "app-misc/core-2",
+            "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nRDEPEND=media-libs/libpng\n",
+        ),
+        ("sys-apps/qux-3", "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n"),
+    ] {
+        let (cp, _) = cpv
+            .split_once("-2")
+            .or_else(|| cpv.split_once("-3"))
+            .unwrap();
+        let package = cp.rsplit_once('/').unwrap().1;
+        let version = &cpv[cp.len() + 1..];
+        write(
+            &repo.join(cp).join(format!("{package}-{version}.ebuild")),
+            metadata,
+        );
+        write(&repo.join("metadata/md5-cache").join(cpv), metadata);
+    }
+    let vdb = root.join("var/db/pkg/media-libs/libpng-2-r1");
+    for (key, value) in [
+        ("SLOT", "2"),
+        ("EAPI", "8"),
+        ("repository", "gentoo"),
+        ("COUNTER", "1"),
+        ("CONTENTS", ""),
+        ("RDEPEND", "sys-apps/qux"),
+    ] {
+        write(&vdb.join(key), &format!("{value}\n"));
+    }
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
+    let session = diverge::session::Session::load(root, root).unwrap();
+
+    let (stdout, _, status) = session.dispatch_streams_status(
+        &diverge::parse(["-p", "--deep", "media-libs/libpng:0", "app-misc/core"]).unwrap(),
+    );
+
+    assert_eq!(status, Some(0));
+    assert!(stdout.contains("media-libs/libpng-2 [2-r1]"), "{stdout}");
+    assert!(stdout.contains("app-misc/core-2"), "{stdout}");
+    assert!(!stdout.contains("sys-apps/qux"), "{stdout}");
+}

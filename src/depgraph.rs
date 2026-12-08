@@ -7101,6 +7101,29 @@ impl GraphBuilder<'_> {
         self.select_with_iuse(atom, &BTreeSet::new())
     }
 
+    /// The graph node find_existing_node returns (depgraph.py:8223-8260:
+    /// the highest node in the slot of the highest visible match, when it
+    /// matches the atom), if the installed match `keeps_installed` would
+    /// keep (the highest one) is in another slot.
+    fn existing_node_in_other_slot(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> Option<String> {
+        let installed = self.resolver.installed_matches(atom).last().cloned()?;
+        let best = self.select_with_iuse(atom, required_iuse)?;
+        let slot = package_slot_key(self.resolver.available, &best);
+        if package_slot_key(self.resolver.installed, &installed) == slot {
+            return None;
+        }
+        self.selected
+            .iter()
+            .filter(|cpv| package_slot_key(self.resolver.available, cpv) == slot)
+            .max_by(|left, right| crate::version::cpv_cmp(left, right))
+            .filter(|cpv| self.resolver.package_matches_with_own_use(atom, cpv, false))
+            .cloned()
+    }
+
     /// `Resolver::select_available_search_for` under this pass's pins and
     /// rejected versions, once per (atom, required IUSE).
     fn select_with_iuse(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Option<String> {
@@ -7305,8 +7328,20 @@ impl GraphBuilder<'_> {
         // `Dependency.child` set by _minimize_children (`minimize_packages`):
         // `_add_dep` takes that package instead of selecting one.
         let forced_installed = dep.child.is_some_and(|child| child.installed);
+        // _wrapped_select_pkg_highest_available_imp's find_existing_node
+        // pass (depgraph.py:7885-8260) returns the graph node in the slot of
+        // the highest visible ebuild before the installed packages are
+        // looked at. When the installed match the port would keep sits in
+        // another slot, that node is the selection.
+        let existing_node = if dep.child.is_none() {
+            self.existing_node_in_other_slot(atom, required_iuse)
+        } else {
+            None
+        };
         if forced_installed
-            || (dep.child.is_none() && self.keeps_installed(atom, required_iuse, is_target, depth))
+            || (dep.child.is_none()
+                && existing_node.is_none()
+                && self.keeps_installed(atom, required_iuse, is_target, depth))
         {
             // Portage's _resolve adds an argument's installed (nomerge)
             // package to the digraph like any other argument package, so its
@@ -7350,7 +7385,7 @@ impl GraphBuilder<'_> {
             &self.pins,
             &self.rejected_versions,
         );
-        let forced = dep.child.map(|child| child.cpv.clone());
+        let forced = dep.child.map(|child| child.cpv.clone()).or(existing_node);
         let Some(cpv) = forced.or_else(|| self.select_with_iuse(atom, required_iuse)) else {
             // If an installed package satisfies it, accept that silently,
             // unless Portage's autounmask pass would select a higher ebuild
