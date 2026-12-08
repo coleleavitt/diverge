@@ -4466,11 +4466,20 @@ impl<'a> Resolver<'a> {
         // argument can fail or record backtrack info. An installed package
         // selects the argument only where expand_atom would accept it
         // (installed_may_satisfy_argument: _want_installed_pkg).
+        // With the allow_unstable_keywords / allow_package_masks autounmask
+        // levels, _resolve's _select_package (_select_pkg_highest_available_imp)
+        // also selects an argument only ~arch or an ignored package.mask makes
+        // visible, recording the change (_needed_unstable_keywords /
+        // _needed_p_mask_changes), so such an argument does not fail here.
         if parsed.len() > 1 {
             let no_iuse = BTreeSet::new();
+            let unmask_levels = self.autounmask_resolver();
             for (target, atom) in targets.iter().zip(&parsed) {
                 if atom.blocker.is_none()
                     && self.matching_visible(atom).is_empty()
+                    && unmask_levels
+                        .as_ref()
+                        .is_none_or(|relaxed| relaxed.matching_visible(atom).is_empty())
                     && !(self.installed_may_satisfy_argument(atom)
                         && self.installed_satisfies_for(atom, &no_iuse))
                 {
@@ -4804,41 +4813,34 @@ impl<'a> Resolver<'a> {
     /// `_pkg_visibility_check` as soon as autounmask selects the package).
     /// Always false outside that resolver.
     fn recorded_unmask_change(&self, trace: &SearchTrace) -> bool {
-        if self.params.autounmask_strict_accept_keywords.is_none() {
-            return false;
-        }
         trace
             .selected
             .iter()
-            .any(|cpv| !self.visible_without_autounmask(cpv))
+            .any(|cpv| self.selected_by_autounmask(cpv))
     }
 
-    /// Attempts to resolve `targets` by also accepting the unstable arch. On
-    /// success, returns an outcome whose `unstable_keywords` lists the cpvs that
-    /// require a keyword change, with `error` still set (the caller must approve
-    /// the change), mirroring emerge's `--autounmask` reporting.
-    ///
-    /// The relaxed run's own plan is kept as it is: Portage records the keyword
-    /// change in `_needed_unstable_keywords` when the package is selected and
-    /// keeps resolving, so the graph it serializes is the relaxed run's whole
-    /// graph, including the `[uninstall]` tasks and unsolved blockers that
-    /// `_validate_blockers` added (`_serialize_tasks`).
-    ///
-    /// depgraph._autounmask_levels yields the `allow_unstable_keywords`
-    /// levels unless --autounmask-keep-keywords, and the
-    /// `allow_package_masks` levels ("4. USE + license + masks" and the ones
-    /// after it) unless --autounmask-keep-masks; the relaxed resolver gets
-    /// the changes of the enabled levels, and `select_available_search_for`
-    /// takes them in that level order. A package selected only through
-    /// package.mask being ignored is reported in `p_mask_changes`
-    /// (`_needed_p_mask_changes`).
-    fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolvePlanOutcome> {
+    /// Whether selecting `cpv` records a keyword or package.mask change: on
+    /// the relaxed autounmask resolver, only that resolver's changes make it
+    /// visible. Always false outside that resolver.
+    fn selected_by_autounmask(&self, cpv: &str) -> bool {
+        self.params.autounmask_strict_accept_keywords.is_some()
+            && !self.visible_without_autounmask(cpv)
+    }
+
+    /// The resolver of Portage's unmasking autounmask levels
+    /// (`depgraph._autounmask_levels`): the `allow_unstable_keywords` levels
+    /// unless --autounmask-keep-keywords, and the `allow_package_masks`
+    /// levels ("4. USE + license + masks" and the ones after it) unless
+    /// --autounmask-keep-masks. It gets the changes of the enabled levels,
+    /// and `select_available_search_for` takes them in that level order.
+    /// None without autounmask or when neither level is enabled.
+    fn autounmask_resolver(&self) -> Option<Resolver<'a>> {
         let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
         let allow_package_masks = !self.params.autounmask_keep_masks;
-        if !allow_unstable_keywords && !allow_package_masks {
+        if !self.params.autounmask || (!allow_unstable_keywords && !allow_package_masks) {
             return None;
         }
-        let relaxed = Resolver::with_cache(
+        Some(Resolver::with_cache(
             self.available,
             self.installed,
             ResolveParams {
@@ -4855,8 +4857,27 @@ impl<'a> Resolver<'a> {
                 ..self.params.clone()
             },
             self.cache.with_own_visibility(),
-        );
+        ))
+    }
 
+    /// Attempts to resolve `targets` by also accepting the unstable arch. On
+    /// success, returns an outcome whose `unstable_keywords` lists the cpvs that
+    /// require a keyword change, with `error` still set (the caller must approve
+    /// the change), mirroring emerge's `--autounmask` reporting.
+    ///
+    /// The relaxed run's own plan is kept as it is: Portage records the keyword
+    /// change in `_needed_unstable_keywords` when the package is selected and
+    /// keeps resolving, so the graph it serializes is the relaxed run's whole
+    /// graph, including the `[uninstall]` tasks and unsolved blockers that
+    /// `_validate_blockers` added (`_serialize_tasks`).
+    ///
+    /// The relaxed resolver is `autounmask_resolver`'s. A package selected
+    /// only through package.mask being ignored is reported in
+    /// `p_mask_changes` (`_needed_p_mask_changes`).
+    fn try_autounmask(&self, targets: &[Atom]) -> Option<ResolvePlanOutcome> {
+        let relaxed = self.autounmask_resolver()?;
+        let allow_unstable_keywords = !self.params.autounmask_keep_keywords;
+        let allow_package_masks = !self.params.autounmask_keep_masks;
         let target_strings: Vec<String> = targets.iter().map(atom_to_request).collect();
         let target_refs: Vec<&str> = target_strings.iter().map(String::as_str).collect();
         let mut relaxed_outcome = relaxed.resolve_core(&target_refs);
@@ -4973,6 +4994,23 @@ impl<'a> Resolver<'a> {
         // the stack last in, first out, so the last argument's dependencies
         // are walked (and fail) first. The roots keep argument order: the
         // digraph met the argument packages in that order.
+        // _resolve selects every argument's package before _create_graph
+        // pops any, so a keyword or package.mask change an argument needs is
+        // recorded even when an argument popped before it fails
+        // (unmask_change_selection).
+        let no_iuse = BTreeSet::new();
+        for atom in targets {
+            if atom.blocker.is_some()
+                || (self.params.update_if_installed && self.installed.match_atom(atom).is_empty())
+            {
+                continue;
+            }
+            if let Some(cpv) = builder.unmask_change_selection(atom, &no_iuse)
+                && !builder.trace.selected.contains(&cpv)
+            {
+                builder.trace.selected.push(cpv);
+            }
+        }
         let mut argument_roots: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
         for (index, atom) in targets.iter().enumerate().rev() {
             if self.params.update_if_installed && self.installed.match_atom(atom).is_empty() {
@@ -5957,6 +5995,36 @@ impl GraphBuilder<'_> {
         self.select_with_iuse(&dependency.atom, &dependency.required_iuse)
     }
 
+    /// The package `_select_package` picks for `atom` with a keyword or
+    /// package.mask change (the allow_unstable_keywords /
+    /// allow_package_masks levels; `_pkg_visibility_check` records it in
+    /// `_needed_unstable_keywords` / `_needed_p_mask_changes` at once), when
+    /// nothing provided or installed satisfies the atom, so expand_atom will
+    /// select exactly this ebuild. Portage selects every argument
+    /// (`_resolve`) and every atom of a package's strings (`_add_pkg_deps` ->
+    /// `_add_dep`) before `_create_graph` pops any of them, so the change is
+    /// already recorded when an earlier argument's or sibling's subtree
+    /// fails.
+    fn unmask_change_selection(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> Option<String> {
+        if self
+            .resolver
+            .params
+            .autounmask_strict_accept_keywords
+            .is_none()
+            || self.resolver.package_provided_satisfies(atom)
+            || self.resolver.installed_satisfies_for(atom, required_iuse)
+        {
+            return None;
+        }
+        self.resolver
+            .select_available_search_for(atom, required_iuse, &self.pins, &self.rejected_versions)
+            .filter(|cpv| self.resolver.selected_by_autounmask(cpv))
+    }
+
     /// Appends `child` to `owner`'s ordering children, once per dependency
     /// kind: a package in both DEPEND and RDEPEND enters the digraph at its
     /// RDEPEND position (`_add_pkg_deps` adds RDEPEND first).
@@ -6552,10 +6620,21 @@ impl GraphBuilder<'_> {
         }
         if !missing_seen {
             // Every selected child is expanded below, which records it; only
-            // the USE changes must be known before a child's own failure
+            // the changes must be known before a child's own failure
             // (_have_autounmask_changes sees every change the parent's
-            // strings recorded).
-            probed.retain(|(_, use_change)| *use_change != ProbedUseChange::None);
+            // strings recorded): the USE changes, and the keyword and
+            // package.mask changes of the children unmask_change_selection
+            // picks.
+            let unmask_changes: BTreeSet<String> = dep_atoms
+                .iter()
+                .filter(|dependency| dependency.blocker.is_none())
+                .filter_map(|dependency| {
+                    self.unmask_change_selection(&dependency.atom, &dependency.required_iuse)
+                })
+                .collect();
+            probed.retain(|(cpv, use_change)| {
+                *use_change != ProbedUseChange::None || unmask_changes.contains(cpv)
+            });
         }
         if let Some(order) = expansion_kinds {
             rest.sort_by_key(|dependency| order.iter().position(|kind| *kind == dependency.kind));

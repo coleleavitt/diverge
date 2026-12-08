@@ -141,5 +141,79 @@
         "net-misc/top"
       ]
     }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --autounmask and a ~arch (or, with --autounmask-keep-masks=n, package.masked) package among the arguments or a package's sibling atoms, Portage's _resolve and _add_pkg_deps select it (recording _needed_unstable_keywords / _needed_p_mask_changes) before another argument's or sibling's dependency fails, so need_config_change stops backtracking and there is no merge list; the port returned that argument's solo autounmask run from its multi-argument pre-check, or expanded depth-first and failed before selecting it, backtracked to an older version and emitted a merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/first-1": {},
+        "net-misc/first-2": {
+          "RDEPEND": "net-misc/missing"
+        },
+        "net-misc/second-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "net-misc/first",
+        "net-misc/second"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --autounmask and a ~arch (or, with --autounmask-keep-masks=n, package.masked) package among the arguments or a package's sibling atoms, Portage's _resolve and _add_pkg_deps select it (recording _needed_unstable_keywords / _needed_p_mask_changes) before another argument's or sibling's dependency fails, so need_config_change stops backtracking and there is no merge list; the port returned that argument's solo autounmask run from its multi-argument pre-check, or expanded depth-first and failed before selecting it, backtracked to an older version and emitted a merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/first-1": {},
+        "net-misc/first-2": {
+          "RDEPEND": "net-misc/missing"
+        },
+        "net-misc/second-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "net-misc/second",
+        "net-misc/first"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --autounmask and a ~arch (or, with --autounmask-keep-masks=n, package.masked) package among the arguments or a package's sibling atoms, Portage's _resolve and _add_pkg_deps select it (recording _needed_unstable_keywords / _needed_p_mask_changes) before another argument's or sibling's dependency fails, so need_config_change stops backtracking and there is no merge list; the port returned that argument's solo autounmask run from its multi-argument pre-check, or expanded depth-first and failed before selecting it, backtracked to an older version and emitted a merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "net-misc/top-1": {
+          "RDEPEND": "net-misc/first net-misc/second"
+        },
+        "net-misc/first-1": {},
+        "net-misc/first-2": {
+          "RDEPEND": "net-misc/missing"
+        },
+        "net-misc/second-1": {
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "net-misc/top"
+      ]
+    }
   }
 ]
