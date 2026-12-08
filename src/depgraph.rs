@@ -4359,21 +4359,26 @@ impl<'a> Resolver<'a> {
         visible: &dyn Fn(&Atom) -> Vec<(String, bool)>,
     ) -> Vec<(Atom, ArgumentParent)> {
         let cp = crate::version::split_cpv(cpv).0;
-        self.params
-            .argument_atoms
-            .iter()
-            .map(|atom| (atom.clone(), ArgumentParent::Atom(atom_to_request(atom))))
-            .chain(greedy_atoms.iter().cloned())
-            .chain(
-                self.params
-                    .set_argument_atoms
-                    .iter()
-                    .map(|(atom, set)| (atom.clone(), ArgumentParent::Set(set.clone()))),
-            )
-            .filter(|(atom, _)| {
-                atom.cp() == cp && self.atom_yielded_for_package(atom, cpv, installed, visible)
-            })
-            .collect()
+        let yielded = |atom: &Atom| {
+            atom.cp() == cp && self.atom_yielded_for_package(atom, cpv, installed, visible)
+        };
+        let mut arguments: Vec<(Atom, ArgumentParent)> = Vec::new();
+        for atom in &self.params.argument_atoms {
+            if yielded(atom) {
+                arguments.push((atom.clone(), ArgumentParent::Atom(atom_to_request(atom))));
+            }
+        }
+        for (atom, argument) in greedy_atoms {
+            if yielded(atom) {
+                arguments.push((atom.clone(), argument.clone()));
+            }
+        }
+        for (atom, set) in &self.params.set_argument_atoms {
+            if yielded(atom) {
+                arguments.push((atom.clone(), ArgumentParent::Set(set.clone())));
+            }
+        }
+        arguments
     }
 
     /// One argument atom of `depgraph._iter_atoms_for_pkg(pkg)`:
