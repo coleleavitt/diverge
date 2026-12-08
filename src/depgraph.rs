@@ -8690,6 +8690,25 @@ impl GraphBuilder<'_> {
         })
     }
 
+    /// dep_zapdeps' `all_installed_slots`: `all_installed` and every
+    /// avail_pkg's `(cp, slot)` (`slots`) has an installed package
+    /// (`vardb.match(slot_atom)`, dep_check.py:617-633).
+    fn choice_all_installed_slots(&self, branch: &[DependencyAtom], slots: &[SlotKey]) -> bool {
+        self.choice_all_installed(branch) && {
+            let installed_slots = self.resolver.installed_slot_keys();
+            slots.iter().all(|slot| installed_slots.contains(slot))
+        }
+    }
+
+    /// The db a `(cpv, installed)` package of a choice comes from.
+    fn choice_db(&self, installed: bool) -> &PackageDb {
+        if installed {
+            self.resolver.installed
+        } else {
+            self.resolver.available
+        }
+    }
+
     /// The package dep_zapdeps' `mydbapi_match_pkgs(atom)` returns for one
     /// atom of a satisfiable choice (its avail_pkg), and whether it is the
     /// installed instance. Without --update, _select_pkg_highest_available
@@ -8754,12 +8773,7 @@ impl GraphBuilder<'_> {
                 let Some((cpv, installed)) = self.choice_package(dependency) else {
                     continue;
                 };
-                let db = if installed {
-                    self.resolver.installed
-                } else {
-                    self.resolver.available
-                };
-                slots.push(package_slot_key(db, &cpv));
+                slots.push(package_slot_key(self.choice_db(installed), &cpv));
                 if self.want_update_pkg(owner, depth, &cpv, installed) {
                     want_update = true;
                 }
@@ -8771,12 +8785,9 @@ impl GraphBuilder<'_> {
                     cp_map.insert(cp, cpv);
                 }
             }
-            let installed_slots = self.resolver.installed_slot_keys();
-            let all_installed_slots = self.choice_all_installed(branch)
-                && slots.iter().all(|slot| installed_slots.contains(slot));
             ChoiceFacts {
                 cp_map,
-                all_installed_slots,
+                all_installed_slots: self.choice_all_installed_slots(branch, &slots),
                 all_in_graph: self.choice_in_graph(branch, committed),
                 want_update,
             }
@@ -8861,12 +8872,7 @@ impl GraphBuilder<'_> {
                 avail
             };
             if let Some((cpv, installed)) = avail {
-                let db = if installed {
-                    self.resolver.installed
-                } else {
-                    self.resolver.available
-                };
-                slots.push(package_slot_key(db, &cpv));
+                slots.push(package_slot_key(self.choice_db(installed), &cpv));
             }
         }
         if all_use_satisfied {
@@ -8878,16 +8884,7 @@ impl GraphBuilder<'_> {
         if self.choice_in_graph(branch, committed) {
             return Some(ChoiceBin::UnsatUseInGraph);
         }
-        let installed_slots: BTreeSet<(String, String)> = self
-            .resolver
-            .installed
-            .cpv_all()
-            .iter()
-            .map(|cpv| package_slot_key(self.resolver.installed, cpv))
-            .collect();
-        if self.choice_all_installed(branch)
-            && slots.iter().all(|slot| installed_slots.contains(slot))
-        {
+        if self.choice_all_installed_slots(branch, &slots) {
             Some(ChoiceBin::UnsatUseInstalled)
         } else {
             Some(ChoiceBin::UnsatUseNonInstalled)
@@ -8898,12 +8895,7 @@ impl GraphBuilder<'_> {
     /// needs enabled is in `cpv`'s use.mask, or one it needs disabled is in
     /// its use.force and not masked.
     fn use_change_masked(&self, cpv: &str, installed: bool, atom: &Atom) -> bool {
-        let db = if installed {
-            self.resolver.installed
-        } else {
-            self.resolver.available
-        };
-        let Some(metadata) = db.metadata(cpv) else {
+        let Some(metadata) = self.choice_db(installed).metadata(cpv) else {
             return false;
         };
         let Some(deps) = atom.parsed_use_deps() else {
@@ -11553,51 +11545,56 @@ pub(crate) struct ChoiceFacts {
 /// - choice_1.all_in_graph and not choice_2.all_in_graph, unless that
 ///   only downgrades a shared package.
 pub(crate) fn promote_preferred_choices<T>(
-    mut choices: Vec<(usize, T)>,
+    choices: Vec<(usize, T)>,
     facts: impl Fn(&T) -> ChoiceFacts,
 ) -> Vec<(usize, T)> {
-    let originals: Vec<usize> = choices.iter().skip(1).map(|(index, _)| *index).collect();
+    // Each choice's facts are computed once and move with it.
+    let mut choices: Vec<(usize, T, ChoiceFacts)> = choices
+        .into_iter()
+        .map(|(index, choice)| {
+            let facts = facts(&choice);
+            (index, choice, facts)
+        })
+        .collect();
+    let originals: Vec<usize> = choices.iter().skip(1).map(|(index, ..)| *index).collect();
     for choice_1 in originals {
         let position_1 = choices
             .iter()
-            .position(|(index, _)| *index == choice_1)
+            .position(|(index, ..)| *index == choice_1)
             .expect("choice present");
-        let facts_1 = facts(&choices[position_1].1);
-        for position_2 in 0..choices.len() {
-            if choices[position_2].0 == choice_1 {
-                break;
-            }
-            let facts_2 = facts(&choices[position_2].1);
-            let promote = if facts_1.all_installed_slots
-                && !facts_2.all_installed_slots
-                && !facts_2.want_update
-            {
-                true
-            } else {
-                let mut has_upgrade = false;
-                let mut has_downgrade = false;
-                for (cp, version_1) in &facts_1.cp_map {
-                    if let Some(version_2) = facts_2.cp_map.get(cp) {
-                        match crate::version::cpv_cmp(version_1, version_2) {
-                            std::cmp::Ordering::Greater => has_upgrade = true,
-                            std::cmp::Ordering::Less => has_downgrade = true,
-                            std::cmp::Ordering::Equal => {}
-                        }
-                    }
-                }
-                (has_upgrade && !has_downgrade)
-                    || (facts_1.all_in_graph
-                        && !facts_2.all_in_graph
-                        && !(has_downgrade && !has_upgrade))
-            };
-            if promote {
-                let moved = choices.remove(position_1);
-                choices.insert(position_2, moved);
-                break;
-            }
+        let promote_before = choices[..position_1]
+            .iter()
+            .position(|(_, _, facts_2)| promotes(&choices[position_1].2, facts_2));
+        if let Some(position_2) = promote_before {
+            let moved = choices.remove(position_1);
+            choices.insert(position_2, moved);
         }
     }
     choices
+        .into_iter()
+        .map(|(index, choice, _)| (index, choice))
+        .collect()
+}
+
+/// Whether dep_zapdeps' promotion loop moves choice_1 in front of choice_2
+/// (dep_check.py:771-805).
+fn promotes(facts_1: &ChoiceFacts, facts_2: &ChoiceFacts) -> bool {
+    if facts_1.all_installed_slots && !facts_2.all_installed_slots && !facts_2.want_update {
+        return true;
+    }
+    let mut has_upgrade = false;
+    let mut has_downgrade = false;
+    for (cp, version_1) in &facts_1.cp_map {
+        if let Some(version_2) = facts_2.cp_map.get(cp) {
+            match crate::version::cpv_cmp(version_1, version_2) {
+                std::cmp::Ordering::Greater => has_upgrade = true,
+                std::cmp::Ordering::Less => has_downgrade = true,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+    }
+    (has_upgrade && !has_downgrade)
+        || (facts_1.all_in_graph && !facts_2.all_in_graph && !(has_downgrade && !has_upgrade))
 }
 
 /// `Atom(atom.cp)`: the atom's category and package with nothing else.
