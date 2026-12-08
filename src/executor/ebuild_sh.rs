@@ -266,24 +266,26 @@ pub fn validate_bash_syntax(
         });
     }
 
-    let output = SpawnCommand::new(bash)
-        .args(["--noprofile", "--norc", "-n", "--"])
-        .arg(&source)
-        .env_clear()
-        .communicate(&[], StderrMode::Merged, timeout)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                BashSyntaxError::TimedOut {
-                    path: source.clone(),
-                    timeout,
-                }
-            } else {
-                BashSyntaxError::Process {
-                    path: source.clone(),
-                    source: error,
-                }
+    let output = crate::runtime::block_on(
+        SpawnCommand::new(bash)
+            .args(["--noprofile", "--norc", "-n", "--"])
+            .arg(&source)
+            .env_clear()
+            .communicate(&[], StderrMode::Merged, timeout),
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            BashSyntaxError::TimedOut {
+                path: source.clone(),
+                timeout,
             }
-        })?;
+        } else {
+            BashSyntaxError::Process {
+                path: source.clone(),
+                source: error,
+            }
+        }
+    })?;
     if output.status.success() {
         return Ok(());
     }
@@ -2590,13 +2592,15 @@ impl EbuildSpawner {
         let executable = Self::require_tool("fakeroot", "fakeroot", path, &cwd, phase)?;
         let mut probe_env = self.base_env.clone();
         probe_env.extend(env.clone());
-        let probe = SpawnCommand::new(&executable)
-            .arg("--help")
-            .env_clear()
-            .envs(&probe_env)
-            .env("LC_ALL", "C")
-            .communicate(&[], StderrMode::Merged, FAKEROOT_PROBE_TIMEOUT)
-            .map_err(|error| format!("could not validate fakeroot: {error}"))?;
+        let probe = crate::runtime::block_on(
+            SpawnCommand::new(&executable)
+                .arg("--help")
+                .env_clear()
+                .envs(&probe_env)
+                .env("LC_ALL", "C")
+                .communicate(&[], StderrMode::Merged, FAKEROOT_PROBE_TIMEOUT),
+        )
+        .map_err(|error| format!("could not validate fakeroot: {error}"))?;
         if !probe.status.success() {
             let detail = String::from_utf8_lossy(
                 &probe.stdout[..probe.stdout.len().min(MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES)],
@@ -2761,14 +2765,16 @@ impl EbuildSpawner {
                     raw_environment.display()
                 )
             })?;
-        let output = Command::new(bzip2)
+        let mut bzip2 = Command::new(bzip2);
+        bzip2
             .args(["-dc", "--"])
             .arg(&saved)
             .env_clear()
             .envs(&self.base_env)
+            .stdin(Stdio::null())
             .stdout(Stdio::from(output_file))
-            .stderr(Stdio::piped())
-            .output();
+            .stderr(Stdio::piped());
+        let output = crate::runtime::block_on(super::spawn::configured_output(bzip2));
         match output {
             Ok(output) if output.status.success() => {}
             Ok(output) => {
@@ -2904,12 +2910,13 @@ impl EbuildSpawner {
         };
         let mut child_env = self.base_env.clone();
         child_env.extend(env.clone());
-        match SpawnCommand::new(executable)
-            .args(&argv[1..])
-            .env_clear()
-            .envs(&child_env)
-            .communicate(bytes, StderrMode::Merged, LOG_HELPER_TIMEOUT)
-        {
+        match crate::runtime::block_on(
+            SpawnCommand::new(executable)
+                .args(&argv[1..])
+                .env_clear()
+                .envs(&child_env)
+                .communicate(bytes, StderrMode::Merged, LOG_HELPER_TIMEOUT),
+        ) {
             Ok(output) => Ok(output.stdout),
             Err(_) => Ok(bytes.to_vec()),
         }
@@ -2922,12 +2929,14 @@ impl EbuildSpawner {
             .ok_or_else(|| "compress-build-logs requires gzip".to_string())?;
         let mut child_env = self.base_env.clone();
         child_env.extend(env.clone());
-        let output = SpawnCommand::new(gzip)
-            .args(["-n", "-c"])
-            .env_clear()
-            .envs(&child_env)
-            .communicate(bytes, StderrMode::Merged, LOG_HELPER_TIMEOUT)
-            .map_err(|error| format!("could not compress build log: {error}"))?;
+        let output = crate::runtime::block_on(
+            SpawnCommand::new(gzip)
+                .args(["-n", "-c"])
+                .env_clear()
+                .envs(&child_env)
+                .communicate(bytes, StderrMode::Merged, LOG_HELPER_TIMEOUT),
+        )
+        .map_err(|error| format!("could not compress build log: {error}"))?;
         if !output.status.success() {
             return Err(format!(
                 "gzip failed while compressing build log with status {:?}",
@@ -3736,9 +3745,12 @@ __diverge_record_exit
             .process_control
             .as_ref()
             .unwrap_or(&local_process_control);
-        let waited = process_control
-            .spawn_command(&mut command)
-            .and_then(|process| process.wait_with_output());
+        let waited = crate::runtime::block_on(async {
+            process_control
+                .spawn_command(command)?
+                .wait_with_output()
+                .await
+        });
         drop(network_proxy);
         let output = waited.and_then(|output| {
             capture.rewind()?;

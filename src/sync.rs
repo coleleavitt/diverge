@@ -23,10 +23,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use md5::{Digest, Md5};
 use sha2::Sha256;
+use tokio::io::AsyncReadExt as _;
 
 #[cfg(unix)]
 use crate::executor::AdvisoryLock;
@@ -1000,45 +1001,42 @@ fn run_command_once_capture_stderr(
     stdout: Stdio,
 ) -> Result<Vec<u8>, SyncError> {
     isolate_process_group(&mut command);
-    let mut child = command
-        .stdout(stdout)
-        .stderr(Stdio::piped())
-        .spawn()
+    command.stdout(stdout).stderr(Stdio::piped());
+    let (status, stderr) = crate::runtime::block_on(async {
+        let mut child = {
+            let _runtime = crate::runtime::handle().enter();
+            tokio::process::Command::from(command).spawn()
+        }
         .map_err(|e| SyncError::Io(format!("{context}: {e}")))?;
-    let mut stderr = child.stderr.take().expect("stderr was piped");
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 16 * 1024];
-        while let Ok(read) = stderr.read(&mut buffer) {
-            if read == 0 {
-                break;
+        let mut stderr = child.stderr.take().expect("stderr was piped");
+        let read_stderr = async move {
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 16 * 1024];
+            while let Ok(read) = stderr.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+                let retain = (1024 * 1024_usize).saturating_sub(bytes.len()).min(read);
+                bytes.extend_from_slice(&buffer[..retain]);
             }
-            let retain = (1024 * 1024_usize).saturating_sub(bytes.len()).min(read);
-            bytes.extend_from_slice(&buffer[..retain]);
-        }
-        bytes
-    });
-    let started = Instant::now();
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= timeout => {
-                terminate_command(&mut child);
-                break None;
+            bytes
+        };
+        let wait = async {
+            match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(Ok(status)) => Ok(Some(status)),
+                Ok(Err(error)) => {
+                    terminate_command(&mut child).await;
+                    Err(SyncError::Io(format!("{context}: {error}")))
+                }
+                Err(_elapsed) => {
+                    terminate_command(&mut child).await;
+                    Ok(None)
+                }
             }
-            Ok(None) => {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            Err(error) => {
-                terminate_command(&mut child);
-                let _ = stderr_reader.join();
-                return Err(SyncError::Io(format!("{context}: {error}")));
-            }
-        }
-    };
-    let stderr = stderr_reader.join().unwrap_or_default();
+        };
+        let (status, stderr) = crate::runtime::join(wait, read_stderr).await;
+        Ok::<_, SyncError>((status?, stderr))
+    })?;
     let Some(status) = status else {
         return Err(SyncError::CommandTimedOut {
             command: context.to_string(),
@@ -1069,24 +1067,23 @@ fn isolate_process_group(command: &mut Command) {
 fn isolate_process_group(_command: &mut Command) {}
 
 #[cfg(unix)]
-fn terminate_command(child: &mut std::process::Child) {
+async fn terminate_command(child: &mut tokio::process::Child) {
     use std::os::raw::c_int;
 
     unsafe extern "C" {
         fn kill(pid: c_int, signal: c_int) -> c_int;
     }
     const SIGKILL: c_int = 9;
-    let process_group = -(child.id() as c_int);
-    // SAFETY: the child was placed in a process group whose id is its pid.
-    let _ = unsafe { kill(process_group, SIGKILL) };
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Some(pid) = child.id() {
+        // SAFETY: the child was placed in a process group whose id is its pid.
+        let _ = unsafe { kill(-(pid as c_int), SIGKILL) };
+    }
+    let _ = child.kill().await;
 }
 
 #[cfg(not(unix))]
-fn terminate_command(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+async fn terminate_command(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
 }
 
 fn command_exit_detail(command: &str, code: i32) -> Option<&'static str> {
@@ -1993,7 +1990,7 @@ fn sync_webrsync(config: &SyncConfig, options: &SyncOptions) -> Result<SyncOutco
         if index + 1 < mirrors.len()
             && let Some(mirrors) = &options.mirrors
         {
-            std::thread::sleep(mirrors.delay_after(index));
+            crate::runtime::sleep(mirrors.delay_after(index));
         }
     }
     Err(last_error.unwrap_or_else(|| SyncError::SourceMissing(config.uri.clone())))
@@ -2133,7 +2130,7 @@ fn sync_zipfile(config: &SyncConfig, options: &SyncOptions) -> Result<SyncOutcom
         if index + 1 < mirrors.len()
             && let Some(mirrors) = &options.mirrors
         {
-            std::thread::sleep(mirrors.delay_after(index));
+            crate::runtime::sleep(mirrors.delay_after(index));
         }
     }
     Err(last_error.unwrap_or_else(|| SyncError::SourceMissing(config.uri.clone())))

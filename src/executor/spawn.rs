@@ -1,7 +1,7 @@
 //! Real process spawner for ebuild phases.
 //!
 //! [`CommandSpawner`] implements [`super::phase::PhaseSpawner`] by spawning an
-//! `ebuild.sh`-style script through [`std::process::Command`] with a fixed argv
+//! `ebuild.sh`-style script through [`tokio::process::Command`] with a fixed argv
 //! (`[script, phase_func]`) and an explicit, fully-controlled environment.
 //! Nothing is ever concatenated into a shell string — the script path and the
 //! phase function name are passed as distinct argv entries, and the environment
@@ -21,11 +21,14 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command as StdCommand, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{fmt, io, thread};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 use super::phase::{Phase, PhaseOutcome, PhaseSpawner, phase_argv};
 
@@ -120,7 +123,7 @@ fn validate_payload_size(size: usize) -> Result<(), ProcessPayloadError> {
 
 /// An owned, fixed-argv command description.
 ///
-/// Unlike [`Command`], this value is cloneable and can cross a worker boundary
+/// Unlike [`StdCommand`], this value is cloneable and can cross a worker boundary
 /// before it is converted into an operating-system process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnCommand {
@@ -216,41 +219,26 @@ impl SpawnCommand {
         let mut command = self
             .command()
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
-        let mut child = command
-            .spawn()
+        let child = spawn_child(&mut command)
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
-        let process_group = ProcessGroup::new(child.id());
-        if let Some(control) = control
-            && let Err(error) = control.register(process_group.clone())
-        {
-            let _ = process_group.kill();
-            let _ = child.wait();
-            process_group.mark_finished();
-            return Err(SpawnError::new(error, None));
-        }
-
-        Ok(SpawnProcess {
-            process_group,
-            control: control.cloned(),
-            child,
-            status: None,
-            large_environment_warning: self.warning(&stats),
-        })
+        let mut process = SpawnProcess::new(child, control.cloned())
+            .map_err(|source| SpawnError::new(source, None))?;
+        process.large_environment_warning = self.warning(&stats);
+        Ok(process)
     }
 
     /// Runs the process while draining stdout and stderr concurrently.
-    pub fn output(&self) -> Result<SpawnOutput, SpawnError> {
+    pub async fn output(&self) -> Result<SpawnOutput, SpawnError> {
         let stats = self.environment_stats();
         let mut command = self
             .command()
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
-        let child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = spawn_child(&mut command)
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
         let output = child
             .wait_with_output()
+            .await
             .map_err(|source| SpawnError::new(source, None))?;
 
         Ok(SpawnOutput {
@@ -264,7 +252,7 @@ impl SpawnCommand {
     /// Exchanges bounded input and output with a child and kills it if the
     /// deadline elapses. Standard error can be captured separately or merged
     /// into the same kernel pipe as standard output.
-    pub fn communicate(
+    pub async fn communicate(
         &self,
         input: &[u8],
         stderr_mode: StderrMode,
@@ -293,12 +281,12 @@ impl SpawnCommand {
         }
 
         match stderr_mode {
-            StderrMode::Separate => self.communicate_separate(input, timeout),
-            StderrMode::Merged => self.communicate_merged(input, timeout),
+            StderrMode::Separate => self.communicate_separate(input, timeout).await,
+            StderrMode::Merged => self.communicate_merged(input, timeout).await,
         }
     }
 
-    fn communicate_separate(
+    async fn communicate_separate(
         &self,
         input: &[u8],
         timeout: Duration,
@@ -307,23 +295,24 @@ impl SpawnCommand {
         let mut command = self
             .command()
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command)
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
-        let input_writer = spawn_input_writer(
-            child.stdin.take().expect("piped child stdin"),
-            input.to_vec(),
-        );
-        let stdout_reader = spawn_bounded_reader(child.stdout.take().expect("piped child stdout"));
-        let stderr_reader = spawn_bounded_reader(child.stderr.take().expect("piped child stderr"));
+        let stdin = child.stdin.take().expect("piped child stdin");
+        let stdout = child.stdout.take().expect("piped child stdout");
+        let stderr = child.stderr.take().expect("piped child stderr");
 
-        let status = wait_for_child(&mut child, timeout);
-        let input_result = join_io(input_writer, "subprocess stdin writer");
-        let stdout = join_io(stdout_reader, "subprocess stdout reader");
-        let stderr = join_io(stderr_reader, "subprocess stderr reader");
+        let input_writer = tokio::spawn(write_input(stdin, input.to_vec()));
+        let stdout_reader = tokio::spawn(read_bounded(stdout, MAX_SUBPROCESS_OUTPUT_BYTES));
+        let stderr_reader = tokio::spawn(read_bounded(stderr, MAX_SUBPROCESS_OUTPUT_BYTES));
+
+        let status = wait_for_child(&mut child, timeout).await;
+        let input_result = join_io(input_writer, "subprocess stdin writer").await;
+        let stdout = join_io(stdout_reader, "subprocess stdout reader").await;
+        let stderr = join_io(stderr_reader, "subprocess stderr reader").await;
 
         let status = status.map_err(|source| SpawnError::new(source, None))?;
         ignore_closed_stdin(input_result).map_err(|source| SpawnError::new(source, None))?;
@@ -335,7 +324,7 @@ impl SpawnCommand {
         })
     }
 
-    fn communicate_merged(
+    async fn communicate_merged(
         &self,
         input: &[u8],
         timeout: Duration,
@@ -348,22 +337,20 @@ impl SpawnCommand {
         let mut command = self
             .command()
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(writer)
-            .stderr(stderr)
-            .spawn()
+        command.stdin(Stdio::piped()).stdout(writer).stderr(stderr);
+        let mut child = spawn_child(&mut command)
             .map_err(|source| SpawnError::from_spawn(source, &stats, self.unshare_net))?;
+        // The child holds the only write ends now.
         drop(command);
-        let input_writer = spawn_input_writer(
-            child.stdin.take().expect("piped child stdin"),
-            input.to_vec(),
-        );
-        let output_reader = spawn_bounded_reader(reader);
+        let reader = async_pipe_reader(reader).map_err(|source| SpawnError::new(source, None))?;
+        let stdin = child.stdin.take().expect("piped child stdin");
 
-        let status = wait_for_child(&mut child, timeout);
-        let input_result = join_io(input_writer, "subprocess stdin writer");
-        let stdout = join_io(output_reader, "subprocess output reader");
+        let input_writer = tokio::spawn(write_input(stdin, input.to_vec()));
+        let output_reader = tokio::spawn(read_bounded(reader, MAX_SUBPROCESS_OUTPUT_BYTES));
+
+        let status = wait_for_child(&mut child, timeout).await;
+        let input_result = join_io(input_writer, "subprocess stdin writer").await;
+        let stdout = join_io(output_reader, "subprocess output reader").await;
 
         let status = status.map_err(|source| SpawnError::new(source, None))?;
         ignore_closed_stdin(input_result).map_err(|source| SpawnError::new(source, None))?;
@@ -377,7 +364,10 @@ impl SpawnCommand {
 
     /// Runs the process with stdout and stderr sharing one pipe, copying every
     /// byte to `log` while also returning the combined output.
-    pub fn output_tee<W: Write>(&self, log: &mut W) -> io::Result<(SpawnOutput, PipeLogStats)> {
+    pub async fn output_tee<W: Write>(
+        &self,
+        log: &mut W,
+    ) -> io::Result<(SpawnOutput, PipeLogStats)> {
         let environment_stats = self.environment_stats();
         let (reader, writer) = io::pipe()?;
         let stderr = writer.try_clone()?;
@@ -385,14 +375,14 @@ impl SpawnCommand {
             SpawnError::from_spawn(source, &environment_stats, self.unshare_net).into_io_error()
         })?;
         command.stdout(writer).stderr(stderr);
-        let mut child = command.spawn().map_err(|source| {
+        let mut child = spawn_child(&mut command).map_err(|source| {
             SpawnError::from_spawn(source, &environment_stats, self.unshare_net).into_io_error()
         })?;
         drop(command);
 
         let mut captured = Vec::new();
-        let log_result = pipe_log(reader, log, &mut captured);
-        let status_result = child.wait();
+        let log_result = pipe_log_async(async_pipe_reader(reader)?, log, &mut captured).await;
+        let status_result = child.wait().await;
         let pipe_stats = log_result?;
         let status = status_result?;
 
@@ -408,7 +398,7 @@ impl SpawnCommand {
     }
 
     fn command(&self) -> io::Result<Command> {
-        let mut command = Command::new(&self.program);
+        let mut command = StdCommand::new(&self.program);
         command.args(&self.args);
         if self.env_clear {
             command.env_clear();
@@ -418,7 +408,7 @@ impl SpawnCommand {
             configure_network_isolation(&mut command)?;
         }
         configure_child_process_group(&mut command);
-        Ok(command)
+        Ok(command.into())
     }
 
     fn environment_stats(&self) -> EnvironmentStats {
@@ -436,26 +426,138 @@ impl SpawnCommand {
     }
 }
 
-fn spawn_input_writer(
-    mut stdin: std::process::ChildStdin,
-    input: Vec<u8>,
-) -> thread::JoinHandle<io::Result<()>> {
-    thread::spawn(move || stdin.write_all(&input))
+/// Starts `command` on the runtime the caller runs on (see
+/// [`crate::runtime::handle`]), which reaps it.
+fn spawn_child(command: &mut Command) -> io::Result<Child> {
+    let _runtime = crate::runtime::handle().enter();
+    command.spawn()
 }
 
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    mut reader: R,
-) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-    thread::spawn(move || read_bounded(&mut reader, MAX_SUBPROCESS_OUTPUT_BYTES))
+/// Runs `command` like [`StdCommand::output`] does when no stdio is
+/// configured: stdin is closed and stdout and stderr are captured.
+pub async fn output(command: StdCommand) -> io::Result<Output> {
+    let mut command = Command::from(command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_child(&mut command)?.wait_with_output().await
 }
 
-fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+/// Runs `command` with the stdio it configured, collecting the streams it
+/// pipes (unconfigured streams are inherited, as with [`StdCommand::spawn`]).
+pub async fn configured_output(command: StdCommand) -> io::Result<Output> {
+    spawn_child(&mut Command::from(command))?
+        .wait_with_output()
+        .await
+}
+
+/// Runs `command` like [`StdCommand::status`]: every stream is inherited
+/// unless configured.
+pub async fn status(command: StdCommand) -> io::Result<ExitStatus> {
+    spawn_child(&mut Command::from(command))?.wait().await
+}
+
+/// What [`pipe_through`] saw of a child it fed.
+#[derive(Debug)]
+pub struct PipedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Stdout passed the limit; the child was killed.
+    pub over_limit: bool,
+    /// The first error reading stdout or stderr.
+    pub read: io::Result<()>,
+    /// Writing the input to stdin (a child that exits early closes it).
+    pub write: io::Result<()>,
+    pub status: io::Result<ExitStatus>,
+}
+
+/// Runs `command` with the stdio it configured: writes `input` to a piped
+/// stdin while reading a piped stdout (killing the child once it passes
+/// `stdout_limit` bytes) and a piped stderr, then waits for it.
+pub async fn pipe_through(
+    command: StdCommand,
+    input: &[u8],
+    stdout_limit: u64,
+) -> io::Result<PipedOutput> {
+    let mut child = spawn_child(&mut Command::from(command))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let write = async {
+        match stdin {
+            Some(mut stdin) => stdin.write_all(input).await,
+            None => Ok(()),
+        }
+    };
+    let read = async {
+        let read_stdout = async {
+            let mut bytes = Vec::new();
+            let result = match stdout {
+                Some(stdout) => stdout
+                    .take(stdout_limit.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map(drop),
+                None => Ok(()),
+            };
+            let over_limit = bytes.len() as u64 > stdout_limit;
+            if over_limit {
+                let _ = child.start_kill();
+            }
+            (bytes, over_limit, result)
+        };
+        let read_stderr = async {
+            let mut bytes = Vec::new();
+            let result = match stderr {
+                Some(mut stderr) => stderr.read_to_end(&mut bytes).await.map(drop),
+                None => Ok(()),
+            };
+            (bytes, result)
+        };
+        crate::runtime::join(read_stdout, read_stderr).await
+    };
+    let (write, ((stdout, over_limit, stdout_read), (stderr, stderr_read))) =
+        crate::runtime::join(write, read).await;
+    let status = child.wait().await;
+    Ok(PipedOutput {
+        stdout,
+        stderr,
+        over_limit,
+        read: stdout_read.and(stderr_read),
+        write,
+        status,
+    })
+}
+
+/// Our end of a pipe whose write end a child holds, as an async reader.
+fn async_pipe_reader(reader: io::PipeReader) -> io::Result<tokio::net::unix::pipe::Receiver> {
+    tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())
+}
+
+async fn write_input(mut stdin: tokio::process::ChildStdin, input: Vec<u8>) -> io::Result<()> {
+    stdin.write_all(&input).await
+}
+
+async fn join_io<T>(
+    worker: tokio::task::JoinHandle<io::Result<T>>,
+    name: &'static str,
+) -> io::Result<T> {
+    worker
+        .await
+        .map_err(|_| io::Error::other(format!("{name} panicked")))?
+}
+
+async fn read_bounded(
+    mut reader: impl AsyncRead + Unpin + Send,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut buffer = [0; 16 * 1024];
     loop {
         let remaining = limit.saturating_sub(output.len());
         let read_len = remaining.saturating_add(1).min(buffer.len());
-        match reader.read(&mut buffer[..read_len]) {
+        match reader.read(&mut buffer[..read_len]).await {
             Ok(0) => return Ok(output),
             Ok(read) => {
                 output.extend_from_slice(&buffer[..read]);
@@ -472,61 +574,48 @@ fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     }
 }
 
-fn wait_for_child(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-        if Instant::now() >= deadline {
-            if let Err(error) = kill_timed_out_child(child)
-                && child.try_wait()?.is_none()
-            {
-                return Err(error);
-            }
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "subprocess deadline elapsed",
-            ));
-        }
-        thread::sleep(Duration::from_millis(2));
+/// Waits for `child`, killing its process group once `timeout` elapses.
+async fn wait_for_child(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    if let Ok(status) = tokio::time::timeout(timeout, child.wait()).await {
+        return status;
     }
+    if let Err(error) = kill_timed_out_child(child)
+        && child.try_wait()?.is_none()
+    {
+        return Err(error);
+    }
+    let _ = child.wait().await;
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "subprocess deadline elapsed",
+    ))
 }
 
 #[cfg(unix)]
-fn configure_child_process_group(command: &mut Command) {
+fn configure_child_process_group(command: &mut StdCommand) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn configure_child_process_group(_command: &mut Command) {}
+fn configure_child_process_group(_command: &mut StdCommand) {}
 
 #[cfg(unix)]
 fn kill_timed_out_child(child: &mut Child) -> io::Result<()> {
     const SIGKILL: i32 = 9;
-    if signal_process_group(child.id(), SIGKILL).is_ok() {
+    if child
+        .id()
+        .is_some_and(|pid| signal_process_group(pid, SIGKILL).is_ok())
+    {
         Ok(())
     } else {
-        child.kill()
+        child.start_kill()
     }
 }
 
 #[cfg(not(unix))]
 fn kill_timed_out_child(child: &mut Child) -> io::Result<()> {
-    child.kill()
-}
-
-fn join_io<T>(worker: thread::JoinHandle<io::Result<T>>, name: &'static str) -> io::Result<T> {
-    worker
-        .join()
-        .map_err(|_| io::Error::other(format!("{name} panicked")))?
+    child.start_kill()
 }
 
 fn ignore_closed_stdin(result: io::Result<()>) -> io::Result<()> {
@@ -704,6 +793,7 @@ impl From<ExitStatus> for SpawnStatus {
 #[derive(Debug)]
 pub struct SpawnProcess {
     child: Child,
+    pid: u32,
     process_group: ProcessGroup,
     control: Option<ProcessGroupControl>,
     status: Option<SpawnStatus>,
@@ -740,23 +830,10 @@ enum ProcessGroupSignal {
 impl ProcessGroupControl {
     /// Spawns an already-configured command in a new process group and tracks
     /// it before returning to the caller.
-    pub fn spawn_command(&self, command: &mut Command) -> io::Result<SpawnProcess> {
-        configure_child_process_group(command);
-        let mut child = command.spawn()?;
-        let process_group = ProcessGroup::new(child.id());
-        if let Err(error) = self.register(process_group.clone()) {
-            let _ = process_group.kill();
-            let _ = child.wait();
-            process_group.mark_finished();
-            return Err(error);
-        }
-        Ok(SpawnProcess {
-            child,
-            process_group,
-            control: Some(self.clone()),
-            status: None,
-            large_environment_warning: None,
-        })
+    pub fn spawn_command(&self, mut command: StdCommand) -> io::Result<SpawnProcess> {
+        configure_child_process_group(&mut command);
+        let child = spawn_child(&mut command.into())?;
+        SpawnProcess::new(child, Some(self.clone()))
     }
 
     pub fn terminate(&self) -> io::Result<()> {
@@ -873,8 +950,30 @@ impl ProcessGroup {
 }
 
 impl SpawnProcess {
+    /// Tracks a just-spawned child, registering its process group with
+    /// `control`. A group `control` refuses is killed; the runtime reaps it.
+    fn new(child: Child, control: Option<ProcessGroupControl>) -> io::Result<Self> {
+        let pid = child.id().expect("a child that was never waited has a pid");
+        let process_group = ProcessGroup::new(pid);
+        if let Some(control) = &control
+            && let Err(error) = control.register(process_group.clone())
+        {
+            let _ = process_group.kill();
+            process_group.mark_finished();
+            return Err(error);
+        }
+        Ok(Self {
+            child,
+            pid,
+            process_group,
+            control,
+            status: None,
+            large_environment_warning: None,
+        })
+    }
+
     pub fn id(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
     pub fn process_group(&self) -> ProcessGroup {
@@ -893,25 +992,25 @@ impl SpawnProcess {
     }
 
     /// Waits for completion. Repeated calls return the cached status.
-    pub fn wait(&mut self) -> io::Result<SpawnStatus> {
+    pub async fn wait(&mut self) -> io::Result<SpawnStatus> {
         if let Some(status) = self.status {
             return Ok(status);
         }
-        let status = self.child.wait()?.into();
+        let status = self.child.wait().await?.into();
         self.mark_finished();
         self.status = Some(status);
         Ok(status)
     }
 
     /// Waits while collecting streams that the caller configured as piped.
-    pub fn wait_with_output(self) -> io::Result<Output> {
+    pub async fn wait_with_output(self) -> io::Result<Output> {
         let Self {
             child,
             process_group,
             control,
             ..
         } = self;
-        let output = child.wait_with_output();
+        let output = child.wait_with_output().await;
         process_group.mark_finished();
         if let Some(control) = control {
             control.clear(process_group.id());
@@ -932,7 +1031,7 @@ impl SpawnProcess {
             return Err(error);
         }
         #[cfg(not(unix))]
-        self.child.kill()?;
+        self.child.start_kill()?;
         Ok(())
     }
 
@@ -945,7 +1044,7 @@ impl SpawnProcess {
                 return Err(error);
             }
             #[cfg(not(unix))]
-            self.child.kill()?;
+            self.child.start_kill()?;
         }
         Ok(())
     }
@@ -963,7 +1062,7 @@ impl SpawnProcess {
 }
 
 #[cfg(target_os = "linux")]
-fn configure_network_isolation(command: &mut Command) -> io::Result<()> {
+fn configure_network_isolation(command: &mut StdCommand) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
 
     // SAFETY: the hook only invokes async-signal-safe unshare(2) and reads errno.
@@ -986,7 +1085,7 @@ fn configure_network_isolation(command: &mut Command) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn configure_network_isolation(_command: &mut Command) -> io::Result<()> {
+fn configure_network_isolation(_command: &mut StdCommand) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "network namespace isolation requires Linux",
@@ -1042,6 +1141,32 @@ pub fn pipe_log<R: Read, L: Write, M: Write>(
 
     loop {
         let read = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        stats.bytes += read;
+        write_all_retry(&mut log, &buffer[..read], &mut stats)?;
+        write_all_retry(&mut mirror, &buffer[..read], &mut stats)?;
+    }
+
+    flush_retry(&mut log, &mut stats)?;
+    flush_retry(&mut mirror, &mut stats)?;
+    Ok(stats)
+}
+
+/// [`pipe_log`] for a child's pipe read on the runtime.
+async fn pipe_log_async<L: Write, M: Write>(
+    mut input: impl AsyncRead + Unpin,
+    mut log: L,
+    mut mirror: M,
+) -> io::Result<PipeLogStats> {
+    let mut stats = PipeLogStats::default();
+    let mut buffer = [0; 16 * 1024];
+
+    loop {
+        let read = match input.read(&mut buffer).await {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1141,13 +1266,15 @@ impl CommandSpawner {
         let program = &argv[0];
         let args = &argv[1..];
 
-        let output = SpawnCommand::new(program)
-            .args(args)
-            .envs(&self.base_env)
-            .envs(env)
-            .env_clear()
-            .output()
-            .map_err(SpawnError::into_io_error)?;
+        let output = crate::runtime::block_on(
+            SpawnCommand::new(program)
+                .args(args)
+                .envs(&self.base_env)
+                .envs(env)
+                .env_clear()
+                .output(),
+        )
+        .map_err(SpawnError::into_io_error)?;
 
         Ok(SpawnResult {
             success: output.status.success(),

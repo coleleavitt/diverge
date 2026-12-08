@@ -89,12 +89,14 @@ pub(crate) struct BashRequest<'a> {
     pub(crate) builddir: &'a Path,
 }
 
-pub(crate) fn evaluate(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
-    evaluate_platform(request)
+/// Runs the ebuild's global scope in the sandbox; the wait for the sandboxed
+/// Bash is async.
+pub(crate) async fn evaluate(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
+    evaluate_platform(request).await
 }
 
 #[cfg(not(target_os = "linux"))]
-fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
+async fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
     Err(metadata_error(
         request.ebuild_path,
         "sandboxed Bash metadata evaluation requires Linux bubblewrap",
@@ -102,7 +104,7 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
 }
 
 #[cfg(target_os = "linux")]
-fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
+async fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, RepositoryError> {
     let mountable = |path: &Path| {
         let mut components = path.components();
         components.next() == Some(std::path::Component::RootDir)
@@ -256,6 +258,7 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
         .args(args)
         .env_clear()
         .communicate(&[], StderrMode::Separate, WALL_TIMEOUT)
+        .await
         .map_err(|error| {
             let message = if error.kind() == io::ErrorKind::TimedOut {
                 format!(

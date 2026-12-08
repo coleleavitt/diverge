@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -535,35 +535,31 @@ fn run_filter(
     limit: u64,
     too_large: Tbz2Error,
 ) -> Result<Vec<u8>, Tbz2Error> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let (output, read_result, write_result, status) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
-        let mut output = Vec::new();
-        let read_result = (&mut stdout).take(limit + 1).read_to_end(&mut output);
-        if output.len() as u64 > limit {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        (output, read_result, writer.join().unwrap(), status)
-    });
-    if output.len() as u64 > limit {
+        .stderr(Stdio::null());
+    let piped =
+        crate::runtime::block_on(crate::executor::spawn::pipe_through(command, input, limit))
+            .map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
+    if piped.over_limit {
         return Err(too_large);
     }
-    read_result.map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
-    write_result.map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
-    let status = status.map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
+    piped
+        .read
+        .map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
+    piped
+        .write
+        .map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
+    let status = piped
+        .status
+        .map_err(|err| Tbz2Error::ExternalTool(format!("{program}: {err}")))?;
     if !status.success() {
         return Err(Tbz2Error::ExternalTool(format!(
             "{program} exited with {status}"
         )));
     }
-    Ok(output)
+    Ok(piped.stdout)
 }

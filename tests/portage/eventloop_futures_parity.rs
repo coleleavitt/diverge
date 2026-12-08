@@ -33,6 +33,7 @@ use diverge::executor::{
     read_to_eof_async,
     retry,
 };
+use diverge::runtime::block_on;
 
 const CHILD_FRESH_LOOP: &str = "DIVERGE_TEST_CHILD_FRESH_LOOP";
 const CHILD_SIGNAL_STORM: &str = "DIVERGE_TEST_CHILD_SIGNAL_STORM";
@@ -220,27 +221,33 @@ fn closed_pipe_readers_complete_on_eof_and_enforce_bounds() {
 
 #[test]
 fn subprocess_communication_handles_input_and_stderr_modes() {
-    let output = SpawnCommand::new("/bin/cat")
-        .env_clear()
-        .communicate(b"hello world", StderrMode::Separate, Duration::from_secs(2))
-        .expect("cat communicate");
+    let output = block_on(SpawnCommand::new("/bin/cat").env_clear().communicate(
+        b"hello world",
+        StderrMode::Separate,
+        Duration::from_secs(2),
+    ))
+    .expect("cat communicate");
     assert_eq!(output.stdout, b"hello world");
     assert!(output.stderr.is_empty());
     assert_eq!(output.status.return_code(), Some(0));
 
-    let separate = SpawnCommand::new("/bin/sh")
-        .args(["-c", "printf foo; printf bar >&2"])
-        .env_clear()
-        .communicate(&[], StderrMode::Separate, Duration::from_secs(2))
-        .expect("separate stderr");
+    let separate = block_on(
+        SpawnCommand::new("/bin/sh")
+            .args(["-c", "printf foo; printf bar >&2"])
+            .env_clear()
+            .communicate(&[], StderrMode::Separate, Duration::from_secs(2)),
+    )
+    .expect("separate stderr");
     assert_eq!(separate.stdout, b"foo");
     assert_eq!(separate.stderr, b"bar");
 
-    let merged = SpawnCommand::new("/bin/sh")
-        .args(["-c", "printf foo; printf bar >&2"])
-        .env_clear()
-        .communicate(&[], StderrMode::Merged, Duration::from_secs(2))
-        .expect("merged stderr");
+    let merged = block_on(
+        SpawnCommand::new("/bin/sh")
+            .args(["-c", "printf foo; printf bar >&2"])
+            .env_clear()
+            .communicate(&[], StderrMode::Merged, Duration::from_secs(2)),
+    )
+    .expect("merged stderr");
     assert_eq!(merged.stdout, b"foobar");
     assert!(merged.stderr.is_empty());
 }
@@ -248,11 +255,13 @@ fn subprocess_communication_handles_input_and_stderr_modes() {
 #[test]
 fn subprocess_timeout_kills_and_reaps_the_child() {
     let started = Instant::now();
-    let error = SpawnCommand::new("/bin/sh")
-        .args(["-c", "sleep 10 & wait"])
-        .env_clear()
-        .communicate(&[], StderrMode::Separate, Duration::from_millis(30))
-        .expect_err("sleep must time out");
+    let error = block_on(
+        SpawnCommand::new("/bin/sh")
+            .args(["-c", "sleep 10 & wait"])
+            .env_clear()
+            .communicate(&[], StderrMode::Separate, Duration::from_millis(30)),
+    )
+    .expect_err("sleep must time out");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
@@ -261,10 +270,12 @@ fn subprocess_timeout_kills_and_reaps_the_child() {
 fn sigchld_storm_does_not_break_bounded_subprocess_completion() {
     if std::env::var_os(CHILD_SIGNAL_STORM).is_some() {
         let mut child = AsyncFunction::start(|| {
-            SpawnCommand::new("/bin/sleep")
-                .arg("0.02")
-                .env_clear()
-                .communicate(&[], StderrMode::Separate, Duration::from_secs(2))
+            block_on(
+                SpawnCommand::new("/bin/sleep")
+                    .arg("0.02")
+                    .env_clear()
+                    .communicate(&[], StderrMode::Separate, Duration::from_secs(2)),
+            )
         });
         for _ in 0..8192 {
             send_signal(std::process::id(), 17).expect("send SIGCHLD");

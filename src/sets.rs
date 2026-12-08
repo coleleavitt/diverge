@@ -474,7 +474,9 @@ impl CommandOutputSet {
 
     /// Runs the command and replaces the set only after a successful exit.
     pub fn refresh(&mut self) -> Result<(), SetError> {
-        let output = Command::new(&self.program).args(&self.args).output()?;
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        let output = crate::runtime::block_on(crate::executor::spawn::output(command))?;
         if !output.status.success() {
             return Err(SetError::CommandFailed(output.status.code()));
         }
