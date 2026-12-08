@@ -222,6 +222,53 @@ fn session_pretend_renders_plan() {
     assert!(report.contains("Total: 1 package"), "total line: {report}");
 }
 
+/// resolver/output.py `Display` with --columns (`_set_root_columns`):
+/// the cp padded to `newlp` (70), the `get_ver_str` version in brackets
+/// padded to `oldlp` (100), then the old versions; under --quiet the
+/// columns collapse to `attr_display cp ver oldbest`.
+#[test]
+fn session_pretend_renders_columns() {
+    let dir = fixture_root();
+    let session = Session::load(dir.path(), dir.path()).expect("load session");
+    let report =
+        session.pretend(&EmergeRequest::parse(["-p", "--columns", "app-misc/hello"]).unwrap());
+    let line = format!(
+        "[ebuild  N     ] app-misc/hello{}[1]{}\n",
+        " ".repeat(70 - "[ebuild  N     ] app-misc/hello".len() + 1),
+        " ".repeat(100 - 74),
+    );
+    assert!(report.contains(&line), "columns line: {report:?}");
+
+    let report =
+        session.pretend(&EmergeRequest::parse(["-pq", "--columns", "app-misc/hello"]).unwrap());
+    assert!(
+        report.contains(" N     app-misc/hello 1 \n"),
+        "quiet columns line: {report:?}"
+    );
+}
+
+/// `_set_root_columns` pads the cp only while it is narrower than `newlp`
+/// and adds no separator of its own, so a cp past column 70 is followed by
+/// the single space of `" [" + ver_str + "] "` (measured against emerge).
+#[test]
+fn session_pretend_columns_overflowing_cp_keeps_one_space() {
+    let dir = fixture_root();
+    let cp = "app-misc/a-very-long-package-name-that-overflows-the-column-for-real";
+    write(
+        &dir.path()
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join("a-very-long-package-name-that-overflows-the-column-for-real-2.ebuild"),
+        &ebuild(&[("EAPI", "7"), ("SLOT", "0"), ("KEYWORDS", "amd64")]),
+    );
+    let session = Session::load(dir.path(), dir.path()).expect("load session");
+    let report = session.pretend(&EmergeRequest::parse(["-p", "--columns", cp]).unwrap());
+    // The old-version column is still padded to `oldlp` (100).
+    let head = format!("[ebuild  N     ] {cp} [2] ");
+    let line = format!("{head}{}\n", " ".repeat(100 - head.len()));
+    assert!(report.contains(&line), "columns line: {report:?}");
+}
+
 #[test]
 fn session_missing_config_root_is_empty_not_error() {
     // Pointing at an empty dir yields an empty (but valid) session.

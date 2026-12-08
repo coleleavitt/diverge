@@ -1,0 +1,97 @@
+[
+  {
+    "thread": "T107",
+    "root_cause": "With -p --columns (non-verbose), the port printed the plain '[ebuild ...] cpv [old]' line, while resolver/output.py Display's _set_root_columns prints the cp padded to newlp (col 70), ' [ver_str] ' padded to oldlp (col 100), then the old versions, skips uninstall tasks, and under --quiet prints 'attrs cp ver oldbest' without the USE string.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "IUSE": "ssl doc"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/bar-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--columns",
+        "dev-libs/foo",
+        "dev-libs/bar"
+      ]
+    }
+  },
+  {
+    "thread": "T107",
+    "root_cause": "With -p --columns (non-verbose), the port printed the plain '[ebuild ...] cpv [old]' line, while resolver/output.py Display's _set_root_columns prints the cp padded to newlp (col 70), ' [ver_str] ' padded to oldlp (col 100), then the old versions, skips uninstall tasks, and under --quiet prints 'attrs cp ver oldbest' without the USE string.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1-r1": {
+          "EAPI": "7",
+          "IUSE": "ssl +doc",
+          "SLOT": "2"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "7"
+        },
+        "dev-libs/bar-1": {
+          "EAPI": "7"
+        },
+        "app-misc/a-very-long-package-name-that-overflows-the-column-for-real-1.0.0.0.0.0": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/baz-3": {
+          "EAPI": "7",
+          "SLOT": "3"
+        },
+        "dev-libs/qux-1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0-r0": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/old"
+        },
+        "dev-libs/down-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/bar-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/baz-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "dev-libs/old-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/down-2": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "package.accept_keywords": [
+          "app-misc/a-very-long-package-name-that-overflows-the-column-for-real ~x86"
+        ]
+      },
+      "args": [
+        "-p",
+        "--columns",
+        "dev-libs/foo",
+        "=dev-libs/bar-1",
+        "app-misc/a-very-long-package-name-that-overflows-the-column-for-real",
+        "dev-libs/baz",
+        "dev-libs/qux",
+        "=dev-libs/down-1"
+      ]
+    }
+  }
+]
