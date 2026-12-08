@@ -447,6 +447,8 @@ struct SessionResolveOutcome {
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
+    /// `ResolvePlanOutcome::trigger_reinstall_steps`.
+    trigger_reinstall_steps: usize,
     /// Whether this run recorded an autounmask change, so need_config_change
     /// stops `_backtrack_depgraph` after it
     /// (`ResolvePlanOutcome::autounmask_change_recorded`).
@@ -1417,6 +1419,9 @@ impl Session {
     /// complete graph those ebuilds are missed updates when the run settled
     /// on less.
     fn count_internal_masks(&self, request: &EmergeRequest, resolved: &mut SessionResolveOutcome) {
+        // `_slot_operator_trigger_reinstalls` reruns count like any other
+        // `need_restart` (`backtracked += 1`).
+        resolved.backtracked += resolved.trigger_reinstall_steps;
         if resolved.missing_dep_masks.is_empty() {
             return;
         }
@@ -1501,6 +1506,7 @@ impl Session {
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    trigger_reinstall_steps: 0,
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
@@ -1537,6 +1543,7 @@ impl Session {
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    trigger_reinstall_steps: 0,
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
@@ -1618,6 +1625,7 @@ impl Session {
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
         let missing_dep_masks = resolved.missing_dep_masks.clone();
+        let trigger_reinstall_steps = resolved.trigger_reinstall_steps;
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
         let mut masked_installed = resolved.masked_installed.clone();
@@ -1717,6 +1725,7 @@ impl Session {
             missed_updates: Vec::new(),
             masked_installed,
             missing_dep_masks,
+            trigger_reinstall_steps,
             autounmask_change_recorded,
             runtime_masks: Vec::new(),
             use_changes_recorded,

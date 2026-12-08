@@ -1558,6 +1558,9 @@ pub struct ResolvePlanOutcome {
     /// reports, which `display_problems` explains
     /// (`_show_slot_collision_notice`). None without a conflict.
     pub conflict_graph: Option<crate::slot_conflict::ConflictGraph>,
+    /// The `_slot_operator_trigger_reinstalls` backtracks this resolution
+    /// took (counted in `_backtrack_depgraph`'s `backtracked`).
+    pub trigger_reinstall_steps: usize,
 }
 
 pub use crate::slot_conflict::{
@@ -1732,6 +1735,7 @@ impl ResolvePlanOutcome {
             masked_installed_complete: Vec::new(),
             slot_conflict: Vec::new(),
             conflict_graph: None,
+            trigger_reinstall_steps: 0,
         }
     }
 
@@ -1755,6 +1759,7 @@ impl ResolvePlanOutcome {
             masked_installed_complete: Vec::new(),
             slot_conflict: Vec::new(),
             conflict_graph: None,
+            trigger_reinstall_steps: 0,
         }
     }
 
@@ -2266,6 +2271,9 @@ struct DepParent<'p> {
     unevaluated: &'p str,
     /// `Dependency.child`: the package `_minimize_children` chose.
     child: Option<&'p PackageInstance>,
+    /// The atom is an `|| ( )` member or a virtual/ atom
+    /// (`DependencyAtom::disjunctive`).
+    disjunctive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2424,6 +2432,11 @@ struct SearchTrace {
     /// The tracker's slot conflicts when the pass ended, with what the
     /// slot conflict report reads of them (`GraphBuilder::take_trace`).
     conflict_graph: Option<crate::slot_conflict::ConflictGraph>,
+    /// Installed parents whose built slot-operator dependency
+    /// `minimize_packages` left on the installed child while a newer
+    /// sub-slot was selected for one of its other atoms: the
+    /// `_slot_operator_trigger_reinstalls` case.
+    trigger_reinstalls: Vec<String>,
     /// The merge list of a pass that ended on a slot conflict:
     /// `_resolve` serializes the graph (`altlist`) before it fails on the
     /// conflict, and `_show_slot_collision_notice` shows that list.
@@ -2459,6 +2472,11 @@ impl SearchTrace {
 struct InstalledConstraint {
     atom: Atom,
     stale_owner: Option<String>,
+    /// The atom is a member of an `|| ( )` choice (or a virtual/ atom),
+    /// which `_solve_non_slot_operator_slot_conflicts` re-selects when its
+    /// package conflicts; the port retries the choice instead
+    /// (`retry_or_choice`).
+    disjunctive: bool,
 }
 
 /// Internal node state during graph construction.
@@ -2577,9 +2595,11 @@ enum DeferredExpansion {
 /// The result of one resolution pass: either a finished merge list or a slot
 /// conflict that backtracking may be able to resolve by pinning a version.
 enum PassResult {
-    /// The plan, and the installed (nomerge) packages of the final graph
-    /// (`GraphBuilder::graph_installed_packages`).
-    Resolved(Vec<ResolverPlanItem>, GraphInstalled),
+    /// The plan, the installed (nomerge) packages of the final graph
+    /// (`GraphBuilder::graph_installed_packages`), and the parents
+    /// `_slot_operator_trigger_reinstalls` schedules for rebuild
+    /// (`SearchTrace::trigger_reinstalls`).
+    Resolved(Vec<ResolverPlanItem>, GraphInstalled, Vec<String>),
     /// A cp+slot had conflicting selections and needs a narrower pin.
     Conflict {
         slot_key: SlotKey,
@@ -5169,6 +5189,8 @@ impl<'a> Resolver<'a> {
         // The passes that only added a shared-version pin (see the Conflict
         // arm); every other retry is a mask step.
         let mut pin_steps = 0;
+        // The `_slot_operator_trigger_reinstalls` reruns taken.
+        let mut trigger_reinstall_steps = 0;
         for attempt in 0..=self.params.backtrack_limit {
             let result = self.resolve_pass(
                 &parsed,
@@ -5202,8 +5224,20 @@ impl<'a> Resolver<'a> {
                 merge_use_changes(&mut carried_use_changes, &recorded);
             }
             match result {
-                PassResult::Resolved(plan, graph_installed) => {
+                PassResult::Resolved(_, _, trigger_reinstalls)
+                    if !trigger_reinstalls.is_empty()
+                        && self.params.allow_backtracking
+                        && attempt < self.params.backtrack_limit =>
+                {
+                    // _slot_operator_update_backtrack: need_restart with the
+                    // parents in slot_operator_replace_installed (a config
+                    // feedback, one counted backtrack).
+                    replace_installed.extend(trigger_reinstalls);
+                    trigger_reinstall_steps += 1;
+                }
+                PassResult::Resolved(plan, graph_installed, _) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
+                    outcome.trigger_reinstall_steps = trigger_reinstall_steps;
                     outcome.masked_installed = self.masked_installed(&graph_installed.main);
                     outcome.masked_installed_complete =
                         self.masked_installed(&graph_installed.complete);
@@ -5377,16 +5411,7 @@ impl<'a> Resolver<'a> {
                             return slot_conflict_outcome(&trace);
                         }
                         if mask_steps == 0 {
-                            // The root run ends here: `_resolve` fails on the
-                            // conflict (need_restart with the "slot conflict"
-                            // info), and the session's Backtracker explores
-                            // the choices `_slot_confict_backtrack` recorded.
                             *first_conflict = self.slot_conflict_masks(&slot_key, &trace);
-                            let mut outcome = slot_conflict_outcome(&trace);
-                            if recorded_autounmask_change(&trace) {
-                                outcome = outcome.halted_on_config_change(&missing_dep_masks);
-                            }
-                            return outcome;
                         } else if mask_steps == missing_dep_masks.len()
                             && !recorded_autounmask_change(&trace)
                             && instances.len() > 1
@@ -5713,6 +5738,7 @@ impl<'a> Resolver<'a> {
                     parent: &argument,
                     unevaluated: &unevaluated,
                     child: None,
+                    disjunctive: false,
                 },
             );
             argument_expansions.extend(
@@ -5809,6 +5835,7 @@ impl<'a> Resolver<'a> {
                             parent: &parent,
                             unevaluated: &unevaluated,
                             child: None,
+                            disjunctive: false,
                         },
                     );
                     argument_expansions.extend(
@@ -5981,7 +6008,9 @@ impl<'a> Resolver<'a> {
         let mut trace = builder.trace.clone();
         let graph_installed = builder.graph_installed_packages();
         match builder.finish() {
-            Ok(mergelist) => PassResult::Resolved(mergelist, graph_installed),
+            Ok(mergelist) => {
+                PassResult::Resolved(mergelist, graph_installed, trace.trigger_reinstalls)
+            }
             Err((failure, blocked_mergelist)) => {
                 trace.blocked_mergelist = blocked_mergelist;
                 PassResult::Failed { failure, trace }
@@ -7248,7 +7277,8 @@ impl GraphBuilder<'_> {
     /// the order Python iterates the `cp_atoms` set. Other atoms keep their
     /// place and select their package as usual.
     fn minimize_packages(
-        &self,
+        &mut self,
+        parent: &PackageInstance,
         dependencies: Vec<DependencyAtom>,
         depth: usize,
     ) -> Vec<DependencyAtom> {
@@ -7259,6 +7289,11 @@ impl GraphBuilder<'_> {
             }
         }
         let mut dependencies = dependencies;
+        // A parent in slot_operator_replace_installed is rebuilt: its
+        // installed instance's dependencies are not minimized.
+        if parent.installed && self.replace_installed.contains(&parent.cpv) {
+            return dependencies;
+        }
         for kind in kinds {
             let indices: Vec<usize> = (0..dependencies.len())
                 .filter(|index| {
@@ -7348,6 +7383,33 @@ impl GraphBuilder<'_> {
                             matched.retain(|other| *other != package);
                         }
                     }
+                }
+                // `_slot_operator_trigger_reinstalls` (depgraph.py:3104-3147)
+                // later finds the built `:slot/sub=` atom of this installed
+                // parent bound to the installed child while a newer sub-slot
+                // ebuild was eliminated here, and `_slot_operator_update_backtrack`
+                // schedules the parent's rebuild (slot_operator_replace_installed).
+                if parent.installed
+                    && atom_indices.iter().any(|index| {
+                        let atom = &dependencies[*index].atom;
+                        atom.slot_operator() == Some("=")
+                            && atom.sub_slot().is_some()
+                            && children
+                                .iter()
+                                .find(|(other, _)| other == index)
+                                .is_some_and(|(_, matched)| {
+                                    matched.iter().all(|child| child.installed)
+                                })
+                    })
+                    && packages.iter().any(|package| {
+                        !package.installed
+                            && !children
+                                .iter()
+                                .any(|(_, matched)| matched.contains(package))
+                    })
+                    && !self.trace.trigger_reinstalls.contains(&parent.cpv)
+                {
+                    self.trace.trigger_reinstalls.push(parent.cpv.clone());
                 }
                 let mut abi = Vec::new();
                 let mut conflict = Vec::new();
@@ -7454,6 +7516,7 @@ impl GraphBuilder<'_> {
         self.installed_constraints.push(InstalledConstraint {
             atom: atom.clone(),
             stale_owner: stale_owner.map(str::to_string),
+            disjunctive: dep.disjunctive,
         });
     }
 
@@ -7964,7 +8027,14 @@ impl GraphBuilder<'_> {
         let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
         self.record_probed(probed);
         let child_depth = dependency_depth(cpv, depth);
-        let dep_atoms = self.minimize_packages(dep_atoms, child_depth);
+        let dep_atoms = self.minimize_packages(
+            &PackageInstance {
+                cpv: cpv.to_string(),
+                installed: false,
+            },
+            dep_atoms,
+            child_depth,
+        );
         // `_add_pkg_deps` selects a package for every atom of the popped
         // package (`_add_dep` -> `_add_pkg`) before `_create_graph` pops any
         // of them: each package newly added to the graph is pushed on
@@ -8034,6 +8104,7 @@ impl GraphBuilder<'_> {
                     parent: &parent,
                     unevaluated: &dependency.unevaluated,
                     child: dependency.child.as_ref(),
+                    disjunctive: dependency.disjunctive,
                 },
             );
             self.expansion_path.pop();
@@ -8530,7 +8601,14 @@ impl GraphBuilder<'_> {
         kinds.sort_by_key(|kind| kind.portage_add_order());
         let (dependencies, probed) = self.minimize_children(&dependencies, kinds);
         self.record_probed(probed);
-        let dependencies = self.minimize_packages(dependencies, child_depth);
+        let dependencies = self.minimize_packages(
+            &PackageInstance {
+                cpv: installed_cpv.clone(),
+                installed: true,
+            },
+            dependencies,
+            child_depth,
+        );
         // As for an ebuild (expand_dependency_atoms): every atom selects its
         // package before the pushed children are popped, last first.
         let outer = self.deferred.replace(Vec::new());
@@ -8555,6 +8633,7 @@ impl GraphBuilder<'_> {
                     parent: &parent,
                     unevaluated: &dependency.unevaluated,
                     child: dependency.child.as_ref(),
+                    disjunctive: dependency.disjunctive,
                 },
             );
             pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
@@ -11096,7 +11175,11 @@ impl GraphBuilder<'_> {
     fn installed_slot_conflict(&self) -> Option<(SlotKey, Vec<PackageInstance>, Atom)> {
         let final_db = self.final_package_db();
         let conflicts = self.trace.tracker.slot_conflicts();
-        for constraint in &self.installed_constraints {
+        for constraint in self
+            .installed_constraints
+            .iter()
+            .filter(|constraint| !constraint.disjunctive)
+        {
             let stale_owner_replaced = constraint.stale_owner.as_ref().is_some_and(|owner| {
                 let owner_slot = package_slot_key(self.resolver.installed, owner);
                 self.selected.iter().any(|selected| {

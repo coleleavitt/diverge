@@ -484,10 +484,10 @@ fn package_selection_reports_same_slot_conflicts() {
     let outcome = Resolver::new(&available, &PackageDb::new(), ResolveParams::default())
         .resolve(&["=dev-libs/X-1", "=dev-libs/X-2"]);
 
-    assert_eq!(
-        outcome.error,
-        Some(ResolveFailure::Unsatisfied("dev-libs/X:0".to_string()))
-    );
+    // `_resolve` fails on the unsolved slot conflict
+    // (`_package_tracker.slot_conflicts()`); `_show_slot_collision_notice`
+    // names dev-libs/X:0 from the outcome's conflict graph.
+    assert_eq!(outcome.error, Some(ResolveFailure::SlotConflict));
 }
 
 #[test]
