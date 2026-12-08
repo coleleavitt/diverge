@@ -5490,7 +5490,9 @@ impl Session {
             {
                 return UninstallArguments::Abort(problem);
             }
-            if atom_has_use_conditional(&atom_text) {
+            if crate::atom::parse_package_atom(&atom_text, true)
+                .is_some_and(|atom| atom.has_use_conditional())
+            {
                 return UninstallArguments::Abort(format!(
                     "\n\n!!! '{argument}' contains a conditional which is not allowed.\n\
                      !!! Please check ebuild(5) for full details.\n"
@@ -14093,22 +14095,6 @@ const SETS_WITHOUT_UNMERGE: &[&str] = &[
     "system",
     "world",
 ];
-
-/// Whether an atom's USE dependencies hold a conditional (`flag?`,
-/// `!flag?`, `flag=`, `!flag=`): `atom.use.conditional`.
-fn atom_has_use_conditional(atom_text: &str) -> bool {
-    let Some(start) = atom_text.find('[') else {
-        return false;
-    };
-    let end = atom_text
-        .rfind(']')
-        .unwrap_or(atom_text.len())
-        .max(start + 1);
-    atom_text[start + 1..end]
-        .split(',')
-        .map(|flag| flag.split('(').next().unwrap_or(flag).trim())
-        .any(|flag| flag.ends_with('?') || flag.ends_with('='))
-}
 
 /// What `Session::uninstall_arguments` (action_uninstall's argument
 /// check) left: the valid atoms, an abort with its stderr text (status 1),

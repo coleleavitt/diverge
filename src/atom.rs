@@ -248,6 +248,12 @@ pub fn insert_category_into_atom(atom: &str, category: &str) -> Option<String> {
 /// "cat")`, then `isvalidatom(x, allow_blockers=False, allow_repo)` (no
 /// wildcards).
 pub fn is_valid_package_atom(atom: &str, allow_repo: bool) -> bool {
+    parse_package_atom(atom, allow_repo).is_some()
+}
+
+/// The atom `is_valid_package_atom` accepts, parsed with `cat/` inserted when
+/// it names no category; `None` when it is not a valid package atom.
+pub fn parse_package_atom(atom: &str, allow_repo: bool) -> Option<Atom> {
     let candidate = if names_category(atom) {
         atom.to_string()
     } else {
@@ -260,7 +266,8 @@ pub fn is_valid_package_atom(atom: &str, allow_repo: bool) -> bool {
             allow_repo,
         },
     )
-    .is_ok_and(|parsed| parsed.blocker.is_none())
+    .ok()
+    .filter(|parsed| parsed.blocker.is_none())
 }
 
 impl Atom {
@@ -293,13 +300,16 @@ impl Atom {
         let mut missing_disabled: Vec<&str> = Vec::new();
         let mut no_default: Vec<&str> = Vec::new();
         body.split(',').find(|item| {
-            let Some(flag) = use_dep_item_flag(item) else {
+            let Some(UseDepItem { flag, default, .. }) = parse_use_dep_item(item) else {
                 return false;
             };
-            let (own, others): (&mut Vec<&str>, [&Vec<&str>; 2]) = match use_dep_item_default(item)
-            {
-                Some("(+)") => (&mut missing_enabled, [&missing_disabled, &no_default]),
-                Some(_) => (&mut missing_disabled, [&missing_enabled, &no_default]),
+            let (own, others): (&mut Vec<&str>, [&Vec<&str>; 2]) = match default {
+                Some(crate::matching::UseDefault::Enabled) => {
+                    (&mut missing_enabled, [&missing_disabled, &no_default])
+                }
+                Some(crate::matching::UseDefault::Disabled) => {
+                    (&mut missing_disabled, [&missing_enabled, &no_default])
+                }
                 None => (&mut no_default, [&missing_enabled, &missing_disabled]),
             };
             if others.iter().any(|set| set.contains(&flag)) {
@@ -426,44 +436,31 @@ impl Atom {
     /// tokens for [`crate::matching`]. Returns `None` when the atom has no USE
     /// deps. The stored text is already validated by [`Atom::parse_with_options`].
     pub fn parsed_use_deps(&self) -> Option<crate::matching::ParsedUseDeps> {
-        let raw = self.use_deps.as_ref()?;
-        let body = raw.trim_start_matches('[').trim_end_matches(']');
-        let mut tokens = Vec::new();
-        for token in body.split(',') {
-            let mut flag = token;
-            let negated = if let Some(rest) = flag.strip_prefix('!') {
-                flag = rest;
-                true
-            } else if let Some(rest) = flag.strip_prefix('-') {
-                flag = rest;
-                true
-            } else {
-                false
-            };
-            // Strip conditional suffixes (`=`/`?`) that this matcher ignores.
-            let mut default = None;
-            loop {
-                if let Some(rest) = flag.strip_suffix("(+)") {
-                    default = Some(crate::matching::UseDefault::Enabled);
-                    flag = rest;
-                } else if let Some(rest) = flag.strip_suffix("(-)") {
-                    default = Some(crate::matching::UseDefault::Disabled);
-                    flag = rest;
-                } else if let Some(rest) = flag.strip_suffix('=') {
-                    flag = rest;
-                } else if let Some(rest) = flag.strip_suffix('?') {
-                    flag = rest;
-                } else {
-                    break;
-                }
-            }
-            tokens.push(crate::matching::UseDepToken {
-                name: flag.to_string(),
-                negated,
-                default,
-            });
-        }
+        let tokens = self
+            .use_dep_items()?
+            .map(|item| crate::matching::UseDepToken {
+                name: item.flag.to_string(),
+                negated: item.prefix.is_some(),
+                default: item.default,
+            })
+            .collect();
         Some(crate::matching::ParsedUseDeps { tokens })
+    }
+
+    /// The items of this atom's `[...]` USE dependency, split by
+    /// `_get_usedep_re`; `None` when the atom has none. The stored text was
+    /// validated by [`Atom::parse_with_options`], so every item matches.
+    pub(crate) fn use_dep_items(&self) -> Option<impl Iterator<Item = UseDepItem<'_>>> {
+        let body = self.use_deps.as_deref()?;
+        let body = body.strip_prefix('[')?.strip_suffix(']')?;
+        Some(body.split(',').filter_map(parse_use_dep_item))
+    }
+
+    /// Portage's `atom.use.conditional`: whether any USE dependency item is
+    /// a conditional (`flag?`, `!flag?`, `flag=`, `!flag=`).
+    pub fn has_use_conditional(&self) -> bool {
+        self.use_dep_items()
+            .is_some_and(|mut items| items.any(|item| item.is_conditional()))
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
@@ -585,7 +582,7 @@ fn validate_use_deps(body: &str) -> Result<(), AtomError> {
     }
     if body
         .split(',')
-        .any(|item| use_dep_item_flag(item).is_none())
+        .any(|item| parse_use_dep_item(item).is_none())
     {
         return Err(AtomError::InvalidUseDependency);
     }
@@ -604,52 +601,65 @@ pub(crate) fn invalid_use_dep_item(atom: &str, options: AtomParseOptions) -> Opt
         return None;
     }
     body.split(',')
-        .find(|item| use_dep_item_flag(item).is_none())
+        .find(|item| parse_use_dep_item(item).is_none())
 }
 
-/// The `(+)`/`(-)` default of a USE dependency item that matched
-/// `_get_usedep_re` (it sits right before the optional ? / = suffix).
-fn use_dep_item_default(item: &str) -> Option<&'static str> {
-    let item = item.strip_suffix(['?', '=']).unwrap_or(item);
-    if item.ends_with("(+)") {
-        Some("(+)")
-    } else if item.ends_with("(-)") {
-        Some("(-)")
-    } else {
-        None
+/// One USE dependency item split the way Portage's `_get_usedep_re`
+/// (portage/dep/__init__.py) groups it: the `!` or `-` prefix, the flag, an
+/// optional `(+)`/`(-)` default, then the optional `?` or `=` suffix, in that
+/// order (`!` needs the suffix, `-` forbids it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UseDepItem<'a> {
+    pub flag: &'a str,
+    pub prefix: Option<char>,
+    pub default: Option<crate::matching::UseDefault>,
+    pub suffix: Option<char>,
+}
+
+impl UseDepItem<'_> {
+    /// `_use_dep.conditional`: the item is a `flag?`, `!flag?`, `flag=` or
+    /// `!flag=` conditional.
+    pub fn is_conditional(&self) -> bool {
+        self.suffix.is_some()
     }
 }
 
-/// Portage `_get_usedep_re` on one USE dependency item: the `!` or `-`
-/// prefix, the flag, an optional (+)/(-) default, then the optional ? or =
-/// suffix, in that order (`!` needs the suffix, `-` forbids it). Returns
-/// the flag when the item matches.
-fn use_dep_item_flag(token: &str) -> Option<&str> {
-    let mut flag = token;
-    let mut bang = false;
-    if let Some(rest) = flag.strip_prefix('!') {
-        bang = true;
-        flag = rest;
-        if flag.starts_with('-') {
-            return None;
-        }
-    } else if let Some(rest) = flag.strip_prefix('-') {
-        flag = rest;
-        if flag.ends_with('?') || flag.ends_with('=') {
-            return None;
-        }
-    }
-    let had_conditional_suffix = flag.ends_with('=') || flag.ends_with('?');
-    if had_conditional_suffix {
+/// Matches one USE dependency item against `_get_usedep_re`; `None` when it
+/// does not match.
+pub(crate) fn parse_use_dep_item(token: &str) -> Option<UseDepItem<'_>> {
+    let (prefix, mut flag) = match token.as_bytes().first() {
+        Some(b'!') => (Some('!'), &token[1..]),
+        Some(b'-') => (Some('-'), &token[1..]),
+        _ => (None, token),
+    };
+    let suffix = match flag.as_bytes().last() {
+        Some(b'?') => Some('?'),
+        Some(b'=') => Some('='),
+        _ => None,
+    };
+    if suffix.is_some() {
         flag = &flag[..flag.len() - 1];
     }
-    if flag.ends_with("(+)") || flag.ends_with("(-)") {
-        flag = &flag[..flag.len() - 3];
-    }
-    if bang && !had_conditional_suffix {
-        return None;
-    }
-    (!flag.is_empty() && is_valid_flag(flag)).then_some(flag)
+    let default = if let Some(rest) = flag.strip_suffix("(+)") {
+        flag = rest;
+        Some(crate::matching::UseDefault::Enabled)
+    } else if let Some(rest) = flag.strip_suffix("(-)") {
+        flag = rest;
+        Some(crate::matching::UseDefault::Disabled)
+    } else {
+        None
+    };
+    let prefix_fits = match prefix {
+        Some('!') => suffix.is_some() && !flag.starts_with('-'),
+        Some(_) => suffix.is_none(),
+        None => true,
+    };
+    (prefix_fits && !flag.is_empty() && is_valid_flag(flag)).then_some(UseDepItem {
+        flag,
+        prefix,
+        default,
+        suffix,
+    })
 }
 
 fn strip_repo(input: &str, allow_repo: bool) -> Result<(&str, Option<String>), AtomError> {

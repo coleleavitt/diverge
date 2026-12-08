@@ -215,6 +215,15 @@ fn an_invalid_argument_aborts_before_the_warning() {
          !!! Please check ebuild(5) for full details.\n"
     );
     assert!(failed);
+    // `_use_dep.conditional` counts an item with a missing-flag default too
+    // (actions.py:2809 `if atom.use and atom.use.conditional`).
+    let (_, stderr, failed) = run(&["--pretend", "--unmerge", "media-gfx/pix[gif(+)?]"]);
+    assert_eq!(
+        stderr,
+        "\n\n!!! 'media-gfx/pix[gif(+)?]' contains a conditional which is not allowed.\n\
+         !!! Please check ebuild(5) for full details.\n"
+    );
+    assert!(failed);
 }
 
 #[test]
