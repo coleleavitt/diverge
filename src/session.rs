@@ -13558,7 +13558,19 @@ impl MergeListDisplay {
         let metadata = available.metadata(cpv);
         let (cp, version) = crate::version::split_cpv(cpv);
         let version = version.unwrap_or_default();
+        // Display reads the depgraph's FakeVartree (`_frozen_config.trees`),
+        // which holds one installed package per slot (FakeVartree._sync).
+        let in_fake_vartree: BTreeSet<&str> = fake_vartree_view(
+            session
+                .installed
+                .candidates()
+                .filter(|candidate| crate::version::split_cpv(&candidate.identity.cpv).0 == cp),
+        )
+        .into_iter()
+        .map(|candidate| candidate.identity.cpv.as_str())
+        .collect();
         let mut installed = session.installed.match_str(&cp).unwrap_or_default();
+        installed.retain(|other| in_fake_vartree.contains(other.as_str()));
         installed.sort_by(|a, b| {
             crate::version::vercmp(
                 &crate::version::split_cpv(a).1.unwrap_or_default(),
