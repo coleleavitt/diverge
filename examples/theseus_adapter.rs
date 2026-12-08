@@ -484,6 +484,7 @@ fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
 
 /// `--emerge <args>`: what `src/main.rs` does, for `run_emerge`.
 fn emerge_main(args: Vec<String>) -> ! {
+    exit_when_orphaned();
     match diverge::run(args) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
@@ -491,6 +492,21 @@ fn emerge_main(args: Vec<String>) -> ! {
             std::process::exit(error.exit_code());
         }
     }
+}
+
+/// Ends this `--emerge` child once the adapter that spawned it is gone. The
+/// harness kills the adapter when a case runs past its timeout; the child
+/// would otherwise keep resolving, reparented to init.
+fn exit_when_orphaned() {
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if std::os::unix::process::parent_id() != parent {
+                std::process::exit(137);
+            }
+        }
+    });
 }
 
 fn main() -> io::Result<()> {
