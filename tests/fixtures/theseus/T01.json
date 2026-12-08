@@ -366,5 +366,191 @@
         "dev-libs/C"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port took every blocker inside an installed package's || ( ) group as active, so a world package with RDEPEND like '|| ( sys-apps/e !~app-misc/b-1 )' blocked the merge of b-1 even though sys-apps/e was installed or merged, while Portage's _validate_blockers reads installed blockers through portage.dep_check against the final graph db, where a satisfied || group contributes no blocker.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/b-1": {
+          "EAPI": "6"
+        },
+        "sys-apps/e-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/a-3": {
+          "EAPI": "6",
+          "RDEPEND": "|| ( !~app-misc/b-1 sys-apps/e )"
+        },
+        "sys-apps/e-1": {
+          "EAPI": "5"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "user_config": {},
+      "args": [
+        "app-misc/b"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port took every blocker inside an installed package's || ( ) group as active, so a world package with RDEPEND like '|| ( sys-apps/e !~app-misc/b-1 )' blocked the merge of b-1 even though sys-apps/e was installed or merged, while Portage's _validate_blockers reads installed blockers through portage.dep_check against the final graph db, where a satisfied || group contributes no blocker.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/b-1": {
+          "EAPI": "6",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo bar",
+          "RDEPEND": "app-misc/a"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "~x86",
+          "IUSE": "",
+          "DEPEND": "|| ( app-misc/b sys-apps/e )",
+          "RDEPEND": "sys-apps/e"
+        },
+        "dev-libs/d-2": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "",
+          "DEPEND": "sys-apps/e:=[foo]"
+        },
+        "sys-apps/e-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "+bar ssl",
+          "DEPEND": "|| ( dev-libs/d dev-libs/d[ssl(+)] )",
+          "BDEPEND": "dev-libs/c <dev-libs/c-1"
+        },
+        "sys-apps/e-2": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo bar",
+          "RDEPEND": "|| ( bar? ( dev-libs/d:0 ) !!~app-misc/a-2:2 ) || ( <app-misc/a-2:0 app-misc/b )",
+          "BDEPEND": "app-misc/a[bar(+)] || ( app-misc/b[bar] !!<dev-libs/d-2 )"
+        },
+        "sys-apps/e-3": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "foo",
+          "DEPEND": "app-misc/a:= app-misc/a[bar(+)]",
+          "RDEPEND": "bar? ( dev-libs/c )",
+          "BDEPEND": "dev-libs/c[ssl(+)] app-misc/b"
+        }
+      },
+      "installed": {
+        "app-misc/a-3": {
+          "EAPI": "6",
+          "SLOT": "2",
+          "KEYWORDS": "x86",
+          "IUSE": "foo",
+          "USE": "foo ssl",
+          "RDEPEND": "dev-libs/c || ( sys-apps/e !~app-misc/b-1 )"
+        },
+        "dev-libs/c-3": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "bar",
+          "USE": "foo bar ssl",
+          "RDEPEND": "!!dev-libs/d:2"
+        },
+        "sys-apps/e-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "KEYWORDS": "x86",
+          "IUSE": "foo",
+          "USE": "foo bar",
+          "DEPEND": "!!app-misc/a",
+          "RDEPEND": "dev-libs/d"
+        }
+      },
+      "world": [
+        "app-misc/a",
+        "sys-apps/e"
+      ],
+      "user_config": {},
+      "args": [
+        "--changed-use",
+        "sys-apps/e"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port took every blocker inside an installed package's || ( ) group as active, so a world package with RDEPEND like '|| ( sys-apps/e !~app-misc/b-1 )' blocked the merge of b-1 even though sys-apps/e was installed or merged, while Portage's _validate_blockers reads installed blockers through portage.dep_check against the final graph db, where a satisfied || group contributes no blocker.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/b-1": {
+          "EAPI": "6"
+        },
+        "sys-apps/e-2": {
+          "EAPI": "5"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "6"
+        }
+      },
+      "installed": {
+        "app-misc/a-3": {
+          "EAPI": "6",
+          "RDEPEND": "|| ( !~dev-libs/d-1 !~app-misc/b-1 )"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "user_config": {},
+      "args": [
+        "app-misc/b"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "The port took every blocker inside an installed package's || ( ) group as active, so a world package with RDEPEND like '|| ( sys-apps/e !~app-misc/b-1 )' blocked the merge of b-1 even though sys-apps/e was installed or merged, while Portage's _validate_blockers reads installed blockers through portage.dep_check against the final graph db, where a satisfied || group contributes no blocker.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/b-1": {
+          "EAPI": "6"
+        },
+        "sys-apps/e-2": {
+          "EAPI": "5"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "6"
+        }
+      },
+      "installed": {
+        "app-misc/a-3": {
+          "EAPI": "6",
+          "RDEPEND": "|| ( sys-apps/e !~app-misc/b-1 )"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "user_config": {},
+      "args": [
+        "app-misc/b",
+        "sys-apps/e"
+      ]
+    }
   }
 ]

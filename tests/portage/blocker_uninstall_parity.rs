@@ -678,3 +678,71 @@ fn merge_blocker_use_deps_match_configured_use() {
         assert_eq!(outcome.error.is_some(), blocked, "{dep}");
     }
 }
+
+/// `_validate_blockers` reads an installed package's blockers through
+/// `portage.dep_check` against the final graph db (portage/dep/dep_check.py):
+/// dep_wordreduce makes a blocker False, an `|| ( )` group a choice of plain
+/// atoms satisfies there adds no blocker, and an unsatisfied group keeps the
+/// choice dep_zapdeps prefers (the first whose plain atoms are all available,
+/// a blocker-only choice included, else the first).
+#[test]
+fn installed_any_of_blockers_follow_dep_check() {
+    let available = db(&[("app-misc/B-1", pkg(&[])), ("sys-apps/E-2", pkg(&[]))]);
+    // The installed owner is in @world, so a blocker that applies fails.
+    let outcome = |rdepend: &str, with_e: bool, targets: &[&str]| {
+        let mut entries = vec![("app-misc/A-3", pkg(&[("RDEPEND", rdepend)]))];
+        if with_e {
+            entries.push(("sys-apps/E-1", pkg(&[])));
+        }
+        let installed = db(&entries);
+        let params = ResolveParams::default().with_protected_atoms(["app-misc/A"]);
+        Resolver::new(&available, &installed, params).resolve(targets)
+    };
+    let blocked = |rdepend: &str, with_e: bool, targets: &[&str]| {
+        matches!(
+            outcome(rdepend, with_e, targets).error,
+            Some(ResolveFailure::Blocked { .. })
+        )
+    };
+
+    // A choice satisfied by an installed package, in either position.
+    for rdepend in [
+        "|| ( sys-apps/E !~app-misc/B-1 )",
+        "|| ( !~app-misc/B-1 sys-apps/E )",
+    ] {
+        let result = outcome(rdepend, true, &["app-misc/B"]);
+        assert_eq!(result.error, None, "{rdepend}");
+        assert_eq!(result.mergelist, ["app-misc/B-1"], "{rdepend}");
+    }
+    // A choice satisfied by a package merged in the same graph.
+    assert!(!blocked(
+        "|| ( sys-apps/E !~app-misc/B-1 )",
+        false,
+        &["app-misc/B", "sys-apps/E"]
+    ));
+    // Unsatisfied: the first available choice is a blocker on a package
+    // nothing merges, so the later blocker never applies.
+    assert!(!blocked(
+        "|| ( !~dev-libs/D-1 !~app-misc/B-1 )",
+        false,
+        &["app-misc/B"]
+    ));
+    // Unsatisfied: the blocker-only choice is the first available one.
+    assert!(blocked(
+        "|| ( sys-apps/E !~app-misc/B-1 )",
+        false,
+        &["app-misc/B"]
+    ));
+    assert!(blocked(
+        "|| ( sys-apps/X !~app-misc/B-1 )",
+        true,
+        &["app-misc/B"]
+    ));
+    // A choice holding a blocker is never satisfied, and its plain atoms
+    // being installed makes it the chosen one.
+    assert!(blocked(
+        "|| ( ( sys-apps/E !~app-misc/B-1 ) sys-apps/X )",
+        true,
+        &["app-misc/B"]
+    ));
+}

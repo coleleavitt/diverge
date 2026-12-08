@@ -8155,9 +8155,14 @@ impl GraphBuilder<'_> {
                 }
                 let reduced = use_reduce(expression, &options)
                     .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
-                let satisfied_before =
-                    dependency_nodes_satisfied(&reduced, self.resolver.installed)?;
-                if satisfied_before && !dependency_nodes_satisfied(&reduced, &final_db)? {
+                let satisfied_before = dependency_nodes_satisfied(
+                    &reduced,
+                    self.resolver.installed,
+                    BlockerTruth::AtomAbsent,
+                )?;
+                if satisfied_before
+                    && !dependency_nodes_satisfied(&reduced, &final_db, BlockerTruth::AtomAbsent)?
+                {
                     return Err(ResolveFailure::CompleteGraphBreakage {
                         dependent,
                         dependency: expression.trim().to_string(),
@@ -8285,12 +8290,17 @@ impl GraphBuilder<'_> {
     /// Portage's `_validate_blockers` takes the blockers of every installed
     /// package, whether the graph traversed it or not, from its runtime
     /// dependency keys (`Package._runtime_keys`, read through the FakeVartree
-    /// so dynamic deps apply) reduced with its built USE flags (`flat=True`,
-    /// so blockers inside `|| ( )` count). Build-time blockers of installed
+    /// so dynamic deps apply) reduced with its built USE flags and passed to
+    /// `portage.dep_check` against the final graph db
+    /// (`self._dynamic_config.mydbapi`, through `_graph_trees`), so a
+    /// blocker inside an `|| ( )` group counts only when no choice is
+    /// satisfied there and dep_zapdeps picks its choice
+    /// (`collect_dep_check_blockers`). Build-time blockers of installed
     /// packages are ignored.
     fn collect_installed_blockers(&mut self) {
         self.blockers
             .retain(|(_, _, owner_installed)| !owner_installed);
+        let final_db = self.final_package_db();
         let installed_cpvs = self.resolver.installed.cpv_all();
         if self.resolver.params.dynamic_deps {
             // installed_dependency_metadata reads each installed package's
@@ -8319,7 +8329,9 @@ impl GraphBuilder<'_> {
                     continue;
                 };
                 let mut atoms = Vec::new();
-                collect_blocker_atoms(&reduced, &mut atoms);
+                if collect_dep_check_blockers(&reduced, &final_db, &mut atoms).is_err() {
+                    continue;
+                }
                 // _validate_blockers reads them through portage.dep_check with
                 // myuse=self._pkg_use_enabled(pkg), and _expand_new_virtuals
                 // evaluates each atom's conditional USE deps (`flag?`,
@@ -8364,21 +8376,58 @@ impl GraphBuilder<'_> {
 /// an installed package's blockers from.
 const INSTALLED_BLOCKER_KEYS: [&str; 3] = ["IDEPEND", "PDEPEND", "RDEPEND"];
 
-/// Every blocker atom of a reduced dependency structure, `|| ( )` groups
-/// included.
-fn collect_blocker_atoms(nodes: &[Dep], out: &mut Vec<Atom>) {
-    for node in nodes {
+/// The blocker atoms `portage.dep_check` returns for a reduced dependency
+/// structure evaluated against `packages` (portage/dep/dep_check.py):
+/// dep_wordreduce makes every blocker False and every plain atom true when
+/// `packages` matches it, and dep_zapdeps keeps the unsatisfied terms. A
+/// plain blocker is always kept. An `|| ( )` group some choice satisfies
+/// contributes nothing; otherwise the choice dep_zapdeps prefers is kept:
+/// the first whose plain atoms all match `packages` (all_available, which
+/// skips blockers, so a blocker-only choice qualifies), else the first.
+fn collect_dep_check_blockers(
+    nodes: &[Dep],
+    packages: &PackageDb,
+    out: &mut Vec<Atom>,
+) -> Result<(), ResolveFailure> {
+    let mut iter = nodes.iter();
+    while let Some(node) = iter.next() {
         match node {
+            Dep::Token(token) if token == "||" => {
+                let Some(Dep::Group(choices)) = iter.next() else {
+                    return Err(ResolveFailure::InvalidDependency(
+                        "|| without a choice group".to_string(),
+                    ));
+                };
+                let mut satisfied = false;
+                for choice in choices {
+                    if dependency_node_satisfied(choice, packages, BlockerTruth::Unsatisfied)? {
+                        satisfied = true;
+                        break;
+                    }
+                }
+                if satisfied {
+                    continue;
+                }
+                let mut chosen = choices.first();
+                for choice in choices {
+                    if dependency_node_satisfied(choice, packages, BlockerTruth::Ignored)? {
+                        chosen = Some(choice);
+                        break;
+                    }
+                }
+                if let Some(choice) = chosen {
+                    collect_dep_check_blockers(std::slice::from_ref(choice), packages, out)?;
+                }
+            }
             Dep::Token(token) => {
-                if token.starts_with('!')
-                    && let Ok((atom, Some(_))) = parse_dep_token(token)
-                {
+                if let (atom, Some(_)) = parse_dep_token(token)? {
                     out.push(atom);
                 }
             }
-            Dep::Group(inner) => collect_blocker_atoms(inner, out),
+            Dep::Group(inner) => collect_dep_check_blockers(inner, packages, out)?,
         }
     }
+    Ok(())
 }
 
 /// Dependency keys Portage's `Package._dep_keys` validates.
@@ -8948,10 +8997,28 @@ fn package_slot_identity(db: &PackageDb, cpv: &str) -> (String, String) {
     (slot, sub_slot)
 }
 
+/// How a blocker atom counts when a dependency expression is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockerTruth {
+    /// Satisfied only when its atom matches nothing.
+    AtomAbsent,
+    /// Never satisfied: `portage.dep.dep_check.dep_wordreduce` reduces
+    /// every `!atom` token to False, so an `|| ( )` group is satisfied
+    /// only through a choice of plain atoms.
+    Unsatisfied,
+    /// Always satisfied: `dep_zapdeps` skips blocker atoms when it asks
+    /// whether a choice's packages are available (`all_available`).
+    Ignored,
+}
+
 /// Evaluates a USE-reduced package dependency expression against a concrete
 /// package database. Sequences require every term; `||` groups require one
-/// complete branch. Blockers are satisfied only when their atom is absent.
-fn dependency_nodes_satisfied(nodes: &[Dep], packages: &PackageDb) -> Result<bool, ResolveFailure> {
+/// complete branch. `blockers` says how a blocker counts.
+fn dependency_nodes_satisfied(
+    nodes: &[Dep],
+    packages: &PackageDb,
+    blockers: BlockerTruth,
+) -> Result<bool, ResolveFailure> {
     let mut iter = nodes.iter();
     while let Some(node) = iter.next() {
         let satisfied = match node {
@@ -8963,15 +9030,15 @@ fn dependency_nodes_satisfied(nodes: &[Dep], packages: &PackageDb) -> Result<boo
                 };
                 let mut any = false;
                 for choice in choices {
-                    if dependency_node_satisfied(choice, packages)? {
+                    if dependency_node_satisfied(choice, packages, blockers)? {
                         any = true;
                         break;
                     }
                 }
                 any
             }
-            Dep::Token(_) => dependency_node_satisfied(node, packages)?,
-            Dep::Group(inner) => dependency_nodes_satisfied(inner, packages)?,
+            Dep::Token(_) => dependency_node_satisfied(node, packages, blockers)?,
+            Dep::Group(inner) => dependency_nodes_satisfied(inner, packages, blockers)?,
         };
         if !satisfied {
             return Ok(false);
@@ -8980,14 +9047,25 @@ fn dependency_nodes_satisfied(nodes: &[Dep], packages: &PackageDb) -> Result<boo
     Ok(true)
 }
 
-fn dependency_node_satisfied(node: &Dep, packages: &PackageDb) -> Result<bool, ResolveFailure> {
+fn dependency_node_satisfied(
+    node: &Dep,
+    packages: &PackageDb,
+    blockers: BlockerTruth,
+) -> Result<bool, ResolveFailure> {
     match node {
         Dep::Token(token) => {
             let (atom, blocker) = parse_dep_token(token)?;
+            if blocker.is_some() {
+                match blockers {
+                    BlockerTruth::Unsatisfied => return Ok(false),
+                    BlockerTruth::Ignored => return Ok(true),
+                    BlockerTruth::AtomAbsent => {}
+                }
+            }
             let matched = package_matches_atom_set(packages, &atom);
             Ok(if blocker.is_some() { !matched } else { matched })
         }
-        Dep::Group(inner) => dependency_nodes_satisfied(inner, packages),
+        Dep::Group(inner) => dependency_nodes_satisfied(inner, packages, blockers),
     }
 }
 
@@ -9619,7 +9697,7 @@ fn collect_chosen_atoms(
                     ));
                 };
                 for choice in choices {
-                    if dependency_node_satisfied(choice, packages)? {
+                    if dependency_node_satisfied(choice, packages, BlockerTruth::AtomAbsent)? {
                         collect_chosen_atoms(std::slice::from_ref(choice), packages, out)?;
                         break;
                     }
