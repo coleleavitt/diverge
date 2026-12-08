@@ -1019,12 +1019,14 @@ impl Session {
     /// `depgraph.need_config_change` for one run: `_have_autounmask_changes`
     /// (a USE change this run's passes recorded, or a keyword change in
     /// `_needed_unstable_keywords`, or a package.mask change in
-    /// `_needed_p_mask_changes`), unless --autounmask-backtrack=y. Only
-    /// what this run recorded counts, never the USE overrides earlier runs
-    /// accumulated.
+    /// `_needed_p_mask_changes`, each only for a package in
+    /// `digraph.nodes`), unless --autounmask-backtrack=y. Only what this
+    /// run recorded counts (`autounmask_change_recorded`, set by the
+    /// resolver's gate), never the USE overrides earlier runs accumulated
+    /// nor the reported keyword / package.mask lists, which also hold
+    /// siblings `_minimize_children` selected but never added.
     fn needs_config_change(request: &EmergeRequest, resolved: &SessionResolveOutcome) -> bool {
-        !request.options.autounmask_backtrack.is_yes()
-            && (resolved.autounmask_change_recorded || resolved.outcome.has_unmask_changes())
+        !request.options.autounmask_backtrack.is_yes() && resolved.autounmask_change_recorded
     }
 
     /// The run `_backtrack_depgraph` ends with after `masks`

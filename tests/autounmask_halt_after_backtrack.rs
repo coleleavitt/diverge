@@ -168,3 +168,96 @@ fn a_backtracked_rerun_that_records_a_keyword_change_is_the_result() {
     assert_eq!(outcome.unstable_keywords, vec!["dev-libs/B-1".to_string()]);
     assert_eq!(outcome.mergelist, vec!["dev-libs/B-1".to_string()]);
 }
+
+/// `_have_autounmask_changes` counts only changed packages `in
+/// digraph_nodes`. A ~arch sibling `_minimize_children` selects ahead of a
+/// missing atom has its keyword change recorded but is never added to the
+/// graph, so that run still backtracks (to A-1, which adds B-1 and stops).
+#[test]
+fn a_keyword_sibling_ahead_of_a_missing_atom_does_not_stop_backtracking() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-2",
+        "amd64",
+        "",
+        "dev-libs/B dev-libs/Y",
+    );
+    add_ebuild(dir.path(), "dev-libs/A-1", "amd64", "", "dev-libs/B");
+    add_ebuild(dir.path(), "dev-libs/B-1", "~amd64", "", "");
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let request = EmergeRequest::parse(["--autounmask=y", "dev-libs/A"]).unwrap();
+    let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
+    assert!(has_mergelist);
+    assert_eq!(outcome.unstable_keywords, vec!["dev-libs/B-1".to_string()]);
+    assert_eq!(
+        outcome.mergelist,
+        vec!["dev-libs/B-1".to_string(), "dev-libs/A-1".to_string()]
+    );
+}
+
+/// The same for a package.mask change (`_needed_p_mask_changes`).
+#[test]
+fn a_package_masked_sibling_ahead_of_a_missing_atom_does_not_stop_backtracking() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    // The user package.mask applies on top of a profile.
+    write(
+        &dir.path().join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\n",
+    );
+    write(&dir.path().join("etc/portage/package.mask"), "dev-libs/B\n");
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-2",
+        "amd64",
+        "",
+        "dev-libs/B dev-libs/Y",
+    );
+    add_ebuild(dir.path(), "dev-libs/A-1", "amd64", "", "dev-libs/B");
+    add_ebuild(dir.path(), "dev-libs/B-1", "amd64", "", "");
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let request = EmergeRequest::parse(["--autounmask=y", "dev-libs/A"]).unwrap();
+    let (outcome, has_mergelist) = session.resolve_with_mergelist_state(&request);
+    assert!(has_mergelist);
+    assert_eq!(outcome.p_mask_changes, vec!["dev-libs/B-1".to_string()]);
+    assert_eq!(
+        outcome.mergelist,
+        vec!["dev-libs/B-1".to_string(), "dev-libs/A-1".to_string()]
+    );
+}
+
+/// When every parent version fails, the session backtracker still masks
+/// each one (backtrack: 2/20): the root run's reported keyword change
+/// belongs to a sibling outside the graph, so need_config_change is false
+/// and only the run's own gate (`autounmask_change_recorded`) decides.
+#[test]
+fn a_reported_keyword_change_outside_the_graph_keeps_backtracking() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-2",
+        "amd64",
+        "",
+        "dev-libs/B dev-libs/Y",
+    );
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "amd64",
+        "",
+        "dev-libs/B dev-libs/Z",
+    );
+    add_ebuild(dir.path(), "dev-libs/B-1", "~amd64", "", "");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--autounmask=y", "dev-libs/A"]);
+    assert!(stdout.contains("(backtrack: 2/20)"), "{stdout}");
+    assert!(
+        stderr.contains("emerge: there are no ebuilds to satisfy \"dev-libs/Y\"."),
+        "{stderr}"
+    );
+}
