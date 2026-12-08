@@ -9,6 +9,7 @@ fn session_wires_soname_and_complete_graph_options() {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -44,6 +45,7 @@ fn session_rebuild_if_options_imply_complete_graph() {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -146,6 +148,7 @@ fn session(root: &std::path::Path, available: PackageDb, installed: PackageDb) -
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

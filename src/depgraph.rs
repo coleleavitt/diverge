@@ -1286,10 +1286,9 @@ impl ResolveParams {
         cpv: &str,
         metadata: &crate::dbapi::PackageMetadata,
     ) -> BTreeSet<String> {
-        let PackageUsePolicy {
-            mut force, masked, ..
-        } = self.package_use_policy(cpv, metadata);
-        force.extend(masked);
+        let PackageUsePolicy { force, masked, .. } = self.package_use_policy(cpv, metadata);
+        let mut force = Rc::unwrap_or_clone(force);
+        force.extend(masked.iter().cloned());
         force
     }
 
@@ -1365,8 +1364,8 @@ impl ResolveParams {
         }
         PackageUsePolicy {
             flag_tokens,
-            force,
-            masked,
+            force: Rc::new(force),
+            masked: Rc::new(masked),
         }
     }
 
@@ -2011,8 +2010,30 @@ impl std::fmt::Display for ResolveFailure {
 #[derive(Debug)]
 struct PackageUsePolicy {
     flag_tokens: Vec<String>,
-    force: BTreeSet<String>,
-    masked: BTreeSet<String>,
+    /// Most packages share their forced and masked flags (the profile's
+    /// use.force and use.mask, hundreds of flags): the cached policies hold
+    /// one copy of each distinct set (see [`UsePolicies`]).
+    force: Rc<BTreeSet<String>>,
+    masked: Rc<BTreeSet<String>>,
+}
+
+/// The cached [`PackageUsePolicy`] of each package, and the distinct
+/// forced and masked flag sets they share.
+#[derive(Debug, Default)]
+struct UsePolicies {
+    by_package: HashMap<UsePolicyKey, Rc<PackageUsePolicy>>,
+    flag_sets: std::collections::HashSet<Rc<BTreeSet<String>>>,
+}
+
+impl UsePolicies {
+    /// The shared copy of `flags`.
+    fn intern(&mut self, flags: Rc<BTreeSet<String>>) -> Rc<BTreeSet<String>> {
+        if let Some(shared) = self.flag_sets.get(&flags) {
+            return Rc::clone(shared);
+        }
+        self.flag_sets.insert(Rc::clone(&flags));
+        flags
+    }
 }
 
 /// Everything `ResolveParams::package_use_policy` reads from a package:
@@ -2127,7 +2148,7 @@ struct PackageCaches {
 pub struct ResolverCache {
     /// `ResolveParams::package_use_policy` per package: the profile layers
     /// are scanned once per package instead of on every USE query.
-    use_policies: Rc<RefCell<HashMap<UsePolicyKey, Rc<PackageUsePolicy>>>>,
+    use_policies: Rc<RefCell<UsePolicies>>,
     /// Effective USE and policy rejections, which do not depend on the
     /// accepted keywords.
     packages: Rc<PackageCaches>,
@@ -2738,14 +2759,17 @@ impl<'a> Resolver<'a> {
 
     fn package_use_policy(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<PackageUsePolicy> {
         let key = UsePolicyKey::new(cpv, metadata);
-        if let Some(policy) = self.cache.use_policies.borrow().get(&key) {
+        if let Some(policy) = self.cache.use_policies.borrow().by_package.get(&key) {
             return Rc::clone(policy);
         }
-        let policy = Rc::new(self.params.package_use_policy(cpv, metadata));
-        self.cache
-            .use_policies
-            .borrow_mut()
-            .insert(key, Rc::clone(&policy));
+        let policy = self.params.package_use_policy(cpv, metadata);
+        let mut policies = self.cache.use_policies.borrow_mut();
+        let policy = Rc::new(PackageUsePolicy {
+            force: policies.intern(policy.force),
+            masked: policies.intern(policy.masked),
+            flag_tokens: policy.flag_tokens,
+        });
+        policies.by_package.insert(key, Rc::clone(&policy));
         policy
     }
 
@@ -6493,7 +6517,7 @@ fn eapi_has_required_use(eapi: &str) -> bool {
     !matches!(eapi, "0" | "1" | "2" | "3" | "3_pre1" | "3_pre2")
 }
 
-fn eapi_supports_iuse_effective(eapi: &str) -> bool {
+pub(crate) fn eapi_supports_iuse_effective(eapi: &str) -> bool {
     matches!(
         eapi,
         "5" | "6" | "7" | "8" | "9" | "9-pre1" | "5_pre1" | "5_pre2" | "6_pre1" | "7_pre1"
@@ -11165,10 +11189,10 @@ impl GraphBuilder<'_> {
         let mut final_db = PackageDb::new();
         // Keep the installed entries' identity: they are built packages,
         // which match USE deps on their recorded USE (valid_iuse).
-        for candidate in self.resolver.installed.candidates() {
+        for candidate in self.resolver.installed.shared_candidates() {
             let cpv = candidate.identity.cpv.as_str();
             if !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv)) {
-                final_db.insert_candidate(candidate.clone());
+                final_db.insert_shared(std::sync::Arc::clone(candidate));
             }
         }
         for cpv in &self.selected {

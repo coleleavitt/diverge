@@ -1006,47 +1006,7 @@ impl StackedProfile {
 
     /// Resolves prefixed, unprefixed, implicit, and hidden USE_EXPAND domains.
     pub fn use_expand_config(&self) -> UseExpandConfig {
-        let prefixed: BTreeSet<String> =
-            self.incremental_tokens("USE_EXPAND").into_iter().collect();
-        let unprefixed: BTreeSet<String> = self
-            .incremental_tokens("USE_EXPAND_UNPREFIXED")
-            .into_iter()
-            .collect();
-        let implicit_vars: BTreeSet<String> = self
-            .incremental_tokens("USE_EXPAND_IMPLICIT")
-            .into_iter()
-            .collect();
-        let hidden_vars: BTreeSet<String> = self
-            .incremental_tokens("USE_EXPAND_HIDDEN")
-            .into_iter()
-            .collect();
-        let mut config = UseExpandConfig {
-            implicit: self
-                .incremental_tokens("IUSE_IMPLICIT")
-                .into_iter()
-                .collect(),
-            ..UseExpandConfig::default()
-        };
-
-        for name in prefixed.iter().chain(&unprefixed) {
-            let is_unprefixed = unprefixed.contains(name);
-            let active = self.incremental_tokens(name);
-            for value in &active {
-                let flag = use_expand_flag(name, value, is_unprefixed);
-                config.enabled.insert(flag.clone());
-                if hidden_vars.contains(name) {
-                    config.hidden.insert(flag);
-                }
-            }
-            if implicit_vars.contains(name) {
-                for value in self.incremental_tokens(&format!("USE_EXPAND_VALUES_{name}")) {
-                    config
-                        .implicit
-                        .insert(use_expand_flag(name, &value, is_unprefixed));
-                }
-            }
-        }
-        config
+        use_expand_config(|name| self.incremental_tokens(name))
     }
 
     /// Returns the typed policy snapshot consumed by [`crate::depgraph`].
@@ -1120,6 +1080,38 @@ fn expand_user_package_use(text: &str) -> (String, Vec<String>) {
     (lines, global)
 }
 
+/// [`StackedProfile::use_expand_config`] over any resolution of the
+/// incremental variables (`tokens`), such as one that also stacks make.conf.
+pub fn use_expand_config(tokens: impl Fn(&str) -> Vec<String>) -> UseExpandConfig {
+    let prefixed: BTreeSet<String> = tokens("USE_EXPAND").into_iter().collect();
+    let unprefixed: BTreeSet<String> = tokens("USE_EXPAND_UNPREFIXED").into_iter().collect();
+    let implicit_vars: BTreeSet<String> = tokens("USE_EXPAND_IMPLICIT").into_iter().collect();
+    let hidden_vars: BTreeSet<String> = tokens("USE_EXPAND_HIDDEN").into_iter().collect();
+    let mut config = UseExpandConfig {
+        implicit: tokens("IUSE_IMPLICIT").into_iter().collect(),
+        ..UseExpandConfig::default()
+    };
+
+    for name in prefixed.iter().chain(&unprefixed) {
+        let is_unprefixed = unprefixed.contains(name);
+        let active = tokens(name);
+        for value in &active {
+            let flag = use_expand_flag(name, value, is_unprefixed);
+            config.enabled.insert(flag.clone());
+            if hidden_vars.contains(name) {
+                config.hidden.insert(flag);
+            }
+        }
+        if implicit_vars.contains(name) {
+            for value in tokens(&format!("USE_EXPAND_VALUES_{name}")) {
+                config
+                    .implicit
+                    .insert(use_expand_flag(name, &value, is_unprefixed));
+            }
+        }
+    }
+    config
+}
 fn use_expand_flag(name: &str, value: &str, unprefixed: bool) -> String {
     if unprefixed {
         value.to_string()

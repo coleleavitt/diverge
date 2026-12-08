@@ -15,6 +15,7 @@ use diverge::dbapi::{
     CorruptMetadata,
     DbKind,
     LazyCandidate,
+    MetadataEdit,
     PackageCandidate,
     PackageDb,
     PackageIdentity,
@@ -53,9 +54,11 @@ fn repository(repo: &str, cpvs: &[&str]) -> PackageDb {
     db
 }
 
-fn strip_idepend() -> Arc<dyn Fn(&mut PackageMetadata) + Send + Sync> {
-    Arc::new(|metadata: &mut PackageMetadata| {
-        metadata.deps.remove("IDEPEND");
+fn strip_idepend() -> MetadataEdit {
+    Arc::new(|metadata: &PackageMetadata| {
+        let mut edited = metadata.clone();
+        edited.deps.remove("IDEPEND")?;
+        Some(edited)
     })
 }
 
@@ -191,4 +194,22 @@ fn merge_owned_reinserts_legacy_entries() {
 
     assert_eq!(view(&owned), view(&merged));
     assert_eq!(view(&owned).0, ["sys-apps/alpha-1", "sys-libs/beta-1"]);
+}
+
+#[test]
+fn map_metadata_shares_the_candidates_its_edit_leaves_unchanged() {
+    let db = repository("main", &["sys-apps/alpha-1", "sys-libs/beta-1"]);
+    let originals: Vec<_> = db.shared_candidates().cloned().collect();
+    let unchanged = db.map_metadata(Arc::new(|_: &PackageMetadata| None));
+    let shared: Vec<_> = unchanged.shared_candidates().collect();
+    assert_eq!(shared.len(), 2);
+    for (original, shared) in originals.iter().zip(shared) {
+        assert!(Arc::ptr_eq(original, shared));
+    }
+    let edited = db.map_metadata(strip_idepend());
+    for (original, edited) in originals.iter().zip(edited.shared_candidates()) {
+        assert!(!Arc::ptr_eq(original, edited));
+        assert_eq!(edited.metadata.raw("IDEPEND"), None);
+        assert_eq!(edited.metadata.repo.as_deref(), Some("main"));
+    }
 }

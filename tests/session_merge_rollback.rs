@@ -234,6 +234,7 @@ fn fixture(obstruct_new_vdb: bool) -> Fixture {
         config_root: root.path().to_path_buf(),
         eroot: root.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [(
             "CONFIG_PROTECT".to_string(),
             "/opt/demo/settings.conf".to_string(),

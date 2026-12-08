@@ -89,6 +89,9 @@ pub struct Session {
     pub eprefix: String,
     /// Merged make.globals + make.conf + profile make.defaults variables.
     pub variables: HashMap<String, String>,
+    /// The environment emerge was started with: Portage's "env" config layer
+    /// (`backupenv`), which config.environ() passes on to ebuild phases.
+    pub calling_environment: BTreeMap<String, String>,
     /// Combined available packages across all configured repositories.
     pub available: PackageDb,
     /// Installed packages (vartree).
@@ -288,8 +291,7 @@ impl PostTransactionCommandRunner for ProcessPostTransactionCommandRunner {
 #[derive(Clone)]
 struct SessionEbuildSpawner {
     inner: crate::executor::EbuildSpawner,
-    environment: BTreeMap<String, String>,
-    package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    environment: crate::session_phase_env::SessionPhaseEnvironment,
 }
 
 impl SessionEbuildSpawner {
@@ -308,25 +310,20 @@ impl crate::executor::PhaseSpawner for SessionEbuildSpawner {
         phase: crate::executor::Phase,
         environment: &BTreeMap<String, String>,
     ) -> crate::executor::PhaseOutcome {
-        let mut configured = environment.clone();
-        configured.extend(self.environment.clone());
-        if let Err(message) =
-            apply_package_phase_environment(&mut configured, &self.package_environments)
-        {
-            return crate::executor::PhaseOutcome {
+        match self.environment.configure(phase, environment) {
+            Ok(configured) => self.inner.run_phase(phase, &configured),
+            Err(message) => crate::executor::PhaseOutcome {
                 phase,
                 success: false,
                 message: Some(message),
-            };
+            },
         }
-        self.inner.run_phase(phase, &configured)
     }
 }
 
 struct BorrowedSessionPhaseSpawner<'a> {
     inner: &'a mut dyn crate::executor::PhaseSpawner,
-    environment: BTreeMap<String, String>,
-    package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    environment: crate::session_phase_env::SessionPhaseEnvironment,
 }
 
 impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
@@ -335,18 +332,14 @@ impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
         phase: crate::executor::Phase,
         environment: &BTreeMap<String, String>,
     ) -> crate::executor::PhaseOutcome {
-        let mut configured = environment.clone();
-        configured.extend(self.environment.clone());
-        if let Err(message) =
-            apply_package_phase_environment(&mut configured, &self.package_environments)
-        {
-            return crate::executor::PhaseOutcome {
+        match self.environment.configure(phase, environment) {
+            Ok(configured) => self.inner.run_phase(phase, &configured),
+            Err(message) => crate::executor::PhaseOutcome {
                 phase,
                 success: false,
                 message: Some(message),
-            };
+            },
         }
-        self.inner.run_phase(phase, &configured)
     }
 }
 
@@ -357,7 +350,7 @@ type PendingGlobalUpdates = (
     Vec<(String, i64)>,
 );
 
-fn apply_package_phase_environment(
+pub(crate) fn apply_package_phase_environment(
     environment: &mut BTreeMap<String, String>,
     package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
 ) -> Result<(), String> {
@@ -725,6 +718,17 @@ impl Session {
         self
     }
 
+    /// The session with the environment emerge was started with (see
+    /// [`Self::calling_environment`]).
+    #[must_use]
+    pub fn with_calling_environment(
+        mut self,
+        environment: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.calling_environment = environment.into_iter().collect();
+        self
+    }
+
     /// `ROOT`: `eroot` without the `EPREFIX` at its end.
     fn target_root(&self) -> PathBuf {
         let prefix = Path::new(self.eprefix.trim_start_matches('/'));
@@ -802,7 +806,7 @@ impl Session {
             .unwrap_or_else(|| eroot.join("var/cache/edb/dep"));
         let available = load_repositories(&repos, root_role, &portage_tmpdir, &depcachedir)?;
         let installed = vardb::load(vardb::vdb_path(&eroot))
-            .map(|db| package_db_for_root(&db, root_role, crate::dbapi::DbKind::Installed))
+            .map(|db| package_db_for_root(db, root_role, crate::dbapi::DbKind::Installed))
             .map_err(|e| SessionError::Vardb(e.to_string()))?;
 
         Ok(Self {
@@ -810,6 +814,7 @@ impl Session {
             eroot,
             eprefix: String::new(),
             variables,
+            calling_environment: BTreeMap::new(),
             available,
             installed,
             profile,
@@ -844,7 +849,15 @@ impl Session {
         target_root_paths_differ(&self.config_root, &self.eroot)
     }
 
-    fn configured_tokens(&self, name: &str) -> Vec<String> {
+    /// USE_EXPAND state from every configuration layer: Portage reads
+    /// IUSE_IMPLICIT and the USE_EXPAND variables through the whole config
+    /// (config._calc_iuse_effective, config.py:2328-2354), make.conf
+    /// included unless the profile lists them in PROFILE_ONLY_VARIABLES.
+    pub(crate) fn use_expand_config(&self) -> crate::profile::UseExpandConfig {
+        crate::profile::use_expand_config(|name| self.configured_tokens(name))
+    }
+
+    pub(crate) fn configured_tokens(&self, name: &str) -> Vec<String> {
         let mut tokens = self
             .profile
             .as_ref()
@@ -950,7 +963,7 @@ impl Session {
     /// every layer's tokens in order (profiles, then make.globals/make.conf),
     /// pruned at the last `*` or `-*` with negative tokens kept for the
     /// matcher, and `* -@EULA` when that leaves nothing.
-    fn accept_license(&self) -> Vec<String> {
+    pub(crate) fn accept_license(&self) -> Vec<String> {
         let layers = [
             self.profile
                 .as_ref()
@@ -1132,7 +1145,12 @@ impl Session {
                 .with_soname_provided(profile.soname_provided())
                 .expect("stacked profile soname.provided rows are valid")
                 .with_package_provided(profile.package_provided())
-                .with_profile_policy(profile.policy());
+                .with_profile_policy({
+                    let mut policy = profile.policy();
+                    // config._calc_iuse_effective reads the whole config.
+                    policy.use_expand.implicit = self.use_expand_config().implicit;
+                    policy
+                });
         }
         if let Some(policy) = repository_policy {
             params = params.with_repository_policy(policy);
@@ -2465,29 +2483,38 @@ impl Session {
                 .as_deref()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or_default();
+            let mut dropped: Vec<&str> = Vec::new();
             if eapi < 8 {
-                metadata.deps.remove("IDEPEND");
+                dropped.push("IDEPEND");
             }
             if has_target_root && runtime_root_deps && eapi < 7 {
-                metadata.deps.remove("DEPEND");
+                dropped.push("DEPEND");
             }
             if has_target_root {
+                let satisfied = |dropped: &[&str], key: &str| {
+                    !dropped.contains(&key)
+                        && metadata
+                            .raw(key)
+                            .is_some_and(|value| dependency_expression_satisfied(value, &running))
+                };
                 for key in ["BDEPEND", "IDEPEND"] {
-                    if metadata
-                        .raw(key)
-                        .is_some_and(|value| dependency_expression_satisfied(value, &running))
-                    {
-                        metadata.deps.remove(key);
+                    if satisfied(&dropped, key) {
+                        dropped.push(key);
                     }
                 }
-                if eapi < 7
-                    && metadata
-                        .raw("DEPEND")
-                        .is_some_and(|value| dependency_expression_satisfied(value, &running))
-                {
-                    metadata.deps.remove("DEPEND");
+                if eapi < 7 && satisfied(&dropped, "DEPEND") {
+                    dropped.push("DEPEND");
                 }
             }
+            dropped.retain(|key| metadata.deps.contains_key(*key));
+            if dropped.is_empty() {
+                return None;
+            }
+            let mut edited = metadata.clone();
+            for key in dropped {
+                edited.deps.remove(key);
+            }
+            Some(edited)
         }));
         if !request.options.useoldpkg_atoms.is_empty() {
             for installed_cpv in self.installed.cpv_all() {
@@ -2592,7 +2619,8 @@ impl Session {
 
     fn resolver_installed(&self, request: &EmergeRequest) -> PackageDb {
         let mut installed = PackageDb::new();
-        for candidate in fake_vartree_view(self.installed.candidates()) {
+        for shared in fake_vartree_view(self.installed.shared_candidates()) {
+            let candidate: &crate::dbapi::PackageCandidate = shared;
             if self.has_target_root() && candidate.identity.root != RootRole::Target {
                 continue;
             }
@@ -2611,13 +2639,15 @@ impl Session {
             if reinstall || changed_repo || changed_slot {
                 continue;
             }
-            let mut candidate = candidate.clone();
             if request.options.ignore_built_slot_operator_deps.is_yes() {
+                let mut candidate = candidate.clone();
                 for value in candidate.metadata.deps.values_mut() {
                     *value = without_built_slot_operators(value);
                 }
+                installed.insert_candidate(candidate);
+            } else {
+                installed.insert_shared(std::sync::Arc::clone(shared));
             }
-            installed.insert_candidate(candidate);
         }
         installed
     }
@@ -4805,6 +4835,7 @@ impl Session {
                 cpv: cpv.to_string(),
                 eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
                 root: self.eroot.clone(),
+                eprefix: self.eprefix.clone(),
                 dirs: BuildDirs::new(build_dir, &staging_dir),
                 use_flags: metadata.use_enabled.clone(),
             },
@@ -4933,19 +4964,41 @@ impl Session {
 
     fn ebuild_spawner(&self) -> SessionEbuildSpawner {
         SessionEbuildSpawner {
-            inner: crate::executor::EbuildSpawner::new()
-                .with_eclass_locations(self.repos.iter().map(|repo| repo.location.clone())),
-            environment: self.phase_environment(),
-            package_environments: self
-                .package_phase_environments()
-                .map_err(|error| error.to_string()),
+            inner: self.phase_spawner(),
+            environment: self.session_phase_environment(self.phase_environment()),
         }
+    }
+
+    /// The executor's phase spawner, with this session's eclass locations
+    /// and package database for has_version and best_version.
+    fn phase_spawner(&self) -> crate::executor::EbuildSpawner {
+        let spawner = crate::executor::EbuildSpawner::new()
+            .with_eclass_locations(self.repos.iter().map(|repo| repo.location.clone()));
+        #[cfg(unix)]
+        let spawner = spawner.with_queries(std::sync::Arc::new(
+            crate::session_phase_env::InstalledQueries::new(self),
+        ));
+        spawner
     }
 
     fn ebuild_spawner_for_request(&self, request: &EmergeRequest) -> SessionEbuildSpawner {
         let mut spawner = self.ebuild_spawner();
-        spawner.environment = self.phase_environment_for_request(request);
+        spawner.environment =
+            self.session_phase_environment(self.phase_environment_for_request(request));
         spawner
+    }
+
+    fn session_phase_environment(
+        &self,
+        session: BTreeMap<String, String>,
+    ) -> crate::session_phase_env::SessionPhaseEnvironment {
+        crate::session_phase_env::SessionPhaseEnvironment {
+            config: crate::session_phase_env::config_environment(self),
+            session,
+            packages: self
+                .package_phase_environments()
+                .map_err(|error| error.to_string()),
+        }
     }
 
     fn package_phase_environments(
@@ -4958,6 +5011,7 @@ impl Session {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         initial.extend(self.phase_environment());
+        let implicit_iuse = self.use_expand_config().implicit;
         let mut environments = BTreeMap::new();
         for cpv in self.available.cpv_all() {
             let Some(metadata) = self.available.metadata(&cpv) else {
@@ -4990,6 +5044,25 @@ impl Session {
             }
             if let Some(repo) = &metadata.repo {
                 settings.insert("PORTAGE_REPO_NAME".to_string(), repo.clone());
+            }
+            // config.setcpv (config.py:2190-2199): from EAPI 5 on,
+            // IUSE_EFFECTIVE is the explicit IUSE plus _calc_iuse_effective's
+            // implicit flags, sorted; use() dies on any other flag.
+            if crate::depgraph::eapi_supports_iuse_effective(
+                metadata.eapi.as_deref().unwrap_or("0"),
+            ) {
+                let mut iuse_effective: BTreeSet<&str> =
+                    implicit_iuse.iter().map(String::as_str).collect();
+                iuse_effective.extend(
+                    metadata
+                        .iuse
+                        .iter()
+                        .map(|flag| flag.trim_start_matches(['+', '-'])),
+                );
+                settings.insert(
+                    "IUSE_EFFECTIVE".to_string(),
+                    iuse_effective.into_iter().collect::<Vec<_>>().join(" "),
+                );
             }
             environments.insert(cpv, settings);
         }
@@ -6288,13 +6361,14 @@ impl Session {
             RootRole::Running
         };
         let installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
-            .map(|db| package_db_for_root(&db, root, crate::dbapi::DbKind::Installed))
+            .map(|db| package_db_for_root(db, root, crate::dbapi::DbKind::Installed))
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
         Ok(Self {
             config_root: self.config_root.clone(),
             eroot: self.eroot.clone(),
             eprefix: self.eprefix.clone(),
             variables: self.variables.clone(),
+            calling_environment: self.calling_environment.clone(),
             available: self.available.clone(),
             installed,
             profile: self.profile.clone(),
@@ -7590,10 +7664,8 @@ impl Session {
         self.prepare_quickpkg_direct(request)?;
         let mut session_spawner = BorrowedSessionPhaseSpawner {
             inner: spawner,
-            environment: self.phase_environment_for_request(request),
-            package_environments: self
-                .package_phase_environments()
-                .map_err(|error| error.to_string()),
+            environment: self
+                .session_phase_environment(self.phase_environment_for_request(request)),
         };
 
         let resolve_started = std::time::Instant::now();
@@ -7691,6 +7763,7 @@ impl Session {
             ebuilds: HashMap<String, PathBuf>,
             dependencies: HashMap<String, Vec<String>>,
             root: PathBuf,
+            eprefix: String,
             build_root: PathBuf,
         }
         impl crate::executor::scheduler::PackagePlan for Plan {
@@ -7715,6 +7788,7 @@ impl Session {
                     cpv: cpv.to_string(),
                     eapi,
                     root: self.root.clone(),
+                    eprefix: self.eprefix.clone(),
                     dirs: BuildDirs::new(build.clone(), ebuild_dir),
                     use_flags: self
                         .available
@@ -7739,6 +7813,7 @@ impl Session {
             ebuilds,
             dependencies,
             root: self.eroot.clone(),
+            eprefix: self.eprefix.clone(),
             build_root: build_root.clone(),
         };
 
@@ -9241,9 +9316,11 @@ impl Session {
         }
         let cp = crate::version::split_cpv(cpv).0;
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
+        // The image holds the files under ${D}${EPREFIX} (ED), which
+        // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
             cpv,
-            image,
+            &image.join(self.eprefix.trim_start_matches('/')),
             oneshot || !requested_cps.contains(&cp),
             noconfmem,
             Some(&context.use_flags),
@@ -9348,6 +9425,7 @@ impl Session {
                     cpv: cpv.clone(),
                     eapi: meta.eapi.clone().unwrap_or_else(|| "0".to_string()),
                     root: self.eroot.clone(),
+                    eprefix: self.eprefix.clone(),
                     dirs: BuildDirs::new(pkg_dir.clone(), pkg_dir),
                     use_flags: meta.use_enabled.clone(),
                 };
@@ -10966,9 +11044,9 @@ fn preserved_libs_error(error: crate::preserved_libs::PreservedLibsError) -> Ses
 /// versions in one slot is damaged (a merge never leaves that); Portage keeps
 /// whichever its unordered cpv set visits last on a COUNTER tie, so a tie
 /// here keeps the higher version.
-fn fake_vartree_view<'a>(
-    candidates: impl Iterator<Item = &'a crate::dbapi::PackageCandidate>,
-) -> Vec<&'a crate::dbapi::PackageCandidate> {
+fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::PackageCandidate>>(
+    candidates: impl Iterator<Item = &'a C>,
+) -> Vec<&'a C> {
     let counter = |candidate: &crate::dbapi::PackageCandidate| {
         candidate
             .metadata
@@ -10983,19 +11061,20 @@ fn fake_vartree_view<'a>(
             c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
         )
     };
-    let mut kept: Vec<&crate::dbapi::PackageCandidate> = Vec::new();
+    let mut kept: Vec<&C> = Vec::new();
     // Position in `kept` of each slot atom, so each candidate finds the one
     // it competes with without comparing against every kept package.
     let mut positions = HashMap::new();
-    for candidate in candidates {
+    for shared in candidates {
+        let candidate = shared.borrow();
         let key = slot_atom(candidate);
         match positions.get(&key).copied() {
             None => {
                 positions.insert(key, kept.len());
-                kept.push(candidate);
+                kept.push(shared);
             }
             Some(index) => {
-                let other = kept[index];
+                let other = kept[index].borrow();
                 let wins = counter(candidate)
                     .cmp(&counter(other))
                     .then_with(|| {
@@ -11008,7 +11087,7 @@ fn fake_vartree_view<'a>(
                     })
                     .is_gt();
                 if wins {
-                    kept[index] = candidate;
+                    kept[index] = shared;
                 }
             }
         }
@@ -12345,10 +12424,9 @@ fn target_root_paths_differ(config_root: &Path, eroot: &Path) -> bool {
     config_root != eroot
 }
 
-fn package_db_for_root(db: &PackageDb, root: RootRole, source: crate::dbapi::DbKind) -> PackageDb {
+fn package_db_for_root(db: PackageDb, root: RootRole, source: crate::dbapi::DbKind) -> PackageDb {
     let mut rooted = PackageDb::new();
-    for candidate in db.candidates() {
-        let mut candidate = candidate.clone();
+    for mut candidate in db.into_candidates() {
         candidate.identity.root = root;
         candidate.identity.source = source;
         rooted.insert_candidate(candidate);
