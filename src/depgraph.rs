@@ -2162,11 +2162,20 @@ impl Committed<'_> {
 /// A package's plain dependency atoms, the branches of each of its
 /// `|| ( ... )` groups and, for each group, the dependency string (kind) it
 /// came from (`GraphBuilder::dependency_parts`).
-type DependencyParts = (
-    Vec<DependencyAtom>,
-    Vec<Vec<Vec<DependencyAtom>>>,
-    Vec<DependencyKind>,
-);
+/// A package's plain dependency atoms and, per dependency string, its
+/// `|| ( )` groups.
+type DependencyParts = (Vec<DependencyAtom>, Vec<StringDisjunctions>);
+
+/// The `|| ( )` groups of one dependency string, as `dependency_parts`
+/// collects them.
+#[derive(Debug, Clone)]
+struct StringDisjunctions {
+    kind: DependencyKind,
+    /// The index of the string's first group among all of the package's
+    /// groups (the `ChoiceKey` index of `resolve_or_choices`).
+    first_choice: usize,
+    choices: Vec<Vec<Vec<DependencyAtom>>>,
+}
 type DependencyPartsResult = Result<DependencyParts, ResolveFailure>;
 /// An installed package's `:=` binding: (installed cpv, slot, sub-slot).
 type SlotOpBinding = (String, String, String);
@@ -6872,12 +6881,12 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> Result<(), ResolveFailure> {
-        let (dep_atoms, choices, choice_kinds) = match self.resolver.available.metadata(cpv) {
+        let (dep_atoms, disjunctions) = match self.resolver.available.metadata(cpv) {
             Some(metadata) => {
                 let argument_package = self.is_argument_package(cpv, false);
                 self.dependency_parts(cpv, metadata, false, argument_package)?
             }
-            None => (Vec::new(), Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new()),
         };
         // _add_pkg_dep_string adds only what _queue_disjunctive_deps yields;
         // the `virtual/` atoms (marked `disjunctive`) wait on
@@ -6886,14 +6895,7 @@ impl GraphBuilder<'_> {
         let (virtual_atoms, dep_atoms): (Vec<DependencyAtom>, Vec<DependencyAtom>) = dep_atoms
             .into_iter()
             .partition(|dependency| dependency.disjunctive);
-        self.queue_disjunctions(
-            cpv,
-            false,
-            (choices, choice_kinds),
-            virtual_atoms,
-            is_target,
-            depth,
-        );
+        self.queue_disjunctions(cpv, false, disjunctions, virtual_atoms, is_target, depth);
         self.expand_dependency_atoms(cpv, dep_atoms, is_target, depth)?;
 
         if self.resolver.params.soname_deps
@@ -6915,14 +6917,14 @@ impl GraphBuilder<'_> {
 
     /// Portage `_queue_disjunctive_deps` for every dependency string of
     /// `owner` (an ebuild, or with `installed` the installed package): the
-    /// `|| ( )` groups (`choices`, with the kind of each) and the `virtual/`
+    /// `|| ( )` groups of each string (`disjunctions`) and the `virtual/`
     /// atoms wait on `_dep_disjunctive_stack`.
     fn queue_disjunctions(
         &mut self,
         owner: &str,
         installed: bool,
-        (choices, choice_kinds): (Vec<Vec<Vec<DependencyAtom>>>, Vec<DependencyKind>),
-        virtual_atoms: Vec<DependencyAtom>,
+        mut disjunctions: Vec<StringDisjunctions>,
+        mut virtual_atoms: Vec<DependencyAtom>,
         is_target: bool,
         depth: usize,
     ) {
@@ -6932,35 +6934,31 @@ impl GraphBuilder<'_> {
         // pops one entry (_pop_disjunction: _dep_disjunctive_stack.pop()) and
         // then drains _dep_stack, so the BDEPEND groups are chosen, and the
         // packages they pull in walked, before the RDEPEND groups are chosen.
-        let mut kinds: Vec<DependencyKind> = choice_kinds
+        let group_count: usize = disjunctions.iter().map(|string| string.choices.len()).sum();
+        let mut kinds: Vec<DependencyKind> = disjunctions
             .iter()
-            .copied()
+            .map(|string| string.kind)
             .chain(virtual_atoms.iter().map(|dependency| dependency.kind))
             .collect();
         kinds.sort_by_key(|kind| kind.portage_add_order());
         kinds.dedup();
         for kind in kinds {
-            // dependency_parts collects each string's groups together, so a
-            // string's groups are one run of `choices`.
-            let first_choice = choice_kinds
-                .iter()
-                .position(|choice_kind| *choice_kind == kind)
-                .unwrap_or(choice_kinds.len());
-            let string_choices: Vec<Vec<Vec<DependencyAtom>>> = choices
-                .iter()
-                .zip(&choice_kinds)
-                .filter(|(_, choice_kind)| **choice_kind == kind)
-                .map(|(choice, _)| choice.clone())
-                .collect();
-            let string_virtual_atoms: Vec<DependencyAtom> = virtual_atoms
-                .iter()
-                .filter(|dependency| dependency.kind == kind)
-                .cloned()
-                .collect();
+            let (choices, first_choice) =
+                match disjunctions.iter().position(|string| string.kind == kind) {
+                    Some(index) => {
+                        let string = disjunctions.swap_remove(index);
+                        (string.choices, string.first_choice)
+                    }
+                    None => (Vec::new(), group_count),
+                };
+            let string_virtual_atoms;
+            (string_virtual_atoms, virtual_atoms) = virtual_atoms
+                .into_iter()
+                .partition(|dependency| dependency.kind == kind);
             self.disjunctions.push(PendingDisjunction {
                 owner: owner.to_string(),
                 installed,
-                choices: string_choices,
+                choices,
                 first_choice,
                 virtual_atoms: string_virtual_atoms,
                 is_target,
@@ -7531,7 +7529,7 @@ impl GraphBuilder<'_> {
         // _add_pkg_deps adds --with-test-deps test dependencies for any
         // package _is_argument matches, the installed (nomerge) one included.
         let argument_package = self.is_argument_package(&installed_cpv, true);
-        let (dependencies, choices, choice_kinds) =
+        let (dependencies, disjunctions) =
             self.dependency_parts(&installed_cpv, &metadata, true, argument_package)?;
         // An installed parent's || ( ) groups and virtual/ atoms wait on
         // _dep_disjunctive_stack like an ebuild's (_add_pkg_deps calls
@@ -7543,7 +7541,7 @@ impl GraphBuilder<'_> {
         self.queue_disjunctions(
             &installed_cpv,
             true,
-            (choices, choice_kinds),
+            disjunctions,
             virtual_atoms,
             false,
             depth,
@@ -8090,8 +8088,8 @@ impl GraphBuilder<'_> {
         let test_subset = ["test"];
 
         let mut atoms = Vec::new();
-        let mut or_choices: Vec<Vec<Vec<DependencyAtom>>> = Vec::new();
-        let mut choice_kinds: Vec<DependencyKind> = Vec::new();
+        let mut disjunctions: Vec<StringDisjunctions> = Vec::new();
+        let mut group_count = 0;
         for key in &self.resolver.params.dep_keys {
             let Some(kind) = DependencyKind::from_key(key) else {
                 continue;
@@ -8137,6 +8135,7 @@ impl GraphBuilder<'_> {
                     required_iuse,
                 },
             ));
+            let mut string_choices = Vec::new();
             for mut branches in key_choices {
                 let mut bound_branches = Vec::new();
                 for mut branch in branches.drain(..) {
@@ -8162,11 +8161,18 @@ impl GraphBuilder<'_> {
                             .collect(),
                     );
                 }
-                or_choices.push(bound_branches);
-                choice_kinds.push(kind);
+                string_choices.push(bound_branches);
+            }
+            if !string_choices.is_empty() {
+                disjunctions.push(StringDisjunctions {
+                    kind,
+                    first_choice: group_count,
+                    choices: string_choices,
+                });
+                group_count += disjunctions.last().map_or(0, |string| string.choices.len());
             }
         }
-        Ok((atoms, or_choices, choice_kinds))
+        Ok((atoms, disjunctions))
     }
 
     /// Walks a reduced dependency structure, pushing plain atoms into `out` and
