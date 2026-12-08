@@ -368,3 +368,249 @@ fn a_missing_argument_fails_before_any_dependency() {
         "{stderr}"
     );
 }
+
+#[test]
+fn an_installed_parents_unselectable_atom_fails_before_a_selectable_sibling() {
+    // _add_pkg_deps walks an installed (nomerge) parent's dependency strings
+    // through _add_pkg_dep_string like an ebuild's, and
+    // depgraph._minimize_children yields the atoms no package can be
+    // selected for first: the installed a-1's missing dev-libs/c is
+    // reported, not dev-libs/x, which its earlier sibling dev-libs/b-1
+    // needs. The [installed] node is named from the vdb (repository and
+    // built USE), even with no ebuild of it left. Checked against emerge.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("var/db/repos/gentoo/profiles/categories"),
+        "app-misc\ndev-libs\n",
+    );
+    ebuild(
+        dir.path(),
+        "app-misc/z-1",
+        &[("EAPI", "5"), ("RDEPEND", "app-misc/a")],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/b-1",
+        &[("EAPI", "5"), ("RDEPEND", "dev-libs/x")],
+    );
+    installed(
+        dir.path(),
+        "app-misc/a-1",
+        &[
+            ("EAPI", "5"),
+            ("IUSE", "foo bar"),
+            ("USE", "foo"),
+            (
+                "RDEPEND",
+                "dev-libs/b foo? ( dev-libs/c ) bar? ( dev-libs/d )",
+            ),
+            ("COUNTER", "1"),
+        ],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--deep", "app-misc/z"]);
+    // The installed a-1 is masked, then z-1 (no older version left).
+    assert_eq!(backtracks(&stdout), "2", "{stdout}");
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"dev-libs/c\".\n\
+         (dependency required by \"app-misc/a-1::gentoo[foo]\" [installed])\n\
+         (dependency required by \"app-misc/z-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/z\" [argument])\n"
+    );
+
+    // With an ebuild of a-1 the order is the same.
+    ebuild(
+        dir.path(),
+        "app-misc/a-1",
+        &[
+            ("EAPI", "5"),
+            ("IUSE", "foo bar"),
+            (
+                "RDEPEND",
+                "dev-libs/b foo? ( dev-libs/c ) bar? ( dev-libs/d )",
+            ),
+        ],
+    );
+    let (_, stderr) = streams(dir.path(), &["-p", "--deep", "app-misc/z"]);
+    assert!(
+        stderr.contains(
+            "emerge: there are no ebuilds to satisfy \"dev-libs/c\".\n\
+             (dependency required by \"app-misc/a-1::gentoo[foo]\" [installed])\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_later_strings_missing_atom_fails_before_an_earlier_strings_child() {
+    // _add_pkg_deps adds every dependency string (RDEPEND, PDEPEND, DEPEND,
+    // BDEPEND) before _create_graph pops a child off _dep_stack, and
+    // _minimize_children yields an atom nothing can be selected for at once:
+    // a-1's missing PDEPEND dev-libs/c ends the run before b-1 (its RDEPEND)
+    // is walked, so b-1's missing dev-libs/x is never reached. Checked
+    // against emerge.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("var/db/repos/gentoo/profiles/categories"),
+        "app-misc\ndev-libs\n",
+    );
+    ebuild(
+        dir.path(),
+        "app-misc/a-1",
+        &[
+            ("EAPI", "5"),
+            ("RDEPEND", "dev-libs/b"),
+            ("PDEPEND", "dev-libs/c"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/b-1",
+        &[("EAPI", "5"), ("RDEPEND", "dev-libs/x")],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/a"]);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds to satisfy \"dev-libs/c\".\n\
+         (dependency required by \"app-misc/a-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/a\" [argument])\n"
+    );
+}
+
+#[test]
+fn an_earlier_strings_use_change_halts_but_a_same_string_one_does_not() {
+    // _add_dep adds the RDEPEND string's dev-libs/u-1 with the USE change
+    // (_needed_use_config_changes) before the DEPEND string's missing
+    // dev-libs/c fails, and need_config_change (_have_autounmask_changes)
+    // stops _backtrack_depgraph: backtrack 0/20 and the USE change block.
+    // Within one string, _minimize_children yields the missing atom before
+    // the selected sibling is added, so backtracking goes on (1/20) and no
+    // change is shown. A USE change in a string with no missing atom halts
+    // before a selected sibling's child (b-1's missing dev-libs/x) fails.
+    // Checked against emerge.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("var/db/repos/gentoo/profiles/categories"),
+        "app-misc\ndev-libs\n",
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/u-1",
+        &[("EAPI", "5"), ("IUSE", "foo")],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/b-1",
+        &[("EAPI", "5"), ("RDEPEND", "dev-libs/x")],
+    );
+
+    let missing_c = "emerge: there are no ebuilds to satisfy \"dev-libs/c\".\n";
+    let use_block = "\nThe following USE changes are necessary to proceed:\n";
+    let use_line = ">=dev-libs/u-1 foo\n";
+
+    ebuild(
+        dir.path(),
+        "app-misc/a-1",
+        &[
+            ("EAPI", "5"),
+            ("RDEPEND", "dev-libs/u[foo]"),
+            ("DEPEND", "dev-libs/c"),
+        ],
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/a"]);
+    assert_eq!(backtracks(&stdout), "0", "{stdout}");
+    assert!(stderr.starts_with(use_block), "{stderr}");
+    assert!(stderr.contains(use_line), "{stderr}");
+    assert!(
+        stderr.contains("backtracking has terminated early"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(missing_c), "{stderr}");
+
+    ebuild(
+        dir.path(),
+        "app-misc/a-1",
+        &[("EAPI", "5"), ("RDEPEND", "dev-libs/u[foo] dev-libs/c")],
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/a"]);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+    assert_eq!(
+        stderr,
+        format!(
+            "\n{missing_c}\
+             (dependency required by \"app-misc/a-1::gentoo\" [ebuild])\n\
+             (dependency required by \"app-misc/a\" [argument])\n"
+        )
+    );
+
+    ebuild(
+        dir.path(),
+        "app-misc/a-1",
+        &[("EAPI", "5"), ("RDEPEND", "dev-libs/b dev-libs/u[foo]")],
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/a"]);
+    assert_eq!(backtracks(&stdout), "0", "{stdout}");
+    assert!(stderr.starts_with(use_block), "{stderr}");
+    assert!(stderr.contains(use_line), "{stderr}");
+    assert!(
+        stderr.contains("emerge: there are no ebuilds to satisfy \"dev-libs/x\".\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_installed_parents_strings_fail_in_add_pkg_deps_order() {
+    // _add_pkg_deps reads an installed parent's strings in the order
+    // RDEPEND, PDEPEND, DEPEND, BDEPEND: the missing RDEPEND dev-libs/c fails
+    // a-1 before its (optional, built) DEPEND dev-libs/u[foo] is added, so no
+    // USE change is recorded and backtracking goes on; a selectable DEPEND
+    // sibling's child (b-1's missing dev-libs/x) is never walked either.
+    // Checked against emerge.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("var/db/repos/gentoo/profiles/categories"),
+        "app-misc\ndev-libs\n",
+    );
+    ebuild(
+        dir.path(),
+        "app-misc/z-1",
+        &[("EAPI", "5"), ("RDEPEND", "app-misc/a")],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/u-1",
+        &[("EAPI", "5"), ("IUSE", "foo")],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/b-1",
+        &[("EAPI", "5"), ("RDEPEND", "dev-libs/x")],
+    );
+    let expected = "\nemerge: there are no ebuilds to satisfy \"dev-libs/c\".\n\
+         (dependency required by \"app-misc/a-1::gentoo\" [installed])\n\
+         (dependency required by \"app-misc/z-1::gentoo\" [ebuild])\n\
+         (dependency required by \"app-misc/z\" [argument])\n";
+    for depend in ["dev-libs/u[foo]", "dev-libs/b"] {
+        let _ = fs::remove_dir_all(dir.path().join("var/db/pkg/app-misc/a-1"));
+        installed(
+            dir.path(),
+            "app-misc/a-1",
+            &[
+                ("EAPI", "5"),
+                ("DEPEND", depend),
+                ("RDEPEND", "dev-libs/c"),
+                ("COUNTER", "1"),
+            ],
+        );
+        let (stdout, stderr) = streams(dir.path(), &["-p", "--deep", "app-misc/z"]);
+        assert_eq!(backtracks(&stdout), "2", "{depend}: {stdout}");
+        assert_eq!(stderr, expected, "{depend}");
+    }
+}

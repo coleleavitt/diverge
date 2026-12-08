@@ -5317,6 +5317,17 @@ fn token_accepted(token: &str, policy: &[String]) -> Result<bool, String> {
     Ok(accepted)
 }
 
+/// The dependency strings (kinds) of `dep_atoms`, in first-seen order.
+fn dependency_kinds(dep_atoms: &[DependencyAtom]) -> Vec<DependencyKind> {
+    let mut kinds: Vec<DependencyKind> = Vec::new();
+    for dependency in dep_atoms {
+        if !kinds.contains(&dependency.kind) {
+            kinds.push(dependency.kind);
+        }
+    }
+    kinds
+}
+
 fn dependency_depth(cpv: &str, depth: usize) -> usize {
     if depth > 0 && cpv.starts_with("virtual/") {
         depth
@@ -5719,25 +5730,7 @@ impl GraphBuilder<'_> {
         depth: usize,
     ) -> Result<(), ResolveFailure> {
         let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
-        for (probed_cpv, use_change) in probed {
-            match use_change {
-                ProbedUseChange::None => {}
-                ProbedUseChange::Override(changes) => {
-                    self.record_use_change(probed_cpv.clone(), changes);
-                }
-                ProbedUseChange::Sibling(changes) => {
-                    if self.resolver.params.autounmask_use_changes {
-                        merge_use_changes(
-                            &mut self.trace.sibling_use_changes,
-                            &UseChanges::from([(probed_cpv.clone(), changes)]),
-                        );
-                    }
-                }
-            }
-            if !self.trace.selected.contains(&probed_cpv) {
-                self.trace.selected.push(probed_cpv);
-            }
-        }
+        self.record_probed(probed);
         let child_depth = dependency_depth(cpv, depth);
         for dependency in dep_atoms {
             if dependency.blocker.is_some() {
@@ -5827,29 +5820,50 @@ impl GraphBuilder<'_> {
         Ok(())
     }
 
-    /// Orders each dependency string's atoms the way Portage's
-    /// `depgraph._minimize_children` yields them: blockers and atoms no
-    /// package can be selected for (not even with an autounmask USE change)
-    /// come first, in their order, and the atoms that select a package
-    /// follow. So a missing dependency of a package is reported before a USE
-    /// change a sibling atom would need.
+    /// Records the packages `_minimize_children`'s `_select_package` calls
+    /// picked (see minimize_children): each is selected, and its USE change,
+    /// if it needed one, is recorded.
+    fn record_probed(&mut self, probed: Vec<(String, ProbedUseChange)>) {
+        for (probed_cpv, use_change) in probed {
+            match use_change {
+                ProbedUseChange::None => {}
+                ProbedUseChange::Override(changes) => {
+                    self.record_use_change(probed_cpv.clone(), changes);
+                }
+                ProbedUseChange::Sibling(changes) => {
+                    if self.resolver.params.autounmask_use_changes {
+                        merge_use_changes(
+                            &mut self.trace.sibling_use_changes,
+                            &UseChanges::from([(probed_cpv.clone(), changes)]),
+                        );
+                    }
+                }
+            }
+            if !self.trace.selected.contains(&probed_cpv) {
+                self.trace.selected.push(probed_cpv);
+            }
+        }
+    }
+
+    /// Orders a package's dependency atoms the way `_add_pkg_deps` and
+    /// `depgraph._minimize_children` reach them (see minimize_children): an
+    /// atom no package can be selected for (not even with an autounmask USE
+    /// change) fails the package before any selectable sibling's own
+    /// dependencies are walked, in its string or an earlier one. So a missing
+    /// dependency of a package is reported before a sibling's failure, and
+    /// before a USE change a later sibling would need.
     ///
     /// The generator still calls `_select_package` on the atoms before the
-    /// first missing one (in the dependency string that fails), which records
-    /// their keyword changes and their USE changes
-    /// (`_select_pkg_highest_available_imp` puts a package selected only
-    /// with a USE change in `_needed_use_config_changes`); those packages
-    /// are returned second, each with the USE change it was selected with.
+    /// first missing one, which records their keyword changes and their USE
+    /// changes (`_select_pkg_highest_available_imp` puts a package selected
+    /// only with a USE change in `_needed_use_config_changes`); those
+    /// packages are returned second, each with the USE change it was
+    /// selected with.
     fn unselectable_first(
         &self,
         dep_atoms: Vec<DependencyAtom>,
     ) -> (Vec<DependencyAtom>, Vec<(String, ProbedUseChange)>) {
-        let mut kinds: Vec<DependencyKind> = Vec::new();
-        for dependency in &dep_atoms {
-            if !kinds.contains(&dependency.kind) {
-                kinds.push(dependency.kind);
-            }
-        }
+        let mut kinds = dependency_kinds(&dep_atoms);
         // `_add_pkg_deps` adds a package's dependency strings in the order
         // RDEPEND, PDEPEND, DEPEND, BDEPEND and stops at the first string that
         // has a missing atom, so a USE change an RDEPEND atom needs is
@@ -5860,57 +5874,122 @@ impl GraphBuilder<'_> {
         // `_pop_disjunction` resolves them once the plain atoms are in the
         // graph, so a DEPEND atom's package can satisfy an RDEPEND choice.
         kinds.sort_by_key(|kind| kind.portage_add_order());
-        let mut ordered = Vec::with_capacity(dep_atoms.len());
+        self.minimize_children(&dep_atoms, kinds, None)
+    }
+
+    /// `depgraph._minimize_children` over each dependency string (the atoms
+    /// of one kind), the strings taken in `kinds` order up to the first one
+    /// with a missing atom: the atoms Portage acts on before that failure
+    /// come first, then the atoms that select a package. Also returns the
+    /// packages `_select_package` picked before the first missing atom (every
+    /// selectable atom of the earlier strings and those before it in its own
+    /// string), with whether each needed a USE change. `expansion_kinds`,
+    /// when given, orders the selectable atoms by string instead.
+    fn minimize_children(
+        &self,
+        dep_atoms: &[DependencyAtom],
+        kinds: Vec<DependencyKind>,
+        expansion_kinds: Option<&[DependencyKind]>,
+    ) -> (Vec<DependencyAtom>, Vec<(String, ProbedUseChange)>) {
+        // `_add_pkg_deps` calls `_add_pkg_dep_string` for each string in
+        // turn, and `_add_dep` only adds a selected child to the graph and
+        // pushes it on `_dep_stack`: no child's own dependencies are walked
+        // until every string of the parent has been added. The first string
+        // with an atom nothing can be selected for ends the parent
+        // (`return 0`) before any selectable sibling, in that string or an
+        // earlier one, is expanded, and the later strings are never read.
+        // This port expands a selected child at once, so the atoms Portage
+        // reaches before that failure go first:
+        // - from each string before the failing one, its blockers and the
+        //   atoms only an autounmask USE change selects (`_add_dep` adds
+        //   those with the change, which then stops backtracking; here they
+        //   fail this pass so the session reruns with the change);
+        // - from the failing string, its blockers and missing atoms
+        //   (`_minimize_children` yields those at once, the selectable
+        //   atoms only after the loop).
+        // The atoms that select a package as they are follow, in order, and
+        // then those of the strings never read.
+        let mut first = Vec::with_capacity(dep_atoms.len());
+        let mut rest = Vec::new();
+        let mut unreached = Vec::new();
         let mut probed = Vec::new();
-        let mut failing_group_seen = false;
+        let mut missing_seen = false;
         for kind in kinds {
-            let mut first = Vec::new();
-            let mut rest = Vec::new();
-            let mut group_probed = Vec::new();
-            let mut missing_seen = false;
-            for dependency in dep_atoms
+            let string: Vec<&DependencyAtom> = dep_atoms
                 .iter()
                 .filter(|dependency| dependency.kind == kind)
-            {
+                .collect();
+            if missing_seen {
+                unreached.extend(string.into_iter().cloned());
+                continue;
+            }
+            let selectable: Vec<bool> = string
+                .iter()
+                .map(|dependency| {
+                    dependency.blocker.is_some() || self.dependency_selectable(dependency)
+                })
+                .collect();
+            let string_fails = selectable.iter().any(|selectable| !selectable);
+            let mut missing_in_string = false;
+            for (dependency, selectable) in string.into_iter().zip(selectable) {
                 if dependency.blocker.is_some() {
                     first.push(dependency.clone());
-                } else if !self.dependency_selectable(dependency) {
-                    missing_seen = true;
+                } else if !selectable {
+                    missing_in_string = true;
+                    first.push(dependency.clone());
+                } else if let Some(cpv) = self.select_dependency(dependency) {
+                    // `_select_package` has picked it: in an earlier
+                    // string, and in the failing one before its first
+                    // missing atom.
+                    if !missing_in_string {
+                        let use_change = if self
+                            .resolver
+                            .use_dep_met_only_by_override(&cpv, &dependency.atom)
+                        {
+                            ProbedUseChange::Override(self.resolver.use_override_changes(&cpv))
+                        } else {
+                            ProbedUseChange::None
+                        };
+                        probed.push((cpv, use_change));
+                    }
+                    rest.push(dependency.clone());
+                } else if self
+                    .resolver
+                    .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
+                {
+                    rest.push(dependency.clone());
+                } else if !string_fails {
                     first.push(dependency.clone());
                 } else {
-                    if !missing_seen {
-                        if let Some(cpv) = self.select_dependency(dependency) {
-                            let use_change = if self
-                                .resolver
-                                .use_dep_met_only_by_override(&cpv, &dependency.atom)
-                            {
-                                ProbedUseChange::Override(self.resolver.use_override_changes(&cpv))
-                            } else {
-                                ProbedUseChange::None
-                            };
-                            group_probed.push((cpv, use_change));
-                        } else if !self
-                            .resolver
-                            .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
-                            && let Some((cpv, changes)) =
-                                self.resolver.use_change_candidate(&dependency.atom)
-                        {
-                            // dependency_selectable's autounmask USE level:
-                            // the package is selected with the USE change.
-                            group_probed.push((cpv, ProbedUseChange::Sibling(changes)));
-                        }
+                    // dependency_selectable's autounmask USE level: ahead of
+                    // the missing atom in the failing string, the package is
+                    // selected with the USE change, which is recorded but
+                    // does not stop backtracking (SearchTrace's
+                    // sibling_use_changes).
+                    if !missing_in_string
+                        && let Some((cpv, changes)) =
+                            self.resolver.use_change_candidate(&dependency.atom)
+                    {
+                        probed.push((cpv, ProbedUseChange::Sibling(changes)));
                     }
                     rest.push(dependency.clone());
                 }
             }
-            if missing_seen && !failing_group_seen {
-                failing_group_seen = true;
-                probed = group_probed;
-            }
-            ordered.extend(first);
-            ordered.extend(rest);
+            missing_seen = string_fails;
         }
-        (ordered, probed)
+        if !missing_seen {
+            // Every selected child is expanded below, which records it; only
+            // the USE changes must be known before a child's own failure
+            // (_have_autounmask_changes sees every change the parent's
+            // strings recorded).
+            probed.retain(|(_, use_change)| *use_change != ProbedUseChange::None);
+        }
+        if let Some(order) = expansion_kinds {
+            rest.sort_by_key(|dependency| order.iter().position(|kind| *kind == dependency.kind));
+        }
+        first.extend(rest);
+        first.extend(unreached);
+        (first, probed)
     }
 
     /// Whether Portage's `_select_package` would find a package for the
@@ -5984,28 +6063,46 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         let child_depth = dependency_depth(&installed_cpv, depth);
-        for dependency in
-            self.dependencies_from_metadata(&installed_cpv, &metadata, false, depth)?
-        {
+        let dependencies =
+            self.dependencies_from_metadata(&installed_cpv, &metadata, false, depth)?;
+        // Portage's _add_pkg_deps sets ignore_build_time_deps for a built
+        // package unless the "bdeps" param is "y" or "auto"; those deps get
+        // `ignored=True` and _add_pkg_dep_string puts them in _ignored_deps
+        // instead of adding them. Otherwise it gives a built package's
+        // build-time dependencies an optional priority, and _add_dep drops an
+        // optional dependency nothing can satisfy ("This is an unnecessary
+        // build-time dep") instead of failing on it. Neither can fail the
+        // parent, so they are left out before ordering.
+        let dependencies: Vec<DependencyAtom> = dependencies
+            .into_iter()
+            .filter(|dependency| {
+                dependency.blocker.is_some()
+                    || !dependency.kind.is_build()
+                    || (self.resolver.params.built_build_deps
+                        && self.dependency_selectable(dependency))
+            })
+            .collect();
+        // _add_pkg_deps walks an installed parent's dependency strings
+        // through the same _add_pkg_dep_string / _minimize_children path as
+        // an ebuild's, in the same RDEPEND, PDEPEND, DEPEND, BDEPEND order,
+        // so which atom fails the parent (and which USE changes come before
+        // it) is decided in that order. The atoms that select a package keep
+        // the order dependencies_from_metadata gives them for their
+        // expansion: that order stands for the children's _dep_stack pops
+        // (the installed-instance backtrack fixtures of T60 were recorded
+        // with it), which is left to its own thread.
+        let expansion_kinds = dependency_kinds(&dependencies);
+        let mut kinds = expansion_kinds.clone();
+        kinds.sort_by_key(|kind| kind.portage_add_order());
+        let (dependencies, probed) =
+            self.minimize_children(&dependencies, kinds, Some(&expansion_kinds));
+        self.record_probed(probed);
+        for dependency in dependencies {
             if dependency.blocker.is_some() {
                 // The blockers of every installed package are collected in
                 // `collect_installed_blockers`, traversed or not.
                 continue;
             } else {
-                // Portage's _add_pkg_deps sets ignore_build_time_deps for a
-                // built package unless the "bdeps" param is "y" or "auto";
-                // those deps get `ignored=True` and _add_pkg_dep_string puts
-                // them in _ignored_deps instead of adding them.
-                if dependency.kind.is_build() && !self.resolver.params.built_build_deps {
-                    continue;
-                }
-                // Otherwise _add_pkg_deps gives a built package's build-time
-                // dependencies an optional priority, and _add_dep drops an
-                // optional dependency nothing can satisfy ("This is an
-                // unnecessary build-time dep") instead of failing on it.
-                if dependency.kind.is_build() && !self.dependency_selectable(&dependency) {
-                    continue;
-                }
                 if let Err(failure) = self.expand_atom(
                     &dependency.atom,
                     &dependency.required_iuse,

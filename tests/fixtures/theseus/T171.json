@@ -1,0 +1,138 @@
+[
+  {
+    "thread": "T171",
+    "root_cause": "The port expanded each selected dependency (and its whole subtree) before checking a package's later dependency strings, and walked an installed parent's strings DEPEND first, while Portage's _add_pkg_deps adds every string in RDEPEND, PDEPEND, DEPEND, BDEPEND order (only pushing children on _dep_stack) and _minimize_children yields an unselectable atom at once, so the package's own missing atom is reported (and backtracked on) before any selectable sibling's descendant fails.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/b",
+          "PDEPEND": "dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/x"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T171",
+    "root_cause": "The port expanded each selected dependency (and its whole subtree) before checking a package's later dependency strings, and walked an installed parent's strings DEPEND first, while Portage's _add_pkg_deps adds every string in RDEPEND, PDEPEND, DEPEND, BDEPEND order (only pushing children on _dep_stack) and _minimize_children yields an unselectable atom at once, so the package's own missing atom is reported (and backtracked on) before any selectable sibling's descendant fails.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/z-1": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/a"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/x"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "IUSE": "foo bar",
+          "USE": "foo",
+          "RDEPEND": "dev-libs/b foo? ( dev-libs/c ) bar? ( dev-libs/d )"
+        }
+      },
+      "world": [],
+      "args": [
+        "-p",
+        "--deep",
+        "app-misc/z"
+      ]
+    }
+  },
+  {
+    "thread": "T171",
+    "root_cause": "The port expanded each selected dependency (and its whole subtree) before checking a package's later dependency strings, and walked an installed parent's strings DEPEND first, while Portage's _add_pkg_deps adds every string in RDEPEND, PDEPEND, DEPEND, BDEPEND order (only pushing children on _dep_stack) and _minimize_children yields an unselectable atom at once, so the package's own missing atom is reported (and backtracked on) before any selectable sibling's descendant fails.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/z-1": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/a"
+        },
+        "dev-libs/u-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "DEPEND": "dev-libs/u[foo]",
+          "RDEPEND": "dev-libs/c"
+        }
+      },
+      "world": [],
+      "args": [
+        "-p",
+        "--deep",
+        "app-misc/z"
+      ]
+    }
+  },
+  {
+    "thread": "T171",
+    "root_cause": "The port expanded each selected dependency (and its whole subtree) before checking a package's later dependency strings, and walked an installed parent's strings DEPEND first, while Portage's _add_pkg_deps adds every string in RDEPEND, PDEPEND, DEPEND, BDEPEND order (only pushing children on _dep_stack) and _minimize_children yields an unselectable atom at once, so the package's own missing atom is reported (and backtracked on) before any selectable sibling's descendant fails.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/b dev-libs/u[foo]"
+        },
+        "dev-libs/u-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/x"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T171",
+    "root_cause": "The port expanded each selected dependency (and its whole subtree) before checking a package's later dependency strings, and walked an installed parent's strings DEPEND first, while Portage's _add_pkg_deps adds every string in RDEPEND, PDEPEND, DEPEND, BDEPEND order (only pushing children on _dep_stack) and _minimize_children yields an unselectable atom at once, so the package's own missing atom is reported (and backtracked on) before any selectable sibling's descendant fails.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/b",
+          "DEPEND": "!dev-libs/b dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/x"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "app-misc/a"
+      ]
+    }
+  }
+]

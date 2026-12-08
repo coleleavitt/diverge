@@ -11007,15 +11007,28 @@ fn dep_chain_package_name(
     params: &ResolveParams,
     cpv: &str,
     atom: &str,
+    installed: bool,
 ) -> String {
-    // A parent traversed as an installed package (no ebuild of its version)
-    // is named from its vdb entry: its repository and built USE.
-    let (metadata, built) = match session.available.metadata(cpv) {
-        Some(metadata) => (metadata, false),
-        None => match session.installed.metadata(cpv) {
-            Some(metadata) => (metadata, true),
-            None => return cpv.to_string(),
-        },
+    // An `[installed]` node is the installed Package, and a parent traversed
+    // as an installed package with no ebuild of its version left is named
+    // from its vdb entry too: its repository and built USE.
+    let from_vdb = || {
+        session
+            .installed
+            .metadata(cpv)
+            .map(|metadata| (metadata, true))
+    };
+    let found = if installed {
+        from_vdb()
+    } else {
+        session
+            .available
+            .metadata(cpv)
+            .map(|metadata| (metadata, false))
+            .or_else(from_vdb)
+    };
+    let Some((metadata, built)) = found else {
+        return cpv.to_string();
     };
     let mut name = format!("{cpv}::{}", metadata.repo.as_deref().unwrap_or_default());
     let mut flags = BTreeSet::new();
@@ -11032,7 +11045,7 @@ fn dep_chain_package_name(
     if flags.is_empty() {
         return name;
     }
-    let enabled = if built {
+    let enabled: BTreeSet<String> = if built {
         metadata.use_enabled.iter().cloned().collect()
     } else {
         params.effective_use_for(cpv, metadata)
@@ -11075,7 +11088,7 @@ fn render_use_change_streams(
         for parent in &change.chain.parents {
             comment.push(format!(
                 "required by {}",
-                dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated)
+                dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated, false)
             ));
         }
         if let Some(target) = &change.chain.target {
@@ -11808,7 +11821,7 @@ fn render_unsatisfied_parents(
             })
             .or_else(|| (index == 0).then_some(chain.atom.as_deref()).flatten());
         let name = match atom {
-            Some(atom) => dep_chain_package_name(session, params, cpv, atom),
+            Some(atom) => dep_chain_package_name(session, params, cpv, atom, installed),
             None => format!("{cpv}::{repo}"),
         };
         out.push_str(&format!(
