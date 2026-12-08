@@ -609,7 +609,7 @@ impl Session {
             .unwrap_or_else(|| eroot.join("var/cache/edb/dep"));
         let available = load_repositories(&repos, root_role, &portage_tmpdir, &depcachedir)?;
         let installed = vardb::load(vardb::vdb_path(&eroot))
-            .map(|db| package_db_for_root(&db, root_role, crate::dbapi::DbKind::Installed))
+            .map(|db| package_db_for_root(db, root_role, crate::dbapi::DbKind::Installed))
             .map_err(|e| SessionError::Vardb(e.to_string()))?;
 
         Ok(Self {
@@ -2078,29 +2078,38 @@ impl Session {
                 .as_deref()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or_default();
+            let mut dropped: Vec<&str> = Vec::new();
             if eapi < 8 {
-                metadata.deps.remove("IDEPEND");
+                dropped.push("IDEPEND");
             }
             if has_target_root && runtime_root_deps && eapi < 7 {
-                metadata.deps.remove("DEPEND");
+                dropped.push("DEPEND");
             }
             if has_target_root {
+                let satisfied = |dropped: &[&str], key: &str| {
+                    !dropped.contains(&key)
+                        && metadata
+                            .raw(key)
+                            .is_some_and(|value| dependency_expression_satisfied(value, &running))
+                };
                 for key in ["BDEPEND", "IDEPEND"] {
-                    if metadata
-                        .raw(key)
-                        .is_some_and(|value| dependency_expression_satisfied(value, &running))
-                    {
-                        metadata.deps.remove(key);
+                    if satisfied(&dropped, key) {
+                        dropped.push(key);
                     }
                 }
-                if eapi < 7
-                    && metadata
-                        .raw("DEPEND")
-                        .is_some_and(|value| dependency_expression_satisfied(value, &running))
-                {
-                    metadata.deps.remove("DEPEND");
+                if eapi < 7 && satisfied(&dropped, "DEPEND") {
+                    dropped.push("DEPEND");
                 }
             }
+            dropped.retain(|key| metadata.deps.contains_key(*key));
+            if dropped.is_empty() {
+                return None;
+            }
+            let mut edited = metadata.clone();
+            for key in dropped {
+                edited.deps.remove(key);
+            }
+            Some(edited)
         }));
         if !request.options.useoldpkg_atoms.is_empty() {
             for installed_cpv in self.installed.cpv_all() {
@@ -2205,7 +2214,8 @@ impl Session {
 
     fn resolver_installed(&self, request: &EmergeRequest) -> PackageDb {
         let mut installed = PackageDb::new();
-        for candidate in fake_vartree_view(self.installed.candidates()) {
+        for shared in fake_vartree_view(self.installed.shared_candidates()) {
+            let candidate: &crate::dbapi::PackageCandidate = shared;
             if self.has_target_root() && candidate.identity.root != RootRole::Target {
                 continue;
             }
@@ -2224,13 +2234,15 @@ impl Session {
             if reinstall || changed_repo || changed_slot {
                 continue;
             }
-            let mut candidate = candidate.clone();
             if request.options.ignore_built_slot_operator_deps.is_yes() {
+                let mut candidate = candidate.clone();
                 for value in candidate.metadata.deps.values_mut() {
                     *value = without_built_slot_operators(value);
                 }
+                installed.insert_candidate(candidate);
+            } else {
+                installed.insert_shared(std::sync::Arc::clone(shared));
             }
-            installed.insert_candidate(candidate);
         }
         installed
     }
@@ -5911,7 +5923,7 @@ impl Session {
             RootRole::Running
         };
         let installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
-            .map(|db| package_db_for_root(&db, root, crate::dbapi::DbKind::Installed))
+            .map(|db| package_db_for_root(db, root, crate::dbapi::DbKind::Installed))
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
         Ok(Self {
             config_root: self.config_root.clone(),
@@ -10594,9 +10606,9 @@ fn preserved_libs_error(error: crate::preserved_libs::PreservedLibsError) -> Ses
 /// versions in one slot is damaged (a merge never leaves that); Portage keeps
 /// whichever its unordered cpv set visits last on a COUNTER tie, so a tie
 /// here keeps the higher version.
-fn fake_vartree_view<'a>(
-    candidates: impl Iterator<Item = &'a crate::dbapi::PackageCandidate>,
-) -> Vec<&'a crate::dbapi::PackageCandidate> {
+fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::PackageCandidate>>(
+    candidates: impl Iterator<Item = &'a C>,
+) -> Vec<&'a C> {
     let counter = |candidate: &crate::dbapi::PackageCandidate| {
         candidate
             .metadata
@@ -10611,19 +10623,20 @@ fn fake_vartree_view<'a>(
             c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
         )
     };
-    let mut kept: Vec<&crate::dbapi::PackageCandidate> = Vec::new();
+    let mut kept: Vec<&C> = Vec::new();
     // Position in `kept` of each slot atom, so each candidate finds the one
     // it competes with without comparing against every kept package.
     let mut positions = HashMap::new();
-    for candidate in candidates {
+    for shared in candidates {
+        let candidate = shared.borrow();
         let key = slot_atom(candidate);
         match positions.get(&key).copied() {
             None => {
                 positions.insert(key, kept.len());
-                kept.push(candidate);
+                kept.push(shared);
             }
             Some(index) => {
-                let other = kept[index];
+                let other = kept[index].borrow();
                 let wins = counter(candidate)
                     .cmp(&counter(other))
                     .then_with(|| {
@@ -10636,7 +10649,7 @@ fn fake_vartree_view<'a>(
                     })
                     .is_gt();
                 if wins {
-                    kept[index] = candidate;
+                    kept[index] = shared;
                 }
             }
         }
@@ -11973,10 +11986,9 @@ fn target_root_paths_differ(config_root: &Path, eroot: &Path) -> bool {
     config_root != eroot
 }
 
-fn package_db_for_root(db: &PackageDb, root: RootRole, source: crate::dbapi::DbKind) -> PackageDb {
+fn package_db_for_root(db: PackageDb, root: RootRole, source: crate::dbapi::DbKind) -> PackageDb {
     let mut rooted = PackageDb::new();
-    for candidate in db.candidates() {
-        let mut candidate = candidate.clone();
+    for mut candidate in db.into_candidates() {
         candidate.identity.root = root;
         candidate.identity.source = source;
         rooted.insert_candidate(candidate);
