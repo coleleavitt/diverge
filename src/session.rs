@@ -5199,8 +5199,8 @@ impl Session {
         {
             self.merge_action_streams(request)
         } else if request.action == EmergeAction::Sync {
-            let (stdout, status) = self.sync_action_configured(request);
-            (stdout, String::new(), Some(status))
+            let (stdout, stderr, status) = self.sync_action_configured(request);
+            (stdout, stderr, Some(status))
         } else {
             (self.dispatch_action(request), String::new(), None)
         }
@@ -5910,46 +5910,63 @@ impl Session {
 
     /// `action_sync`: the stdout and the exit status (`os.EX_OK if success
     /// else 1`).
-    fn sync_action_configured(&self, request: &EmergeRequest) -> (String, i32) {
+    fn sync_action_configured(&self, request: &EmergeRequest) -> (String, String, i32) {
         use crate::sync::{SyncConfig, SyncDispatcher, SyncOptions, SyncType};
 
         let mut out = String::new();
-        let mut synced = 0usize;
-        let mut failed = 0usize;
+        let mut err = String::new();
         let repo_options = load_repo_option_maps(&self.config_root);
+        // action_sync: return_messages = "--quiet" not in emerge_config.opts
+        let return_messages = !request.options.quiet.is_yes();
         let selected = match self.selected_sync_repositories(request) {
             Ok(selected) => selected,
             Err(error) => {
-                // action_sync: `return_messages = "--quiet" not in
-                // emerge_config.opts`; without it SyncRepos.repo returns
+                // Without return_messages SyncRepos.repo returns
                 // `(False, None)`, so nothing is printed. With it,
                 // `print_results(msgs)` prints the one message on stdout.
-                let out = if request.options.quiet.is_yes() {
-                    String::new()
-                } else {
-                    format!("{error}\n")
-                };
-                return (out, 1);
+                if return_messages {
+                    out.push_str(&format!("{error}\n"));
+                }
+                return (out, err, 1);
             }
         };
-        let mut outcomes = (0..selected.len()).map(|_| None).collect::<Vec<_>>();
+        // SyncRepos._sync (portage/emaint/modules/sync/sync.py:198-267).
+        let mut msgs = Vec::new();
+        if selected.is_empty() {
+            if return_messages {
+                out.push_str("Nothing to sync... returning\n");
+            }
+            return (out, err, 0);
+        }
+        // adjust_config sets PORTAGE_QUIET=1 for --quiet
+        // (_emerge/actions.py:3053-3055); make.conf can set it too.
+        let portage_quiet =
+            request.options.quiet.is_yes() || self.configured_value("PORTAGE_QUIET") == Some("1");
+        // run_action: --quiet sets portage.util.noiselimit = -1 unless
+        // PORTAGE_DEBUG=1 resets it (_emerge/actions.py:4178-4203), which
+        // hides writemsg_level's default-level messages.
+        let silent =
+            request.options.quiet.is_yes() && self.configured_value("PORTAGE_DEBUG") != Some("1");
+        let mut finished = Vec::new();
         let mut jobs = Vec::new();
         for (index, repo) in selected.iter().copied().enumerate() {
             let uri = repo
                 .sync_uri
                 .as_ref()
                 .expect("selected repositories have a sync URI");
-            let sync_type = match repo
-                .sync_type
-                .as_deref()
-                .unwrap_or("local")
-                .parse::<SyncType>()
-            {
-                Ok(sync_type) => sync_type,
-                Err(error) => {
-                    outcomes[index] = Some(Err(error.to_string()));
-                    continue;
-                }
+            let type_name = repo.sync_type.as_deref().unwrap_or("local");
+            let Ok(sync_type) = type_name.parse::<SyncType>() else {
+                // SyncManager.sync returns this message, which
+                // SyncScheduler._task_exit adds to msgs, with exitcode 1
+                // (portage/sync/controller.py:134-141).
+                msgs.push(format!(
+                    "\nERROR: Sync module '{type_name}' is not an installed/known type'\n"
+                ));
+                finished.push((
+                    repo.name.clone(),
+                    ConfiguredSyncResult::failed(String::new()),
+                ));
+                continue;
             };
             let config = SyncConfig {
                 name: repo.name.clone(),
@@ -5961,16 +5978,42 @@ impl Session {
                 match self.configured_sync_options(request, repo, sync_type, &repo_options) {
                     Ok(options) => options,
                     Err(error) => {
-                        outcomes[index] = Some(Err(error.to_string()));
+                        finished.push((
+                            repo.name.clone(),
+                            ConfiguredSyncResult::failed(format!("!!! {error}\n")),
+                        ));
                         continue;
                     }
                 };
+            let git = (sync_type == SyncType::Git).then(|| {
+                let setting =
+                    |key: &str| repo_option(&repo_options, &repo.name, key).map(str::to_string);
+                // RepoConfig.sync_depth / clone_depth, which CheckGitConfig
+                // checks are numbers (portage/sync/modules/git/__init__.py).
+                let depth = |key: &str| setting(key).and_then(|value| value.trim().parse().ok());
+                crate::sync::GitRepoSettings {
+                    sync_depth: depth("sync-depth"),
+                    clone_depth: depth("clone-depth"),
+                    clone_extra_opts: setting("sync-git-clone-extra-opts"),
+                    pull_extra_opts: setting("sync-git-pull-extra-opts"),
+                    env: setting("sync-git-env"),
+                    clone_env: setting("sync-git-clone-env"),
+                    pull_env: setting("sync-git-pull-env"),
+                    verify_max_age_days: setting("sync-git-verify-max-age-days"),
+                    quiet: portage_quiet,
+                    silent,
+                    verbose: request.options.verbose,
+                }
+            });
             jobs.push(ConfiguredSyncJob {
                 index,
                 name: repo.name.clone(),
                 masters: repo.masters.clone(),
                 config,
                 options,
+                git,
+                eroot: self.eroot.clone(),
+                silent,
             });
         }
         let parallel = self
@@ -5982,59 +6025,66 @@ impl Session {
         } else {
             1
         };
-        for (index, result) in run_configured_sync_jobs(jobs, max_jobs) {
-            outcomes[index] = Some(result);
-        }
+        finished.extend(
+            run_configured_sync_jobs(jobs, max_jobs)
+                .into_iter()
+                .map(|(index, result)| (selected[index].name.clone(), result)),
+        );
 
-        for (repo, result) in selected.iter().zip(outcomes) {
-            out.push_str(&format!(
-                ">>> Syncing repository '{}' into '{}'...\n",
-                repo.name,
-                repo.location.display()
-            ));
-            match result.expect("every selected repository has a result") {
-                Ok(outcome) => {
-                    synced += 1;
-                    if outcome.updated {
-                        out.push_str(&format!(
-                            ">>> Repository '{}' updated ({} file(s) changed).\n",
-                            repo.name,
-                            outcome.changed_files.len()
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            ">>> Repository '{}' is already up to date.\n",
-                            repo.name
-                        ));
-                    }
-                }
-                Err(error) => {
-                    failed += 1;
-                    out.push_str(&format!("!!! Sync error in '{}': {error}\n", repo.name));
-                }
-            }
+        // Each repository's output, in the order the syncs finished.
+        let mut success = true;
+        for (_, result) in &finished {
+            out.push_str(&result.stdout);
+            err.push_str(&result.stderr);
+            success &= result.exitcode == 0;
         }
-        if synced > 0
-            && request.options.package_moves != crate::cli::YesNo::No
+        // msgs.extend(self.rmessage(retvals, "sync"))
+        msgs.extend(finished.iter().map(|(name, result)| {
+            format!(
+                "Action: sync for repo: {name}, returned code = {}",
+                result.exitcode
+            )
+        }));
+        // The post_sync hook one last time, for the hooks that run only at
+        // sync completion.
+        let backend = SyncDispatcher::configured(
+            SyncOptions::default().with_post_sync_hooks(&self.config_root),
+        );
+        if let Err(error) = backend.run_global_post_sync_hooks() {
+            err.push_str(&format!("!!! Global post-sync hook error: {error}\n"));
+            msgs.push("Action: post-sync for repo: None, returned code = 1".to_string());
+            success = false;
+        }
+        // self._do_pkg_moves()
+        if request.options.package_moves != crate::cli::YesNo::No
             && self.append_global_update_report(&mut out)
         {
-            failed += 1;
+            success = false;
         }
-        if synced + failed > 0 {
-            let backend = SyncDispatcher::configured(
-                SyncOptions::default().with_post_sync_hooks(&self.config_root),
-            );
-            if let Err(error) = backend.run_global_post_sync_hooks() {
-                failed += 1;
-                out.push_str(&format!("!!! Global post-sync hook error: {error}\n"));
+        // display_news_notification: count_unread_news updates every
+        // repository's news state (NewsManager.updateItems creates the
+        // unread directory).
+        if self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "news")
+        {
+            match self.news_counts() {
+                Ok(counts) => out.push_str(&crate::news::render_news_notifications(&counts)),
+                Err(error) => err.push_str(&format!("!!! News update failed: {error}\n")),
             }
         }
-        if synced == 0 && failed == 0 {
-            out.push_str("No repositories with a configured sync source.\n");
-        } else {
-            out.push_str(&format!("\nActions: {synced} synced, {failed} failed.\n"));
+        // action_sync: print_results(msgs) prints "\n".join(msgs); under
+        // --quiet the messages go to stderr only when the sync failed.
+        if return_messages {
+            out.push_str(&msgs.join("\n"));
+            out.push('\n');
+        } else if !success {
+            for line in &msgs {
+                err.push_str(&format!("{line}\n"));
+            }
         }
-        (out, i32::from(failed > 0))
+        (out, err, i32::from(!success))
     }
 
     /// Port of `SyncRepos._get_repos` (portage/emaint/modules/sync/sync.py):
@@ -6117,9 +6167,10 @@ impl Session {
             .with_post_sync_hooks(&self.config_root)
             .with_hooks_only_on_change(repo.sync_hooks_only_on_change)
             .with_submodules(request.options.sync_submodule.clone());
-        if parse_sync_bool(setting("volatile"), "volatile")? {
-            options = options.with_volatile(true);
-        }
+        options = options.with_volatile(crate::sync::repository_volatile(
+            setting("volatile"),
+            &repo.location,
+        ));
 
         let mut mirrors = setting("sync-uri")
             .into_iter()
@@ -11575,14 +11626,92 @@ struct ConfiguredSyncJob {
     masters: Vec<String>,
     config: crate::sync::SyncConfig,
     options: crate::sync::SyncOptions,
+    /// Set for sync-type=git: the repository runs Portage's `GitSync`
+    /// ([`crate::sync::portage_git_sync`]) in place.
+    git: Option<crate::sync::GitRepoSettings>,
+    eroot: PathBuf,
+    /// writemsg_level's default-level messages are hidden (`--quiet`).
+    silent: bool,
+}
+
+/// One repository's `SyncManager.sync` (portage/sync/controller.py:126-169):
+/// what it printed on each stream and its exit code.
+struct ConfiguredSyncResult {
+    stdout: String,
+    stderr: String,
+    exitcode: i32,
+}
+
+impl ConfiguredSyncResult {
+    fn failed(stderr: String) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr,
+            exitcode: 1,
+        }
+    }
+}
+
+fn run_configured_sync_job(job: ConfiguredSyncJob) -> ConfiguredSyncResult {
+    use crate::sync::SyncBackend;
+
+    let info = |line: String| if job.silent { String::new() } else { line };
+    // pre_sync (controller.py:211-214)
+    let mut result = ConfiguredSyncResult {
+        stdout: info(format!(
+            ">>> Syncing repository '{}' into '{}'...\n",
+            job.name,
+            job.config.location.display()
+        )),
+        stderr: String::new(),
+        exitcode: 0,
+    };
+    let Some(settings) = &job.git else {
+        let mut backend = crate::sync::SyncDispatcher::configured(job.options);
+        if let Err(error) = backend.sync(&job.config) {
+            result
+                .stderr
+                .push_str(&format!("!!! Sync error in '{}': {error}\n", job.name));
+            result.exitcode = 1;
+        } else {
+            result
+                .stdout
+                .push_str(&info(format!("=== Sync completed for {}\n", job.name)));
+        }
+        return result;
+    };
+    let report = crate::sync::portage_git_sync(&job.config, &job.options, settings);
+    result.stdout.push_str(&report.stdout);
+    result.stderr.push_str(&report.stderr);
+    result.exitcode = report.exitcode;
+    // do_callback (controller.py:171-181)
+    if report.exitcode == 0 {
+        result
+            .stdout
+            .push_str(&info(format!("=== Sync completed for {}\n", job.name)));
+    }
+    // get_repo_revision_history(self.settings["EROOT"], [repo])
+    // (controller.py:163)
+    crate::sync::update_git_revision_history(
+        &job.eroot,
+        &job.name,
+        &job.config.location,
+        job.options.is_volatile(),
+    );
+    // perform_post_sync_hook (controller.py:165-167) runs whatever the sync
+    // returned; a failing hook does not change the sync's exit code.
+    if let Err(error) =
+        crate::sync::run_repository_post_sync_hooks(&job.config, &job.options, report.updated)
+    {
+        result.stderr.push_str(&format!("!!! {error}\n"));
+    }
+    result
 }
 
 fn run_configured_sync_jobs(
     jobs: Vec<ConfiguredSyncJob>,
     max_jobs: usize,
-) -> Vec<(usize, Result<crate::sync::SyncOutcome, String>)> {
-    use crate::sync::SyncBackend;
-
+) -> Vec<(usize, ConfiguredSyncResult)> {
     if jobs.is_empty() {
         return Vec::new();
     }
@@ -11621,12 +11750,14 @@ fn run_configured_sync_jobs(
                 let job = slots[index].take().expect("pending sync job exists");
                 workers.spawn_blocking(move || {
                     let name = job.name.clone();
+                    let job_index = job.index;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut backend = crate::sync::SyncDispatcher::configured(job.options);
-                        backend.sync(&job.config).map_err(|error| error.to_string())
+                        run_configured_sync_job(job)
                     }))
-                    .unwrap_or_else(|_| Err("sync worker panicked".to_string()));
-                    (job.index, name, result)
+                    .unwrap_or_else(|_| {
+                        ConfiguredSyncResult::failed("!!! sync worker panicked\n".to_string())
+                    });
+                    (job_index, name, result)
                 });
             }
 
@@ -11637,7 +11768,7 @@ fn run_configured_sync_jobs(
             }
         }
     });
-    results.sort_by_key(|(index, _)| *index);
+    // SyncScheduler._task_exit appends each retval as its sync finishes.
     results
 }
 

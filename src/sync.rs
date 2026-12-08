@@ -637,6 +637,11 @@ impl SyncOptions {
         self
     }
 
+    /// Whether the repository is volatile (`RepoConfig.volatile`).
+    pub fn is_volatile(&self) -> bool {
+        self.volatile
+    }
+
     /// Sets clone/fetch depth. Zero requests complete Git history.
     pub fn with_git_depth(mut self, depth: u32) -> Self {
         self.git_depth = depth;
@@ -1130,6 +1135,717 @@ impl SyncBackend for GitSync {
     fn sync(&mut self, config: &SyncConfig) -> Result<SyncOutcome, SyncError> {
         sync_one(config, &SyncOptions::default(), sync_git)
     }
+}
+
+/// The repository settings Portage's `GitSync` reads besides
+/// `RepoConfig.volatile` (carried by [`SyncOptions::with_volatile`]):
+/// `RepoConfig.sync_depth`/`clone_depth`, the `sync-git-*` module options,
+/// `PORTAGE_QUIET` and `--verbose`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitRepoSettings {
+    pub sync_depth: Option<i64>,
+    pub clone_depth: Option<i64>,
+    pub clone_extra_opts: Option<String>,
+    pub pull_extra_opts: Option<String>,
+    /// `sync-git-env`, `sync-git-clone-env` and `sync-git-pull-env`: shell
+    /// words of `NAME=value` assignments for the spawned git commands.
+    pub env: Option<String>,
+    pub clone_env: Option<String>,
+    pub pull_env: Option<String>,
+    /// `sync-git-verify-max-age-days`, as written.
+    pub verify_max_age_days: Option<String>,
+    /// `settings.get("PORTAGE_QUIET") == "1"`.
+    pub quiet: bool,
+    /// `portage.util.noiselimit` is -1 (`--quiet`, _emerge/actions.py:4178-4180),
+    /// so `writemsg_level` drops the messages at the default noiselevel 0:
+    /// the command lines.
+    pub silent: bool,
+    /// `"--verbose" in opts`.
+    pub verbose: bool,
+}
+
+/// What one `GitSync.sync()` call printed and returned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitSyncReport {
+    /// The `(exitcode, updated)` pair `GitSync.new`/`GitSync.update` return.
+    pub exitcode: i32,
+    pub updated: bool,
+    /// What `writemsg_level` prints at the default level (the git command
+    /// lines) and everything the spawned git processes write: the sync
+    /// controller maps their fd 2 onto stdout
+    /// (`portage/sync/controller.py:222-228`, bug 566132).
+    pub stdout: String,
+    /// What `writemsg_level` prints at ERROR level (`!!! git ... error in
+    /// <location>`), which goes to stderr.
+    pub stderr: String,
+}
+
+/// Port of `portage/sync/modules/git/git.py` `GitSync` as `NewBase.sync`
+/// (`portage/sync/syncbase.py:363-373`) runs it: `has_bin`, then `new()`
+/// when the location has no `.git` (`GitSync.exists`), otherwise `update()`.
+/// Both work on the checkout itself, so a volatile repository keeps its local
+/// edits and a clone's origin is the `sync-uri` without `file://`.
+pub fn portage_git_sync(
+    config: &SyncConfig,
+    options: &SyncOptions,
+    settings: &GitRepoSettings,
+) -> GitSyncReport {
+    let mut report = GitSyncReport::default();
+    // SyncBase.has_bin (syncbase.py:58-79): bin_command is
+    // portage.process.find_binary("git").
+    let Some(git) = find_binary("git") else {
+        report.stderr.push_str(
+            "!!! Command not found: git\n!!! Type \"emerge dev-vcs/git\" to enable git support.\n",
+        );
+        report.exitcode = 1;
+        return report;
+    };
+    let mut run = PortageGitRun {
+        git,
+        location: &config.location,
+        options,
+        settings,
+        report,
+        env: Vec::new(),
+    };
+    let (exitcode, updated) = if config.location.join(".git").exists() {
+        run.update(config)
+    } else {
+        run.new_clone(config)
+    };
+    let mut report = run.report;
+    report.exitcode = exitcode;
+    report.updated = updated;
+    report
+}
+
+struct PortageGitRun<'a> {
+    git: String,
+    location: &'a Path,
+    options: &'a SyncOptions,
+    settings: &'a GitRepoSettings,
+    report: GitSyncReport,
+    /// What `GitSync` adds to `spawn_kwargs["env"]` (on top of the inherited
+    /// environment) for the commands it spawns.
+    env: Vec<(String, String)>,
+}
+
+impl PortageGitRun<'_> {
+    /// `GitSync.new()` (git.py:45-115).
+    fn new_clone(&mut self, config: &SyncConfig) -> (i32, bool) {
+        if !self.location.exists() && std::fs::create_dir_all(self.location).is_err() {
+            return (1, false);
+        }
+        // sync_uri = sync_uri.removeprefix("file://")
+        let sync_uri = config.uri.strip_prefix("file://").unwrap_or(&config.uri);
+        self.add_env(self.settings.env.as_deref());
+        self.add_env(self.settings.clone_env.as_deref());
+        let mut opts = String::new();
+        if self.settings.quiet {
+            opts.push_str(" --quiet");
+        }
+        match self.settings.clone_depth {
+            Some(0) => {}
+            Some(depth) => opts.push_str(&format!(" --depth {depth}")),
+            // default
+            None => opts.push_str(" --depth 1"),
+        }
+        if let Some(extra) = non_empty(self.settings.clone_extra_opts.as_deref()) {
+            opts.push_str(&format!(" {extra}"));
+        }
+        let command = format!("{} clone{opts} {} .", self.git, shlex_quote(sync_uri));
+        self.info(&command);
+        let exitcode = self.spawn_bash(&command);
+        if exitcode != 0 {
+            self.error(&format!("git clone error in {}", self.location.display()));
+            return (exitcode, false);
+        }
+        self.add_safe_directory();
+        if !self.verify_head("-1") {
+            return (1, false);
+        }
+        (0, true)
+    }
+
+    /// `GitSync.update()` (git.py:132-430).
+    fn update(&mut self, config: &SyncConfig) -> (i32, bool) {
+        let quiet = self.settings.quiet;
+        // We don't want to operate with a .git outside of the given repo.
+        self.env.push((
+            "GIT_CEILING_DIRECTORIES".to_string(),
+            ceiling_string(self.location),
+        ));
+        self.add_safe_directory();
+        self.add_env(self.settings.env.as_deref());
+        self.add_env(self.settings.pull_env.as_deref());
+        let mut opts = String::new();
+        if quiet {
+            opts.push_str(" --quiet");
+        } else if self.settings.verbose {
+            opts.push_str(" --verbose");
+        }
+        // Shallow updates by default, but a volatile repository without an
+        // explicit sync-depth only when it already is a shallow clone.
+        let sync_depth = match self.settings.sync_depth {
+            Some(depth) => depth,
+            None if self.options.volatile => {
+                match self.check_output("git", &["rev-parse", "--is-shallow-repository"]) {
+                    Some(shallow) if shallow == "false" => 0,
+                    _ => 1,
+                }
+            }
+            None => 1,
+        };
+        let shallow = sync_depth > 0;
+        if shallow {
+            opts.push_str(&format!(" --depth {sync_depth}"));
+        }
+        if let Some(extra) = non_empty(self.settings.pull_extra_opts.as_deref()) {
+            opts.push_str(&format!(" {extra}"));
+        }
+        let git = self.git.clone();
+        let Some(remote_branch) = self.check_output(
+            &git,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        ) else {
+            self.error(&format!(
+                "git rev-parse error in {}",
+                self.location.display()
+            ));
+            return (1, false);
+        };
+        if shallow {
+            // For shallow fetch, unreachable objects may need to be pruned
+            // manually (bug 599008).
+            let mut gc = vec!["git", "-c", "gc.autodetach=false", "gc", "--auto"];
+            if quiet {
+                gc.push("--quiet");
+            }
+            let exitcode = self.spawn(&gc);
+            if exitcode != 0 {
+                self.error(&format!("git gc error in {}", self.location.display()));
+                return (exitcode, false);
+            }
+        }
+        // git_remote = remote_branch.partition("/")[0]
+        let remote = remote_branch
+            .split_once('/')
+            .map_or(remote_branch.as_str(), |(remote, _)| remote)
+            .to_string();
+        if !self.options.volatile {
+            // A repository only Portage manages follows the sync-uri.
+            let url = self
+                .check_output("git", &["ls-remote", "--get-url", &remote])
+                .map(|url| url.trim().to_string());
+            if url.as_deref() != Some(config.uri.as_str()) {
+                let set_url = ["git", "remote", "set-url", &remote, &config.uri];
+                let exitcode = self.spawn(&set_url);
+                if exitcode != 0 {
+                    self.error(&format!(
+                        "could not update git remote {remote}'s url to {}",
+                        config.uri
+                    ));
+                    return (exitcode, false);
+                } else if !quiet {
+                    self.info(&set_url.join(" "));
+                }
+            }
+        }
+        let command = format!("{} fetch {remote}{opts}", self.git);
+        if !quiet {
+            self.info(&command);
+        }
+        let previous_rev = self.check_output(&git, &["rev-list", "--max-count=1", "HEAD"]);
+        let exitcode = self.spawn_bash(&command);
+        if exitcode != 0 {
+            self.error(&format!("git fetch error in {}", self.location.display()));
+            return (exitcode, false);
+        }
+        let upstream = format!("refs/remotes/{remote_branch}");
+        if !self.verify_head(&upstream) {
+            return (1, false);
+        }
+        if !self.options.volatile {
+            // Clean up the repo before trying to sync to upstream, only for
+            // volatile=false repositories to avoid losing data.
+            let mut clean = vec![git.as_str(), "clean", "--force", "-d", "-x"];
+            if quiet {
+                clean.push("--quiet");
+            }
+            let exitcode = self.spawn(&clean);
+            if exitcode != 0 {
+                self.error(&format!("git clean error in {}", self.location.display()));
+                return (exitcode, false);
+            }
+        }
+        // `git diff --quiet` returns 0 on a clean tree and 1 otherwise.
+        let is_clean = self.spawn(&[git.as_str(), "diff", "--quiet"]) == 0;
+        let mut update: Vec<&str> = if !is_clean && !self.options.volatile {
+            vec![git.as_str(), "reset", "--hard"]
+        } else if shallow {
+            vec![git.as_str(), "reset", "--merge"]
+        } else {
+            vec![git.as_str(), "merge"]
+        };
+        update.push(&upstream);
+        if quiet {
+            update.push("--quiet");
+        }
+        if !quiet {
+            self.info(&update.join(" "));
+        }
+        let mut exitcode = self.spawn(&update);
+        if exitcode != 0 {
+            if !self.options.volatile {
+                // HACK - sometimes merging results in a tree diverged from
+                // upstream, so try to hack around it.
+                exitcode = self.spawn(&[git.as_str(), "reset", "--hard", &upstream]);
+            }
+            if exitcode != 0 {
+                self.error(&format!("git merge error in {}", self.location.display()));
+                return (exitcode, false);
+            }
+        }
+        let current_rev = self.check_output(&git, &["rev-list", "--max-count=1", "HEAD"]);
+        (0, current_rev != previous_rev)
+    }
+
+    /// `spawn_kwargs["env"].update(...)` from a `sync-git-*env` option:
+    /// `shlex.split`, then each word's `partition("=")`, skipping empty names.
+    fn add_env(&mut self, value: Option<&str>) {
+        let Some(value) = non_empty(value) else {
+            return;
+        };
+        for word in shell_words::split(value).unwrap_or_default() {
+            let (name, value) = word.split_once('=').unwrap_or((word.as_str(), ""));
+            if !name.is_empty() {
+                self.env.push((name.to_string(), value.to_string()));
+            }
+        }
+    }
+
+    /// `GitSync.add_safe_directory` (git.py:619-645): adds the location to
+    /// the system gitconfig's safe.directory unless it is listed. Both
+    /// commands keep emerge's stderr.
+    fn add_safe_directory(&self) {
+        add_safe_directory(&self.git, self.location);
+    }
+
+    /// `GitSync.verify_head` (git.py:432-594).
+    fn verify_head(&mut self, revision: &str) -> bool {
+        if let Some(max_age_days) = non_empty(self.settings.verify_max_age_days.as_deref()) {
+            let Some(days) = max_age_days.trim().parse::<i64>().ok().filter(|d| *d > 0) else {
+                self.error(&format!(
+                    "sync-git-max-age-days must be a positive non-zero integer: {max_age_days}"
+                ));
+                return false;
+            };
+            let show = format!("{revision}:metadata/timestamp.chk");
+            let git = self.git.clone();
+            let Some(timestamp_chk) = self.check_output(&git, &["show", &show]) else {
+                // writemsg_level(f"!!! {show_timestamp_chk_file_cmd} failed
+                // with {e.returncode}") prints the argv list, no newline.
+                self.report
+                    .stderr
+                    .push_str(&format!("!!! ['{git}', 'show', '{show}'] failed with 128"));
+                return false;
+            };
+            let Ok(timestamp) = parse_portage_timestamp(timestamp_chk.trim()) else {
+                return false;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let max_age = now.saturating_sub(Duration::from_secs(days as u64 * 86_400));
+            if timestamp < max_age.as_secs() {
+                self.error(&format!(
+                    "timestamp (from timestamp.chk) {} is older than max age {}",
+                    python_datetime(timestamp, 0),
+                    python_datetime(max_age.as_secs(), max_age.subsec_micros())
+                ));
+                return false;
+            }
+        }
+        let Some(verification) = &self.options.git_signature_verification else {
+            return true;
+        };
+        let object = if revision == "-1" { "HEAD" } else { revision };
+        match verify_prepared_git(self.location, object, verification, self.options) {
+            Ok(_) => true,
+            Err(error) => {
+                self.report.stderr.push_str(&format!("!!! {error}\n"));
+                false
+            }
+        }
+    }
+
+    /// `writemsg_level(line + "\n")`: stdout, unless noiselimit hides it.
+    fn info(&mut self, line: &str) {
+        if !self.settings.silent {
+            self.report.stdout.push_str(&format!("{line}\n"));
+        }
+    }
+
+    fn error(&mut self, message: &str) {
+        self.report.stderr.push_str(&format!("!!! {message}\n"));
+    }
+
+    /// `subprocess.check_output([...], cwd=location)` with the trailing
+    /// newlines stripped; `None` when the command fails. Its stderr is
+    /// emerge's.
+    fn check_output(&self, program: &str, args: &[&str]) -> Option<String> {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(self.location)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+            .ok()?;
+        output.status.success().then(|| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim_end_matches('\n')
+                .to_string()
+        })
+    }
+
+    /// `portage.process.spawn(argv, cwd=location, **spawn_kwargs)`.
+    fn spawn(&mut self, argv: &[&str]) -> i32 {
+        let mut command = Command::new(argv[0]);
+        command.args(&argv[1..]).current_dir(self.location);
+        self.spawn_command(command)
+    }
+
+    /// `portage.process.spawn_bash(f"cd {shlex.quote(location)} ; exec
+    /// {command}", **spawn_kwargs)`.
+    fn spawn_bash(&mut self, command: &str) -> i32 {
+        let mut shell = Command::new("/bin/bash");
+        shell.arg("-c").arg(format!(
+            "cd {} ; exec {command}",
+            shlex_quote(&self.location.to_string_lossy())
+        ));
+        self.spawn_command(shell)
+    }
+
+    /// Runs a command with the controller's spawn_kwargs: the sync umask, the
+    /// sync user, the added environment, and fd_pipes mapping fd 1 and fd 2
+    /// onto stdout (collected here in order).
+    fn spawn_command(&mut self, mut command: Command) -> i32 {
+        command.envs(self.env.iter().map(|(name, value)| (name, value)));
+        set_command_umask(&mut command, self.options.repository_umask);
+        if configure_sync_command(&mut command, self.options).is_err() {
+            return 1;
+        }
+        let Ok((mut reader, writer)) = std::io::pipe() else {
+            return 1;
+        };
+        let Ok(error_writer) = writer.try_clone() else {
+            return 1;
+        };
+        command
+            .stdin(Stdio::inherit())
+            .stdout(writer)
+            .stderr(error_writer);
+        let child = command.spawn();
+        drop(command);
+        let Ok(mut child) = child else {
+            return 1;
+        };
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        self.report
+            .stdout
+            .push_str(&String::from_utf8_lossy(&bytes));
+        match child.wait() {
+            Ok(status) => status
+                .code()
+                .unwrap_or_else(|| exit_signal(&status).map_or(1, |signal| -signal)),
+            Err(_) => 1,
+        }
+    }
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// `GitSync.add_safe_directory` (git.py:619-645): `git config --get
+/// safe.directory ^<re.escape(location)>$` with stdout discarded, and when
+/// that exits 1, `git config --system --add safe.directory <location>`.
+fn add_safe_directory(git: &str, location: &Path) {
+    let pattern = format!("^{}$", python_re_escape(&location.to_string_lossy()));
+    let listed = Command::new(git)
+        .args(["config", "--get", "safe.directory", &pattern])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .status();
+    if listed.ok().and_then(|status| status.code()) == Some(1) {
+        let _ = Command::new(git)
+            .args(["config", "--system", "--add", "safe.directory"])
+            .arg(location)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status();
+    }
+}
+
+/// `GitSync._gen_ceiling_string` (git.py:117-130): every parent of the path,
+/// nearest first, joined with ':'.
+fn ceiling_string(path: &Path) -> String {
+    path.ancestors()
+        .skip(1)
+        .map(|parent| parent.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// `str(datetime)` of a naive UTC datetime: `YYYY-MM-DD HH:MM:SS`, with
+/// `.ffffff` only when there are microseconds.
+fn python_datetime(seconds: u64, micros: u32) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let mut text = format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    );
+    if micros != 0 {
+        text.push_str(&format!(".{micros:06}"));
+    }
+    text
+}
+
+/// `get_repo_revision_history(eroot, [repo])`
+/// (`portage/sync/revision_history.py`), which `SyncManager.sync` runs after
+/// the sync module (`portage/sync/controller.py:163`): a volatile
+/// repository's revisions are dropped from `<eroot>/var/lib/portage/repo_revisions`;
+/// otherwise `GitSync.retrieve_head` (git.py:596-617) reads HEAD and, when it
+/// differs from the newest recorded one, it is put first and the list is cut
+/// to 25.
+pub fn update_git_revision_history(eroot: &Path, name: &str, location: &Path, volatile: bool) {
+    let revision = if volatile {
+        None
+    } else {
+        let Some(git) = find_binary("git") else {
+            // retrieve_head returns quietly without git.
+            return;
+        };
+        add_safe_directory(&git, location);
+        let output = Command::new(&git)
+            .args(["rev-list", "--max-count=1", "HEAD"])
+            .current_dir(location)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            }
+            _ => return,
+        }
+    };
+    let file = eroot.join("var/lib/portage/repo_revisions");
+    let read = |file: &Path| -> BTreeMap<String, Vec<String>> {
+        std::fs::read(file)
+            .ok()
+            .filter(|bytes| !bytes.is_empty())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    // _update_revisions
+    let update = |revisions: &mut BTreeMap<String, Vec<String>>| -> bool {
+        match &revision {
+            None => revisions.remove(name).is_some_and(|list| !list.is_empty()),
+            Some(revision) => {
+                let list = revisions.entry(name.to_string()).or_default();
+                if list.first() == Some(revision) {
+                    return false;
+                }
+                list.insert(0, revision.clone());
+                list.truncate(25);
+                true
+            }
+        }
+    };
+    let mut revisions = read(&file);
+    let parent = file.parent().expect("repo_revisions has a parent");
+    // If modified then do over with lock if permissions allow.
+    if !update(&mut revisions) || !first_existing_writable(parent) {
+        return;
+    }
+    if !parent.is_dir() {
+        // ensure_dirs(..., mode=0o2750, mask=0o2)
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o2750));
+        }
+    }
+    // lockfile(repo_revisions_file) opens it O_CREAT with mode 0o660 under
+    // umask 0, and atomic_ofstream keeps the existing file's permissions.
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&file).is_ok_and(|metadata| metadata.len() == 0) {
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660));
+        }
+    }
+    let mut revisions = read(&file);
+    update(&mut revisions);
+    // json.dump(repo_revisions, f, ensure_ascii=False, sort_keys=True)
+    let text = format!(
+        "{{{}}}",
+        revisions
+            .iter()
+            .map(|(name, list)| format!(
+                "{}: [{}]",
+                serde_json::Value::from(name.as_str()),
+                list.iter()
+                    .map(|revision| serde_json::Value::from(revision.as_str()).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let temporary = file.with_extension(format!("{}", std::process::id()));
+    if std::fs::write(&temporary, text).is_ok() {
+        if let Ok(metadata) = std::fs::metadata(&file) {
+            let _ = std::fs::set_permissions(&temporary, metadata.permissions());
+        }
+        let _ = std::fs::rename(&temporary, &file);
+    }
+    let _ = std::fs::remove_file(&temporary);
+}
+
+/// `os.access(first_existing(path), os.W_OK)`.
+fn first_existing_writable(path: &Path) -> bool {
+    let mut existing = path;
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return false,
+        }
+    }
+    let Ok(c_path) = std::ffi::CString::new(existing.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: c_path is a valid NUL-terminated string for the call.
+    unsafe { access(c_path.as_ptr(), 2) == 0 }
+}
+
+/// `RepoConfig.volatile` (`portage/repository/config.py:424-461`) as emerge
+/// --sync loads it (`portage._sync_mode` clears `missing`): an explicit
+/// `volatile` is true only for "true"/"yes". Unset, the repository counts as
+/// volatile when its location lies outside /var/db/repos or is owned by
+/// neither root nor portage; `Path.owner()` raising (a missing location, an
+/// unknown uid) also makes it volatile.
+pub fn repository_volatile(setting: Option<&str>, location: &Path) -> bool {
+    if let Some(value) = setting {
+        return matches!(value, "true" | "yes");
+    }
+    if !location.to_string_lossy().starts_with("/var/db/repos") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = std::fs::metadata(location)
+            .ok()
+            .and_then(|metadata| passwd_name(metadata.uid()));
+        !matches!(owner.as_deref(), Some("root" | "portage"))
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// `pwd.getpwuid(uid).pw_name` from /etc/passwd.
+#[cfg(unix)]
+fn passwd_name(uid: u32) -> Option<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let entry_uid = fields.nth(1)?.parse::<u32>().ok()?;
+        (entry_uid == uid).then(|| name.to_string())
+    })
+}
+
+/// `portage.process.find_binary`: the first `<dir>/<name>` on PATH that is an
+/// executable file.
+fn find_binary(name: &str) -> Option<String> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    path.split(':')
+        .map(|directory| format!("{directory}/{name}"))
+        .find(|candidate| {
+            std::fs::metadata(candidate).is_ok_and(|metadata| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    metadata.is_file()
+                }
+            })
+        })
+}
+
+/// Python's `shlex.quote`: unchanged when every character is in
+/// `[A-Za-z0-9_@%+=:,./-]` (`re.ASCII`), otherwise single-quoted with each
+/// `'` written as `'"'"'`; `''` for an empty string.
+fn shlex_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if value.chars().all(safe) {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// Python's `re.escape` (3.7+): backslash-escapes `()[]{}?*+-|^$\.&~#`
+/// and whitespace.
+fn python_re_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if "()[]{}?*+-|^$\\.&~# \t\n\r\u{b}\u{c}".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 fn sync_git(config: &SyncConfig, options: &SyncOptions) -> Result<SyncOutcome, SyncError> {
@@ -3271,11 +3987,21 @@ fn sync_dispatch(config: &SyncConfig, options: &SyncOptions) -> Result<SyncOutco
         SyncType::Local => sync_local,
     };
     let outcome = sync_one(config, options, backend)?;
-    if options.post_sync_config_root.is_some() && (!options.hooks_only_on_change || outcome.updated)
-    {
+    run_repository_post_sync_hooks(config, options, outcome.updated)?;
+    Ok(outcome)
+}
+
+/// Runs `repo.postsync.d` for one synced repository unless
+/// `sync-hooks-only-on-change` is set and nothing changed.
+pub fn run_repository_post_sync_hooks(
+    config: &SyncConfig,
+    options: &SyncOptions,
+    updated: bool,
+) -> Result<(), SyncError> {
+    if options.post_sync_config_root.is_some() && (!options.hooks_only_on_change || updated) {
         run_post_sync_hooks(config, options)?;
     }
-    Ok(outcome)
+    Ok(())
 }
 
 fn sync_one(

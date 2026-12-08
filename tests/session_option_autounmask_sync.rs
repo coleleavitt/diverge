@@ -317,7 +317,13 @@ fn configured_sync_runs_repo_hooks_per_repo_and_global_hooks_once() {
     let session = Session::load(root.path(), root.path()).unwrap();
     let output = session.dispatch(&diverge::parse(["--sync"]).unwrap());
 
-    assert!(output.contains("2 synced, 0 failed"), "{output}");
+    // SyncRepos._sync's rmessage (portage/emaint/modules/sync/sync.py:418-425).
+    assert!(
+        output.contains(
+            "Action: sync for repo: first, returned code = 0\nAction: sync for repo: second, returned code = 0\n"
+        ),
+        "{output}"
+    );
     assert_eq!(
         fs::read_to_string(root.path().join("repo-hooks")).unwrap(),
         "first\nsecond\n"
