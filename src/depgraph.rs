@@ -916,22 +916,24 @@ impl ResolveParams {
         self.use_disabled_prefixes.clear();
         for token in tokens {
             let token = token.as_ref();
+            if token.is_empty() {
+                continue;
+            }
+            apply_use_tokens(&mut self.use_flags, [token]);
+            // The bookkeeping config.regenerate's stacking leaves for later
+            // layers: what `-*` cleared and which flags and prefixes a `-`
+            // token disabled.
             if token == "-*" {
-                self.use_flags.clear();
                 self.use_disabled.clear();
                 self.use_disabled_prefixes.clear();
                 self.use_defaults_cleared = true;
             } else if let Some(flag) = token.strip_prefix('-') {
                 if let Some(prefix) = use_wildcard_prefix(flag) {
-                    self.use_flags
-                        .retain(|enabled| !enabled.starts_with(prefix));
                     self.use_disabled_prefixes.insert(prefix.to_string());
                 }
-                self.use_flags.remove(flag);
                 self.use_disabled.insert(flag.to_string());
-            } else if !token.is_empty() {
+            } else {
                 self.use_disabled.remove(token);
-                self.use_flags.insert(token.to_string());
             }
         }
         self
