@@ -3902,6 +3902,13 @@ fn evaluate_condition(
     if let Some(expression) = arithmetic_body(input) {
         return Ok(expanded_arithmetic_value(expression, vars, arrays, path, line)? != 0);
     }
+    if input.trim_start().starts_with("[[") && partly_quoted_glob(input) {
+        return Err(metadata_error(
+            path,
+            line,
+            "partly quoted patterns are unsupported",
+        ));
+    }
     let mut words = shell_words(input, path, line)?
         .into_iter()
         .map(|word| {
@@ -3984,6 +3991,44 @@ fn evaluate_condition(
         }
     };
     Ok(result != negate)
+}
+
+/// Whether a word of `input` has both quoted parts and an unquoted glob
+/// character, like `"${PV}"*`: bash matches the quoted parts literally and
+/// the rest as a pattern, which [`evaluate_test_expression`] does not model
+/// (it treats a word as all pattern or all literal).
+fn partly_quoted_glob(input: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    let (mut quoted_part, mut glob) = (false, false);
+    for current in input.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, current) {
+            (Some(open), _) if current == open => quote = None,
+            (Some('"'), '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\\') => {
+                escaped = true;
+                quoted_part = true;
+            }
+            (None, '\'' | '"') => {
+                quote = Some(current);
+                quoted_part = true;
+            }
+            (None, '*' | '?' | '[') => glob = true,
+            (None, _) if current.is_whitespace() => {
+                if quoted_part && glob {
+                    return true;
+                }
+                (quoted_part, glob) = (false, false);
+            }
+            (None, _) => {}
+        }
+    }
+    quoted_part && glob
 }
 
 fn evaluate_test_expression(

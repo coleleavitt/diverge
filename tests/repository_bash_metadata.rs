@@ -91,6 +91,24 @@ fn real_bash_lists_each_eclass_in_inherited_once_it_is_sourced() {
 }
 
 #[test]
+fn real_bash_matches_partly_quoted_patterns() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    write(&root.path().join("profiles/repo_name"), "sandbox-test\n");
+    write(
+        &root.path().join("app-misc/demo/demo-9999.ebuild"),
+        "EAPI=8\nif [[ \"${PV}\" == \"9999\"* ]]; then PROPERTIES=live; fi\nif [[ ${PV} == \"99*\" ]]; then RESTRICT=never; fi\n",
+    );
+    regen_md5_cache_with_backend(root.path(), MetadataBackend::SandboxedBash).unwrap();
+    let cache =
+        fs::read_to_string(root.path().join("metadata/md5-cache/app-misc/demo-9999")).unwrap();
+    assert!(cache.contains("PROPERTIES=live\n"), "{cache}");
+    assert!(!cache.contains("RESTRICT="), "{cache}");
+}
+
+#[test]
 fn real_bash_handles_full_global_eclass_syntax() {
     if !sandbox_supported() {
         return;

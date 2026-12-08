@@ -1518,6 +1518,35 @@ fn one_local_command_may_assign_several_arrays() {
 }
 
 #[test]
+fn partly_quoted_patterns_are_left_to_bash() {
+    // bash matches `"9999"*` as the literal 9999 followed by a pattern
+    // (guru net-analyzer/ipv4-heatmap-9999); the bounded evaluator treats a
+    // word as all pattern or all literal, so it refuses the mix.
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("profiles/repo_name"), "test_repo\n");
+    let ebuild = dir.path().join("app-misc/demo/demo-9999.ebuild");
+    write(
+        &ebuild,
+        "EAPI=8\nif [[ \"${PV}\" == \"9999\"* ]]; then\n\tPROPERTIES=live\nfi\n",
+    );
+    let error = regen_md5_cache(dir.path()).expect_err("partly quoted pattern");
+    assert!(
+        format!("{error}").contains("partly quoted patterns are unsupported"),
+        "{error}"
+    );
+
+    for condition in [r#"[[ ${PV} == 9999* ]]"#, r#"[[ "${PV}" == "9999" ]]"#] {
+        write(
+            &ebuild,
+            &format!("EAPI=8\nif {condition}; then\n\tPROPERTIES=live\nfi\n"),
+        );
+        regen_md5_cache(dir.path()).expect(condition);
+        let fields = cache_fields(&dir.path().join("metadata/md5-cache/app-misc/demo-9999"));
+        assert_eq!(fields.get("PROPERTIES").map(String::as_str), Some("live"));
+    }
+}
+
+#[test]
 fn case_attribute_and_array_wide_transforms_accumulate_metadata() {
     // Gentoo nginx.eclass uses ${array[*]#+}; LLVM eclasses use array prefix/suffix transforms.
     let dir = tempfile::tempdir().expect("tempdir");
