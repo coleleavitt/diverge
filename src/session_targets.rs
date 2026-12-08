@@ -80,10 +80,19 @@ pub(crate) struct MissingSetTarget {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ResolutionTargets {
     pub targets: Vec<ExpandedTarget>,
+    /// The missing @selected/@world atoms in `_missing_args` order.
     pub missing: Vec<MissingSetTarget>,
+    /// Every expanded target atom in `depgraph._resolve` order (arguments in
+    /// order, each set's atoms sorted, see `SetRegistry::resolve_order`).
+    pub resolve_order: Vec<String>,
 }
 
 impl ResolutionTargets {
+    /// Records a missing @selected/@world atom. `_resolve` appends to
+    /// `_missing_args` as it walks the arguments in order, and each SetArg's
+    /// atoms in `sorted(arg.pset.getAtoms())` order (depgraph.py:5559-5618),
+    /// so the atom is placed by its position in [`Self::resolve_order`],
+    /// wherever the port finds it missing.
     pub fn push_missing(&mut self, target: &ExpandedTarget, world_file_entry: bool) {
         if self
             .missing
@@ -92,10 +101,20 @@ impl ResolutionTargets {
         {
             return;
         }
-        self.missing.push(MissingSetTarget {
-            atom: target.atom.clone(),
-            world_file_entry,
-        });
+        let position = |atom: &str| self.resolve_order.iter().position(|known| known == atom);
+        let at = position(&target.atom);
+        let index = self
+            .missing
+            .iter()
+            .position(|missing| position(&missing.atom) > at)
+            .unwrap_or(self.missing.len());
+        self.missing.insert(
+            index,
+            MissingSetTarget {
+                atom: target.atom.clone(),
+                world_file_entry,
+            },
+        );
     }
 }
 
@@ -419,4 +438,26 @@ fn unqualified_matches(target: &str, mergelist: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // depgraph._resolve appends to _missing_args in argument order, each
+    // SetArg's atoms sorted (depgraph.py:5559-5618), whichever check found
+    // the atom missing first.
+    #[test]
+    fn missing_atoms_keep_resolve_order_not_discovery_order() {
+        let mut targets = ResolutionTargets {
+            resolve_order: vec!["z-cat/first".into(), "a-cat/second".into()],
+            ..Default::default()
+        };
+        let set = || TargetOrigin::Set("selected".into());
+        targets.push_missing(&ExpandedTarget::new("a-cat/second".into(), set()), true);
+        targets.push_missing(&ExpandedTarget::new("z-cat/first".into(), set()), true);
+        targets.push_missing(&ExpandedTarget::new("z-cat/first".into(), set()), true);
+        let atoms: Vec<&str> = targets.missing.iter().map(|m| m.atom.as_str()).collect();
+        assert_eq!(atoms, ["z-cat/first", "a-cat/second"]);
+    }
 }

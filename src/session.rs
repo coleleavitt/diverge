@@ -2724,8 +2724,12 @@ impl Session {
         resolver: &Resolver<'_>,
         available: &PackageDb,
     ) -> Result<crate::session_targets::ResolutionTargets, ResolveFailure> {
-        let mut resolution = crate::session_targets::ResolutionTargets::default();
-        for target in self.expand_request_targets_with_origin(request)? {
+        let expanded = self.expand_request_targets_with_origin(request)?;
+        let mut resolution = crate::session_targets::ResolutionTargets {
+            resolve_order: expanded.iter().map(|target| target.atom.clone()).collect(),
+            ..Default::default()
+        };
+        for target in expanded {
             if target.allows_missing_ebuild() {
                 if self.target_is_explicitly_excluded(&target.atom, &request.options.exclude) {
                     continue;
@@ -13189,14 +13193,13 @@ fn render_missing_set_targets(
     }
     out.push_str("\n!!! Ebuilds for the following packages are either all\n");
     out.push_str("!!! masked or don't exist:\n");
-    // depgraph._resolve walks each set's atoms in `sorted(arg.pset.getAtoms())`
-    // order (Atom is a str), and only the "selected"/"world" sets add to
-    // `_missing_args`, so display_problems lists them in string order.
-    let mut atoms: Vec<&str> = missing_targets
+    // `" ".join(str(atom) for arg, atom in self._dynamic_config._missing_args)`
+    // (depgraph.py:11342-11345), in the order ResolutionTargets::push_missing
+    // keeps.
+    let atoms: Vec<&str> = missing_targets
         .iter()
         .map(|missing| missing.atom.as_str())
         .collect();
-    atoms.sort_unstable();
     out.push_str(&atoms.join(" "));
     out.push('\n');
 }
