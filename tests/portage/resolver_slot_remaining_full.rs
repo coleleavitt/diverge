@@ -427,6 +427,7 @@ fn exclusive_slots_emit_typed_uninstall_replacements() {
             cpv,
             blocker,
             replacement,
+            ..
         } if cpv == "sys-devel/llvm-3.9.1"
             && blocker == "!sys-devel/llvm:0"
             && replacement == "sys-devel/llvm-4.0.0"

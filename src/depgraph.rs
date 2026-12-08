@@ -1383,6 +1383,9 @@ pub enum ResolverPlanItem {
     Uninstall {
         cpv: String,
         blocker: String,
+        /// The package whose dependencies hold `blocker` (the blocker's
+        /// parent in Portage's `_blocker_parents`).
+        blocker_parent: String,
         replacement: String,
     },
 }
@@ -8384,6 +8387,10 @@ impl GraphBuilder<'_> {
                     ResolverPlanItem::Uninstall {
                         cpv: owner.clone(),
                         blocker: blocker.to_string(),
+                        // The installed owner holds the blocker, so it is
+                        // both the uninstalled package and the blocker's
+                        // parent (`blocker_parents.parent_nodes`).
+                        blocker_parent: owner.clone(),
                         replacement: anchor,
                     },
                 ));
@@ -8443,6 +8450,7 @@ impl GraphBuilder<'_> {
                         ResolverPlanItem::Uninstall {
                             cpv: installed,
                             blocker: blocker.to_string(),
+                            blocker_parent: owner.clone(),
                             replacement: last_owner,
                         },
                     ));
@@ -8477,6 +8485,7 @@ impl GraphBuilder<'_> {
                     ResolverPlanItem::Uninstall {
                         cpv: installed,
                         blocker,
+                        blocker_parent: owner.clone(),
                         replacement,
                     },
                 ));

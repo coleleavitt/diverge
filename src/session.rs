@@ -11129,47 +11129,37 @@ fn render_plan_streams(
 
     out.push_str(&resolution_preamble(request, stats));
     let options = &request.options;
-    // `Display`'s verbosity: 1 with --quiet, 3 with --verbose, else 2.
-    let full_verbosity = options.verbose && !options.quiet.is_yes();
     let params = display_params
         .cloned()
         .unwrap_or_else(|| session.resolve_params(request));
-    let verbose_params = full_verbosity.then_some(&params);
-    let render_line = |out: &mut String, cpv: &str| {
-        session.record_display_aux_gets(request, cpv);
-        if full_verbosity {
-            render_merge_plan_line(out, cpv, session, verbose_params);
-        } else {
-            render_merge_list_line(out, cpv, session, &params, options);
-        }
-    };
-    let total = if let Some(plan) = plan {
+    let mut display = MergeListDisplay::new(options);
+    if let Some(plan) = plan {
         for item in plan {
             match item {
                 ResolverPlanItem::Merge(item) => {
-                    render_line(&mut out, &item.cpv);
+                    session.record_display_aux_gets(request, &item.cpv);
+                    display.merge_line(&mut out, &item.cpv, session, &params, options);
                 }
-                // `Display.__call__` skips uninstall tasks under --columns
-                // (`if self.conf.columns and pkg.operation == "uninstall":
-                // continue`), and their blocker lines with them.
-                ResolverPlanItem::Uninstall { .. } if options.columns && !full_verbosity => {}
-                ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
-                    out.push_str(&format!("[uninstall     ] {cpv}\n"));
-                    let tag = if blocker.starts_with("!!") { "B" } else { "b" };
-                    out.push_str(&format!("[blocks {tag}       ] {blocker}\n"));
+                ResolverPlanItem::Uninstall {
+                    cpv,
+                    blocker,
+                    blocker_parent,
+                    ..
+                } => {
+                    display.uninstall_line(&mut out, cpv, session, options);
+                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options);
                 }
             }
         }
-        plan.len()
     } else {
         for cpv in &outcome.mergelist {
-            render_line(&mut out, cpv);
+            session.record_display_aux_gets(request, cpv);
+            display.merge_line(&mut out, cpv, session, &params, options);
         }
-        outcome.mergelist.len()
-    };
+    }
     // `Display.__call__` prints the counters only at verbosity 3.
-    if full_verbosity {
-        out.push_str(&format!("\nTotal: {} package(s)\n", total));
+    if display.verbosity == 3 {
+        out.push_str(&format!("\n{}\n", display.counters));
     }
 
     if outcome.needs_autounmask() {
@@ -11400,175 +11390,475 @@ fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUs
     }
 }
 
-fn render_merge_plan_line(
-    out: &mut String,
-    cpv: &str,
-    session: &Session,
-    verbose_params: Option<&ResolveParams>,
-) {
-    let exact_installed = !session
-        .installed
-        .match_str(&format!("={cpv}"))
-        .unwrap_or_default()
-        .is_empty();
-    let cp = crate::version::split_cpv(cpv).0;
-    let installed = !session
-        .installed
-        .match_str(&cp)
-        .unwrap_or_default()
-        .is_empty();
-    let tag = if exact_installed {
-        "R"
-    } else if installed {
-        "U"
-    } else {
-        "N"
-    };
-    out.push_str(&format!("[ebuild  {tag}     ] {cpv}"));
-    if let (Some(params), Some(metadata)) = (verbose_params, session.available.metadata(cpv)) {
-        if let Some(repo) = metadata.repo.as_deref() {
-            out.push_str(&format!("::{repo}"));
-        }
-        let use_flags = params
-            .effective_use_for(cpv, metadata)
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push_str(&format!(" USE=\"{use_flags}\""));
-    }
-    out.push('\n');
+/// `resolver/output.py` `PackageCounters`, printed after the merge list at
+/// verbosity 3.
+#[derive(Debug, Default)]
+struct PackageCounters {
+    upgrades: usize,
+    downgrades: usize,
+    new: usize,
+    newslot: usize,
+    reinst: usize,
+    uninst: usize,
+    interactive: usize,
+    blocks: usize,
+    blocks_satisfied: usize,
+    restrict_fetch: usize,
+    restrict_fetch_satisfied: usize,
+    totalsize: u64,
 }
 
-/// One merge-list line of `resolver/output.py` `Display` at verbosity 1
-/// (--quiet) or 2: `[ebuild <attrs>] cpv [old versions]`, then the
-/// `_create_use_string` USE flags.
-fn render_merge_list_line(
-    out: &mut String,
-    cpv: &str,
-    session: &Session,
-    params: &ResolveParams,
-    options: &crate::cli::EmergeOptions,
-) {
-    let quiet = options.quiet.is_yes();
-    let metadata = session.available.metadata(cpv);
-    let slot_of = |metadata: Option<&crate::dbapi::PackageMetadata>| {
-        metadata
-            .and_then(|metadata| metadata.slot.as_deref())
-            .map_or("0", |slot| slot.split('/').next().unwrap_or(slot))
-            .to_string()
-    };
-    let (cp, version) = crate::version::split_cpv(cpv);
-    let version = version.unwrap_or_default();
-    let mut installed = session.installed.match_str(&cp).unwrap_or_default();
-    installed.sort_by(|a, b| {
-        crate::version::vercmp(
-            &crate::version::split_cpv(a).1.unwrap_or_default(),
-            &crate::version::split_cpv(b).1.unwrap_or_default(),
-        )
-    });
-    let slot = slot_of(metadata);
-    let in_slot: Vec<&String> = installed
-        .iter()
-        .filter(|other| slot_of(session.installed.metadata(other)) == slot)
-        .collect();
+impl std::fmt::Display for PackageCounters {
+    /// `PackageCounters.__str__`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let counted = |count: usize, word: &str| {
+            if count > 1 {
+                format!("{count} {word}s")
+            } else {
+                format!("{count} {word}")
+            }
+        };
+        let total = self.upgrades + self.downgrades + self.newslot + self.new + self.reinst;
+        let mut out = format!("Total: {total} package");
+        if total != 1 {
+            out.push('s');
+        }
+        if total != 0 {
+            out.push_str(" (");
+        }
+        let mut details = Vec::new();
+        if self.upgrades > 0 {
+            details.push(counted(self.upgrades, "upgrade"));
+        }
+        if self.downgrades > 0 {
+            details.push(counted(self.downgrades, "downgrade"));
+        }
+        if self.new > 0 {
+            details.push(format!("{} new", self.new));
+        }
+        if self.newslot > 0 {
+            details.push(counted(self.newslot, "in new slot"));
+        }
+        if self.reinst > 0 {
+            details.push(counted(self.reinst, "reinstall"));
+        }
+        if self.uninst > 0 {
+            details.push(counted(self.uninst, "uninstall"));
+        }
+        if self.interactive > 0 {
+            details.push(format!("{} interactive", self.interactive));
+        }
+        out.push_str(&details.join(", "));
+        if total != 0 {
+            out.push(')');
+        }
+        out.push_str(&format!(
+            ", Size of downloads: {}",
+            crate::search::localized_size(self.totalsize)
+        ));
+        if self.restrict_fetch > 0 {
+            out.push_str(&format!(
+                "\nFetch Restriction: {}",
+                counted(self.restrict_fetch, "package")
+            ));
+            if self.restrict_fetch_satisfied < self.restrict_fetch {
+                out.push_str(&format!(
+                    " ({} unsatisfied)",
+                    self.restrict_fetch - self.restrict_fetch_satisfied
+                ));
+            }
+        }
+        if self.blocks > 0 {
+            out.push_str(&format!("\nConflict: {}", counted(self.blocks, "block")));
+            if self.blocks_satisfied < self.blocks {
+                out.push_str(&format!(
+                    " ({} unsatisfied)",
+                    self.blocks - self.blocks_satisfied
+                ));
+            } else {
+                out.push_str(" (all satisfied)");
+            }
+        }
+        f.write_str(&out)
+    }
+}
 
-    // `_get_installed_best`.
-    let replace = installed.iter().any(|other| other == cpv);
-    let (mut new, mut new_slot, mut new_version, mut downgrade) = (false, false, false, false);
-    let mut old_best: Vec<&String> = Vec::new();
-    if replace {
-        // A reinstall lists no old versions.
-    } else if installed.is_empty() {
-        new = true;
-    } else if let Some(best) = in_slot.last() {
-        new_version = true;
-        let best_version = crate::version::split_cpv(best).1.unwrap_or_default();
-        downgrade = crate::version::vercmp(&version, &best_version).is_lt();
-        old_best = in_slot.clone();
-    } else {
-        new = true;
-        new_slot = true;
-        old_best = installed.iter().collect();
-    }
-    let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
-    let mut attrs = String::from(" ");
-    attrs.push(flag(new, 'N'));
-    attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
-    attrs.push(' ');
-    attrs.push(flag(new_version, 'U'));
-    attrs.push(flag(downgrade, 'D'));
-    if !quiet {
-        attrs.push(
-            metadata
-                .and_then(|metadata| params.keyword_mask_display(metadata))
-                .unwrap_or(' '),
-        );
-    }
-    let old_versions: Vec<String> = old_best
-        .iter()
-        .map(|other| {
-            let version = crate::version::split_cpv(other).1.unwrap_or_default();
-            version.strip_suffix("-r0").unwrap_or(&version).to_string()
-        })
-        .collect();
-    let old_best = if old_versions.is_empty() {
-        String::new()
-    } else {
-        format!("[{}]", old_versions.join(", "))
+/// A package's (SLOT, sub-slot) as `Package` reads them: SLOT defaults to
+/// 0 and the sub-slot to the SLOT.
+fn display_slot(metadata: Option<&crate::dbapi::PackageMetadata>) -> (String, String) {
+    let raw = metadata
+        .and_then(|metadata| metadata.slot.as_deref())
+        .unwrap_or("0");
+    let (slot, embedded_sub) = match raw.split_once('/') {
+        Some((slot, sub)) => (slot.to_string(), Some(sub.to_string())),
+        None => (raw.to_string(), None),
     };
-    if options.columns {
-        // `Display._set_root_columns`: `get_ver_str` (the version without
-        // `-r0`) in its own column, and the old versions in the next.
-        let ver_str = version.strip_suffix("-r0").unwrap_or(&version);
-        if quiet {
-            // Quiet columns: `attr_display + " " + cp + " " + ver_str + " "
-            // + oldbest`, and `self.verboseadd = None` drops the USE string.
-            out.push_str(&format!("{attrs} {cp} {ver_str} {old_best}\n"));
+    let sub_slot = metadata
+        .and_then(|metadata| metadata.sub_slot.clone())
+        .or(embedded_sub)
+        .unwrap_or_else(|| slot.clone());
+    (slot, sub_slot)
+}
+
+/// `resolver/output.py` `Display`: renders merge-list entries one by one
+/// and keeps its `PackageCounters` and fetch list (`self.myfetchlist`).
+struct MergeListDisplay {
+    /// `_DisplayConfig.verbosity`: 1 with --quiet, 3 with --verbose, else 2.
+    verbosity: u8,
+    counters: PackageCounters,
+    myfetchlist: HashSet<String>,
+}
+
+impl MergeListDisplay {
+    fn new(options: &crate::cli::EmergeOptions) -> Self {
+        let verbosity = if options.quiet.is_yes() {
+            1
+        } else if options.verbose {
+            3
+        } else {
+            2
+        };
+        Self {
+            verbosity,
+            counters: PackageCounters::default(),
+            myfetchlist: HashSet::new(),
+        }
+    }
+
+    /// `empty_space_in_brackets`: the mask column, dropped under --quiet.
+    fn mask_space(options: &crate::cli::EmergeOptions) -> &'static str {
+        if options.quiet.is_yes() { "" } else { " " }
+    }
+
+    /// An uninstall task: `"[" + "uninstall".ljust(13) + mask + "] " +
+    /// pkg_str + " " + oldbest`, then at verbosity 3 the USE string compared
+    /// against the installed package itself (`_get_installed_best` finds
+    /// it installed, so nothing is old). `Display.__call__` skips it under
+    /// --columns.
+    fn uninstall_line(
+        &mut self,
+        out: &mut String,
+        cpv: &str,
+        session: &Session,
+        options: &crate::cli::EmergeOptions,
+    ) {
+        if options.columns {
             return;
         }
-        // The cp column is padded without a separator of its own, so a cp
-        // wider than the column is followed by the single space of " [".
-        let mut line = format!("[ebuild {attrs}] {cp}");
-        pad_to_column(&mut line, DISPLAY_NEW_COLUMN);
-        line.push_str(&format!(" [{ver_str}] "));
-        pad_to_column(&mut line, DISPLAY_OLD_COLUMN);
-        line.push_str(&old_best);
+        self.counters.uninst += 1;
+        let metadata = session.installed.metadata(cpv);
+        let mut pkg_str = cpv.to_string();
+        let mut verboseadd = String::new();
+        if self.verbosity == 3 {
+            let pkg_slot = display_slot(metadata);
+            pkg_str.push_str(&slot_suffix(false, &pkg_slot, &[]));
+            pkg_str.push_str("::");
+            pkg_str.push_str(metadata.and_then(|m| m.repo.as_deref()).unwrap_or_default());
+            if let Some(metadata) = metadata {
+                let iuse: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
+                let used: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+                verboseadd = create_use_string(
+                    &iuse,
+                    &BTreeSet::new(),
+                    &used,
+                    Some((iuse.clone(), used.clone())),
+                    true,
+                );
+            }
+        }
+        // `pkg_info.operation.ljust(13)`.
+        let mut line = format!("[uninstall    {}] {pkg_str} ", Self::mask_space(options));
+        if !verboseadd.is_empty() {
+            line.push(' ');
+            line.push_str(&verboseadd);
+        }
         out.push_str(&line);
-    } else {
-        out.push_str(&format!("[ebuild {attrs}] {cpv} {old_best}"));
+        out.push('\n');
     }
 
-    // `print_use_string`: not at verbosity 1 unless --verbose.
-    if let Some(metadata) = metadata
-        && (!quiet || options.verbose)
-    {
-        let previous = in_slot
-            .last()
-            .copied()
-            .or_else(|| installed.last())
-            .and_then(|other| session.installed.metadata(other));
-        let use_string = create_use_string(
-            &metadata.iuse.iter().cloned().collect(),
-            &params.forced_flags_for(cpv, metadata),
-            &params.effective_use_for(cpv, metadata),
-            previous.map(|previous| {
-                (
-                    previous.iuse.iter().cloned().collect::<BTreeSet<String>>(),
-                    previous
-                        .use_enabled
-                        .iter()
-                        .cloned()
-                        .collect::<BTreeSet<String>>(),
-                )
-            }),
-            quiet,
-        );
-        if !use_string.is_empty() {
-            out.push(' ');
-            out.push_str(&use_string);
+    /// `Display._blockers` for a satisfied blocker (one an uninstall
+    /// solves): `[blocks b     <mask>] atom ("atom" is soft blocking
+    /// parent)`, skipped under --columns. `str(blocker.atom)` keeps the `!`,
+    /// so it never equals the dep_expanded atom and the quoted form is used.
+    fn satisfied_blocker_line(
+        &mut self,
+        out: &mut String,
+        blocker: &str,
+        parent: &str,
+        options: &crate::cli::EmergeOptions,
+    ) {
+        self.counters.blocks += 1;
+        self.counters.blocks_satisfied += 1;
+        if options.columns {
+            return;
         }
+        let resolved = blocker.trim_start_matches('!');
+        let desc = if blocker.starts_with("!!") {
+            "hard blocking"
+        } else {
+            "soft blocking"
+        };
+        out.push_str(&format!(
+            "[blocks b     {}] {resolved} (\"{resolved}\" is {desc} {parent})\n",
+            Self::mask_space(options)
+        ));
     }
-    out.push('\n');
+
+    /// One merge entry of `Display.__call__`: `[ebuild <attrs>] pkg_str
+    /// [old versions]`, then the `verboseadd` (the `_create_use_string`
+    /// USE flags and, at verbosity 3, `verbose_size`).
+    fn merge_line(
+        &mut self,
+        out: &mut String,
+        cpv: &str,
+        session: &Session,
+        params: &ResolveParams,
+        options: &crate::cli::EmergeOptions,
+    ) {
+        let verbosity = self.verbosity;
+        let quiet = options.quiet.is_yes();
+        let metadata = session.available.metadata(cpv);
+        let (cp, version) = crate::version::split_cpv(cpv);
+        let version = version.unwrap_or_default();
+        let mut installed = session.installed.match_str(&cp).unwrap_or_default();
+        installed.sort_by(|a, b| {
+            crate::version::vercmp(
+                &crate::version::split_cpv(a).1.unwrap_or_default(),
+                &crate::version::split_cpv(b).1.unwrap_or_default(),
+            )
+        });
+        let pkg_slot = display_slot(metadata);
+        let pkg_repo = metadata
+            .and_then(|metadata| metadata.repo.as_deref())
+            .unwrap_or_default();
+        let installed_slot = |other: &str| display_slot(session.installed.metadata(other));
+        let installed_repo = |other: &str| {
+            session
+                .installed
+                .metadata(other)
+                .and_then(|metadata| metadata.repo.clone())
+                .unwrap_or_default()
+        };
+        let in_slot: Vec<&String> = installed
+            .iter()
+            .filter(|other| installed_slot(other).0 == pkg_slot.0)
+            .collect();
+
+        // `_get_installed_best`; every entry is `ordered` outside --tree.
+        let replace = installed.iter().any(|other| other == cpv);
+        let (mut new, mut new_slot, mut new_version, mut downgrade) = (false, false, false, false);
+        let mut old_best: Vec<&String> = Vec::new();
+        if replace {
+            // The reinstalled version is listed only when its slot,
+            // sub-slot or repository differ.
+            if installed_slot(cpv) != pkg_slot || installed_repo(cpv) != pkg_repo {
+                old_best = installed.iter().filter(|other| *other == cpv).collect();
+            }
+            self.counters.reinst += 1;
+        } else if installed.is_empty() {
+            new = true;
+            self.counters.new += 1;
+        } else if let Some(best) = in_slot.last() {
+            new_version = true;
+            let best_version = crate::version::split_cpv(best).1.unwrap_or_default();
+            downgrade = crate::version::vercmp(&version, &best_version).is_lt();
+            if downgrade {
+                self.counters.downgrades += 1;
+            } else {
+                self.counters.upgrades += 1;
+            }
+            old_best = in_slot.clone();
+        } else {
+            new = true;
+            new_slot = true;
+            self.counters.newslot += 1;
+            old_best = installed.iter().collect();
+        }
+        let old_slots: Vec<(String, String)> =
+            old_best.iter().map(|other| installed_slot(other)).collect();
+
+        let fetch = crate::session_fetch::display_fetch_info(session, params, cpv);
+        if fetch.interactive {
+            self.counters.interactive += 1;
+        }
+        // 'f' when nothing is left to fetch (getfetchsizes is empty), 'F'
+        // otherwise.
+        let fetch_symbol = if fetch.fetch_restrict {
+            self.counters.restrict_fetch += 1;
+            if fetch.sizes.is_empty() {
+                self.counters.restrict_fetch_satisfied += 1;
+                'f'
+            } else {
+                'F'
+            }
+        } else {
+            ' '
+        };
+        // `AttributeDisplay.__str__`.
+        let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
+        let mut attrs = String::new();
+        attrs.push(flag(fetch.interactive, 'I'));
+        attrs.push(flag(new, 'N'));
+        attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
+        attrs.push(fetch_symbol);
+        attrs.push(flag(new_version, 'U'));
+        attrs.push(flag(downgrade, 'D'));
+        if !quiet {
+            attrs.push(
+                metadata
+                    .and_then(|metadata| params.keyword_mask_display(metadata))
+                    .unwrap_or(' '),
+            );
+        }
+        // `convert_myoldbest`: at verbosity 3 each old version carries its
+        // slot (as `_append_slot` decides) and repository.
+        let old_versions: Vec<String> = old_best
+            .iter()
+            .zip(&old_slots)
+            .map(|(other, old_slot)| {
+                let version = crate::version::split_cpv(other).1.unwrap_or_default();
+                let mut key = version.strip_suffix("-r0").unwrap_or(&version).to_string();
+                if verbosity == 3 {
+                    key.push_str(&old_slot_suffix(new_slot, old_slot, &pkg_slot, &old_slots));
+                    key.push_str("::");
+                    key.push_str(&installed_repo(other));
+                }
+                key
+            })
+            .collect();
+        let old_best = if old_versions.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", old_versions.join(", "))
+        };
+        // `_append_slot` and `_append_repository` at verbosity 3.
+        let verbose_suffix = if verbosity == 3 {
+            format!(
+                "{}::{pkg_repo}",
+                slot_suffix(new_slot, &pkg_slot, &old_slots)
+            )
+        } else {
+            String::new()
+        };
+        let mut line;
+        if options.columns {
+            // `Display._set_root_columns`: `get_ver_str` (the version without
+            // `-r0`) in its own column, and the old versions in the next.
+            let ver_str = format!(
+                "{}{verbose_suffix}",
+                version.strip_suffix("-r0").unwrap_or(&version)
+            );
+            if quiet {
+                // Quiet columns: `attr_display + " " + cp + " " + ver_str +
+                // " " + oldbest`, and `self.verboseadd = None` drops the USE
+                // string.
+                out.push_str(&format!("{attrs} {cp} {ver_str} {old_best}\n"));
+                return;
+            }
+            // The cp column is padded without a separator of its own, so a
+            // cp wider than the column is followed by the single space of
+            // " [".
+            line = format!("[ebuild {attrs}] {cp}");
+            pad_to_column(&mut line, DISPLAY_NEW_COLUMN);
+            line.push_str(&format!(" [{ver_str}] "));
+            pad_to_column(&mut line, DISPLAY_OLD_COLUMN);
+            line.push_str(&old_best);
+        } else {
+            line = format!("[ebuild {attrs}] {cpv}{verbose_suffix} {old_best}");
+        }
+
+        let mut verboseadd = String::new();
+        // `print_use_string`: not at verbosity 1 unless --verbose;
+        // `_DisplayConfig.all_flags` is verbosity 3 or --quiet.
+        if let Some(metadata) = metadata
+            && (!quiet || options.verbose)
+        {
+            let previous = in_slot
+                .last()
+                .copied()
+                .or_else(|| installed.last())
+                .and_then(|other| session.installed.metadata(other));
+            verboseadd.push_str(&create_use_string(
+                &metadata.iuse.iter().cloned().collect(),
+                &params.forced_flags_for(cpv, metadata),
+                &params.effective_use_for(cpv, metadata),
+                previous.map(|previous| {
+                    (
+                        previous.iuse.iter().cloned().collect::<BTreeSet<String>>(),
+                        previous
+                            .use_enabled
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<String>>(),
+                    )
+                }),
+                quiet || verbosity == 3,
+            ));
+        }
+        // `verbose_size`: the distfiles no earlier entry listed.
+        if verbosity == 3 {
+            let mut size = 0;
+            for (file, bytes) in &fetch.sizes {
+                if self.myfetchlist.insert(file.clone()) {
+                    size += bytes;
+                }
+            }
+            self.counters.totalsize += size;
+            verboseadd.push_str(&crate::search::localized_size(size));
+        }
+        if !verboseadd.is_empty() {
+            line.push(' ');
+            line.push_str(&verboseadd);
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+/// `Display._append_slot`: the package's `:slot[/sub-slot]` at verbosity 3,
+/// shown in a new slot, or when it or an old version is not in slot 0/0.
+fn slot_suffix(new_slot: bool, pkg: &(String, String), old: &[(String, String)]) -> String {
+    let (slot, sub_slot) = pkg;
+    let shown = new_slot
+        || std::iter::once(pkg)
+            .chain(old)
+            .any(|(slot, sub_slot)| slot != "0" || sub_slot != "0");
+    if !shown {
+        return String::new();
+    }
+    let with_sub = slot != sub_slot
+        || (!new_slot
+            && old
+                .iter()
+                .any(|(old_slot, old_sub)| old_slot == slot && old_sub != sub_slot));
+    if with_sub {
+        format!(":{slot}/{sub_slot}")
+    } else {
+        format!(":{slot}")
+    }
+}
+
+/// `convert_myoldbest`'s slot part for one old version at verbosity 3.
+fn old_slot_suffix(
+    new_slot: bool,
+    old: &(String, String),
+    pkg: &(String, String),
+    all_old: &[(String, String)],
+) -> String {
+    let (slot, sub_slot) = old;
+    let shown = new_slot
+        || std::iter::once(pkg)
+            .chain(all_old)
+            .any(|(slot, sub_slot)| slot != "0" || sub_slot != "0");
+    if !shown {
+        return String::new();
+    }
+    let with_sub = slot != sub_slot || (!new_slot && slot == &pkg.0 && sub_slot != &pkg.1);
+    if with_sub {
+        format!(":{slot}/{sub_slot}")
+    } else {
+        format!(":{slot}")
+    }
 }
 
 /// `Display.__call__`'s column widths for --columns: `self.oldlp =
@@ -12432,6 +12722,88 @@ mod use_string_tests {
             create_use_string(&set(&["foo"]), &set(&[]), &set(&["foo"]), same, false),
             ""
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_list_display_tests {
+    use super::{PackageCounters, old_slot_suffix, slot_suffix};
+
+    fn slot(slot: &str, sub: &str) -> (String, String) {
+        (slot.to_string(), sub.to_string())
+    }
+
+    // resolver/output.py PackageCounters.__str__: plurals, the detail order
+    // (upgrades, downgrades, new, new slots, reinstalls, uninstalls,
+    // interactive), uninstalls outside the total, and the fetch-restriction
+    // and conflict lines.
+    #[test]
+    fn package_counters_follow_portage() {
+        assert_eq!(
+            PackageCounters::default().to_string(),
+            "Total: 0 packages, Size of downloads: 0 KiB"
+        );
+        let counters = PackageCounters {
+            new: 1,
+            uninst: 1,
+            blocks: 1,
+            blocks_satisfied: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            counters.to_string(),
+            "Total: 1 package (1 new, 1 uninstall), Size of downloads: 0 KiB\n\
+             Conflict: 1 block (all satisfied)"
+        );
+        let counters = PackageCounters {
+            upgrades: 2,
+            downgrades: 1,
+            new: 2,
+            newslot: 2,
+            reinst: 2,
+            interactive: 1,
+            restrict_fetch: 2,
+            restrict_fetch_satisfied: 1,
+            blocks: 2,
+            blocks_satisfied: 1,
+            totalsize: 1025,
+            ..Default::default()
+        };
+        assert_eq!(
+            counters.to_string(),
+            "Total: 9 packages (2 upgrades, 1 downgrade, 2 new, 2 in new slots, \
+             2 reinstalls, 1 interactive), Size of downloads: 2 KiB\n\
+             Fetch Restriction: 2 packages (1 unsatisfied)\n\
+             Conflict: 2 blocks (1 unsatisfied)"
+        );
+    }
+
+    // Display._append_slot / convert_myoldbest at verbosity 3.
+    #[test]
+    fn slots_follow_append_slot() {
+        // Slot 0/0 everywhere: nothing.
+        assert_eq!(slot_suffix(false, &slot("0", "0"), &[slot("0", "0")]), "");
+        // A new slot always shows, the sub-slot only when it differs.
+        assert_eq!(slot_suffix(true, &slot("3", "3"), &[slot("0", "0")]), ":3");
+        assert_eq!(
+            old_slot_suffix(true, &slot("0", "0"), &slot("3", "3"), &[]),
+            ":0"
+        );
+        // A sub-slot change within the slot shows both sub-slots.
+        let old = [slot("0", "1")];
+        assert_eq!(slot_suffix(false, &slot("0", "2"), &old), ":0/2");
+        assert_eq!(
+            old_slot_suffix(false, &old[0], &slot("0", "2"), &old),
+            ":0/1"
+        );
+        // An old version in sub-slot 2 shows the package's equal-to-slot
+        // sub-slot too.
+        let old = [slot("2", "4")];
+        assert_eq!(slot_suffix(false, &slot("2", "2"), &old), ":2/2");
+        // Same slot, same sub-slot, not 0: slot only.
+        let old = [slot("1", "1")];
+        assert_eq!(slot_suffix(false, &slot("1", "1"), &old), ":1");
+        assert_eq!(old_slot_suffix(false, &old[0], &slot("1", "1"), &old), ":1");
     }
 }
 

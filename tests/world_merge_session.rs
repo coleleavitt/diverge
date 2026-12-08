@@ -77,7 +77,20 @@ fn exact_world_update_cluster_fetches_and_mutates_only_after_confirmation() {
 
     assert!(declined.contains("dev-build/tool-1"), "{declined}");
     assert!(declined.contains("app-misc/leaf-2"), "{declined}");
-    assert!(declined.contains("USE=\"feature\""), "{declined}");
+    // resolver/output.py Display at verbosity 3: the flag is new to IUSE
+    // and enabled (`_create_use_string`: "%*"), and verbose_size reports
+    // the distfile's Manifest size rounded up to KiB.
+    assert!(declined.contains("USE=\"feature%*\""), "{declined}");
+    assert!(
+        declined.contains(
+            "[ebuild     U  ] app-misc/leaf-2::gentoo [1::gentoo] USE=\"feature%*\" 1 KiB"
+        ),
+        "{declined}"
+    );
+    assert!(
+        declined.contains("Total: 2 packages (1 upgrade, 1 new), Size of downloads: 1 KiB"),
+        "{declined}"
+    );
     assert!(declined.contains("Would you like to merge"), "{declined}");
     assert!(declined.contains("Quitting"), "{declined}");
     assert!(root.path().join("var/db/pkg/app-misc/leaf-1").is_dir());

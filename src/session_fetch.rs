@@ -362,6 +362,92 @@ fn parse_restrictions(
     })
 }
 
+/// What the merge-list display reads from an ebuild's fetch metadata
+/// (`resolver/output.py` `Display`): `getfetchsizes`, plus whether RESTRICT
+/// holds `fetch` and PROPERTIES holds `interactive` under the package's USE.
+#[derive(Debug, Default)]
+pub(crate) struct DisplayFetchInfo {
+    /// `portdbapi.getfetchsizes`: the distfiles left to download and their
+    /// remaining sizes.
+    pub sizes: BTreeMap<String, u64>,
+    pub fetch_restrict: bool,
+    pub interactive: bool,
+}
+
+/// `portdbapi.getfetchsizes(cpv, useflags=...)` and the RESTRICT/PROPERTIES
+/// checks of `Display.__call__`. getfetchsizes skips a distfile the
+/// Manifest has no size for (no Manifest at all gives `{}`), counts the
+/// bytes not yet in DISTDIR, and counts the full size again when the file
+/// there is larger than the Manifest says (corrupt).
+pub(crate) fn display_fetch_info(
+    session: &Session,
+    resolve_params: &ResolveParams,
+    cpv: &str,
+) -> DisplayFetchInfo {
+    let mut info = DisplayFetchInfo::default();
+    let Some(metadata) = session.available.metadata(cpv) else {
+        return info;
+    };
+    let enabled_use = resolve_params.effective_use_for(cpv, metadata);
+    let tokens = |key: &str| {
+        metadata
+            .deps
+            .get(key)
+            .and_then(|value| reduced_tokens(value, &enabled_use, &metadata.iuse, key).ok())
+            .unwrap_or_default()
+    };
+    info.fetch_restrict = tokens("RESTRICT").iter().any(|token| token == "fetch");
+    info.interactive = tokens("PROPERTIES")
+        .iter()
+        .any(|token| token == "interactive");
+    let Some(src_uri) = metadata.deps.get("SRC_URI") else {
+        return info;
+    };
+    let Ok(sources) = parse_sources(
+        src_uri,
+        &enabled_use,
+        &metadata.iuse,
+        metadata.eapi.as_deref().unwrap_or("0"),
+    ) else {
+        return info;
+    };
+    if sources.is_empty() {
+        return info;
+    }
+    let Ok(manifest) = load_manifest(session, cpv) else {
+        return info;
+    };
+    let distdir = session.eroot.canonicalize().ok().and_then(|root| {
+        let configured = session
+            .variables
+            .get("DISTDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("var/cache/distfiles"));
+        let configured = within_root(&root, &session.eroot, configured);
+        rooted_relative_path(&configured)
+            .ok()
+            .map(|relative| root.join(relative))
+    });
+    for source in sources {
+        let Some(entry) = manifest
+            .entry(&source.filename)
+            .filter(|entry| entry.kind == ManifestType::Dist)
+        else {
+            continue;
+        };
+        let existing = distdir
+            .as_ref()
+            .and_then(|distdir| fs::metadata(distdir.join(&source.filename)).ok())
+            .map_or(0, |stat| stat.len());
+        if entry.size > existing {
+            info.sizes.insert(source.filename, entry.size - existing);
+        } else if entry.size < existing {
+            info.sizes.insert(source.filename, entry.size);
+        }
+    }
+    info
+}
+
 fn configured_mirrors(session: &Session) -> Result<Vec<String>, FetchError> {
     let Some(value) = session.variables.get("GENTOO_MIRRORS") else {
         return Ok(Vec::new());

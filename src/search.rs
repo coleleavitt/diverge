@@ -154,7 +154,7 @@ fn catsplit(text: &str) -> Vec<&str> {
 }
 
 /// `localized_size` under the C locale: KiB rounded up, no grouping.
-fn localized_size(bytes: u64) -> String {
+pub(crate) fn localized_size(bytes: u64) -> String {
     format!("{} KiB", bytes.div_ceil(1024))
 }
 

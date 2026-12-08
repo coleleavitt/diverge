@@ -1012,7 +1012,11 @@ fn world_set_warning_obeys_ebuild_reachability_and_explicit_excludes() {
     ])
     .unwrap();
     let output = session.pretend(&excluded);
-    assert!(output.contains("Total: 0 package(s)"), "{output}");
+    // PackageCounters.__str__ for an empty merge list.
+    assert!(
+        output.contains("Total: 0 packages, Size of downloads: 0 KiB"),
+        "{output}"
+    );
     assert!(!output.contains("Problems have been detected"), "{output}");
     assert!(!output.contains("masked or don't exist"), "{output}");
 }

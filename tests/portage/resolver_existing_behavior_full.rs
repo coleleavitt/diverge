@@ -585,6 +585,54 @@ fn old_dependency_chain_failures_retain_the_unsatisfied_leaf() {
     }
 }
 
+/// resolver/output.py `Display._blockers`: a satisfied blocker prints
+/// `[blocks b      ] atom ("atom" is soft blocking <parents>)`, where the
+/// parents are `blocker_parents.parent_nodes(blocker)`, the packages whose
+/// deps hold the blocker. Covers both uninstall paths of
+/// `_validate_blockers`: a merge's blocker uninstalling an installed package
+/// (the parent is the merge), and an installed package's blocker against a
+/// merge, which uninstalls the installed owner (the parent is that owner).
+/// Both lines were checked against emerge -pv.
+#[test]
+fn pretend_verbose_blocker_lines_name_the_blocker_parent() {
+    let installed_pkg =
+        |deps: &[(&str, &str)]| with_repo(with_iuse(pkg(deps), &["q"], &["q"]), "test_repo");
+
+    // dev-libs/a-1 (merge) holds !dev-libs/b: b-1 is uninstalled.
+    let session = test_session(
+        db(&[("dev-libs/a-1", pkg(&[("RDEPEND", "!dev-libs/b")]))]),
+        db(&[("dev-libs/b-1", installed_pkg(&[]))]),
+    );
+    let report = session.pretend(&EmergeRequest::parse(["-pv", "dev-libs/a"]).unwrap());
+    assert!(
+        report.contains(
+            "[ebuild  N     ] dev-libs/a-1::test_repo  0 KiB\n\
+             [uninstall     ] dev-libs/b-1::test_repo  USE=\"q\" \n\
+             [blocks b      ] dev-libs/b (\"dev-libs/b\" is soft blocking dev-libs/a-1)\n\
+             \n\
+             Total: 1 package (1 new, 1 uninstall), Size of downloads: 0 KiB\n\
+             Conflict: 1 block (all satisfied)\n"
+        ),
+        "{report}"
+    );
+
+    // Installed dev-libs/x-1 holds !dev-libs/y and y-1 is merged: the
+    // owner x-1 is uninstalled and is also the blocker's parent.
+    let session = test_session(
+        db(&[("dev-libs/y-1", pkg(&[]))]),
+        db(&[("dev-libs/x-1", installed_pkg(&[("RDEPEND", "!dev-libs/y")]))]),
+    );
+    let report = session.pretend(&EmergeRequest::parse(["-pv", "dev-libs/y"]).unwrap());
+    assert!(
+        report.contains(
+            "[ebuild  N     ] dev-libs/y-1::test_repo  0 KiB\n\
+             [uninstall     ] dev-libs/x-1::test_repo  USE=\"q\" \n\
+             [blocks b      ] dev-libs/y (\"dev-libs/y\" is soft blocking dev-libs/x-1)\n"
+        ),
+        "{report}"
+    );
+}
+
 #[test]
 fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
     let available = db(&[
@@ -644,7 +692,7 @@ fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
         // resolver/output.py prints the counters only at verbosity 3.
         if options.contains(&"--verbose") {
             assert!(
-                report.contains("Total: 5 package(s)"),
+                report.contains("Total: 5 packages (5 new), Size of downloads: 0 KiB"),
                 "{options:?}: {report}"
             );
         } else {
@@ -666,7 +714,8 @@ fn pretend_output_handles_the_upstream_option_and_reinstall_matrix() {
             );
             if options.contains(&"--verbose") {
                 assert!(
-                    report.contains("Total: 1 package(s)"),
+                    // Z, Y, X and W are all installed at the same version.
+                    report.contains("Total: 1 package (1 reinstall), Size of downloads: 0 KiB"),
                     "{options:?}: {report}"
                 );
             } else {
