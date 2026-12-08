@@ -58,7 +58,7 @@ pub fn env_update(eroot: &Path, eprefix: &str) -> io::Result<()> {
     let mut configs: Vec<HashMap<String, String>> = Vec::new();
     for name in &names {
         let path = envd.join(name);
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_config_lossy(&path)? else {
             eprintln!("!!! File Not Found: '{}'", path.display());
             continue;
         };
@@ -157,6 +157,31 @@ pub fn env_update(eroot: &Path, eprefix: &str) -> io::Result<()> {
 /// `grabfile` lines differ (a missing file reads as none, so an empty
 /// LDPATH writes nothing); under a prefix also the bfd linker's
 /// `usr/etc/ld.so.conf` with the prefix stripped from each path.
+/// `getconfig`'s read (portage/util/__init__.py:779-797): the file decoded
+/// as UTF-8 with `errors="replace"`, or `None` (Portage's "File Not Found"
+/// case) for a missing file, and for a directory after printing the open
+/// error; any other error is raised.
+fn read_config_lossy(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+            let code = error.raw_os_error().unwrap_or_default();
+            let message = error.to_string();
+            let strerror = message
+                .strip_suffix(&format!(" (os error {code})"))
+                .unwrap_or(&message);
+            eprintln!(
+                "open('{}', 'r'): [Errno {code}] {strerror}: '{}'",
+                path.display(),
+                path.display()
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_ld_so_conf(eroot: &Path, eprefix: &str, ldpath: &[String]) -> io::Result<()> {
     let path = eroot.join("etc/ld.so.conf");
     let old = match std::fs::read_to_string(&path) {
@@ -253,6 +278,19 @@ mod tests {
             "{systemd}"
         );
         assert!(read(dir.path(), "etc/csh.env").contains("setenv FOO 'bar'\n"));
+    }
+
+    // getconfig reads env.d files with errors="replace"
+    // (portage/util/__init__.py:781-785), so a stray non-UTF-8 byte keeps
+    // the file's other variables.
+    #[test]
+    fn a_non_utf8_byte_does_not_drop_the_env_d_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let envd = dir.path().join("etc/env.d");
+        std::fs::create_dir_all(&envd).unwrap();
+        std::fs::write(envd.join("00basic"), b"PATH=\"/usr/bin\"\n# caf\xe9\n").unwrap();
+        env_update(dir.path(), "").unwrap();
+        assert!(read(dir.path(), "etc/profile.env").contains("export PATH='/usr/bin'\n"));
     }
 
     // env_update.py compares grabfile(ld.so.conf) with LDPATH: a missing
