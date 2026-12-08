@@ -18,5 +18,10 @@
     "pattern": "[Mm]easured,? not derived",
     "paths": "src/",
     "message": "Do not hard-code an order or rule measured against legacy. Derive it from the cited Portage code (set order via src/pyset.rs with the real EROOT), or propose a narrow exemption with fixed-path data."
+  },
+  {
+    "pattern": "format!\\(\\s*\"!\\{\\}\"\\s*,\\s*atom_to_request",
+    "paths": "src/",
+    "message": "Build blocker text with blocker.to_string(), like the other UnsolvedBlocker entries. A hand-built '!' prefix loses the '!!' of a strong blocker."
   }
 ]
