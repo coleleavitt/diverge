@@ -1952,9 +1952,11 @@ impl PackageUsePolicy {
     }
 }
 
-/// Everything `ResolveParams::package_use_policy` reads from a package:
+/// Everything `ResolveParams::package_use_policy` may read from a package:
 /// the cpv, the fields `PackageMetadata::matches_atom` matches policy atoms
-/// against, and the KEYWORDS that decide the stable layers.
+/// against, and the KEYWORDS that decide the stable layers. The policy is
+/// computed from [`UsePolicyKey::view`], which holds only these fields, so a
+/// cached policy can never depend on a field the key leaves out.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct UsePolicyKey {
     cpv: String,
@@ -1976,6 +1978,19 @@ impl UsePolicyKey {
             use_enabled: metadata.use_enabled.clone(),
             iuse: metadata.iuse.clone(),
             keywords: metadata.keywords.clone(),
+        }
+    }
+
+    /// The package as the policy sees it: the key's fields, nothing else.
+    fn view(&self) -> PackageMetadata {
+        PackageMetadata {
+            slot: self.slot.clone(),
+            sub_slot: self.sub_slot.clone(),
+            repo: self.repo.clone(),
+            use_enabled: self.use_enabled.clone(),
+            iuse: self.iuse.clone(),
+            keywords: self.keywords.clone(),
+            ..PackageMetadata::default()
         }
     }
 }
@@ -2652,7 +2667,7 @@ impl<'a> Resolver<'a> {
         if let Some(policy) = self.cache.use_policies.borrow().get(&key) {
             return Rc::clone(policy);
         }
-        let policy = Rc::new(self.params.package_use_policy(cpv, metadata));
+        let policy = Rc::new(self.params.package_use_policy(&key.cpv, &key.view()));
         self.cache
             .use_policies
             .borrow_mut()
