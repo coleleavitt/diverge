@@ -1807,8 +1807,7 @@ impl Session {
             EbuildVisibility,
         };
 
-        let include_remote =
-            request.options.getbinpkg.is_yes() || request.options.getbinpkgonly.is_yes();
+        let include_remote = request.options.getbinpkg.is_yes();
         let signature = self.binary_signature_policy();
         let mut candidates =
             crate::session_binpkg::binary_candidates(self, include_remote, signature)?;
@@ -1820,7 +1819,7 @@ impl Session {
                 requested.contains(&crate::version::split_cpv(&candidate.cpv).0)
             });
         }
-        let mode = if request.options.usepkgonly || request.options.getbinpkgonly.is_yes() {
+        let mode = if request.options.usepkgonly {
             BinarySelectionMode::Only
         } else {
             BinarySelectionMode::Prefer
@@ -7121,10 +7120,7 @@ impl Session {
 
         let resolve_started = std::time::Instant::now();
         let mut resolve_backtracked = 0;
-        let binary_selection_requested = request.options.usepkg
-            || request.options.usepkgonly
-            || request.options.getbinpkg.is_yes()
-            || request.options.getbinpkgonly.is_yes();
+        let binary_selection_requested = request.options.usepkg;
         let mut resume_dropped = None;
         let (outcome, resolver_plan, resolved_sources) = if is_empty_resume_request(request) {
             let (mergelist, dropped) = match self.resume_plan(request)? {
@@ -7165,7 +7161,7 @@ impl Session {
         let resolve_millis =
             u64::try_from(resolve_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(ResolveFailure::Unsatisfied(atom)) = &outcome.error
-            && (request.options.usepkgonly || request.options.getbinpkgonly.is_yes())
+            && request.options.usepkgonly
         {
             return Err(SessionError::Config(format!(
                 "no binary package for {atom}"
@@ -7273,9 +7269,8 @@ impl Session {
         let resume_oneshot = self.resume_oneshot(request)?;
         let resume_usepkg = self.resume_usepkg(request)?;
         let resume_usepkgonly = self.resume_usepkgonly(request)?;
-        let getbinpkgonly = request.options.getbinpkgonly.is_yes();
-        let getbinpkg = resume_getbinpkg || request.options.getbinpkg.is_yes() || getbinpkgonly;
-        let effective_usepkgonly = request.options.usepkgonly || resume_usepkgonly || getbinpkgonly;
+        let getbinpkg = resume_getbinpkg || request.options.getbinpkg.is_yes();
+        let effective_usepkgonly = request.options.usepkgonly || resume_usepkgonly;
         let effective_buildpkgonly = request.options.buildpkgonly || resume_buildpkgonly;
         let keep_going = request.options.keep_going || resume_keep_going;
         let usepkg = request.options.usepkg
@@ -7564,7 +7559,7 @@ impl Session {
         self.save_resume_state(
             &resume_cpvs,
             ResumeOptionState {
-                getbinpkg: resume_getbinpkg || request.options.getbinpkg.is_yes() || getbinpkgonly,
+                getbinpkg,
                 usepkgonly: effective_usepkgonly,
                 usepkg,
                 buildpkg,
@@ -11314,21 +11309,16 @@ fn version_without_revision(cpv: &str) -> String {
 
 /// Portage's create_depgraph_params: `bdeps` is the --with-bdeps value when
 /// given, else "auto" unless --with-bdeps-auto=n or --usepkg is in myopts
-/// (emerge_main adds --usepkg for --usepkgonly, --getbinpkg and
-/// --getbinpkgonly). The non-removal resolver traverses a built package's
+/// (run_action adds --usepkg for --usepkgonly, --getbinpkg and
+/// --getbinpkgonly, actions.py:3985-3996, folded in by
+/// cli::normalize_options). The non-removal resolver traverses a built package's
 /// build-time deps only for "y" and "auto" (depgraph._add_pkg_deps).
 fn built_build_deps(options: &EmergeOptions) -> bool {
     match options.with_bdeps {
         crate::cli::YesNo::Yes => true,
         crate::cli::YesNo::No => false,
         crate::cli::YesNo::Unset => {
-            // EmergeRequest::parse already folds --usepkgonly into usepkg
-            // (cli::normalize_options); it is listed here as emerge_main does.
-            let usepkg = options.usepkg
-                || options.usepkgonly
-                || options.getbinpkg.is_yes()
-                || options.getbinpkgonly.is_yes();
-            options.with_bdeps_auto != crate::cli::YesNo::No && !usepkg
+            options.with_bdeps_auto != crate::cli::YesNo::No && !options.usepkg
         }
     }
 }

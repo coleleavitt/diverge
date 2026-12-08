@@ -2626,8 +2626,16 @@ fn normalize_options(options: &mut EmergeOptions) {
         YesNo::No => options.oneshot = true,
         YesNo::Unset => {}
     }
-    options.usepkgonly = options.usepkgonly_value.is_yes();
-    options.usepkg = options.usepkg_value.is_yes() || options.usepkgonly;
+    // run_action's binary-package implications (actions.py:3985-3996):
+    // --getbinpkgonly sets --getbinpkg and --usepkgonly, --getbinpkg and
+    // --usepkgonly set --usepkg. The FEATURES=getbinpkg branch above them
+    // (:3981-3983) needs the config and is not folded here.
+    if options.getbinpkgonly.is_yes() {
+        options.getbinpkg = YesNo::Yes;
+    }
+    options.usepkgonly = options.usepkgonly_value.is_yes() || options.getbinpkgonly.is_yes();
+    options.usepkg =
+        options.usepkg_value.is_yes() || options.getbinpkg.is_yes() || options.usepkgonly;
     if options.rebuild_if_unbuilt.is_yes() {
         options.rebuild_if_new_rev = YesNo::Unset;
         options.rebuild_if_new_ver = YesNo::Unset;

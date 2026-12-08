@@ -286,8 +286,10 @@ fn stores_binary_package_controls_and_repeatable_atom_lists() {
     assert_eq!(request.options.getbinpkg_include, ["dev-libs/E"]);
     assert_eq!(request.options.usepkg_value, YesNo::No);
     assert_eq!(request.options.usepkgonly_value, YesNo::No);
-    assert!(!request.options.usepkg);
-    assert!(!request.options.usepkgonly);
+    // run_action sets --usepkgonly and --usepkg for --getbinpkgonly whatever
+    // --usepkg=n/--usepkgonly=n said (actions.py:3985-3996).
+    assert!(request.options.usepkg);
+    assert!(request.options.usepkgonly);
     assert_eq!(request.options.usepkg_exclude, ["dev-libs/F"]);
     assert_eq!(request.options.usepkg_include, ["dev-libs/G"]);
     assert_eq!(request.options.usepkg_exclude_live, YesNo::No);
@@ -759,9 +761,10 @@ fn short_select_and_deselect_values_match_portage() {
     assert_eq!(fetch.options.getbinpkg, YesNo::No);
     assert!(!fetch.options.usepkg);
 
+    // run_action: --getbinpkgonly sets --usepkgonly (actions.py:3988-3989).
     let fetch_only = EmergeRequest::parse(["-G", "dev-libs/A"]).unwrap();
     assert_eq!(fetch_only.options.getbinpkgonly, YesNo::Yes);
-    assert!(!fetch_only.options.usepkgonly);
+    assert!(fetch_only.options.usepkgonly);
 
     let choices = EmergeRequest::parse([
         "-A",

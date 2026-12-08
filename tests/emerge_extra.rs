@@ -220,14 +220,19 @@ fn buildpkg_variants() {
 /// Tests fetch/use binary package short flags (-g, -G, -k, -K).
 #[test]
 fn usepkg_short_flags() {
-    // -g/-G control remote binary fetching.
+    // -g/-G control remote binary fetching; run_action makes --getbinpkg
+    // imply --usepkg and --getbinpkgonly imply --getbinpkg and --usepkgonly
+    // (actions.py:3985-3996).
     let request = EmergeRequest::parse(["-g", "dev-libs/A"]).unwrap();
     assert_eq!(request.options.getbinpkg, YesNo::Yes);
-    assert!(!request.options.usepkg);
+    assert!(request.options.usepkg);
+    assert!(!request.options.usepkgonly);
 
     let request = EmergeRequest::parse(["-G", "dev-libs/A"]).unwrap();
     assert_eq!(request.options.getbinpkgonly, YesNo::Yes);
-    assert!(!request.options.usepkgonly);
+    assert_eq!(request.options.getbinpkg, YesNo::Yes);
+    assert!(request.options.usepkgonly);
+    assert!(request.options.usepkg);
 
     // -k/-K control local binary package selection.
     let request = EmergeRequest::parse(["-k", "dev-libs/A"]).unwrap();
