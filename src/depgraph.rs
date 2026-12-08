@@ -4626,30 +4626,17 @@ impl<'a> Resolver<'a> {
         ) else {
             return false;
         };
-        let orig_iuse: BTreeSet<&str> = orig.iuse.iter().map(String::as_str).collect();
-        let cur_iuse: BTreeSet<&str> = cur.iuse.iter().map(String::as_str).collect();
-        let orig_use: BTreeSet<&str> = orig
-            .use_enabled
-            .iter()
-            .map(String::as_str)
-            .filter(|flag| orig_iuse.contains(flag))
-            .collect();
         let cur_selected = self.selected_use(available_cpv).unwrap_or_default();
-        let cur_use: BTreeSet<&str> = cur_selected
-            .iter()
-            .map(String::as_str)
-            .filter(|flag| cur_iuse.contains(flag))
-            .collect();
-        if orig_use != cur_use {
-            return true;
-        }
-        if self.params.changed_use_only {
-            return false;
-        }
         let forced = self.forced_flags_for(available_cpv, cur);
-        orig_iuse
-            .symmetric_difference(&cur_iuse)
-            .any(|flag| !forced.contains(*flag))
+        !reinstall_flags(
+            &orig.iuse,
+            &orig.use_enabled,
+            &cur.iuse,
+            &cur_selected,
+            &forced,
+            self.params.changed_use_only,
+        )
+        .is_empty()
     }
 
     /// The effective sub-slot of an available cpv (defaults to its SLOT).
@@ -11269,6 +11256,45 @@ fn metadata_number(metadata: &PackageMetadata, key: &str) -> Option<u64> {
 
 pub(crate) fn is_binary_metadata(metadata: &PackageMetadata) -> bool {
     metadata.raw(BINARY_MARKER) == Some("1")
+}
+
+/// `depgraph._reinstall_for_flags` (depgraph.py:3149-3176) for an ebuild
+/// (`binpkg_respect_use` needs `pkg.built`): under --newuse
+/// `(orig_iuse ^ cur_iuse) - forced_flags | (orig_iuse & orig_use) ^
+/// (cur_iuse & cur_use)`; under `--reinstall=changed-use` alone
+/// (`changed_use_only`) just the enabled-flag difference. Empty where
+/// Portage returns None.
+pub(crate) fn reinstall_flags(
+    orig_iuse: &[String],
+    orig_use: &[String],
+    cur_iuse: &[String],
+    cur_use: &BTreeSet<String>,
+    forced_flags: &BTreeSet<String>,
+    changed_use_only: bool,
+) -> BTreeSet<String> {
+    let orig_iuse: BTreeSet<&String> = orig_iuse.iter().collect();
+    let cur_iuse: BTreeSet<&String> = cur_iuse.iter().collect();
+    let orig_enabled: BTreeSet<&String> = orig_use
+        .iter()
+        .filter(|flag| orig_iuse.contains(flag))
+        .collect();
+    let cur_enabled: BTreeSet<&String> = cur_use
+        .iter()
+        .filter(|flag| cur_iuse.contains(flag))
+        .collect();
+    let mut flags: BTreeSet<String> = orig_enabled
+        .symmetric_difference(&cur_enabled)
+        .map(|flag| (*flag).clone())
+        .collect();
+    if !changed_use_only {
+        flags.extend(
+            orig_iuse
+                .symmetric_difference(&cur_iuse)
+                .filter(|flag| !forced_flags.contains(**flag))
+                .map(|flag| (*flag).clone()),
+        );
+    }
+    flags
 }
 
 /// Portage's `pkg.iuse.is_valid_flag(atom.unevaluated_atom.use.required)`
