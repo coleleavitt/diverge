@@ -3889,6 +3889,21 @@ impl Session {
         crate::executor::ConfigProtect::new(&protect, &mask)
     }
 
+    /// The arguments action_deselect gets: action_uninstall's argument check
+    /// (ambiguous names included) runs first and its abort is the error.
+    /// A path argument needs the owner lookup (`iter_owners`), which is not
+    /// ported, so it is reported as unsupported instead of matching nothing.
+    fn deselect_arguments(&self, request: &EmergeRequest) -> Result<Vec<String>, String> {
+        match self.uninstall_arguments(&request.raw_targets, false) {
+            UninstallArguments::Atoms(arguments) => Ok(arguments),
+            UninstallArguments::Abort(problem) => Err(problem),
+            UninstallArguments::Unported => Err(
+                "!!! diverge does not support path arguments for --deselect yet (owner lookup)\n"
+                    .to_string(),
+            ),
+        }
+    }
+
     /// The path to the world file (`<eroot>/var/lib/portage/world`).
     pub fn world_path(&self) -> PathBuf {
         self.eroot.join("var/lib/portage/world")
@@ -3901,7 +3916,7 @@ impl Session {
 
     /// Removes matching entries from the favorites files without unmerging the
     /// corresponding installed packages.
-    fn deselect_action(&self, request: &EmergeRequest) -> String {
+    fn deselect_action(&self, request: &EmergeRequest, arguments: &[String]) -> String {
         if !request.options.pretend && !self.mutation_allowed() {
             return "!!! refusing to modify world in ROOT=/ (set DIVERGE_ALLOW_ROOT to override)\n"
                 .to_string();
@@ -3912,12 +3927,8 @@ impl Session {
             &std::fs::read_to_string(&world_path).unwrap_or_default(),
         );
         // action_deselect gets action_uninstall's valid_atoms after
-        // dep_expand; owner lookups (path arguments) are not ported and an
-        // abort was reported before (`dispatch_action_streams`).
-        let targets = match self.uninstall_arguments(&request.raw_targets, false) {
-            UninstallArguments::Atoms(arguments) => self.removal_argument_atoms(&arguments),
-            UninstallArguments::Abort(_) | UninstallArguments::Unported => Vec::new(),
-        };
+        // dep_expand (`Session::deselect_arguments`).
+        let targets = self.removal_argument_atoms(arguments);
         let mut output = String::new();
         let mut changed = false;
         for selected in world.atoms().to_vec() {
@@ -5188,13 +5199,15 @@ impl Session {
                 return (String::new(), problem, None);
             }
             if request.action == EmergeAction::Deselect {
-                // action_uninstall's argument check runs before
-                // action_deselect (ambiguous names included).
-                if request.options.sync_submodule.is_empty()
-                    && let UninstallArguments::Abort(problem) =
-                        self.uninstall_arguments(&request.raw_targets, false)
-                {
-                    return (String::new(), problem, Some(1));
+                if request.options.sync_submodule.is_empty() {
+                    return match self.deselect_arguments(request) {
+                        Ok(arguments) => (
+                            self.deselect_action(request, &arguments),
+                            String::new(),
+                            None,
+                        ),
+                        Err(problem) => (String::new(), problem, Some(1)),
+                    };
                 }
             } else if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
                 return (String::new(), problem, None);
@@ -5703,7 +5716,10 @@ impl Session {
             }
             EmergeAction::Depclean if request.options.pretend => self.depclean_report(request),
             EmergeAction::Depclean => render_removal(self.depclean_action(request), "removed"),
-            EmergeAction::Deselect => self.deselect_action(request),
+            EmergeAction::Deselect => match self.deselect_arguments(request) {
+                Ok(arguments) => self.deselect_action(request, &arguments),
+                Err(problem) => problem,
+            },
             EmergeAction::ListSets => self.list_sets(),
             EmergeAction::Info => self.info(),
             EmergeAction::Version => version_banner(),

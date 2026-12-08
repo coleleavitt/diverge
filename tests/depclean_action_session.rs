@@ -332,3 +332,23 @@ fn deselect_pretend_takes_action_uninstall_arguments() {
         assert_eq!(stderr, "", "{target}");
     }
 }
+
+// action_uninstall sends a path argument to the owner lookup
+// (actions.py:2822-2832, `lookup_owners.append(x)`), which diverge does not
+// port; --deselect reports that instead of matching nothing.
+#[test]
+fn deselect_reports_unported_path_arguments() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = Session::load(root, root).expect("session");
+    let path = root.join("usr/lib/libkeep.so");
+    let request =
+        EmergeRequest::parse(["--deselect", "--pretend", path.to_str().unwrap()]).expect("request");
+    let (stdout, stderr, status) = session.dispatch_streams_status(&request);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "!!! diverge does not support path arguments for --deselect yet (owner lookup)\n"
+    );
+    assert_eq!(status, Some(1));
+}
