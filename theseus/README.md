@@ -86,6 +86,24 @@ directories, with mode and content hash), then `stdout` and `stderr` without
 the job and load lines. The legacy adapter reads both trees
 (`merge_state`), so they are normalized the same way.
 
+A merge case can carry commands to run first (`before`): each side runs
+them in the same sandbox and tree, drops their output, then runs the case's
+command, and only that command and the final tree are compared. A broken build
+followed by `--resume` (or `--resume --skipfirst`) works this way: Portage
+keeps the resume list in the tree's `var/cache/edb/mtimedb`. `--jobs` cases
+merge a dependency chain only: emerge prints independent packages in the order
+their parallel builds finish, which changed between runs of Portage itself.
+
+A `sync` case adds a repository that `emerge --sync` fetches from a git
+repository built in the tree (`var/cache/theseus-sync/<name>`, with fixed
+author, committer and dates, so the commit hashes repeat). repos.conf names it
+with `sync-type = git` and a `file://` sync-uri; the copy may already be
+cloned at an older commit, with local edits. The `files` step shows each git
+checkout's branch, HEAD, origin, shallowness and status instead of its `.git`
+directory. Portage's sync also tries `git config --system` (adding a
+safe.directory); the sandbox keeps `/etc/gitconfig` read-only, so that fails
+the same way every run.
+
 ## How a host case runs (this machine, copied)
 
 `theseus/host_snapshot.sh` copies this machine's Portage state, `/etc/portage`,

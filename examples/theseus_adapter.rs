@@ -423,19 +423,33 @@ fn run_merge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>
     let tree = materializer.materialize(case)?;
     let _cleanup = Tree(tree.eprefix.clone());
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut argv: Vec<std::ffi::OsString> = tree.wrap.iter().map(Into::into).collect();
-    argv.push(exe.into_os_string());
-    argv.push("--emerge".into());
-    argv.extend(case_args(case).into_iter().map(Into::into));
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(&tree.eprefix)
-        .env_clear()
-        .envs(tree.env.iter().map(|(k, v)| (k, v)))
-        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("spawn diverge: {e}"))?;
+    let emerge = |args: Vec<String>| {
+        let mut argv: Vec<std::ffi::OsString> = tree.wrap.iter().map(Into::into).collect();
+        argv.push(exe.clone().into_os_string());
+        argv.push("--emerge".into());
+        argv.extend(args.into_iter().map(Into::into));
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(&tree.eprefix)
+            .env_clear()
+            .envs(tree.env.iter().map(|(k, v)| (k, v)))
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("spawn diverge: {e}"))
+    };
+    // The commands that set the tree up (a failed merge that --resume
+    // continues): run first, in order, their output and exit code dropped.
+    let before = case.get("before").and_then(Value::as_array);
+    for args in before.into_iter().flatten().filter_map(Value::as_array) {
+        emerge(
+            args.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+        )?;
+    }
+    let output = emerge(case_args(case))?;
     let code = output.status.code().map_or_else(
         || {
             use std::os::unix::process::ExitStatusExt;

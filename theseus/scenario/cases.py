@@ -414,6 +414,110 @@ def merge_case(r):
     return case, feats
 
 
+def jobs_case(r):
+    """A parallel merge (--jobs). Only a dependency chain: emerge starts
+    independent packages together and prints them in the order they finish,
+    which changes from run to run, while a chain finishes in one order."""
+    feats = {"kind_merge": True, "cmd_jobs": True}
+    names = r.sample(["app-misc/alpha", "app-misc/beta", "dev-libs/gamma", "dev-libs/delta"], r.randint(2, 4))
+    dep = r.choice(["RDEPEND", "DEPEND", "BDEPEND"])
+    feats["jobs_" + dep.lower()] = True
+    ebuilds = {}
+    for i, cp in enumerate(names):
+        body = r.choices(range(len(MERGE_BODIES)), weights=[4, 3, 3, 2, 1])[0]
+        feats[f"merge_body_{body}"] = True
+        meta = {"EAPI": r.choice(["7", "8"]), "MISC_CONTENT": MERGE_BODIES[body]}
+        if i + 1 < len(names):
+            meta[dep] = names[i + 1]
+        ebuilds[f"{cp}-1"] = meta
+    jobs = r.choice([["--jobs=2"], ["--jobs=4"], ["--jobs"], ["-j3"], ["--jobs=3", "--load-average=100"]])
+    extra = []
+    if r.random() < 0.3:
+        extra.append("--keep-going")
+        feats["jobs_keep_going"] = True
+    # Every target is in the chain, so the order stays fixed.
+    targets = sorted(r.sample(names, r.choice([1, 1, 2])), key=names.index)
+    case = {"kind": "merge", "ebuilds": ebuilds, "installed": {}, "world": [], "user_config": {},
+            "args": ["--quiet-build=y", *jobs, *extra, *targets]}
+    return case, feats
+
+
+def resume_case(r):
+    """A merge that fails on a broken build, then emerge --resume (with or
+    without --skipfirst) in the same tree: Portage keeps the resume list in
+    var/cache/edb/mtimedb."""
+    feats = {"kind_merge": True}
+    names = ["app-misc/alpha", "app-misc/beta", "dev-libs/gamma", "dev-libs/delta"]
+    broken = r.choice(names[:3])
+    ebuilds = {}
+    for cp in names:
+        body = 4 if cp == broken else r.choice([0, 1, 2, 3])
+        ebuilds[f"{cp}-1"] = {"EAPI": r.choice(["7", "8"]), "MISC_CONTENT": MERGE_BODIES[body]}
+    if r.random() < 0.5:
+        # A chain: alpha needs beta needs gamma needs delta.
+        feats["resume_chain"] = True
+        for a, b in zip(names, names[1:]):
+            ebuilds[f"{a}-1"]["RDEPEND"] = b
+        targets = [names[0]]
+    else:
+        targets = r.sample(names, r.randint(2, 4))
+        if broken not in targets:
+            targets[0] = broken
+    first = ["--quiet-build=y", *targets]
+    if r.random() < 0.2:
+        first.insert(1, "--oneshot")
+        feats["resume_oneshot"] = True
+    head = r.choice([["--resume"], ["--resume", "--skipfirst"], ["--resume", "--skipfirst"], ["--resume", "--pretend"]])
+    feats["cmd_" + "_".join(a.lstrip("-") for a in head)] = True
+    case = {"kind": "merge", "ebuilds": ebuilds, "installed": {}, "world": [], "user_config": {},
+            "before": [first], "args": ["--quiet-build=y", *head]}
+    if r.random() < 0.1:
+        del case["before"]  # nothing to resume
+        feats["resume_nothing"] = True
+    return case, feats
+
+
+def synced_ebuild(r, v):
+    """An ebuild of the synced repository, which installs a file."""
+    return f'EAPI=8\nSLOT="0"\nKEYWORDS="x86"\n{MERGE_BODIES[r.choice([0, 3])]}\n'
+
+
+def sync_case(r):
+    """emerge --sync of a repository whose source is a local git repository
+    (file://, built in the tree with fixed commit dates): a first clone, an
+    update, or nothing new; sometimes followed by a merge from it."""
+    feats = {"kind_merge": True, "cmd_sync": True}
+    pkg = "app-misc/synced"
+    commits = [{"profiles/repo_name": "synced\n", "metadata/layout.conf": "masters = test_repo\nthin-manifests = true\n",
+                f"{pkg}/synced-1.ebuild": synced_ebuild(r, "1")}]
+    removed = False
+    for v in r.sample(["1.5", "2", "3"], r.randint(0, 2)):
+        change = {f"{pkg}/synced-{v}.ebuild": synced_ebuild(r, v)}
+        if not removed and r.random() < 0.3:
+            change[f"{pkg}/synced-1.ebuild"] = None  # the old version is removed
+            removed = True
+        commits.append(change)
+    cloned = r.choice([0, 0, 1, len(commits)])
+    spec = {"repo": "synced", "commits": commits, "cloned": cloned}
+    feats["sync_" + ("clone" if cloned == 0 else "update" if cloned < len(commits) else "current")] = True
+    if cloned and r.random() < 0.3:
+        spec["local"] = {"profiles/repo_name": "synced\n# edited\n"}
+        feats["sync_local_edit"] = True
+    if r.random() < 0.3:
+        spec["conf"] = {"volatile": r.choice(["yes", "no"])}
+        feats["sync_volatile_" + spec["conf"]["volatile"]] = True
+    ebuilds = {"app-misc/alpha-1": {"EAPI": "8", "MISC_CONTENT": MERGE_BODIES[0]}}
+    head = r.choice([["--sync"], ["--sync"], ["--sync", "synced"], ["--quiet", "--sync"], ["--sync", "test_repo"]])
+    case = {"kind": "merge", "ebuilds": ebuilds, "installed": {}, "world": [], "user_config": {}, "sync": spec,
+            "args": head}
+    if r.random() < 0.3:
+        # The synced repository is read by the next command.
+        feats["sync_then_merge"] = True
+        case["before"] = [["--sync"]]
+        case["args"] = ["--quiet-build=y", pkg]
+    return case, feats
+
+
 def make_case(r):
     # A few cases a pass run on the copy of this machine, when there is one.
     # The draw happens either way, so a machine without a snapshot generates
@@ -422,13 +526,20 @@ def make_case(r):
         host = host_packages()
         if host:
             return host_case(r, host)
-    shares = [("merge", 0.05 * BOOST.get("merge", 1.0)), ("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
+    shares = [("merge", 0.05 * BOOST.get("merge", 1.0)), ("jobs", 0.02 * BOOST.get("merge", 1.0)),
+              ("resume", 0.02 * BOOST.get("merge", 1.0)), ("sync", 0.02 * BOOST.get("sync", 1.0)), ("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
               ("atom", 0.1 * BOOST.get("atom", 1.0)), ("resolve", 0.45 * BOOST.get("resolve", 1.0))]
     pick = r.choices([s for s, _ in shares], weights=[w for _, w in shares])[0]
     if pick == "emerge":
         return emerge_case(r)
     if pick == "merge":
         return merge_case(r)
+    if pick == "jobs":
+        return jobs_case(r)
+    if pick == "resume":
+        return resume_case(r)
+    if pick == "sync":
+        return sync_case(r)
     k = {"vercmp": 0.0, "atom": 0.2, "resolve": 0.5}[pick]
     if k < 0.15:
         return {"kind": "vercmp", "a": version(r, 0.08), "b": version(r, 0.08)}, {"kind_vercmp": True}

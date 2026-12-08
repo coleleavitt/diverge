@@ -295,6 +295,20 @@ def sandboxed(cmd, eprefix):
     ]
 
 
+def git_state(worktree):
+    """A git checkout's branch, HEAD commit, remote and uncommitted changes."""
+    def out(*args):
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=worktree, capture_output=True, text=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": worktree, "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CEILING_DIRECTORIES": os.path.dirname(worktree)},
+        )
+        return " ".join(proc.stdout.split()) or "-"
+    return (f"branch={out('symbolic-ref', '--quiet', 'HEAD')} head={out('rev-parse', 'HEAD')} "
+            f"origin={out('remote', 'get-url', 'origin')} shallow={out('rev-parse', '--is-shallow-repository')} "
+            f"status={out('status', '--porcelain')}")
+
+
 def merge_output(text, eprefix):
     """Build output without what changes from run to run: the job and load lines."""
     text = normalize(text, eprefix)
@@ -347,6 +361,11 @@ def merge_state(eprefix):
         r = os.path.relpath(dirpath, eprefix)
         r = "" if r == "." else r
         dirnames[:] = sorted(d for d in dirnames if os.path.join(r, d) not in MERGE_SKIP)
+        if ".git" in dirnames:
+            # A synced repository: its git state, not git's own files (the
+            # index holds inode numbers and times).
+            dirnames.remove(".git")
+            files.append(f"{os.path.join(r, '.git')} {git_state(dirpath)}".replace(eprefix, "${EPREFIX}"))
         links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
         dirnames[:] = [d for d in dirnames if d not in links]
         for name in sorted(filenames + links):
@@ -394,6 +413,17 @@ def run_merge(case):
     """bin/emerge merging for real (no --pretend) into the case's tree, sandboxed."""
     eprefix, repositories = materialize(case)
     try:
+        # Commands that set the tree up (a failed merge --resume continues,
+        # say): run first, in order, their output and exit code dropped.
+        for args in case.get("before", []):
+            subprocess.run(
+                sandboxed([sys.executable, EMERGE, *args], eprefix),
+                cwd=eprefix,
+                env=emerge_env(eprefix, repositories),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=140,
+            )
         proc = subprocess.run(
             sandboxed([sys.executable, EMERGE, *case.get("args", [])], eprefix),
             cwd=eprefix,
@@ -458,10 +488,60 @@ KINDS = {
 }
 
 
+def git(args, cwd):
+    """git with no host configuration and fixed identities and dates, so commit
+    hashes are the same on every run."""
+    stamp = "1700000000 +0000"
+    env = {
+        "PATH": "/usr/bin:/bin", "HOME": cwd, "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "theseus", "GIT_AUTHOR_EMAIL": "theseus@example.org", "GIT_AUTHOR_DATE": stamp,
+        "GIT_COMMITTER_NAME": "theseus", "GIT_COMMITTER_EMAIL": "theseus@example.org", "GIT_COMMITTER_DATE": stamp,
+    }
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def sync_source(spec, eprefix):
+    """A case's synced repository: its source, a git repository built in the
+    tree (one commit per entry of "commits", each a {path: content} change),
+    and, when "cloned" is n > 0, a local copy already holding the first n
+    commits, with the local edits in "local" ({path: content}). Returns the repos.conf section that names it, sync-type=git with
+    a file:// sync-uri, plus the repos.conf keys in "conf"."""
+    name = spec["repo"]
+    src = os.path.join(eprefix, "var", "cache", "theseus-sync", name)
+    location = os.path.join(eprefix, "var", "db", "repos", name)
+    os.makedirs(src)
+    git(["init", "--quiet", "--initial-branch=master"], src)
+    for i, files in enumerate(spec["commits"]):
+        for path, content in files.items():
+            full = os.path.join(src, path)
+            if content is None:
+                os.unlink(full)
+                continue
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(content)
+        git(["add", "--all"], src)
+        git(["commit", "--quiet", "--message", f"commit {i + 1}"], src)
+        if i + 1 == spec.get("cloned", 0):
+            # Portage clones from the path itself (GitSync.new drops file://).
+            os.makedirs(os.path.dirname(location), exist_ok=True)
+            git(["clone", "--quiet", src, location], eprefix)
+            # Local edits in the copy (a sync may clobber them).
+            for path, content in spec.get("local", {}).items():
+                with open(os.path.join(location, path), "w") as f:
+                    f.write(content)
+    extra = "".join(f"{k} = {v}\n" for k, v in sorted(spec.get("conf", {}).items()))
+    return f"[{name}]\nlocation = {location}\nsync-type = git\nsync-uri = file://{src}\n{extra}"
+
+
 def materialize(case):
     """Write the case's tree; returns (EPREFIX, the repositories config string)."""
     pg = playground(case)
     repositories = pg.settings.repositories.config_string()
+    if "sync" in case:
+        repositories += "\n" + sync_source(case["sync"], pg.eprefix)
     # Keep the files; drop Portage's in-memory state. The port deletes the tree.
     portage.const.EPREFIX = pg._orig_eprefix
     # The playground links make.globals and sets/portage.conf into Portage's
