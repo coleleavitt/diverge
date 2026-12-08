@@ -3180,7 +3180,10 @@ impl Session {
             && (options.fetchonly || options.fetch_all_uri)
         {
             // display_problems still runs: the skipped updates
-            // (_show_missed_update), then the missing set atoms.
+            // (_show_missed_update), then the missing set atoms. A skipped
+            // update report starts with _show_merge_list (depgraph.py:
+            // 1606-1610, 1665-1669), which displays the serialized merge
+            // list nothing displayed yet (:10644-10650).
             let mut stderr = String::new();
             render_missed_updates(
                 &mut stderr,
@@ -3189,9 +3192,24 @@ impl Session {
                 &self.resolve_params(request),
                 &resolved.missed_updates,
             );
+            let stdout = if stderr.is_empty() {
+                resolution_preamble(request, stats)
+            } else {
+                render_plan_streams(
+                    request,
+                    &resolved.outcome,
+                    self,
+                    &resolved.missing_targets,
+                    Some(&resolved.plan),
+                    stats,
+                    None,
+                    None,
+                )
+                .0
+            };
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
             render_masked_installed(&mut stderr, self, &resolved.masked_installed);
-            return (resolution_preamble(request, stats), stderr, false);
+            return (stdout, stderr, false);
         }
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
