@@ -3145,49 +3145,56 @@ impl Session {
             && options.pretend
             && (options.fetchonly || options.fetch_all_uri)
         {
-            // display_problems still runs: the skipped updates
-            // (_show_missed_update), then the missing set atoms.
-            let mut stderr = String::new();
-            render_missed_updates(
-                &mut stderr,
-                request,
-                self,
-                &self.resolve_params(request),
-                &resolved.missed_updates,
-            );
-            render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
-            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+            // display_problems still runs.
+            let stderr = self.resolved_display_problems(request, &resolved);
             return (resolution_preamble(request, stats), stderr, false);
         }
+        let success = resolved.outcome.error.is_none();
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
             &resolved.outcome,
             self,
-            &resolved.missing_targets,
+            // A successful run's display_problems is written below, the
+            // missing set atoms at their own place in it.
+            if success {
+                &[]
+            } else {
+                &resolved.missing_targets
+            },
             Some(&resolved.plan),
             stats,
             unsatisfied,
             None,
         );
-        if resolved.outcome.error.is_none() {
-            // depgraph.display_problems runs _show_missed_update before it
-            // writes the missing set arguments (_missing_args), so the
-            // skipped updates come first on stderr.
-            let params = self.resolve_params(request);
-            let mut missed = String::new();
-            render_missed_updates(
-                &mut missed,
-                request,
-                self,
-                &params,
-                &resolved.missed_updates,
-            );
-            stderr.insert_str(0, &missed);
-            // Then the masked installed packages (_masked_installed).
-            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+        if success {
+            stderr.push_str(&self.resolved_display_problems(request, &resolved));
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
+    }
+
+    /// `depgraph._display_problems` for a run that resolved, in its order:
+    /// the updates backtracking skipped (_show_missed_update), the missing
+    /// set arguments (_missing_args), then the masked installed packages
+    /// (_masked_installed). The failure sections a resolved run cannot have
+    /// (circular deps, slot conflicts, unsatisfied blockers and deps) are
+    /// rendered on the failure paths.
+    fn resolved_display_problems(
+        &self,
+        request: &EmergeRequest,
+        resolved: &SessionResolveOutcome,
+    ) -> String {
+        let mut stderr = String::new();
+        render_missed_updates(
+            &mut stderr,
+            request,
+            self,
+            &self.resolve_params(request),
+            &resolved.missed_updates,
+        );
+        render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
+        render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+        stderr
     }
 
     /// Portage's autounmask USE path: when an atom with USE dependencies
