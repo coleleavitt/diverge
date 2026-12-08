@@ -14110,11 +14110,6 @@ fn atom_has_use_conditional(atom_text: &str) -> bool {
         .any(|flag| flag.ends_with('?') || flag.ends_with('='))
 }
 
-/// Splits an argument that names no category, as `dep_expand` /
-/// `insert_category_into_atom` see it: the operator prefix, the package name
-/// (version and `*` dropped when there is an operator) and the atom text after
-/// the operator. `None` when the part before any `:` holds a `/`
-/// (`is_valid_package_atom`'s category test).
 /// What `Session::uninstall_arguments` (action_uninstall's argument
 /// check) left: the valid atoms, an abort with its stderr text (status 1),
 /// or an owner lookup the port does not model.
@@ -14124,6 +14119,11 @@ enum UninstallArguments {
     Unported,
 }
 
+/// Splits an argument that names no category, as `dep_expand` /
+/// `insert_category_into_atom` see it: the operator prefix, the package name
+/// (version and `*` dropped when there is an operator) and the atom text after
+/// the operator. `None` when the part before any `:` holds a `/`
+/// (`is_valid_package_atom`'s category test).
 fn uncategorized_atom_name(target: &str) -> Option<(&str, String, &str)> {
     if crate::atom::names_category(target) {
         return None;
