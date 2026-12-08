@@ -5826,12 +5826,18 @@ impl<'a> Resolver<'a> {
             };
         }
 
-        if let Some((slot_key, instances)) = builder.installed_slot_conflict() {
-            let constraints = builder
+        if let Some((slot_key, instances, installed_atom)) = builder.installed_slot_conflict() {
+            // The installed package's atom constrains the slot too, so no
+            // shared version settles a conflict it takes part in.
+            let mut constraints = builder
                 .constraints_by_slot
                 .get(&slot_key)
                 .cloned()
                 .unwrap_or_default();
+            constraints.push(ProviderConstraint::Package {
+                atom: installed_atom,
+                required_iuse: BTreeSet::new(),
+            });
             builder.record_conflict_graph(true);
             builder.skip_installed_constraints = true;
             let mut trace = builder.trace.clone();
@@ -10208,10 +10214,22 @@ impl GraphBuilder<'_> {
             .iter()
             .map(|cpv| package_slot_key(self.resolver.available, cpv))
             .collect();
+        // An installed package `_add_pkg` put in the package tracker next to
+        // a selected package of its slot (a slot conflict) is a node too.
+        let conflict_instances: BTreeSet<String> = self
+            .trace
+            .tracker
+            .slot_conflicts()
+            .into_iter()
+            .flat_map(|conflict| conflict.packages)
+            .filter(|package| package.installed)
+            .map(|package| package.cpv)
+            .collect();
         let keeps = |cpv: &String| {
             !self.selected.contains(cpv)
                 && self.resolver.installed.metadata(cpv).is_some()
-                && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+                && (!selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+                    || conflict_instances.contains(cpv))
                 && !self
                     .blockers
                     .iter()
@@ -10990,7 +11008,7 @@ impl GraphBuilder<'_> {
     /// ebuild (`_check_slot_conflict` found the ebuild not matching the
     /// atom), a slot conflict `_resolve` fails on, where
     /// `check_installed_constraints` would report the broken atom.
-    fn installed_slot_conflict(&self) -> Option<(SlotKey, Vec<PackageInstance>)> {
+    fn installed_slot_conflict(&self) -> Option<(SlotKey, Vec<PackageInstance>, Atom)> {
         let final_db = self.final_package_db();
         let conflicts = self.trace.tracker.slot_conflicts();
         for constraint in &self.installed_constraints {
@@ -11020,7 +11038,7 @@ impl GraphBuilder<'_> {
             if let Some(conflict) = conflicts.iter().find(|conflict| {
                 conflict.slot_atom == slot_atom && conflict.packages.contains(&kept)
             }) {
-                return Some((slot_key, conflict.packages.clone()));
+                return Some((slot_key, conflict.packages.clone(), constraint.atom.clone()));
             }
         }
         None

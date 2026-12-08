@@ -526,9 +526,6 @@ fn skipped_updates_precede_missing_world_atoms() {
 /// depgraph._resolve pushes every argument's package on _dep_stack in
 /// argument order and _create_graph pops it last in, first out, so the last
 /// argument's dependencies are added (and fail) first. Here core's
-/// `dev-libs/ncurses:1` is missing (a "missing dependency" backtrack) and
-/// ncurses' `<media-libs/core-3[-static-libs]` fails only on its USE deps
-/// (no backtrack, _add_dep): which one is reported depends on the order.
 /// resolver/backtracking.py `Backtracker._feedback_slot_conflict`: after qa-2
 /// is masked for its missing dependency, qa-1's `=dev-libs/qc-2` and qb's
 /// `<dev-libs/qc-2` conflict in dev-libs/qc:0, and the run gets one node per
@@ -602,6 +599,9 @@ fn a_run_ending_on_a_slot_conflict_backtracks_through_its_nodes() {
     );
 }
 
+/// `dev-libs/ncurses:1` is missing (a "missing dependency" backtrack) and
+/// ncurses' `<media-libs/core-3[-static-libs]` fails only on its USE deps
+/// (no backtrack, _add_dep): which one is reported depends on the order.
 #[test]
 fn the_last_argument_s_dependencies_fail_first() {
     let dir = tempfile::tempdir().unwrap();
