@@ -347,6 +347,41 @@ fn mask_timings(text: &str) -> String {
     out
 }
 
+/// Writes the line numbers of `ebuild.sh` call-stack frames and the
+/// ` * Working directory: '...'` value of a depend-phase die report as `?`,
+/// as the legacy adapter does: they locate the legacy's own installation
+/// (its bin/ebuild.sh and PORTAGE_PYM_PATH), which diverge's driver cannot
+/// share.
+fn mask_legacy_install(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, end) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        if body.starts_with(" * Working directory: '") && body.ends_with('\'') {
+            out.push_str(" * Working directory: '?'");
+        } else if let Some(at) = body.find("ebuild.sh, line ") {
+            let after = &body[at + "ebuild.sh, line ".len()..];
+            let spaces = after.len() - after.trim_start_matches(' ').len();
+            let digits = after[spaces..]
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after.len() - spaces);
+            if digits > 0 && after[spaces + digits..].starts_with(':') {
+                out.push_str(&body[..at + "ebuild.sh, line ".len() + spaces]);
+                out.push('?');
+                out.push_str(&after[spaces + digits..]);
+            } else {
+                out.push_str(body);
+            }
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(end);
+    }
+    out
+}
+
 fn case_args(case: &Value) -> Vec<String> {
     case.get("args")
         .and_then(Value::as_array)
@@ -377,8 +412,11 @@ fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value
         .output()
         .map_err(|e| format!("spawn diverge: {e}"))?;
     let prefix = tree.eprefix.to_string_lossy().into_owned();
-    let normalize =
-        |bytes: &[u8]| mask_timings(&String::from_utf8_lossy(bytes).replace(&prefix, "${EPREFIX}"));
+    let normalize = |bytes: &[u8]| {
+        mask_legacy_install(&mask_timings(
+            &String::from_utf8_lossy(bytes).replace(&prefix, "${EPREFIX}"),
+        ))
+    };
     // A signal death has no code; Python reports it as -signal.
     let code = output.status.code().map_or_else(
         || {

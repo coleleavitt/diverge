@@ -240,8 +240,13 @@ def emerge_env(eprefix, repositories):
 
 
 def normalize(text, eprefix):
-    """The tree's path and wall-clock timings are not behavior."""
+    """The tree's path and wall-clock timings are not behavior, nor is where
+    the legacy itself is installed: a depend-phase die report names line
+    numbers in Portage's own bin/ebuild.sh and its working directory
+    (PORTAGE_PYM_PATH, the portage package's directory)."""
     text = text.replace(eprefix, "${EPREFIX}")
+    text = re.sub(r"(ebuild\.sh, line +)[0-9]+:", r"\1?:", text)
+    text = re.sub(r"^( \* Working directory: ').*'$", r"\1?'", text, flags=re.M)
     return re.sub(r"took [0-9]+(\.[0-9]+)? s", "took ? s", text)
 
 
