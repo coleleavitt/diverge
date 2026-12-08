@@ -7898,6 +7898,10 @@ impl Session {
         if !quiet {
             out.push_str("\nCalculating dependencies ...");
         }
+        // _calc_depclean: `resolver = depgraph(...)` with the "remove" params,
+        // then `resolver._load_vdb()`, whose _dynamic_deps_preload runs the
+        // depend phase of every installed package's uncached ebuild.
+        err.push_str(&self.dynamic_deps_preload_output(request));
         let params = self.resolve_params(request);
         let resolver = Resolver::new(&self.available, &self.installed, params);
         let graph = self.depclean_graph(request, &resolver, &arg_atoms);

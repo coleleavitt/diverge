@@ -173,6 +173,20 @@ fn stderr(dir: &tempfile::TempDir, args: &[&str]) -> String {
     let root = dir.path().canonicalize().unwrap();
     let session = Session::load(&root, &root).unwrap();
     let (_, stderr) = session.pretend_streams(&EmergeRequest::parse(args.iter().copied()).unwrap());
+    normalize(&root, &stderr)
+}
+
+/// [`stderr`] for any action, through the dispatcher emerge's run_action
+/// stands for.
+fn dispatched_stderr(dir: &tempfile::TempDir, args: &[&str]) -> String {
+    let root = dir.path().canonicalize().unwrap();
+    let session = Session::load(&root, &root).unwrap();
+    let (_, stderr, _) =
+        session.dispatch_streams_status(&EmergeRequest::parse(args.iter().copied()).unwrap());
+    normalize(&root, &stderr)
+}
+
+fn normalize(root: &Path, stderr: &str) -> String {
     let stderr = stderr.replace(&root.display().to_string(), "{root}");
     let mut normalized = String::new();
     let mut rest = stderr.as_str();
@@ -267,6 +281,32 @@ fn the_world_atom_check_of_the_merge_list_reads_every_version() {
     assert_eq!(
         stderr(&dir, &["-p", "--oneshot", ">=app-misc/broken-2"]),
         BROKEN_REPORT
+    );
+}
+
+// actions.py `_calc_depclean` builds its remove-mode depgraph and calls
+// `resolver._load_vdb()` right after the set checks, so its
+// `_dynamic_deps_preload` runs the installed package's depend phase once,
+// with or without arguments (measured on the host: a depclean of an
+// installed package prints one report, a bare depclean one report before
+// the unresolved-deps one).
+#[test]
+fn depclean_runs_the_dynamic_deps_preload_once() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = tree(true);
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "app-misc/broken\n",
+    );
+    assert_eq!(
+        dispatched_stderr(&dir, &["--pretend", "--depclean", "app-misc/broken"]),
+        format!("!!! You have no system list.\n{BROKEN_REPORT}")
+    );
+    assert_eq!(
+        dispatched_stderr(&dir, &["--pretend", "--depclean"]),
+        format!("!!! You have no system list.\n{BROKEN_REPORT}")
     );
 }
 

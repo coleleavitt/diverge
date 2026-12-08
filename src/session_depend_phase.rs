@@ -35,8 +35,9 @@ impl Session {
 
     /// `depgraph._dynamic_deps_preload`: for each installed package, in the
     /// order FakeVartree._sync injects them (`frozenset(real_vardb.cpv_all())`),
-    /// the failed depend phase of its ebuild in its own repository.
-    fn dynamic_deps_preload_output(&self, request: &EmergeRequest) -> String {
+    /// the failed depend phase of its ebuild in its own repository. Every
+    /// depgraph runs it, the remove-mode one `_calc_depclean` builds included.
+    pub(crate) fn dynamic_deps_preload_output(&self, request: &EmergeRequest) -> String {
         // _load_vdb: `dynamic_deps` in myparams and `--nodeps` not given;
         // ResolveParams::dynamic_deps holds both.
         if !self.resolve_params(request).dynamic_deps {

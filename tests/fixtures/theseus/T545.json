@@ -1,0 +1,78 @@
+[
+  {
+    "thread": "T545",
+    "root_cause": "emerge --depclean/--prune builds a remove-mode depgraph in _calc_depclean and calls resolver._load_vdb(), whose _dynamic_deps_preload runs (and prints) the depend phase of each installed package's uncached ebuild that fails, but diverge's depclean path never emitted that output, so its stderr was empty where Portage prints the failure.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "net-misc/zz-1": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {
+        "net-misc/qq-1::qqrepo": {
+          "EAPI": "8"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "8"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "sync": {
+        "repo": "qqrepo",
+        "commits": [
+          {
+            "profiles/repo_name": "qqrepo\n",
+            "metadata/layout.conf": "masters =\nthin-manifests = true\n",
+            "net-misc/qq/qq-1.ebuild": "EAPI=8\nSLOT=0\nKEYWORDS=\"x86\"\necho qq-depend-failure >&2\nexit 1\n"
+          }
+        ],
+        "cloned": 1
+      },
+      "args": [
+        "-pc",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T545",
+    "root_cause": "emerge --depclean/--prune builds a remove-mode depgraph in _calc_depclean and calls resolver._load_vdb(), whose _dynamic_deps_preload runs (and prints) the depend phase of each installed package's uncached ebuild that fails, but diverge's depclean path never emitted that output, so its stderr was empty where Portage prints the failure.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "net-misc/zz-1": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {
+        "net-misc/qq-1::qqrepo": {
+          "EAPI": "8"
+        },
+        "net-misc/zz-1": {
+          "EAPI": "8"
+        }
+      },
+      "world": [
+        "net-misc/zz"
+      ],
+      "sync": {
+        "repo": "qqrepo",
+        "commits": [
+          {
+            "profiles/repo_name": "qqrepo\n",
+            "metadata/layout.conf": "masters =\nthin-manifests = true\n",
+            "net-misc/qq/qq-1.ebuild": "EAPI=8\nSLOT=0\nKEYWORDS=\"x86\"\necho qq-depend-failure >&2\nexit 1\n"
+          }
+        ],
+        "cloned": 1
+      },
+      "args": [
+        "-pP",
+        "net-misc/zz"
+      ]
+    }
+  }
+]
