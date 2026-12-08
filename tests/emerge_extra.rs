@@ -702,12 +702,13 @@ fn multiple_actions_use_portage_text_and_frozenset_order() {
     }
 }
 
-/// `parse_opts` checks the integer and atom-list option values only after its
-/// actions loop, so `multiple_actions` wins over them; argparse's own errors
-/// (wherever they sit on the command line) and the --search-similarity check
-/// come before it.
+/// emerge_main's first parse_opts pass is `silent` (main.py:1267), which skips
+/// the integer and atom-list value checks (`if ... not silent`) but still
+/// reaches the actions loop (:1184-1190), so `multiple_actions` wins over
+/// them; argparse's own errors (wherever they sit on the command line) and
+/// the unguarded --search-similarity check (:1121-1134) come before it.
 #[test]
-fn post_action_value_checks_follow_the_multiple_actions_check() {
+fn multiple_actions_wins_over_the_silenced_value_checks() {
     for args in [
         &["--jobs=x", "--depclean", "--search", "y"][..],
         &["--exclude=>=a/b-1", "--depclean", "-s", "y"],
@@ -839,10 +840,9 @@ fn ignored_arguments_and_missing_search_terms_are_not_errors() {
 }
 
 /// `_emerge/main.py` parse_opts: argparse keeps the last value given for an
-/// option, and parse_opts checks the stored values only after its
-/// `for action_opt in actions` loop, each check in a fixed order, so an
-/// earlier bad value is overridden and the command-line order of two bad
-/// options does not matter.
+/// option, and parse_opts checks the stored values in its source order
+/// (main.py:878-1119), so an earlier bad value is overridden and the
+/// command-line order of two bad options does not matter.
 #[test]
 fn parse_opts_checks_the_last_stored_value_in_its_own_order() {
     let request = EmergeRequest::parse(["--jobs=abc", "--jobs=3", "-p", "x/y"]).unwrap();

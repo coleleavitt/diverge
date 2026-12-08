@@ -2111,18 +2111,20 @@ fn is_switch(name: &str) -> bool {
 /// for `--pkg-format`.
 const SUPPORTED_BINPKG_FORMATS: &[&str] = &["tar", "rpm"];
 
-/// The option values `_emerge.main.parse_opts` validates itself after its
-/// `for action_opt in actions` loop (each through `parser.error`, skipped
-/// when `silent`), in the order the checks run. research/portage is not
-/// readable from this worktree, so the order was measured against emerge
-/// with pairs of bad values (the first one checked is the one reported,
-/// whatever the command-line order): the `_find_bad_atoms` atom-list checks
-/// (--buildpkg-exclude, --exclude, --getbinpkg-exclude, --getbinpkg-include,
+/// The option values `_emerge.main.parse_opts` validates itself through
+/// `parser.error` behind `if ... not silent`, in source order: the
+/// `_find_bad_atoms` checks of --buildpkg-exclude (main.py:878-884,
+/// `less_strict=True`) and of the `candidate_bad_options` tuple
+/// (main.py:918-940: --exclude, --getbinpkg-exclude, --getbinpkg-include,
 /// --reinstall-atoms, --rebuild-exclude, --rebuild-ignore, --usepkg-exclude,
-/// --usepkg-include, --useoldpkg-atoms), then --backtrack, --deep, --jobs,
-/// --jobs-tmpdir-require-free-gb, --load-average and
-/// --rebuilt-binaries-timestamp. A `multiple_actions` abort wins over all of
-/// them; `--search-similarity` is checked before that loop.
+/// --usepkg-include, --useoldpkg-atoms), then --backtrack (:1024-1037),
+/// --deep (:1039-1054), --jobs (:1056-1074), --jobs-tmpdir-require-free-gb
+/// (:1076-1086), --load-average (:1088-1104) and
+/// --rebuilt-binaries-timestamp (:1106-1119). All of them sit before the
+/// `for action_opt in actions` loop (:1184-1190). The --search-similarity
+/// check (:1121-1134) comes last but has no `silent` guard, so emerge_main's
+/// first, silent pass (:1267) reports it, or exits at that loop's
+/// `multiple_actions`, before the second pass (:1396) checks these.
 const PARSE_OPTS_CHECKS: &[&str] = &[
     "--buildpkg-exclude",
     "--exclude",
@@ -2485,12 +2487,14 @@ impl Parser {
     }
 
     /// The checks `_emerge.main.parse_opts` makes once argparse has parsed
-    /// the arguments, in its order: argparse reports the unrecognized
-    /// arguments, then `--search-similarity` is checked, then the `for
-    /// action_opt in actions` loop aborts on a second action
-    /// (`multiple_actions`), then, unless `silent` (emerge_main's first,
-    /// pre-config pass), the stored values of [`PARSE_OPTS_CHECKS`] are
-    /// checked in that order. Returns the selected action.
+    /// the arguments: argparse reports the unrecognized arguments, then the
+    /// value checks and the `for action_opt in actions` loop run. Here the
+    /// unguarded --search-similarity check and the `multiple_actions` abort
+    /// come before [`PARSE_OPTS_CHECKS`], which the source runs first, because
+    /// emerge_main runs parse_opts twice: the first, `silent` pass (main.py:1267)
+    /// skips those checks and so reports --search-similarity or exits on a
+    /// second action before the second pass (:1396) can report any of them.
+    /// Returns the selected action.
     fn parse_opts_checks(&self, silent: bool) -> Result<EmergeAction, CliError> {
         if !self.unrecognized.is_empty() {
             return Err(CliError::UnknownOption(self.unrecognized.join(" ")));
