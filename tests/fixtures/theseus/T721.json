@@ -1,0 +1,171 @@
+[
+  {
+    "thread": "T721",
+    "root_cause": "On --resume (notably --skipfirst), the port merged every package left in the saved resume list, while Portage's resume_depgraph drops each task whose dependency neither the remaining list nor an installed package satisfies (plus every parent that needed it), so the port installed packages emerge never merges.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "DEPEND": "app-misc/b",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "DEPEND": "app-misc/c",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_compile() {\n\tdie boom\n}"
+        },
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "before": [
+        [
+          "--quiet-build=y",
+          "app-misc/a"
+        ]
+      ],
+      "args": [
+        "--quiet-build=y",
+        "--resume",
+        "--skipfirst"
+      ]
+    }
+  },
+  {
+    "thread": "T721",
+    "root_cause": "On --resume (notably --skipfirst), the port merged every package left in the saved resume list, while Portage's resume_depgraph drops each task whose dependency neither the remaining list nor an installed package satisfies (plus every parent that needed it), so the port installed packages emerge never merges.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "DEPEND": "app-misc/b",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "DEPEND": "app-misc/c",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_compile() {\n\tdie boom\n}"
+        }
+      },
+      "installed": {
+        "app-misc/b-0": {
+          "EAPI": "7",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "before": [
+        [
+          "--quiet-build=y",
+          "-uD",
+          "app-misc/a"
+        ]
+      ],
+      "args": [
+        "--quiet-build=y",
+        "--resume",
+        "--skipfirst"
+      ]
+    }
+  },
+  {
+    "thread": "T721",
+    "root_cause": "On --resume (notably --skipfirst), the port merged every package left in the saved resume list, while Portage's resume_depgraph drops each task whose dependency neither the remaining list nor an installed package satisfies (plus every parent that needed it), so the port installed packages emerge never merges.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/p-1": {
+          "EAPI": "7",
+          "DEPEND": "|| ( app-misc/x app-misc/y )",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/y-1": {
+          "EAPI": "7",
+          "DEPEND": "app-misc/z",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/x-0": {
+          "EAPI": "7"
+        },
+        "app-misc/z-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_compile() {\n\tdie boom\n}"
+        }
+      },
+      "installed": {
+        "app-misc/x-0": {
+          "EAPI": "7",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "before": [
+        [
+          "--quiet-build=y",
+          "app-misc/y",
+          "app-misc/p"
+        ]
+      ],
+      "args": [
+        "--quiet-build=y",
+        "--resume",
+        "--skipfirst"
+      ]
+    }
+  },
+  {
+    "thread": "T721",
+    "root_cause": "On --resume (notably --skipfirst), the port merged every package left in the saved resume list, while Portage's resume_depgraph drops each task whose dependency neither the remaining list nor an installed package satisfies (plus every parent that needed it), so the port installed packages emerge never merges.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "DEPEND": "app-misc/b",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}"
+        },
+        "app-misc/b-0": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/z"
+        },
+        "app-misc/z-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_compile() {\n\tdie boom\n}"
+        }
+      },
+      "installed": {
+        "app-misc/b-0": {
+          "EAPI": "7",
+          "KEYWORDS": "x86",
+          "RDEPEND": "app-misc/z"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "before": [
+        [
+          "--quiet-build=y",
+          "-uD",
+          "app-misc/a"
+        ]
+      ],
+      "args": [
+        "--quiet-build=y",
+        "--resume",
+        "--skipfirst"
+      ]
+    }
+  }
+]

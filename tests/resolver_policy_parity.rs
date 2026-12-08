@@ -339,6 +339,26 @@ fn ordered_global_use_tokens_override_iuse_defaults() {
     assert_eq!(selected, ["explicit".to_string()].into_iter().collect());
 }
 
+// config.setcpv: with EAPI 5's iuse_effective, USE (and the PORTAGE_USE the
+// setup header prints) is IUSE_EFFECTIVE intersected with the configured
+// flags, so an IUSE-less package whose profile has no implicit IUSE gets no
+// flags at all; a declared flag still comes through.
+#[test]
+fn empty_iuse_effective_leaves_no_configured_use_from_eapi_5() {
+    let params = ResolveParams::default().with_use_tokens(["x86", "telemetry"]);
+
+    assert!(params.effective_use(&package("8")).is_empty());
+    assert!(params.effective_use(&package("5")).is_empty());
+    let declared = PackageMetadata {
+        iuse: vec!["telemetry".into()],
+        ..package("8")
+    };
+    assert_eq!(
+        params.effective_use(&declared),
+        ["telemetry".to_string()].into_iter().collect()
+    );
+}
+
 #[test]
 fn metadata_only_effective_use_skips_package_specific_rules() {
     let dir = tempfile::tempdir().expect("tempdir");

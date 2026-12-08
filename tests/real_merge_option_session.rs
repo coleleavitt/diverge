@@ -26,6 +26,18 @@ fn write_base(root: &Path) -> std::path::PathBuf {
     repo
 }
 
+/// Scheduler._failed_pkg_msg(failed_pkg, "emerge", "for") for a package
+/// whose build failed under ROOT=`root` (not "/", so " for <ROOT>/"
+/// follows). These builds fail before any phase writes a log, so
+/// _locate_failure_log finds none and no ", Log file:" follows.
+fn failed_build_line(root: &std::path::Path, cpv: &str) -> String {
+    format!(
+        "\n>>> Failed to {} {cpv} for {}/\n",
+        diverge::cli::program_name(),
+        root.display()
+    )
+}
+
 fn write_package(repo: &Path, cpv: &str, extra: &str) {
     let (cp, version) = cpv.rsplit_once('-').unwrap();
     let package = cp.rsplit_once('/').unwrap().1;
@@ -459,7 +471,7 @@ fn complete_graph_real_merge_is_wired_when_installed_packages_have_no_deps() {
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -484,7 +496,7 @@ fn complete_graph_real_merge_is_wired_with_unrelated_installed_dependency_edges(
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -508,7 +520,7 @@ fn complete_graph_real_merge_is_wired_when_planned_cpv_satisfies_installed_depen
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -532,7 +544,7 @@ fn complete_graph_ignores_a_preexisting_unsatisfied_installed_dependency() {
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -560,7 +572,7 @@ fn complete_graph_ignores_a_preexisting_conditional_dependency_breakage() {
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -656,7 +668,7 @@ fn parallel_jobs_single_package_real_merge_is_wired_without_parallelism() {
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -676,7 +688,7 @@ fn parallel_jobs_multi_package_real_merge_is_wired_for_scheduler_parallelism() {
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -733,7 +745,7 @@ fn load_average_single_package_real_merge_is_wired_without_scheduler_throttling(
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }
@@ -753,7 +765,7 @@ fn load_average_multi_package_real_merge_is_wired_for_scheduler_throttling() {
 
     assert!(!report.contains("not yet wired"), "report: {report}");
     assert!(
-        report.contains("!!! Failed to merge app-misc/leaf-1."),
+        report.contains(&failed_build_line(root, "app-misc/leaf-1")),
         "report: {report}"
     );
 }

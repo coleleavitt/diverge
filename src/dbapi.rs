@@ -713,6 +713,9 @@ pub struct PackageDb {
     by_cpv: BTreeMap<String, Vec<usize>>,
     by_cp: BTreeMap<String, Vec<String>>,
     cpv_order: Vec<String>,
+    /// cpv -> the identity `metadata(cpv)` and the cpv-keyed queries show
+    /// instead of the default (highest repository priority) one.
+    preferred: BTreeMap<String, PackageIdentity>,
     depend_phase_log: DependPhaseLog,
 }
 
@@ -793,6 +796,7 @@ impl PackageDb {
         }
         let mut mapped = PackageDb {
             depend_phase_log: self.depend_phase_log.clone(),
+            preferred: self.preferred.clone(),
             ..PackageDb::new()
         };
         for entry in &self.entries {
@@ -869,6 +873,7 @@ impl PackageDb {
             by_cpv: self.by_cpv.clone(),
             by_cp: self.by_cp.clone(),
             cpv_order: self.cpv_order.clone(),
+            preferred: self.preferred.clone(),
             depend_phase_log: self.depend_phase_log.clone(),
         })
     }
@@ -896,6 +901,25 @@ impl PackageDb {
         self.cpv_order
             .retain(|candidate| !cpvs.contains(candidate.as_str()));
         self.rebuild_indexes();
+    }
+
+    /// The cpvs stored by more than one package identity (one per
+    /// repository, root, source or BUILD_ID), without loading lazy metadata.
+    pub fn shared_cpvs(&self) -> Vec<String> {
+        self.by_cpv
+            .iter()
+            .filter(|(_, indexes)| indexes.len() > 1)
+            .map(|(cpv, _)| cpv.clone())
+            .collect()
+    }
+
+    /// Makes `identity` the candidate the cpv-keyed queries (`metadata`,
+    /// `match_atom`, `iter`) show for its cpv; the other candidates stay
+    /// stored and listed by [`Self::candidates_for_cpv`].
+    pub fn prefer_candidate(&mut self, identity: PackageIdentity) {
+        if self.by_identity.contains_key(&identity) {
+            self.preferred.insert(identity.cpv.clone(), identity);
+        }
     }
 
     /// Returns true while some entry for `cpv` is a lazy candidate whose
@@ -1276,6 +1300,13 @@ impl PackageDb {
     }
 
     fn selected_candidate(&self, cpv: &str) -> Option<&PackageCandidate> {
+        if let Some(candidate) = self
+            .preferred
+            .get(cpv)
+            .and_then(|identity| self.candidate(identity))
+        {
+            return Some(candidate);
+        }
         self.by_cpv
             .get(cpv)?
             .iter()

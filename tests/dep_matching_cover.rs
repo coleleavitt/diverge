@@ -9,6 +9,7 @@ use diverge::dep::{
     dep_getslot,
     dep_getusedeps,
     paren_reduce,
+    required_use_tree,
     use_reduce,
 };
 use diverge::matching::{Candidate, best_match_to_list, match_from_list};
@@ -185,6 +186,48 @@ fn check_required_use_nested_and_conditional() {
     // plain flag requirement.
     assert!(check_required_use("d", &["d"], iuse, Some("7")).unwrap());
     assert!(!check_required_use("d", &[], iuse, Some("7")).unwrap());
+}
+
+#[test]
+fn required_use_tree_keeps_only_the_unsatisfied_constraints() {
+    // portage.dep.check_required_use(...).tounicode(), as
+    // depgraph._show_unsatisfied_dep prints it; each expectation was taken
+    // from Portage with eapi="8".
+    let cases: [(&str, &[&str], &[&str], &str); 7] = [
+        ("^^ ( a b )", &[], &["a", "b"], "^^ ( a b )"),
+        (
+            "a b c? ( d )",
+            &["a", "c"],
+            &["a", "b", "c", "d"],
+            "b c? ( d )",
+        ),
+        ("a? ( b ) c", &["a", "c"], &["a", "b", "c"], "a? ( b )"),
+        (
+            "x? ( ^^ ( a b ) ) !y? ( c ) z",
+            &["x", "a", "z"],
+            &["x", "y", "a", "b", "c", "z"],
+            "!y? ( c )",
+        ),
+        ("|| ( a b ) c", &["c"], &["a", "b", "c"], "|| ( a b )"),
+        (
+            "|| ( a ( b c ) ) d",
+            &["b"],
+            &["a", "b", "c", "d"],
+            "|| ( a ( b c ) ) d",
+        ),
+        (
+            "?? ( a b ) a? ( || ( c d ) )",
+            &["a", "b"],
+            &["a", "b", "c", "d"],
+            "?? ( a b ) a? ( || ( c d ) )",
+        ),
+    ];
+    for (required_use, use_, iuse, expected) in cases {
+        let tree =
+            required_use_tree(required_use, use_, |flag| iuse.contains(&flag), Some("8")).unwrap();
+        assert!(!tree.satisfied(), "{required_use}");
+        assert_eq!(tree.unsatisfied(), expected, "{required_use}");
+    }
 }
 
 // ---- matching.rs branches ----

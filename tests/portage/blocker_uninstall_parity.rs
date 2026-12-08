@@ -6,6 +6,7 @@
 //!   uninstall unless the required sets still need it; `_serialize_tasks`)
 //! - `research/portage/lib/portage/tests/resolver/test_blocker.py`
 
+use diverge::dbapi::PackageMetadata;
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
 
 use crate::resolver_fixture::{db, pkg, pkg_slot};
@@ -650,6 +651,304 @@ fn every_owner_of_a_blocker_resolved_by_an_uninstall_waits() {
             ]
         );
     }
+}
+
+/// `_validate_blockers` adds each uninstall task to the digraph as a child
+/// of the packages it waits for (`BlockerDepPriority`, which no priority
+/// range ignores), in `_blocker_parents` order (the `_dep_stack` pop order
+/// of the blockers' owners, last in, first out). `_serialize_tasks`
+/// schedules one task at a time when nothing else is selectable, so each
+/// owner merges just before its own uninstall (checked against emerge with
+/// local_check).
+#[test]
+fn uninstall_tasks_are_scheduled_one_at_a_time_in_blocker_order() {
+    let available = db(&[
+        (
+            "dev-libs/A-1",
+            pkg(&[("RDEPEND", "dev-libs/B dev-libs/C dev-libs/D")]),
+        ),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "!dev-libs/E")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "!dev-libs/F")])),
+        ("dev-libs/D-1", pkg(&[])),
+        ("dev-libs/E-1", pkg(&[])),
+        ("dev-libs/F-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/E-1", pkg(&[])), ("dev-libs/F-1", pkg(&[]))]);
+    let params = ResolveParams::default()
+        .with_emptytree(true)
+        .with_update(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/A"]);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/D-1",
+            "dev-libs/C-1",
+            "[uninstall]dev-libs/F-1",
+            "!dev-libs/F",
+            "dev-libs/B-1",
+            "[uninstall]dev-libs/E-1",
+            "!dev-libs/E",
+            "dev-libs/A-1",
+        ]
+    );
+}
+
+/// _serialize_tasks' uninstall selection takes the task whose parents have
+/// the fewest remaining dependencies (`min_parent_deps`), not the first one:
+/// C's uninstall of E comes first in blocker order but waits for X, whose
+/// own uninstall of G is taken first (checked against emerge with
+/// local_check).
+#[test]
+fn uninstall_whose_owners_have_the_fewest_dependencies_goes_first() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/B dev-libs/C")])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "!dev-libs/F")])),
+        (
+            "dev-libs/C-1",
+            pkg(&[("RDEPEND", "!dev-libs/E dev-libs/X")]),
+        ),
+        ("dev-libs/X-1", pkg(&[("RDEPEND", "!dev-libs/G")])),
+    ]);
+    let installed = db(&[
+        ("dev-libs/E-1", pkg(&[])),
+        ("dev-libs/F-1", pkg(&[])),
+        ("dev-libs/G-1", pkg(&[])),
+    ]);
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["dev-libs/A"]);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/X-1",
+            "[uninstall]dev-libs/G-1",
+            "!dev-libs/G",
+            "dev-libs/C-1",
+            "[uninstall]dev-libs/E-1",
+            "!dev-libs/E",
+            "dev-libs/B-1",
+            "[uninstall]dev-libs/F-1",
+            "!dev-libs/F",
+            "dev-libs/A-1",
+        ]
+    );
+}
+
+/// An uninstall _serialize_tasks refuses (here the world check: the
+/// blocked package is a world entry the graph does not hold) stays in the
+/// graph, so its owner waits until no other node is selectable and the
+/// task is dropped ("drop an uninstall task here in order to avoid the
+/// circular deps code path"). D, a one-node runtime cycle, merges before the
+/// owner B (checked against emerge with local_check).
+#[test]
+fn refused_uninstall_keeps_its_owner_waiting_until_it_is_dropped() {
+    let available = db(&[
+        (
+            "dev-libs/A-1",
+            pkg(&[("RDEPEND", "dev-libs/B"), ("DEPEND", "dev-libs/C")]),
+        ),
+        (
+            "dev-libs/B-1",
+            pkg(&[("RDEPEND", "dev-libs/C !dev-libs/E")]),
+        ),
+        ("dev-libs/C-1", pkg(&[("DEPEND", "dev-libs/D")])),
+        ("dev-libs/D-1", pkg(&[("RDEPEND", "dev-libs/B")])),
+        ("dev-libs/E-1", pkg(&[])),
+    ]);
+    let installed = db(&[
+        ("dev-libs/E-1", pkg(&[])),
+        ("dev-libs/B-1", pkg(&[("RDEPEND", "dev-libs/C")])),
+        ("dev-libs/C-1", pkg(&[("DEPEND", "dev-libs/D")])),
+    ]);
+    let params = ResolveParams::default()
+        .with_emptytree(true)
+        .with_update(true)
+        .with_protected_atoms(["dev-libs/E"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/A"]);
+
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/D-1",
+            "dev-libs/C-1",
+            "dev-libs/B-1",
+            "dev-libs/A-1",
+            "!dev-libs/E",
+        ]
+    );
+}
+
+/// _serialize_tasks runs the uninstall selection ("if not selected_nodes and
+/// myblocker_uninstalls") only after the runtime cycle search, so a runtime
+/// cycle (X <-> Y) is merged before C's uninstall is scheduled (checked
+/// against emerge with local_check).
+#[test]
+fn runtime_cycle_is_merged_before_an_uninstall_is_scheduled() {
+    let available = db(&[
+        ("dev-libs/A-1", pkg(&[("RDEPEND", "dev-libs/X dev-libs/C")])),
+        ("dev-libs/X-1", pkg(&[("RDEPEND", "dev-libs/Y")])),
+        ("dev-libs/Y-1", pkg(&[("RDEPEND", "dev-libs/X")])),
+        ("dev-libs/C-1", pkg(&[("RDEPEND", "!dev-libs/E")])),
+    ]);
+    let installed = db(&[("dev-libs/E-1", pkg(&[]))]);
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["dev-libs/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/X-1",
+            "dev-libs/Y-1",
+            "dev-libs/C-1",
+            "[uninstall]dev-libs/E-1",
+            "!dev-libs/E",
+            "dev-libs/A-1",
+        ]
+    );
+}
+
+/// "If possible, drop an uninstall task here in order to avoid the circular
+/// deps code path. The corresponding blocker will still be counted as an
+/// unresolved conflict." (_serialize_tasks). A blocks E, F, G and H; E's
+/// uninstall is scheduled, but A still waits for the uninstalls of F, G and
+/// H, which the world check refuses. The first task still in the graph (E's,
+/// though scheduled) is dropped, then the others, A merges, and every blocker
+/// is listed as unsolvable, so the resolution fails (checked against emerge
+/// with local_check).
+///
+/// _serialize_tasks lists them with `retlist.extend(unsolvable_blockers)`, a
+/// set of Blocker nodes hashed by `_hash_key = ("blocks", root, atom, eapi)`,
+/// so under PYTHONHASHSEED=0 the order is fixed by the EROOT, the atoms and
+/// the EAPI: at a fixed EROOT it is the CPython set order below, and moving
+/// EROOT reorders it.
+#[test]
+fn dropped_uninstall_task_leaves_its_blocker_unsolved() {
+    let available = db(&[
+        (
+            "dev-libs/A-1",
+            pkg(&[("RDEPEND", "!dev-libs/E !dev-libs/F !dev-libs/G !dev-libs/H")]),
+        ),
+        ("dev-libs/C-1", pkg(&[])),
+    ]);
+    let installed = db(&[
+        ("dev-libs/E-1", pkg(&[])),
+        ("dev-libs/F-1", pkg(&[])),
+        ("dev-libs/G-1", pkg(&[])),
+        ("dev-libs/H-1", pkg(&[])),
+    ]);
+    let resolve = |eroot: &str| {
+        let params = ResolveParams::default()
+            .with_eroot(std::path::Path::new(eroot))
+            .with_protected_atoms(["dev-libs/F", "dev-libs/G", "dev-libs/H"]);
+        Resolver::new(&available, &installed, params).resolve(&["dev-libs/A", "dev-libs/C"])
+    };
+    let outcome = resolve("/var/tmp/theseus-tree");
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/C-1",
+            "dev-libs/A-1",
+            "!dev-libs/G",
+            "!dev-libs/H",
+            "!dev-libs/F",
+            "!dev-libs/E",
+        ]
+    );
+    assert_eq!(
+        resolve("/").mergelist,
+        [
+            "dev-libs/C-1",
+            "dev-libs/A-1",
+            "!dev-libs/H",
+            "!dev-libs/F",
+            "!dev-libs/E",
+            "!dev-libs/G",
+        ]
+    );
+}
+
+/// _serialize_tasks' heuristic_overlap: for a blocker from an EAPI without
+/// strong blocks (0, 1), it never uninstalls sys-apps/portage
+/// (PORTAGE_PACKAGE_ATOM) or an atom of the running portage's RDEPEND
+/// (`_select_atoms_highest_available`, so an `|| ( )` group counts the choice
+/// it picks) that only the blocked package satisfies; the task is dropped
+/// and the blocker stays unsolved. An EAPI 5 blocker, or another installed
+/// version satisfying the atom, lets the uninstall go ahead (each case checked
+/// against emerge with local_check).
+#[test]
+fn portage_runtime_dep_is_not_uninstalled_for_an_eapi_0_blocker() {
+    let resolve = |owner_eapi: &str, blocker: &str, installed: &[(&str, PackageMetadata)]| {
+        let mut owner = pkg(&[("RDEPEND", blocker)]);
+        owner.eapi = Some(owner_eapi.to_string());
+        let available = db(&[("dev-libs/A-1", owner)]);
+        let installed = db(installed);
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["dev-libs/A"])
+    };
+    let portage = |rdepend: &str| pkg(&[("RDEPEND", rdepend)]);
+
+    let refused = resolve(
+        "0",
+        "!dev-libs/E",
+        &[
+            ("dev-libs/E-1", pkg(&[])),
+            ("sys-apps/portage-3.0", portage("dev-libs/E")),
+        ],
+    );
+    assert!(matches!(
+        refused.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(refused.mergelist, ["dev-libs/A-1", "!dev-libs/E"]);
+
+    let itself = resolve(
+        "0",
+        "!sys-apps/portage",
+        &[("sys-apps/portage-3.0", portage(""))],
+    );
+    assert_eq!(itself.mergelist, ["dev-libs/A-1", "!sys-apps/portage"]);
+
+    let strong_blocks_eapi = resolve(
+        "5",
+        "!dev-libs/E",
+        &[
+            ("dev-libs/E-1", pkg(&[])),
+            ("sys-apps/portage-3.0", portage("dev-libs/E")),
+        ],
+    );
+    assert_eq!(strong_blocks_eapi.error, None);
+    assert_eq!(
+        strong_blocks_eapi.mergelist,
+        ["dev-libs/A-1", "[uninstall]dev-libs/E-1", "!dev-libs/E"]
+    );
+
+    let other_version = resolve(
+        "0",
+        "!=dev-libs/E-1*",
+        &[
+            ("dev-libs/E-1", pkg_slot("1", &[])),
+            ("dev-libs/E-2", pkg_slot("2", &[])),
+            (
+                "sys-apps/portage-3.0",
+                portage("|| ( dev-libs/F dev-libs/E )"),
+            ),
+        ],
+    );
+    assert_eq!(other_version.error, None);
+    assert_eq!(
+        other_version.mergelist,
+        ["dev-libs/A-1", "[uninstall]dev-libs/E-1", "!=dev-libs/E-1*"]
+    );
 }
 
 /// `_validate_blockers` plans the uninstalls of weak blockers against

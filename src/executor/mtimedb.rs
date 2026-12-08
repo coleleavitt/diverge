@@ -110,7 +110,7 @@ impl ResumeOperation {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Merge => "merge",
             Self::Uninstall => "uninstall",
