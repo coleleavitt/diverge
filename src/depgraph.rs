@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency};
+use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency, UseDep};
 use crate::dbapi::{PackageDb, PackageMetadata};
 use crate::dep::{
     Dep,
@@ -12065,81 +12065,11 @@ pub(crate) fn bind_parent_use_deps(
         let Some(raw) = atom.use_deps.as_deref() else {
             continue;
         };
-        let body = raw
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .ok_or_else(|| ResolveFailure::InvalidDependency(raw.to_string()))?;
-        let mut bound = Vec::new();
-        for raw_token in body.split(',') {
-            let (flag, negated, operator, default) = parse_conditional_use_dep(raw_token)?;
-            let parent_enabled = parent_use.contains(flag);
-            match operator {
-                // Portage _use_dep.evaluate_conditionals: `flag?` binds to
-                // `flag` when the parent has it enabled, `!flag?` binds to
-                // `-flag` when the parent has it disabled.
-                Some('?') if parent_enabled != negated => {
-                    let prefix = if negated { "-" } else { "" };
-                    bound.push(format!("{prefix}{flag}{default}"));
-                }
-                Some('?') => {}
-                Some('=') => {
-                    let enabled = parent_enabled != negated;
-                    bound.push(format!("{}{flag}{default}", if enabled { "" } else { "-" }));
-                }
-                None => bound.push(raw_token.to_string()),
-                Some(operator) => {
-                    return Err(ResolveFailure::InvalidDependency(format!(
-                        "unsupported USE dependency operator {operator}"
-                    )));
-                }
-            }
-        }
-        atom.use_deps = (!bound.is_empty()).then(|| format!("[{}]", bound.join(",")));
+        let use_dep =
+            UseDep::parse(raw).ok_or_else(|| ResolveFailure::InvalidDependency(raw.to_string()))?;
+        *atom = atom.with_use_dep(&use_dep.evaluate_conditionals(parent_use));
     }
     Ok(())
-}
-
-fn parse_conditional_use_dep(
-    raw: &str,
-) -> Result<(&str, bool, Option<char>, &str), ResolveFailure> {
-    let (negated, mut token) = match raw.strip_prefix('!') {
-        Some(token) => (true, token),
-        None => (false, raw),
-    };
-    if token.starts_with('-') {
-        return Ok((token.trim_start_matches('-'), false, None, ""));
-    }
-
-    let mut default = "";
-    if let Some(flag) = token.strip_suffix("(+)") {
-        token = flag;
-        default = "(+)";
-    } else if let Some(flag) = token.strip_suffix("(-)") {
-        token = flag;
-        default = "(-)";
-    }
-    let operator = token
-        .chars()
-        .next_back()
-        .filter(|operator| matches!(operator, '?' | '='));
-    if operator.is_some() {
-        token = &token[..token.len() - 1];
-    }
-    if default.is_empty() {
-        if let Some(flag) = token.strip_suffix("(+)") {
-            token = flag;
-            default = "(+)";
-        } else if let Some(flag) = token.strip_suffix("(-)") {
-            token = flag;
-            default = "(-)";
-        }
-    }
-    if token.is_empty() || (negated && operator.is_none()) {
-        return Err(ResolveFailure::InvalidDependency(format!(
-            "invalid USE dependency {raw}"
-        )));
-    }
-    Ok((token, negated, operator, default))
 }
 
 fn metadata_number(metadata: &PackageMetadata, key: &str) -> Option<u64> {

@@ -14974,7 +14974,7 @@ mod misspell_tests {
 #[cfg(test)]
 mod backtracker_tests {
     use super::{BacktrackMask, BacktrackNode, Backtracker, MaskInfo, RuntimeMask};
-    use crate::depgraph::{ConflictParent, PackageInstance, UseChanges};
+    use crate::depgraph::{ArgumentParent, ConflictParent, PackageInstance, UseChanges};
 
     fn ebuild(cpv: &str) -> RuntimeMask {
         RuntimeMask {
@@ -15059,10 +15059,16 @@ mod backtracker_tests {
         let mut backtracker = Backtracker::new(root(), 10);
         let one = [
             (package("app-misc/top-1"), "=app-misc/mid-2"),
-            (ConflictParent::Argument, "app-misc/mid"),
+            (
+                ConflictParent::Argument(ArgumentParent::Atom("app-misc/top".to_string())),
+                "app-misc/mid",
+            ),
         ];
         let other = [
-            (ConflictParent::Argument, "app-misc/mid"),
+            (
+                ConflictParent::Argument(ArgumentParent::Atom("app-misc/top".to_string())),
+                "app-misc/mid",
+            ),
             (package("app-misc/top-1"), "=app-misc/mid-2"),
         ];
         backtracker.add(root().with_mask(conflict("app-misc/mid-1", &one)));
@@ -15096,7 +15102,10 @@ mod backtracker_tests {
 
         let with_argument = [
             (package("app-misc/top-1"), "=app-misc/mid-2"),
-            (ConflictParent::Argument, "=app-misc/mid-2"),
+            (
+                ConflictParent::Argument(ArgumentParent::Atom("app-misc/top".to_string())),
+                "=app-misc/mid-2",
+            ),
         ];
         let node = root()
             .with_mask(conflict("app-misc/mid-1", &with_argument))
