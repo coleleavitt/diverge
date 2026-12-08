@@ -63,6 +63,7 @@ fn quickpkg_direct_packages_source_root_and_reuses_local_binary_flow() {
         config_root: target.path().to_path_buf(),
         eroot: target.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: HashMap::from([
             ("ARCH".to_string(), "amd64".to_string()),
             ("PKGDIR".to_string(), "/pkgdir".to_string()),
@@ -136,6 +137,7 @@ fn quickpkg_direct_rejects_a_symlinked_requested_source_root() {
         config_root: target.path().to_path_buf(),
         eroot: target.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: HashMap::from([
             ("ARCH".to_string(), "amd64".to_string()),
             ("PKGDIR".to_string(), "/pkgdir".to_string()),

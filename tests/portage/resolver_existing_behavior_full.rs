@@ -61,6 +61,7 @@ fn test_session(available: PackageDb, installed: PackageDb) -> Session {
         config_root: PathBuf::new(),
         eroot: PathBuf::new(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: HashMap::from([
             ("ARCH".to_string(), "x86".to_string()),
             ("ACCEPT_KEYWORDS".to_string(), "x86".to_string()),

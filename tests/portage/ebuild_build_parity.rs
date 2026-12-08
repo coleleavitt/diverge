@@ -48,6 +48,7 @@ fn run_phase(
         cpv: "app-misc/hello-1".to_string(),
         eapi: "7".to_string(),
         root: build.join("root"),
+        eprefix: String::new(),
         dirs: dirs.clone(),
         use_flags: vec![],
     };
@@ -74,6 +75,7 @@ fn phase_environment_derives_portage_package_and_path_variables() {
         cpv: "dev-libs/libfoo-bar-1.2.3_rc1-r2".to_string(),
         eapi: "8".to_string(),
         root: root.clone(),
+        eprefix: String::new(),
         dirs: dirs.clone(),
         use_flags: vec![],
     };
@@ -104,6 +106,7 @@ fn phase_environment_and_phase_list_follow_eapi_gates() {
         cpv: "cat/pkg-1".to_string(),
         eapi: "1".to_string(),
         root: dir.path().join("root"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(dir.path().join("build"), dir.path().join("repo/pkg")),
         use_flags: vec![],
     };
@@ -166,6 +169,7 @@ fn failed_ebuild_phase_logs_stdout_and_stderr() {
         cpv: "app-misc/pkg-1".to_string(),
         eapi: "8".to_string(),
         root: dir.path().join("root"),
+        eprefix: String::new(),
         dirs: dirs.clone(),
         use_flags: Vec::new(),
     };

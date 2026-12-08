@@ -61,6 +61,7 @@ fn ebuild_fixture(body: &str, eapi: &str, use_flags: &[&str]) -> (tempfile::Temp
         cpv: "cat/pkg-1".to_string(),
         eapi: eapi.to_string(),
         root: dir.path().join("root"),
+        eprefix: String::new(),
         dirs,
         use_flags: use_flags.iter().map(|flag| (*flag).to_string()).collect(),
     };
@@ -1469,26 +1470,20 @@ fn process_control_terminates_and_force_kills_real_ebuild_groups() {
     }
 }
 
+/// Portage does not look the toolchain up before a phase: a CC that names
+/// a missing program only fails the build where something runs it.
 #[test]
-fn compile_toolchain_is_validated_before_the_phase_runs() {
+fn compile_phase_runs_whatever_cc_names() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let _unsafe_ebuild = UnsafeEbuildEnv::set();
-    let (_dir, context) =
-        ebuild_fixture("src_compile() { : > \"${T}/should-not-run\"; }\n", "8", &[]);
+    let (_dir, context) = ebuild_fixture("src_compile() { : > \"${T}/ran\"; }\n", "8", &[]);
     let mut env = context.environment(Phase::SrcCompile);
     env.insert("CC".to_string(), "/does/not/exist/diverge-cc".to_string());
 
     let outcome = EbuildSpawner::new().run_phase(Phase::SrcCompile, &env);
 
-    assert!(!outcome.success);
-    assert!(
-        outcome.message.as_deref().is_some_and(|message| {
-            message.contains("CC") && message.contains("/does/not/exist/diverge-cc")
-        }),
-        "{:?}",
-        outcome.message
-    );
-    assert!(!context.dirs.temp_dir.join("should-not-run").exists());
+    assert!(outcome.success, "{:?}", outcome.message);
+    assert!(context.dirs.temp_dir.join("ran").exists());
 }
 
 #[test]
@@ -2313,49 +2308,32 @@ fn unpack_announces_each_archive_in_the_phase_output() {
     );
 }
 
+/// config.environ exports no CC, CXX, LD or MAKE of its own: the phase sees
+/// the configuration's toolchain variables (AR here) and nothing else, and
+/// toolchain-funcs.eclass picks ${CHOST}-gcc and the like itself.
 #[test]
-fn chost_toolchain_is_preferred_with_explicit_host_fallback() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
+fn compile_phase_sees_only_the_configured_toolchain() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let _unsafe_ebuild = UnsafeEbuildEnv::set();
-    let (dir, context) = ebuild_fixture(
+    let (_dir, context) = ebuild_fixture(
         r#"src_compile() {
-    printf '%s\n' "${CC}|${CXX}|${AR}|${LD}|${MAKE}" > "${T}/tools"
+    printf '%s\n' "${CC-unset}|${CXX-unset}|${AR-unset}|${LD-unset}|${MAKE-unset}" > "${T}/tools"
 }
 "#,
         "8",
         &[],
     );
-    let bin = dir.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    symlink("/bin/bash", bin.join("bash")).unwrap();
-    symlink("/usr/bin/make", bin.join("make")).unwrap();
-    for tool in ["cross-gcc", "c++", "custom-ar", "ld"] {
-        let path = bin.join(tool);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).unwrap();
-    }
     let mut env = context.environment(Phase::SrcCompile);
-    env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
     env.insert("CHOST".to_string(), "cross".to_string());
-    env.insert(
-        "AR".to_string(),
-        bin.join("custom-ar").to_string_lossy().into_owned(),
-    );
+    env.insert("AR".to_string(), "custom-ar".to_string());
 
     let outcome = EbuildSpawner::new().run_phase(Phase::SrcCompile, &env);
 
     assert!(outcome.success, "{:?}", outcome.message);
-    let tools = std::fs::read_to_string(context.dirs.temp_dir.join("tools")).unwrap();
-    let tools: Vec<&str> = tools.trim().split('|').collect();
-    assert!(tools[0].ends_with("/cross-gcc"), "{tools:?}");
-    assert!(tools[1].ends_with("/c++"), "{tools:?}");
-    assert!(tools[2].ends_with("/custom-ar"), "{tools:?}");
-    assert!(tools[3].ends_with("/ld"), "{tools:?}");
-    assert!(tools[4].ends_with("/make"), "{tools:?}");
+    assert_eq!(
+        std::fs::read_to_string(context.dirs.temp_dir.join("tools")).unwrap(),
+        "unset|unset|custom-ar|unset|unset\n"
+    );
 }
 
 #[test]

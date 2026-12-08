@@ -610,6 +610,11 @@ fn emerge_sync_dispatches_the_configured_git_backend() {
     }
 
     let temp = tempfile::tempdir().expect("tempdir");
+    // GitSync.add_safe_directory writes the system gitconfig
+    // (git.py:619-645); point it into the temp tree. This is the only test
+    // in this binary that runs `emerge --sync` with git.
+    // SAFETY: no other test of this binary reads GIT_CONFIG_SYSTEM.
+    unsafe { std::env::set_var("GIT_CONFIG_SYSTEM", temp.path().join("system.gitconfig")) };
     let root = temp.path();
     let source = root.join("source");
     let destination = root.join("var/db/repos/gentoo");

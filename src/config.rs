@@ -22,7 +22,7 @@ const MAX_PROFILES: usize = 64;
 
 // portage.package.ebuild._config.special_env_vars.env_blacklist plus
 // global_only_vars. These may not be assigned by package.env snippets.
-const PACKAGE_ENV_INTERNAL_VARIABLES: &[&str] = &[
+pub(crate) const PACKAGE_ENV_INTERNAL_VARIABLES: &[&str] = &[
     "A",
     "AA",
     "BASH_FUNC____in_portage_iuse%%",

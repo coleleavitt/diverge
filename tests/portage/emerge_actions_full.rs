@@ -55,6 +55,7 @@ fn session(
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables,
         available,
         installed,

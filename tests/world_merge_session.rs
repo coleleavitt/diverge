@@ -48,6 +48,7 @@ fn world_update_expands_selected_packages_and_build_dependencies() {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -298,6 +299,7 @@ fn merge_expands_user_defined_package_sets() {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -354,6 +356,7 @@ fn world_merge_does_not_add_dependencies_to_selected_world() {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -415,6 +418,7 @@ fn dependency_is_merged_before_dependent_build_phases_run() {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

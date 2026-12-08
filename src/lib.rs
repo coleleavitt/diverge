@@ -32,6 +32,7 @@ mod session_binpkg;
 mod session_binpkg_archive;
 mod session_depend_phase;
 mod session_fetch;
+mod session_phase_env;
 mod session_repo_revisions;
 mod session_targets;
 pub mod sets;
@@ -163,15 +164,19 @@ where
     }
 
     // Configured defaults cannot redirect the session selected by explicit argv.
-    let session = session::Session::load_with_depcachedir(
-        &config_root,
-        &eroot,
-        std::env::var_os("PORTAGE_DEPCACHEDIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from),
-    )
-    .map_err(RunError::Session)?
-    .with_eprefix(eprefix);
+    let session =
+        session::Session::load_with_depcachedir(
+            &config_root,
+            &eroot,
+            std::env::var_os("PORTAGE_DEPCACHEDIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+        )
+        .map_err(RunError::Session)?
+        .with_eprefix(eprefix)
+        .with_calling_environment(std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }));
     let default_opts = session
         .variables
         .get("EMERGE_DEFAULT_OPTS")
