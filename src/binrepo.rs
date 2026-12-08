@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::io::AsyncReadExt as _;
+
 use crate::gpkg::{Gpkg, GpkgCompression, GpkgSignaturePolicy, GpkgSigningConfig};
 use crate::tbz2::{Tbz2, Tbz2Compression};
 
@@ -2102,30 +2104,24 @@ fn run_custom_fetch(template: &[String], uri: &str, limit: u64) -> Result<Vec<u8
         ));
     }
     let arguments = transfer_arguments(template, uri, output_dir, output_file);
-    let mut child = Command::new(&template[0])
+    let mut command = Command::new(&template[0]);
+    command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let piped = crate::runtime::block_on(crate::executor::spawn::pipe_through(command, &[], limit))
         .map_err(|err| BinRepoError::DownloadFailed(format!("{}: {err}", template[0])))?;
-    let mut bytes = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
+    piped
+        .read
         .map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
-    if bytes.len() as u64 > limit {
-        let _ = child.kill();
-    }
-    let status = child
-        .wait()
+    let status = piped
+        .status
         .map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
-    if bytes.len() as u64 > limit {
+    if piped.over_limit {
         return Err(BinRepoError::DownloadTooLarge { limit });
     }
+    let bytes = piped.stdout;
     if !status.success() {
         return Err(BinRepoError::DownloadFailed(format!(
             "{} exited with {status}",
@@ -2173,13 +2169,14 @@ fn download_custom_resumable(
         &staging.path.to_string_lossy(),
         &output_filename.to_string_lossy(),
     );
-    let status = Command::new(&template[0])
+    let mut command = Command::new(&template[0]);
+    command
         .args(arguments)
         .current_dir(&staging.path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    let status = crate::runtime::block_on(crate::executor::spawn::status(command))
         .map_err(|err| BinRepoError::DownloadFailed(format!("{}: {err}", template[0])))?;
     let bytes = read_optional_regular_file_bounded(&output, limit)?;
     if let Some(bytes) = bytes.as_ref().filter(|bytes| !bytes.is_empty()) {
@@ -2406,39 +2403,43 @@ fn curl_http(
         time_condition_arg = path.display().to_string();
         command.args(["--time-cond", &time_condition_arg]);
     }
-    let mut child = command
+    command
         .arg(url)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| BinRepoError::DownloadFailed(format!("curl: {err}")))?;
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+        .stderr(Stdio::piped());
     let (bytes, response_metadata, stdout_result, stderr_result, status) =
-        std::thread::scope(|scope| {
-            let stdout_reader = scope.spawn(move || {
+        crate::runtime::block_on(async {
+            let mut child = {
+                let _runtime = crate::runtime::handle().enter();
+                tokio::process::Command::from(command).spawn()
+            }
+            .map_err(|err| BinRepoError::DownloadFailed(format!("curl: {err}")))?;
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let read_stdout = async {
                 let mut bytes = Vec::new();
-                let result = (&mut stdout).take(limit + 1).read_to_end(&mut bytes);
+                let result = stdout.take(limit + 1).read_to_end(&mut bytes).await;
                 (bytes, result)
-            });
-            let stderr_reader = scope.spawn(move || {
+            };
+            let read_stderr = async {
                 let mut metadata = Vec::new();
-                let result = (&mut stderr)
+                let result = stderr
                     .take(MAX_RESPONSE_METADATA + 1)
-                    .read_to_end(&mut metadata);
+                    .read_to_end(&mut metadata)
+                    .await;
                 (metadata, result)
-            });
-            let status = child.wait();
-            let (bytes, stdout_result) = stdout_reader.join().unwrap();
-            let (response_metadata, stderr_result) = stderr_reader.join().unwrap();
-            (
+            };
+            let ((bytes, stdout_result), (response_metadata, stderr_result)) =
+                crate::runtime::join(read_stdout, read_stderr).await;
+            let status = child.wait().await;
+            Ok((
                 bytes,
                 response_metadata,
                 stdout_result,
                 stderr_result,
                 status,
-            )
-        });
+            ))
+        })?;
     stdout_result.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
     stderr_result.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
     let status = status.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
@@ -2604,64 +2605,57 @@ fn redact_url(url: &str) -> String {
 }
 
 fn gunzip(bytes: &[u8], limit: u64) -> Result<Vec<u8>, BinRepoError> {
-    let mut child = Command::new("gzip")
+    let mut command = Command::new("gzip");
+    command
         .args(["-d", "-c"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let (output, read_result, write_result, status) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(bytes));
-        let mut output = Vec::new();
-        let read_result = (&mut stdout).take(limit + 1).read_to_end(&mut output);
-        if output.len() as u64 > limit {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        (output, read_result, writer.join().unwrap(), status)
-    });
-    if output.len() as u64 > limit {
+        .stderr(Stdio::null());
+    let piped =
+        crate::runtime::block_on(crate::executor::spawn::pipe_through(command, bytes, limit))
+            .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
+    if piped.over_limit {
         return Err(BinRepoError::DownloadTooLarge { limit });
     }
-    read_result.map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
-    write_result.map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
-    let status = status.map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
+    piped
+        .read
+        .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
+    piped
+        .write
+        .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
+    let status = piped
+        .status
+        .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
     if !status.success() {
         return Err(BinRepoError::Io(format!("gzip exited with {status}")));
     }
-    Ok(output)
+    Ok(piped.stdout)
 }
 
 fn gzip_bytes(bytes: &[u8]) -> Result<Vec<u8>, BinRepoError> {
-    let mut child = Command::new("gzip")
+    let mut command = Command::new("gzip");
+    command
         .args(["-n", "-c"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let piped = crate::runtime::block_on(crate::executor::spawn::pipe_through(
+        command,
+        bytes,
+        u64::MAX,
+    ))
+    .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
+    piped
+        .write
         .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(bytes));
-        let output = child.wait_with_output();
-        (output, writer.join().unwrap())
-    });
-    output
-        .1
+    let status = piped
+        .read
+        .and(piped.status)
         .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
-    let output = output
-        .0
-        .map_err(|err| BinRepoError::Io(format!("gzip: {err}")))?;
-    if !output.status.success() {
-        return Err(BinRepoError::Io(format!(
-            "gzip exited with {}",
-            output.status
-        )));
+    if !status.success() {
+        return Err(BinRepoError::Io(format!("gzip exited with {status}")));
     }
-    Ok(output.stdout)
+    Ok(piped.stdout)
 }
 
 fn percent_encode_path(path: &str) -> String {

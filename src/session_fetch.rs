@@ -4,10 +4,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use crate::dep::{Dep, paren_reduce};
 use crate::depgraph::ResolveParams;
@@ -1157,7 +1157,7 @@ fn download_candidate(
                 .as_ref()
                 .is_some_and(|(_, template)| configured_command_invokes_shell(template));
         if configured.is_some() && !unsafe_secure_shell_template {
-            return download_configured(
+            return crate::runtime::block_on(download_configured(
                 session,
                 command_templates,
                 protocol,
@@ -1165,16 +1165,18 @@ fn download_candidate(
                 partial,
                 expected_size,
                 digests,
-            );
+            ));
         }
-        match protocol {
-            "http" | "https" => download_curl(uri, partial, expected_size, "=http,https"),
-            "ftp" | "ftps" => download_curl(uri, partial, expected_size, "=ftp,ftps"),
-            "sftp" => download_curl(uri, partial, expected_size, "=sftp"),
-            "ssh" => download_ssh(uri, partial, expected_size),
-            "rsync" => download_rsync(uri, partial, expected_size),
-            _ => unreachable!("validated protocol is exhaustive"),
-        }
+        crate::runtime::block_on(async {
+            match protocol {
+                "http" | "https" => download_curl(uri, partial, expected_size, "=http,https").await,
+                "ftp" | "ftps" => download_curl(uri, partial, expected_size, "=ftp,ftps").await,
+                "sftp" => download_curl(uri, partial, expected_size, "=sftp").await,
+                "ssh" => download_ssh(uri, partial, expected_size).await,
+                "rsync" => download_rsync(uri, partial, expected_size).await,
+                _ => unreachable!("validated protocol is exhaustive"),
+            }
+        })
     }
 }
 
@@ -1328,7 +1330,7 @@ fn configured_command_invokes_shell(template: &str) -> bool {
     )
 }
 
-fn download_configured(
+async fn download_configured(
     session: &Session,
     command_templates: &BTreeMap<String, String>,
     protocol: &str,
@@ -1355,7 +1357,7 @@ fn download_configured(
         truncate_partial(partial)?;
     }
     let argv = expand_fetch_command(session, &name, template, uri, partial, digests)?;
-    run_bounded_command(&argv, partial, expected_size, &name)
+    run_bounded_command(&argv, partial, expected_size, &name).await
 }
 
 fn expand_fetch_command(
@@ -1426,7 +1428,10 @@ fn expand_fetch_command(
     Ok(argv)
 }
 
-fn run_bounded_command(
+/// Runs a fetch command whose output file is checked every 10 ms while it
+/// runs: a symlink, a non-file or an oversized output kills its process
+/// group, as does the 300 s deadline.
+async fn run_bounded_command(
     argv: &[String],
     partial: &Path,
     expected_size: u64,
@@ -1440,16 +1445,11 @@ fn run_bounded_command(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     configure_bounded_child(&mut command, expected_size)?;
-    let mut child = command
-        .spawn()
-        .map_err(|error| FetchError::Io(format!("{label}: {error}")))?;
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut child = spawn(command).map_err(|error| FetchError::Io(format!("{label}: {error}")))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| FetchError::Io(format!("{label}: {error}")))?
-        {
-            break status;
+        if let Ok(status) = tokio::time::timeout(Duration::from_millis(10), child.wait()).await {
+            break status.map_err(|error| FetchError::Io(format!("{label}: {error}")))?;
         }
         match fs::symlink_metadata(partial) {
             Ok(metadata)
@@ -1457,7 +1457,7 @@ fn run_bounded_command(
                     || !metadata.is_file()
                     || metadata.len() > expected_size =>
             {
-                terminate_bounded_child(&mut child);
+                terminate_bounded_child(&mut child).await;
                 return Err(FetchError::Io(format!(
                     "{label} produced an unsafe or oversized output"
                 )));
@@ -1465,15 +1465,14 @@ fn run_bounded_command(
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                terminate_bounded_child(&mut child);
+                terminate_bounded_child(&mut child).await;
                 return Err(FetchError::Io(format!("{}: {error}", partial.display())));
             }
         }
-        if Instant::now() >= deadline {
-            terminate_bounded_child(&mut child);
+        if tokio::time::Instant::now() >= deadline {
+            terminate_bounded_child(&mut child).await;
             return Err(FetchError::Io(format!("{label} timed out")));
         }
-        thread::sleep(Duration::from_millis(10));
     };
     if !status.success() {
         return Err(FetchError::Io(format!("{label} failed ({status})")));
@@ -1504,17 +1503,23 @@ fn configure_bounded_child(_command: &mut Command, _expected_size: u64) -> Resul
     Ok(())
 }
 
-fn terminate_bounded_child(child: &mut std::process::Child) {
+/// Starts a fetch child on the runtime.
+fn spawn(command: Command) -> std::io::Result<tokio::process::Child> {
+    let _runtime = crate::runtime::handle().enter();
+    tokio::process::Command::from(command).spawn()
+}
+
+async fn terminate_bounded_child(child: &mut tokio::process::Child) {
     #[cfg(target_os = "linux")]
-    unsafe {
+    if let Some(pid) = child.id() {
         unsafe extern "C" {
             fn kill(pid: i32, signal: i32) -> i32;
         }
         const SIGKILL: i32 = 9;
-        let _ = kill(-(child.id() as i32), SIGKILL);
+        // SAFETY: kill(2) with the negated pid of our own child's process group.
+        let _ = unsafe { kill(-(pid as i32), SIGKILL) };
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.kill().await;
 }
 
 fn local_uri_path(uri: &str) -> Option<PathBuf> {
@@ -1558,7 +1563,7 @@ fn download_file(source: &Path, partial: &Path, expected_size: u64) -> Result<()
     append_bounded(&mut input, partial, expected_size, offset)
 }
 
-fn download_curl(
+async fn download_curl(
     uri: &str,
     partial: &Path,
     expected_size: u64,
@@ -1588,24 +1593,25 @@ fn download_curl(
         range = format!("{offset}-");
         command.args(["--range", &range]);
     }
-    let mut child = command
+    command
         .arg("--url")
         .arg(uri)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| FetchError::Io(format!("curl: {error}")))?;
-    let result = append_bounded(
+        .stderr(Stdio::null());
+    let mut child = spawn(command).map_err(|error| FetchError::Io(format!("curl: {error}")))?;
+    let result = append_bounded_async(
         child.stdout.as_mut().expect("curl stdout is piped"),
         partial,
         expected_size,
         offset,
-    );
+    )
+    .await;
     if result.is_err() {
-        let _ = child.kill();
+        let _ = child.start_kill();
     }
     let status = child
         .wait()
+        .await
         .map_err(|error| FetchError::Io(format!("curl: {error}")))?;
     result?;
     if !status.success() {
@@ -1626,7 +1632,7 @@ struct SshLocation {
     port: Option<u16>,
 }
 
-fn download_ssh(uri: &str, partial: &Path, expected_size: u64) -> Result<(), FetchError> {
+async fn download_ssh(uri: &str, partial: &Path, expected_size: u64) -> Result<(), FetchError> {
     let location = parse_ssh_location(uri)?;
     let destination = partial
         .to_str()
@@ -1648,7 +1654,7 @@ fn download_ssh(uri: &str, partial: &Path, expected_size: u64) -> Result<(), Fet
         argv.extend(["-P".to_string(), port.to_string()]);
     }
     argv.extend(["--".to_string(), location.remote, destination.to_string()]);
-    run_bounded_command(&argv, partial, expected_size, "ssh fetch")
+    run_bounded_command(&argv, partial, expected_size, "ssh fetch").await
 }
 
 fn parse_ssh_location(uri: &str) -> Result<SshLocation, FetchError> {
@@ -1759,7 +1765,7 @@ fn valid_ssh_path(path: &str) -> bool {
         })
 }
 
-fn download_rsync(uri: &str, partial: &Path, expected_size: u64) -> Result<(), FetchError> {
+async fn download_rsync(uri: &str, partial: &Path, expected_size: u64) -> Result<(), FetchError> {
     let max_size = format!("--max-size={expected_size}");
     let destination = partial
         .to_str()
@@ -1776,7 +1782,7 @@ fn download_rsync(uri: &str, partial: &Path, expected_size: u64) -> Result<(), F
         uri.to_string(),
         destination.to_string(),
     ];
-    run_bounded_command(&argv, partial, expected_size, "rsync fetch")
+    run_bounded_command(&argv, partial, expected_size, "rsync fetch").await
 }
 
 fn append_bounded(
@@ -1785,37 +1791,85 @@ fn append_bounded(
     expected_size: u64,
     offset: u64,
 ) -> Result<(), FetchError> {
-    if offset > expected_size {
-        return Err(FetchError::Io(format!(
-            "partial file exceeds Manifest size: {}",
-            partial.display()
-        )));
-    }
-    let mut output = secure_open(partial, true)
-        .map_err(|error| FetchError::Io(format!("{}: {error}", partial.display())))?;
-    let mut written = offset;
+    let mut output = BoundedPartial::open(partial, expected_size, offset)?;
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = reader
             .read(&mut buffer)
             .map_err(|error| FetchError::Io(format!("download stream: {error}")))?;
         if read == 0 {
-            break;
+            return output.finish();
         }
-        if written.saturating_add(read as u64) > expected_size {
+        output.append(&buffer[..read])?;
+    }
+}
+
+/// [`append_bounded`] for a download read on the runtime (curl's stdout).
+async fn append_bounded_async(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    partial: &Path,
+    expected_size: u64,
+    offset: u64,
+) -> Result<(), FetchError> {
+    let mut output = BoundedPartial::open(partial, expected_size, offset)?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|error| FetchError::Io(format!("download stream: {error}")))?;
+        if read == 0 {
+            return output.finish();
+        }
+        output.append(&buffer[..read])?;
+    }
+}
+
+/// A partial distfile being appended to, never past the Manifest size.
+struct BoundedPartial<'a> {
+    file: File,
+    path: &'a Path,
+    written: u64,
+    expected_size: u64,
+}
+
+impl<'a> BoundedPartial<'a> {
+    fn open(path: &'a Path, expected_size: u64, offset: u64) -> Result<Self, FetchError> {
+        if offset > expected_size {
             return Err(FetchError::Io(format!(
-                "download exceeds Manifest size for {}",
-                partial.display()
+                "partial file exceeds Manifest size: {}",
+                path.display()
             )));
         }
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| FetchError::Io(format!("{}: {error}", partial.display())))?;
-        written += read as u64;
+        let file = secure_open(path, true)
+            .map_err(|error| FetchError::Io(format!("{}: {error}", path.display())))?;
+        Ok(Self {
+            file,
+            path,
+            written: offset,
+            expected_size,
+        })
     }
-    output
-        .sync_data()
-        .map_err(|error| FetchError::Io(format!("{}: {error}", partial.display())))
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), FetchError> {
+        if self.written.saturating_add(bytes.len() as u64) > self.expected_size {
+            return Err(FetchError::Io(format!(
+                "download exceeds Manifest size for {}",
+                self.path.display()
+            )));
+        }
+        self.file
+            .write_all(bytes)
+            .map_err(|error| FetchError::Io(format!("{}: {error}", self.path.display())))?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), FetchError> {
+        self.file
+            .sync_data()
+            .map_err(|error| FetchError::Io(format!("{}: {error}", self.path.display())))
+    }
 }
 
 fn secure_open(path: &Path, append: bool) -> std::io::Result<File> {

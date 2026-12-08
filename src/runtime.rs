@@ -8,9 +8,11 @@
 //! which is only called from synchronous contexts: the main thread or a
 //! `spawn_blocking` / worker-pool thread, never from inside a task.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::pin::pin;
 use std::sync::OnceLock;
+use std::task::Poll;
 
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -40,4 +42,31 @@ pub fn handle() -> Handle {
 /// [`Handle::block_on`]: async code awaits the future instead.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     handle().block_on(future)
+}
+
+/// Polls both futures on the current task until both finish (tokio's `join!`
+/// without the proc-macro feature). Neither needs to be `'static`, so a
+/// child's stdin writer can borrow the caller's buffer.
+pub(crate) async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let (mut a_output, mut b_output) = (None, None);
+    poll_fn(|context| {
+        if a_output.is_none()
+            && let Poll::Ready(output) = a.as_mut().poll(context)
+        {
+            a_output = Some(output);
+        }
+        if b_output.is_none()
+            && let Poll::Ready(output) = b.as_mut().poll(context)
+        {
+            b_output = Some(output);
+        }
+        if a_output.is_some() && b_output.is_some() {
+            Poll::Ready((a_output.take().unwrap(), b_output.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }

@@ -458,6 +458,78 @@ pub async fn status(command: StdCommand) -> io::Result<ExitStatus> {
     spawn_child(&mut Command::from(command))?.wait().await
 }
 
+/// What [`pipe_through`] saw of a child it fed.
+#[derive(Debug)]
+pub struct PipedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Stdout passed the limit; the child was killed.
+    pub over_limit: bool,
+    /// The first error reading stdout or stderr.
+    pub read: io::Result<()>,
+    /// Writing the input to stdin (a child that exits early closes it).
+    pub write: io::Result<()>,
+    pub status: io::Result<ExitStatus>,
+}
+
+/// Runs `command` with the stdio it configured: writes `input` to a piped
+/// stdin while reading a piped stdout (killing the child once it passes
+/// `stdout_limit` bytes) and a piped stderr, then waits for it.
+pub async fn pipe_through(
+    command: StdCommand,
+    input: &[u8],
+    stdout_limit: u64,
+) -> io::Result<PipedOutput> {
+    let mut child = spawn_child(&mut Command::from(command))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let write = async {
+        match stdin {
+            Some(mut stdin) => stdin.write_all(input).await,
+            None => Ok(()),
+        }
+    };
+    let read = async {
+        let read_stdout = async {
+            let mut bytes = Vec::new();
+            let result = match stdout {
+                Some(stdout) => stdout
+                    .take(stdout_limit.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map(drop),
+                None => Ok(()),
+            };
+            let over_limit = bytes.len() as u64 > stdout_limit;
+            if over_limit {
+                let _ = child.start_kill();
+            }
+            (bytes, over_limit, result)
+        };
+        let read_stderr = async {
+            let mut bytes = Vec::new();
+            let result = match stderr {
+                Some(mut stderr) => stderr.read_to_end(&mut bytes).await.map(drop),
+                None => Ok(()),
+            };
+            (bytes, result)
+        };
+        crate::runtime::join(read_stdout, read_stderr).await
+    };
+    let (write, ((stdout, over_limit, stdout_read), (stderr, stderr_read))) =
+        crate::runtime::join(write, read).await;
+    let status = child.wait().await;
+    Ok(PipedOutput {
+        stdout,
+        stderr,
+        over_limit,
+        read: stdout_read.and(stderr_read),
+        write,
+        status,
+    })
+}
+
 /// Our end of a pipe whose write end a child holds, as an async reader.
 fn async_pipe_reader(reader: io::PipeReader) -> io::Result<tokio::net::unix::pipe::Receiver> {
     tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())
