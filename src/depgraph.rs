@@ -11090,7 +11090,20 @@ impl GraphBuilder<'_> {
             if cpv == installed {
                 continue;
             }
-            let Some(metadata) = final_db.metadata(&cpv) else {
+            // _complete_graph traverses installed packages through the
+            // FakeVartree, whose _apply_dynamic_deps gives them the deps of
+            // their repository ebuild (dynamic deps are on unless
+            // --dynamic-deps=n), so an installed package not replaced by a
+            // merge contributes installed_dependency_metadata, not its vdb
+            // deps.
+            let dynamic;
+            let metadata = if self.selected.contains(&cpv) {
+                final_db.metadata(&cpv)
+            } else {
+                dynamic = self.resolver.installed_dependency_metadata_shared(&cpv);
+                dynamic.as_deref().or_else(|| final_db.metadata(&cpv))
+            };
+            let Some(metadata) = metadata else {
                 continue;
             };
             let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
@@ -11717,7 +11730,14 @@ impl GraphBuilder<'_> {
 
         let final_db = self.final_package_db();
 
-        for (dependent, metadata) in retained {
+        for (dependent, vdb_metadata) in retained {
+            // _complete_graph reads installed packages through the
+            // FakeVartree (_apply_dynamic_deps): their repository ebuild's
+            // deps, unless --dynamic-deps=n.
+            let metadata = self
+                .resolver
+                .installed_dependency_metadata(&dependent)
+                .unwrap_or(vdb_metadata);
             let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
