@@ -190,18 +190,6 @@ impl Materializer {
         })
     }
 
-    /// Ends the case's hold on its tree path (or on the host snapshot), which
-    /// the materializer took when it wrote the tree.
-    fn release(&mut self) -> Result<(), String> {
-        writeln!(self.stdin, "{}", json!({ "kind": "release" })).map_err(|e| e.to_string())?;
-        self.stdin.flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        self.stdout
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     /// The steps of a merge the port ran in `eprefix`: the legacy adapter reads
     /// the tree and normalizes the output exactly as for its own merge.
     fn merge_state(
@@ -510,8 +498,7 @@ fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
                     "resolve" => run_resolve(&case, m),
                     "merge" => run_merge(&case, m),
                     _ => run_emerge(&case, m),
-                }
-                .and_then(|steps| m.release().map(|()| steps));
+                };
                 if r.is_err() {
                     // A broken pipe or a stuck child is not carried into the next case.
                     *materializer = None;

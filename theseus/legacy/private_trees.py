@@ -20,6 +20,11 @@ import sys
 TREES = "/tmp/theseus-trees"
 MARK = "THESEUS_PRIVATE_TREES"
 
+
+def host_root():
+    """The copy of this machine's Portage state (theseus/host_snapshot.sh)."""
+    return os.environ.get("DIVERGE_HOST_ROOT") or os.path.join(os.path.expanduser("~"), ".cache", "diverge", "host-root")
+
 MS_REC = 0x4000
 MS_PRIVATE = 0x40000
 
@@ -38,10 +43,23 @@ def enter():
             f.write(text)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
-    for source, target, fstype, flags, data in (
+    mounts = [
         (b"none", b"/", None, MS_REC | MS_PRIVATE, None),
         (b"tmpfs", TREES.encode(), b"tmpfs", 0, b"mode=0755"),
-    ):
+    ]
+    # Host cases run emerge and diverge on the shared snapshot, which both
+    # write to (depcache entries, the vdb lock FakeVartree.sync takes). An
+    # overlay keeps those writes in this namespace, so concurrent host cases
+    # neither wait on nor see each other.
+    host = host_root()
+    if os.path.isdir(os.path.join(host, "var", "db", "pkg")):
+        upper, work = os.path.join(TREES, ".host-upper"), os.path.join(TREES, ".host-work")
+        options = f"lowerdir={host},upperdir={upper},workdir={work}".encode()
+        mounts.append((b"overlay", host.encode(), b"overlay", 0, options))
+    for source, target, fstype, flags, data in mounts:
+        if source == b"overlay":
+            os.makedirs(upper)
+            os.makedirs(work)
         if libc.mount(source, target, fstype, flags, data) != 0:
             err = ctypes.get_errno()
             raise OSError(err, f"mount {target.decode()}: {os.strerror(err)}")

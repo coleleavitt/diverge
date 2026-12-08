@@ -25,8 +25,6 @@ very same files (the port adapter runs this mode; it never resolves here).
 """
 
 import base64
-import contextlib
-import fcntl
 import grp
 import hashlib
 import json
@@ -465,21 +463,12 @@ def run_merge(case):
 
 
 def host_root():
-    """The copy of this machine's Portage state (theseus/host_snapshot.sh)."""
-    root = os.environ.get("DIVERGE_HOST_ROOT") or os.path.join(
-        os.path.expanduser("~"), ".cache", "diverge", "host-root"
-    )
+    """The copy of this machine's Portage state (theseus/host_snapshot.sh),
+    overlaid in this namespace by private_trees.enter."""
+    root = private_trees.host_root()
     if not os.path.isdir(os.path.join(root, "var", "db", "pkg")):
         raise RuntimeError("no host snapshot: run theseus/host_snapshot.sh")
     return root
-
-
-def host_lock(root):
-    """The lock every host case holds while it runs, legacy and port alike.
-    The snapshot is one writable tree: two emerge runs at once wait on each
-    other's vdb lock (FakeVartree.sync prints "waiting for lock on ...") and
-    write the same depcache, so concurrent cases change each other's output."""
-    return root.rstrip("/") + ".lock"
 
 
 def host_env(root):
@@ -493,16 +482,14 @@ def host_env(root):
 def run_host(case):
     """bin/emerge on the copy of this machine, read-only commands only."""
     root = host_root()
-    with open(host_lock(root), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        proc = subprocess.run(
-            [sys.executable, EMERGE, *case.get("args", [])],
-            cwd=root,
-            env=host_env(root),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=140,
-        )
+    proc = subprocess.run(
+        [sys.executable, EMERGE, *case.get("args", [])],
+        cwd=root,
+        env=host_env(root),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=140,
+    )
     out = proc.stdout.decode("utf-8", "replace")
     err = proc.stderr.decode("utf-8", "replace")
     return [
@@ -615,30 +602,20 @@ def main():
     mode_materialize = "--materialize" in sys.argv[1:]
     out = sys.stdout
     sys.stdout = sys.stderr  # nothing but answers on the real stdout
-    # The lock on the tree the port is running in: taken when the tree is
-    # written, released when the port says its run is over.
-    held = contextlib.ExitStack()
     try:
         for line in sys.stdin:
             if not line.strip():
                 continue
             try:
                 case = json.loads(line)
-                if mode_materialize and case.get("kind") == "release":
-                    held.close()
-                    answer = {"released": True}
-                elif mode_materialize and case.get("kind") == "merge-state":
+                if mode_materialize and case.get("kind") == "merge-state":
                     # The port merged into a tree: its result, normalized like ours.
                     answer = {"steps": merge_steps(case["code"], case["stdout"], case["stderr"], case["eprefix"])}
                 elif mode_materialize and case.get("kind") == "host":
                     # The snapshot is shared and kept: the port must not delete it.
-                    held.close()
                     root = host_root()
-                    lock = held.enter_context(open(host_lock(root), "w"))
-                    fcntl.flock(lock, fcntl.LOCK_EX)
                     answer = {"eprefix": root, "env": host_env(root), "keep": True}
                 elif mode_materialize:
-                    held.close()
                     eprefix, repositories = materialize(case)
                     answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
                     if case.get("kind") == "merge":
@@ -652,7 +629,6 @@ def main():
             out.write(json.dumps(answer) + "\n")
             out.flush()
     finally:
-        held.close()
         stop_gpg()
         shutil.rmtree(GPG_HOME, ignore_errors=True)
 
