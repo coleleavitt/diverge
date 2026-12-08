@@ -269,18 +269,17 @@ impl Repository {
             // reads the metadata of the packages it visits, not of the whole
             // tree (an overlay without metadata/md5-cache would otherwise
             // evaluate every ebuild before anything else happens).
+            let repository = std::sync::Arc::new(LazyRepository {
+                root: root.to_path_buf(),
+                cache_root: cache_root.clone(),
+                name: name.clone(),
+                metadata_cache: std::sync::Arc::clone(&metadata_cache),
+            });
             let listed = crate::parallel::parallel_map(&work, |item| {
                 let Ok((category, package)) = item else {
                     return Ok(Vec::new());
                 };
-                lazy_package(
-                    &root.join(category).join(package),
-                    &cache_root,
-                    category,
-                    package,
-                    candidate_context,
-                    &metadata_cache,
-                )
+                lazy_package(&repository, category, package, candidate_context)
             });
             for (item, candidates) in work.into_iter().zip(listed) {
                 item?;
@@ -591,53 +590,78 @@ fn load_package(
 /// bounded mode (an ebuild nothing can read loads as its
 /// [`CorruptMetadata`]).
 fn lazy_package(
-    pkg_path: &Path,
-    cache_root: &Path,
+    repository: &std::sync::Arc<LazyRepository>,
     category: &str,
     package: &str,
     candidate_context: CandidateContext<'_>,
-    metadata_cache: &std::sync::Arc<metadata_eval::MetadataCache>,
 ) -> Result<Vec<LazyCandidate>, RepositoryError> {
     let priority = candidate_context.priority;
-    let ebuilds = list_ebuilds(pkg_path, cache_root, category, package, candidate_context)?;
+    let ebuilds = list_ebuilds(
+        &repository.root.join(category).join(package),
+        &repository.cache_root,
+        category,
+        package,
+        candidate_context,
+    )?;
+    // What the loads of the package's ebuilds share, held once: a tree has
+    // tens of thousands of ebuilds, and each stays listed for the whole run.
+    let shared = std::sync::Arc::new(LazyPackage {
+        repository: std::sync::Arc::clone(repository),
+        category: category.into(),
+        package: package.into(),
+    });
     Ok(ebuilds
         .into_iter()
         .map(|ebuild| {
-            let EbuildFile {
-                identity,
-                ebuild_path,
-                cache_entry,
-                version,
-            } = ebuild;
-            let (category, package, repo_name) = (
-                category.to_string(),
-                package.to_string(),
-                candidate_context.repository.to_string(),
-            );
-            let metadata_cache = std::sync::Arc::clone(metadata_cache);
-            let loaded_identity = identity.clone();
-            LazyCandidate::new(identity, priority, move || {
+            let shared = std::sync::Arc::clone(&shared);
+            let version = ebuild.version.into_boxed_str();
+            LazyCandidate::new(ebuild.identity, priority, move || {
+                let LazyPackage {
+                    repository,
+                    category,
+                    package,
+                } = shared.as_ref();
+                let pf = format!("{package}-{version}");
+                let package_dir = repository.root.join(&**category).join(&**package);
                 let metadata = read_ebuild_metadata(
-                    &metadata_cache,
-                    &ebuild_path,
-                    &cache_entry,
-                    &category,
-                    &package,
+                    &repository.metadata_cache,
+                    &package_dir.join(format!("{pf}.ebuild")),
+                    &repository.cache_root.join(&**category).join(&pf),
+                    category,
+                    package,
                     &version,
-                    &repo_name,
+                    &repository.name,
                     MetadataBackend::Bounded,
                     true,
                 )
                 .unwrap_or_else(|error| Err(corrupt_metadata(error)))
                 .map_err(std::sync::Arc::new)?;
-                Ok(PackageCandidate::new(
-                    loaded_identity.clone(),
-                    metadata,
-                    priority,
-                ))
+                // LazyCandidate::loaded sets the identity it was listed with.
+                let identity = PackageIdentity::new(
+                    format!("{category}/{pf}"),
+                    repository.name.as_str(),
+                    RootRole::Running,
+                    DbKind::Ebuild,
+                );
+                Ok(PackageCandidate::new(identity, metadata, priority))
             })
         })
         .collect())
+}
+
+/// The repository a lazy candidate reads its metadata from.
+struct LazyRepository {
+    root: PathBuf,
+    cache_root: PathBuf,
+    name: String,
+    metadata_cache: std::sync::Arc<metadata_eval::MetadataCache>,
+}
+
+/// One package directory of a repository, shared by its lazy candidates.
+struct LazyPackage {
+    repository: std::sync::Arc<LazyRepository>,
+    category: Box<str>,
+    package: Box<str>,
 }
 
 #[allow(clippy::too_many_arguments)]
