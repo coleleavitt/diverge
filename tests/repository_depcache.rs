@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use diverge::dbapi::RootRole;
 use diverge::manifest::checksum_str;
-use diverge::repository::Repository;
+use diverge::repository::{DEFAULT_PORTAGE_TMPDIR, Repository};
 
 const ECLASS: &str = "IUSE=\"+baz\"\nbar_src_compile() { :; }\nEXPORT_FUNCTIONS src_compile\n";
 const EBUILD: &str = "EAPI=8\ninherit bar\nDESCRIPTION=\"A  test\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"dev-libs/x\n\tdev-libs/y\"\n";
@@ -69,7 +69,14 @@ fn portage_body(repo: &Path, description: &str) -> String {
 }
 
 fn description(repo: &Path, depcache: &Path) -> String {
-    let loaded = Repository::load_best_effort(repo, RootRole::Running, 0, Some(depcache)).unwrap();
+    let loaded = Repository::load_best_effort(
+        repo,
+        RootRole::Running,
+        0,
+        Path::new(DEFAULT_PORTAGE_TMPDIR),
+        Some(depcache),
+    )
+    .unwrap();
     loaded
         .db
         .metadata("app-misc/foo-1.2")

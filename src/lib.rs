@@ -29,10 +29,12 @@ mod search;
 pub mod session;
 mod session_binpkg;
 mod session_binpkg_archive;
+mod session_depend_phase;
 mod session_fetch;
 mod session_targets;
 pub mod sets;
 pub mod socks5;
+pub mod status;
 pub mod sync;
 pub mod tbz2;
 pub mod update;
@@ -146,6 +148,17 @@ where
         command_line.options.root.as_deref(),
         |name| std::env::var_os(name),
     );
+
+    // `--status` is answered from the first pass too, without the config.
+    if command_line.action == cli::EmergeAction::Status {
+        let snapshots = status::read_snapshots(std::path::Path::new(status::STATUS_DIR));
+        if let Some(hint) = status::missing_feature_hint(&snapshots) {
+            eprint!("{hint}");
+            return Ok(1);
+        }
+        print!("{}", status::format_snapshots(&snapshots));
+        return Ok(0);
+    }
 
     // Configured defaults cannot redirect the session selected by explicit argv.
     let session = session::Session::load_with_depcachedir(

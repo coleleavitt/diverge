@@ -402,20 +402,12 @@ impl Atom {
         }
     }
 
-    /// Portage's `Atom.version`: the version `_pkg_str(cpv)` reads from the
-    /// cpv (portage/dep/__init__.py Atom.__init__). `_pkg_str` splits the
-    /// cpv with catpkgsplit, and versions.py `_pkgsplit` returns None when
-    /// its `_pv` match sets `pn_inval` ("package name appears to have a
-    /// version-like suffix"); Atom.__init__ catches the InvalidData and the
-    /// version is None. That happens for a build-id atom whose package name
-    /// itself ends in `-<version>` (`=cat/pkg-1-2-3`: cpv `cat/pkg-1-2`).
+    /// Portage's `Atom.version`: what follows `cp-` in the cpv
+    /// (portage/dep/__init__.py Atom.__init__, `cpv[len(cp) + 1 :]` since
+    /// 3.0.83), even when the package name itself ends in `-<version>`
+    /// (`=cat/pkg-1-2-3`: cp `cat/pkg-1`, version `2`).
     pub fn portage_version(&self) -> Option<&str> {
-        let version = self.version.as_deref()?;
-        let pv = format!("{}-{version}", self.package);
-        if !pkgsplit_accepts(&pv) {
-            return None;
-        }
-        Some(version)
+        self.version.as_deref()
     }
 
     pub fn slot(&self) -> Option<&str> {
@@ -824,33 +816,6 @@ fn is_build_id(input: &str) -> bool {
     !input.is_empty()
         && input.bytes().all(|b| b.is_ascii_digit())
         && !(input.len() > 1 && input.starts_with('0'))
-}
-
-/// Whether versions.py `_pkgsplit` accepts `pv`: it matches
-/// `^_pv$` with `_pv = (?P<pn>_pkg(?P<pn_inval>-_vr)?)-(?P<ver>_v)(-r(?P<rev>_rev))?`
-/// and returns None when `pn_inval` took part in the match. `_pkg` is the
-/// lazy `[\w+][\w+-]*?`, so the regex tries the package-name ends from the
-/// first `-` on, and at each one tries the optional `pn_inval` group (a
-/// `-_vr` up to a later `-`) before leaving it out; the first end where
-/// either form matches the rest decides. The name itself was already
-/// checked by the atom parser.
-fn pkgsplit_accepts(pv: &str) -> bool {
-    let dashes: Vec<usize> = pv.match_indices('-').map(|(index, _)| index).collect();
-    for (position, &index) in dashes.iter().enumerate() {
-        if index == 0 {
-            continue;
-        }
-        let pn_inval = dashes[position + 1..].iter().any(|&next| {
-            is_version(&pv[index + 1..next], false) && is_version(&pv[next + 1..], false)
-        });
-        if pn_inval {
-            return false;
-        }
-        if is_version(&pv[index + 1..], false) {
-            return true;
-        }
-    }
-    false
 }
 
 fn looks_versioned(input: &str, allow_wildcard: bool) -> bool {

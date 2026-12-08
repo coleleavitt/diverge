@@ -101,6 +101,7 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
     use std::sync::Arc;
 
     use diverge::dbapi::{
+        CorruptMetadata,
         DbKind,
         LazyCandidate,
         PackageCandidate,
@@ -115,14 +116,16 @@ fn an_unreadable_lazy_ebuild_is_left_out_like_a_skipped_one() {
     for (cpv, readable) in [("x11-misc/omega-1", true), ("x11-misc/omega-2", false)] {
         let loaded = identity(cpv);
         db.insert_lazy(LazyCandidate::new(identity(cpv), move || {
-            readable.then(|| {
-                let mut metadata = PackageMetadata::default();
-                metadata.slot = Some("0".to_string());
-                metadata
-                    .deps
-                    .insert("IDEPEND".to_string(), "x11-misc/psi".to_string());
-                PackageCandidate::new(loaded.clone(), metadata, 0)
-            })
+            readable
+                .then(|| {
+                    let mut metadata = PackageMetadata::default();
+                    metadata.slot = Some("0".to_string());
+                    metadata
+                        .deps
+                        .insert("IDEPEND".to_string(), "x11-misc/psi".to_string());
+                    PackageCandidate::new(loaded.clone(), metadata, 0)
+                })
+                .ok_or_else(|| Arc::new(CorruptMetadata::default()))
         }));
     }
     let mapped = db.map_metadata(Arc::new(|metadata: &mut PackageMetadata| {
@@ -181,7 +184,7 @@ fn counted_db() -> (
                 slot: Some(slot.to_string()),
                 ..PackageMetadata::default()
             };
-            Some(PackageCandidate::new(loaded.clone(), metadata, 0))
+            Ok(PackageCandidate::new(loaded.clone(), metadata, 0))
         }));
     }
     (db, loads)
@@ -259,4 +262,104 @@ fn a_blocker_on_a_merge_does_not_read_the_blocked_packages_other_versions() {
     assert!(stdout.contains("sys-apps/epsilon-1"), "{stdout}{stderr}");
     assert!(stdout.contains("sys-libs/beta-1"), "{stdout}{stderr}");
     assert!(session.available.is_pending("sys-libs/gamma-3"));
+}
+
+// depgraph _iter_match_pkgs_atom hands aux_get every cpv of the atom's
+// package that `match_from_list` accepts on the bare cpv (version and
+// repository, never slot or USE); a corrupt one raises there. A cpv the
+// atom's repository scope can still read is selected, never reported.
+#[test]
+fn corrupt_matches_follow_the_bare_cpv_match() {
+    use std::sync::Arc;
+
+    use diverge::atom::Atom;
+    use diverge::dbapi::{
+        CorruptMetadata,
+        DbKind,
+        LazyCandidate,
+        PackageCandidate,
+        PackageDb,
+        PackageIdentity,
+        PackageMetadata,
+        RootRole,
+    };
+
+    let lazy = |cpv: &str, repo: &str, readable: bool| {
+        let identity = PackageIdentity::new(cpv, repo, RootRole::Running, DbKind::Ebuild);
+        let loaded = identity.clone();
+        let output = format!("{cpv}::{repo} died\n");
+        LazyCandidate::new(identity, move || {
+            if readable {
+                let metadata = PackageMetadata {
+                    slot: Some("0".to_string()),
+                    ..PackageMetadata::default()
+                };
+                Ok(PackageCandidate::new(loaded.clone(), metadata, 0))
+            } else {
+                Err(Arc::new(CorruptMetadata {
+                    depend_phase_output: output.clone(),
+                }))
+            }
+        })
+    };
+    let mut db = PackageDb::new();
+    db.insert_lazy(lazy("dev-lang/zeta-1", "main", false));
+    db.insert_lazy(lazy("dev-lang/zeta-2", "main", false));
+    db.insert_lazy(lazy("dev-lang/zeta-2", "overlay", true));
+    db.insert_lazy(lazy("dev-lang/zeta-3", "overlay", false));
+    let parse = |atom: &str| {
+        Atom::parse_with_options(
+            atom,
+            diverge::atom::AtomParseOptions {
+                allow_wildcard: false,
+                allow_repo: true,
+            },
+        )
+        .unwrap()
+    };
+    let corrupt = |atom: &str| {
+        db.corrupt_matches(&parse(atom))
+            .into_iter()
+            .map(|(identity, _)| {
+                format!(
+                    "{}::{}",
+                    identity.cpv,
+                    identity.repository.as_deref().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // Highest version first; zeta-2 has a readable overlay copy.
+    assert_eq!(
+        corrupt("dev-lang/zeta"),
+        ["dev-lang/zeta-3::overlay", "dev-lang/zeta-1::main"]
+    );
+    // The slot and USE deps do not restrict the bare cpv.
+    assert_eq!(
+        corrupt("dev-lang/zeta:5[foo]"),
+        ["dev-lang/zeta-3::overlay", "dev-lang/zeta-1::main"]
+    );
+    assert_eq!(corrupt(">=dev-lang/zeta-2"), ["dev-lang/zeta-3::overlay"]);
+    // The atom's repository does: in main, zeta-2 can only be read corrupt.
+    assert_eq!(
+        corrupt("dev-lang/zeta::main"),
+        ["dev-lang/zeta-2::main", "dev-lang/zeta-1::main"]
+    );
+    assert_eq!(db.match_str("dev-lang/zeta").unwrap(), ["dev-lang/zeta-2"]);
+
+    // portdbapi._broken_ebuilds: only the first aux_get of a corrupt ebuild
+    // runs (and prints) its depend phase.
+    let log = db.depend_phase_log();
+    for (identity, corrupt) in db.corrupt_matches(&parse("dev-lang/zeta")) {
+        log.aux_get(identity, corrupt);
+    }
+    let mapped = db.map_metadata(Arc::new(|_: &mut PackageMetadata| {}));
+    for (identity, corrupt) in mapped.corrupt_matches(&parse("dev-lang/zeta::main")) {
+        mapped.depend_phase_log().aux_get(identity, corrupt);
+    }
+    assert_eq!(
+        log.take_output(),
+        "dev-lang/zeta-3::overlay died\ndev-lang/zeta-1::main died\ndev-lang/zeta-2::main died\n"
+    );
+    assert_eq!(log.take_output(), "");
 }

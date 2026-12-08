@@ -58,7 +58,7 @@ fn run(root: &Path, args: &[&str]) -> (String, String, Option<i32>) {
 }
 
 const NO_SYSTEM: &str = "!!! You have no system list.\n";
-const CALCULATING: &str = "\nCalculating dependencies  \u{8}\u{8}... done!\n";
+const CALCULATING: &str = "\nCalculating dependencies ... done!\n";
 
 /// calc_depclean (prune with arguments): a package no argument matches is
 /// protected ("=cpv"), so the lower slot it depends on stays; with nothing
