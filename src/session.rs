@@ -3011,14 +3011,7 @@ impl Session {
         let mut stdout = format!("{}{stdout}", self.updated_config_notice());
         // post_emerge: "GLEP 42 says to display news *after* an emerge
         // --pretend" (FEATURES news; the count updates the unread lists).
-        if self
-            .configured_tokens("FEATURES")
-            .iter()
-            .any(|feature| feature == "news")
-            && let Ok(counts) = self.news_counts()
-        {
-            stdout.push_str(&crate::news::render_news_notifications(&counts));
-        }
+        stdout.push_str(&self.run_action_news());
         let status = i32::from(failed);
         // actions.py `action_build`: --tree is dropped under --nodeps.
         if request.options.tree && request.options.nodeps {
@@ -4637,7 +4630,8 @@ impl Session {
     /// display_news_notification returns early without FEATURES news; else
     /// count_unread_news updates each repository's news state, which also
     /// creates the news state directory. Under --pretend the same check runs
-    /// after the display instead.
+    /// after the display instead. A news state that cannot be read or
+    /// written gives the port's own "News update failed" line.
     fn run_action_news(&self) -> String {
         if !self
             .configured_tokens("FEATURES")
@@ -4750,12 +4744,8 @@ impl Session {
             _ => render_merge(result),
         };
         output.push_str(&changed_deps_report);
-        let features = self.configured_tokens("FEATURES");
-        if vdb_changed && features.iter().any(|feature| feature == "news") {
-            match self.news_counts() {
-                Ok(counts) => output.push_str(&crate::news::render_news_notifications(&counts)),
-                Err(error) => output.push_str(&format!("!!! News update failed: {error}\n")),
-            }
+        if vdb_changed {
+            output.push_str(&self.run_action_news());
         }
         (format!("{cfg_notice}{pre_news}{output}"), stderr, failed)
     }
@@ -5437,12 +5427,7 @@ impl Session {
         {
             out.push_str("\n * GNU info directory index is up-to-date.\n");
         }
-        if features.iter().any(|feature| feature == "news") {
-            match self.news_counts() {
-                Ok(counts) => out.push_str(&crate::news::render_news_notifications(&counts)),
-                Err(error) => out.push_str(&format!("!!! News update failed: {error}\n")),
-            }
-        }
+        out.push_str(&self.run_action_news());
         out
     }
 
