@@ -182,7 +182,8 @@ def run_resolve(case):
         steps.append(
             {
                 "step": "mergelist",
-                "pieces": [piece("mergelist", "None" if mergelist is None else "\n".join(mergelist))],
+                # Portage 3.0.83's _mergelist_str gives a blocker's Atom, not a str.
+                "pieces": [piece("mergelist", "None" if mergelist is None else "\n".join(map(str, mergelist)))],
             }
         )
         unstable = sorted(result.unstable_keywords or [])
