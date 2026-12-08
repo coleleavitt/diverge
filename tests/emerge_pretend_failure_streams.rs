@@ -291,7 +291,7 @@ fn a_deeper_missing_dependency_after_backtracking_reports_the_first_run() {
 }
 
 #[test]
-fn a_missing_dependency_after_a_slot_conflict_reports_the_slot_conflict_run() {
+fn a_slot_conflict_settled_in_the_root_run_shows_the_core_run_failure() {
     let dir = tempfile::tempdir().unwrap();
     base(dir.path());
     add_ebuild(dir.path(), "app-misc/root-1", "app-misc/wide app-misc/pin");

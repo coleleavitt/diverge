@@ -5153,9 +5153,10 @@ impl<'a> Resolver<'a> {
                     if matches!(&failure, ResolveFailure::Blocked { .. }) {
                         // A blocker met only after backtracking on a missing
                         // dependency: the first run's problems are shown.
-                        if !recorded_autounmask_change(&trace)
-                            && let Some(first) = first_missing_failure
-                        {
+                        if let Some(first) = root_run_outcome(
+                            recorded_autounmask_change(&trace),
+                            &mut first_missing_failure,
+                        ) {
                             return first;
                         }
                         let mut outcome = ResolvePlanOutcome::failure(failure)
@@ -5210,9 +5211,10 @@ impl<'a> Resolver<'a> {
                     // its failure is the one displayed. A run that stopped
                     // because need_config_change() holds is returned by
                     // _backtrack_depgraph as it is, without get_best_run.
-                    if !recorded_autounmask_change(&trace)
-                        && let Some(first) = first_missing_failure
-                    {
+                    if let Some(first) = root_run_outcome(
+                        recorded_autounmask_change(&trace),
+                        &mut first_missing_failure,
+                    ) {
                         return first;
                     }
                     let chain = trace.chain_for(&failure);
@@ -5280,9 +5282,10 @@ impl<'a> Resolver<'a> {
                             // Backtracking ran out on a slot conflict:
                             // get_best_run reruns the root run, whose
                             // missing dependency is what gets displayed.
-                            if !recorded_autounmask_change(&trace)
-                                && let Some(first) = first_missing_failure
-                            {
+                            if let Some(first) = root_run_outcome(
+                                recorded_autounmask_change(&trace),
+                                &mut first_missing_failure,
+                            ) {
                                 return first;
                             }
                             let mut outcome =
@@ -5311,7 +5314,7 @@ impl<'a> Resolver<'a> {
         }
         // Every attempt allowed was a mask step: get_best_run's root run
         // (the root node rerun holds only its own USE changes).
-        first_missing_failure.unwrap_or_else(|| {
+        root_run_outcome(false, &mut first_missing_failure).unwrap_or_else(|| {
             let mut outcome = ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
                 "backtrack limit exceeded".to_string(),
             ));
@@ -11494,6 +11497,24 @@ pub(crate) fn unavailable_choice_bin<'a>(
         ChoiceBin::OtherInstalledAnySlot
     } else {
         ChoiceBin::Other
+    }
+}
+
+/// What `_backtrack_depgraph` shows when backtracking runs out: unless the
+/// last run stopped on need_config_change (`config_change`, returned as it
+/// is), Backtracker.get_best_run reruns the root node, because every step
+/// this port takes is a mask feedback (_feedback_missing_dep and
+/// _feedback_slot_conflict create nodes with terminal=False), and the root
+/// run's problems are the first run's missing dependency
+/// (`first_missing_failure`). `None` when that rule does not decide.
+fn root_run_outcome(
+    config_change: bool,
+    first_missing_failure: &mut Option<ResolvePlanOutcome>,
+) -> Option<ResolvePlanOutcome> {
+    if config_change {
+        None
+    } else {
+        first_missing_failure.take()
     }
 }
 
