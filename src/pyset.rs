@@ -199,6 +199,53 @@ impl<K: PartialEq + Clone> PySet<K> {
     pub fn is_empty(&self) -> bool {
         self.fill == 0
     }
+
+    /// The iteration order of `self - other` (`set_difference`), where
+    /// `other` is a set of `other_len` keys and `in_other` tests membership.
+    ///
+    /// `set_difference` copies `self` and discards the common keys when
+    /// `(PySet_GET_SIZE(so) >> 2) > other_size` (`set_copy_and_difference`);
+    /// otherwise it adds each key of `self` not in `other`, in table order,
+    /// to a new set. The copy goes through `set_merge` into an empty set: one
+    /// resize to `(so->used + other->used)*2` when `(so->fill +
+    /// other->used)*5 >= so->mask*3`, then the slots are copied as they are
+    /// (same mask) or reinserted with `set_insert_clean` in table order.
+    /// Discarding leaves dummies, which iteration skips.
+    pub fn difference_order(
+        &self,
+        other_len: usize,
+        mut in_other: impl FnMut(&K) -> bool,
+    ) -> Vec<K> {
+        if (self.len() >> 2) > other_len {
+            let mut copy = PySet {
+                table: vec![None; SET_MINSIZE],
+                fill: 0,
+            };
+            if self.fill * 5 >= copy.mask() * 3 {
+                copy.resize(self.fill * 2);
+            }
+            if copy.mask() == self.mask() {
+                copy.table = self.table.clone();
+                copy.fill = self.fill;
+            } else {
+                // resize() reinserts the current entries with
+                // set_insert_clean; seed them in self's table order.
+                let size = copy.table.len();
+                copy.table = self.table.iter().flatten().cloned().map(Some).collect();
+                copy.fill = self.fill;
+                copy.resize(size - 1);
+            }
+            copy.iter().filter(|key| !in_other(key)).cloned().collect()
+        } else {
+            let mut result = PySet::new();
+            for (hash, key) in self.table.iter().flatten() {
+                if !in_other(key) {
+                    result.add(*hash, key.clone());
+                }
+            }
+            result.iter().cloned().collect()
+        }
+    }
 }
 
 /// The order Python iterates a set of `str` built by adding `values` one at
@@ -220,6 +267,35 @@ mod tests {
         // hash("") == 0 and hash(()) == 5740354900026072187 in CPython 3.8+.
         assert_eq!(str_hash(""), 0);
         assert_eq!(tuple_hash(&[]), 5_740_354_900_026_072_187);
+    }
+
+    fn str_set(values: &[&str]) -> PySet<String> {
+        let mut set = PySet::new();
+        for value in values {
+            set.add(str_hash(value), (*value).to_string());
+        }
+        set
+    }
+
+    /// `set_difference`'s `set_copy_and_difference` branch (len(so) >> 2 >
+    /// len(other)); the copy is a 16-slot table where `set(list)` grew to 32.
+    /// Order from emerge's `--sync zz aa mm bb qq` ("were not found").
+    #[test]
+    fn difference_copies_when_other_is_small() {
+        let set = str_set(&["zz", "aa", "mm", "bb", "qq"]);
+        assert_eq!(
+            set.difference_order(0, |_| false),
+            ["zz", "mm", "bb", "qq", "aa"]
+        );
+    }
+
+    /// `set_difference`'s new-set branch (len(so) >> 2 == len(other)). Order
+    /// from emerge's `--sync synced zz aa mm qq` with repository `synced`.
+    #[test]
+    fn difference_builds_a_new_set_when_other_is_large() {
+        let set = str_set(&["synced", "zz", "aa", "mm", "qq"]);
+        let order = set.difference_order(1, |key| key == "synced");
+        assert_eq!(order, ["qq", "zz", "mm", "aa"]);
     }
 
     #[test]

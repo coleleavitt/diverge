@@ -1,0 +1,64 @@
+[
+  {
+    "thread": "T712",
+    "root_cause": "For `emerge --sync <names>` naming an unknown repo or one without a sync-type, emerge prints _get_repos' ' * The specified repo(s) ...: <names>\\n   ...returning' message (missing names in Python set order of match_repos - repo_names; nothing under --quiet), while the port printed '!!! The specified repo(s) ...' with names sorted.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {},
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--sync",
+        "test_repo",
+        "syncrepo",
+        "test_repo"
+      ],
+      "sync": {
+        "repo": "syncrepo",
+        "commits": [
+          {
+            "profiles/repo_name": "syncrepo\n"
+          }
+        ],
+        "cloned": 0,
+        "local": {},
+        "conf": {
+          "volatile": "no"
+        }
+      }
+    }
+  },
+  {
+    "thread": "T712",
+    "root_cause": "For `emerge --sync <names>` naming an unknown repo or one without a sync-type, emerge prints _get_repos' ' * The specified repo(s) ...: <names>\\n   ...returning' message (missing names in Python set order of match_repos - repo_names; nothing under --quiet), while the port printed '!!! The specified repo(s) ...' with names sorted.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {},
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--sync",
+        "zz",
+        "aa",
+        "mm",
+        "bb",
+        "qq"
+      ],
+      "sync": {
+        "repo": "syncrepo",
+        "commits": [
+          {
+            "profiles/repo_name": "syncrepo\n"
+          }
+        ],
+        "cloned": 0,
+        "local": {},
+        "conf": {
+          "volatile": "no"
+        }
+      }
+    }
+  }
+]

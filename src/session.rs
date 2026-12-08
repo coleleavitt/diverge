@@ -5198,6 +5198,9 @@ impl Session {
         } else if request.action == EmergeAction::Merge && request.options.sync_submodule.is_empty()
         {
             self.merge_action_streams(request)
+        } else if request.action == EmergeAction::Sync {
+            let (stdout, status) = self.sync_action_configured(request);
+            (stdout, String::new(), Some(status))
         } else {
             (self.dispatch_action(request), String::new(), None)
         }
@@ -5758,7 +5761,7 @@ impl Session {
             EmergeAction::Info => self.info(),
             EmergeAction::Version => version_banner(),
             EmergeAction::Moo => MOO.to_string(),
-            EmergeAction::Sync => self.sync_action_configured(request),
+            EmergeAction::Sync => self.sync_action_configured(request).0,
             EmergeAction::Regen | EmergeAction::Metadata => self.regen_action(),
             EmergeAction::Config => {
                 // Run pkg_config via the real process spawner against the vdb's
@@ -5905,7 +5908,9 @@ impl Session {
         out
     }
 
-    fn sync_action_configured(&self, request: &EmergeRequest) -> String {
+    /// `action_sync`: the stdout and the exit status (`os.EX_OK if success
+    /// else 1`).
+    fn sync_action_configured(&self, request: &EmergeRequest) -> (String, i32) {
         use crate::sync::{SyncConfig, SyncDispatcher, SyncOptions, SyncType};
 
         let mut out = String::new();
@@ -5914,7 +5919,18 @@ impl Session {
         let repo_options = load_repo_option_maps(&self.config_root);
         let selected = match self.selected_sync_repositories(request) {
             Ok(selected) => selected,
-            Err(error) => return format!("!!! {error}\n"),
+            Err(error) => {
+                // action_sync: `return_messages = "--quiet" not in
+                // emerge_config.opts`; without it SyncRepos.repo returns
+                // `(False, None)`, so nothing is printed. With it,
+                // `print_results(msgs)` prints the one message on stdout.
+                let out = if request.options.quiet.is_yes() {
+                    String::new()
+                } else {
+                    format!("{error}\n")
+                };
+                return (out, 1);
+            }
         };
         let mut outcomes = (0..selected.len()).map(|_| None).collect::<Vec<_>>();
         let mut jobs = Vec::new();
@@ -6018,13 +6034,16 @@ impl Session {
         } else {
             out.push_str(&format!("\nActions: {synced} synced, {failed} failed.\n"));
         }
-        out
+        (out, i32::from(failed > 0))
     }
 
+    /// Port of `SyncRepos._get_repos` (portage/emaint/modules/sync/sync.py):
+    /// the repositories `emerge --sync [repo...]` syncs, or the error it
+    /// returns before syncing any.
     fn selected_sync_repositories<'a>(
         &'a self,
         request: &EmergeRequest,
-    ) -> Result<Vec<&'a RepoConfig>, String> {
+    ) -> Result<Vec<&'a RepoConfig>, SyncSelectionError> {
         let explicit = !request.raw_targets.is_empty();
         let selected = self
             .repos
@@ -6041,32 +6060,34 @@ impl Session {
             .collect::<Vec<_>>();
 
         if explicit {
-            let missing = request
-                .raw_targets
-                .iter()
-                .filter(|target| {
-                    !selected.iter().any(|repo| {
-                        *target == &repo.name || repo.aliases.iter().any(|alias| alias == *target)
-                    })
-                })
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            if !missing.is_empty() {
-                return Err(format!(
-                    "The specified repo(s) were not found: {}",
-                    missing.into_iter().collect::<Vec<_>>().join(" ")
-                ));
+            // match_repos = set(match_repos) ... repo_names = set() of the
+            // matched repos' names and aliases; missing = match_repos -
+            // repo_names, joined in that set's iteration order.
+            let mut match_repos = crate::pyset::PySet::new();
+            for target in &request.raw_targets {
+                match_repos.add(crate::pyset::str_hash(target), target.clone());
             }
+            // The difference is only taken `if len(repos) < len(match_repos)`.
+            if selected.len() < match_repos.len() {
+                let repo_names = selected
+                    .iter()
+                    .flat_map(|repo| std::iter::once(&repo.name).chain(&repo.aliases))
+                    .collect::<BTreeSet<_>>();
+                let missing = match_repos
+                    .difference_order(repo_names.len(), |target| repo_names.contains(target));
+                if !missing.is_empty() {
+                    return Err(SyncSelectionError::NotFound(missing));
+                }
+            }
+            // sync_disabled = [repo for repo in repos if not repo.sync_type],
+            // in the matched repos' order.
             let disabled = selected
                 .iter()
                 .filter(|repo| repo.sync_type.is_none() || repo.sync_uri.is_none())
-                .map(|repo| repo.name.as_str())
+                .map(|repo| repo.name.clone())
                 .collect::<Vec<_>>();
             if !disabled.is_empty() {
-                return Err(format!(
-                    "The specified repo(s) have sync disabled: {}",
-                    disabled.join(" ")
-                ));
+                return Err(SyncSelectionError::Disabled(disabled));
             }
         }
 
@@ -11056,6 +11077,32 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
         ));
     }
     None
+}
+
+/// The `(False, repos, msgs)` returns of `SyncRepos._get_repos`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncSelectionError {
+    /// Requested names no repository name or alias matches, in the
+    /// iteration order of `match_repos - repo_names`.
+    NotFound(Vec<String>),
+    /// Requested repositories without a sync source, in repository order.
+    Disabled(Vec<String>),
+}
+
+impl std::fmt::Display for SyncSelectionError {
+    /// `red(" * ") + "The specified repo(s) ...: %s" + "\n   ...returning"`
+    /// (uncolored, like the rest of the port's sync output).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (what, names) = match self {
+            Self::NotFound(names) => ("were not found", names),
+            Self::Disabled(names) => ("have sync disabled", names),
+        };
+        write!(
+            f,
+            " * The specified repo(s) {what}: {}\n   ...returning",
+            names.join(" ")
+        )
+    }
 }
 
 fn nothing_to_resume() -> String {

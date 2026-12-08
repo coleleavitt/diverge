@@ -96,6 +96,65 @@ fn sync_jobs_respect_parallel_fetch_masters_auto_sync_and_aliases() {
     );
 }
 
+/// SyncRepos._get_repos' error returns, printed by action_sync's
+/// print_results on stdout (nothing under --quiet, where SyncRepos.repo
+/// returns no messages), with exit status 1. Texts from emerge 3.0.79.
+#[test]
+fn sync_selection_errors_match_get_repos() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    write(&source.join("profiles/repo_name"), "synced\n");
+    write(&root.path().join("plain/profiles/repo_name"), "plain\n");
+    write(
+        &root.path().join("etc/portage/repos.conf"),
+        &format!(
+            "[synced]\nlocation = {}\nsync-type = local\nsync-uri = {}\nmasters =\n\n\
+             [plain]\nlocation = {}\nmasters =\n",
+            root.path().join("var/db/repos/synced").display(),
+            source.display(),
+            root.path().join("plain").display(),
+        ),
+    );
+    let session = Session::load(root.path(), root.path()).unwrap();
+    let run = |args: &[&str]| {
+        let request = diverge::parse(args.iter().copied()).unwrap();
+        session.dispatch_streams_status(&request)
+    };
+
+    // missing = match_repos - repo_names, in Python set order.
+    assert_eq!(
+        run(&["--sync", "zz", "aa", "mm", "bb", "qq"]),
+        (
+            " * The specified repo(s) were not found: zz mm bb qq aa\n   ...returning\n"
+                .to_string(),
+            String::new(),
+            Some(1)
+        )
+    );
+    assert_eq!(
+        run(&["--sync", "synced", "zz", "aa", "mm", "qq"]),
+        (
+            " * The specified repo(s) were not found: qq zz mm aa\n   ...returning\n".to_string(),
+            String::new(),
+            Some(1)
+        )
+    );
+    // sync_disabled: the matched repositories without a sync-type.
+    assert_eq!(
+        run(&["--sync", "plain", "synced", "plain"]),
+        (
+            " * The specified repo(s) have sync disabled: plain\n   ...returning\n".to_string(),
+            String::new(),
+            Some(1)
+        )
+    );
+    assert_eq!(
+        run(&["--sync", "--quiet", "zz", "plain"]),
+        (String::new(), String::new(), Some(1))
+    );
+    assert!(!root.path().join("var/db/repos/synced").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn sync_is_serial_without_explicit_jobs_even_with_parallel_fetch() {
