@@ -248,6 +248,25 @@ enum ResumePlan {
     Unsatisfied(Vec<UnsatisfiedResumeDep>),
 }
 
+/// `portage.util.noiselimit`: actions.py run_action sets it to -1 under
+/// --quiet (next to spinner.update_quiet), and `writemsg` prints a message
+/// only when its noiselevel <= noiselimit (default noiselevel 0).
+#[derive(Debug, Clone, Copy)]
+struct NoiseLimit(i32);
+
+impl NoiseLimit {
+    fn from_quiet(quiet: bool) -> Self {
+        Self(if quiet { -1 } else { 0 })
+    }
+
+    /// `writemsg(text, noiselevel)` into `out`.
+    fn writemsg(self, out: &mut String, text: &str, noiselevel: i32) {
+        if noiselevel <= self.0 {
+            out.push_str(text);
+        }
+    }
+}
+
 /// One fixed-argv command run after a successful package filesystem change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostTransactionCommand {
@@ -9690,14 +9709,14 @@ impl Session {
         all_selected.retain(|cpv| !protected.contains(cpv));
         if all_selected.is_empty() {
             // unmerge.py _unmerge_display writes this line with
-            // portage.writemsg_stdout(...) at the default noiselevel 0, and
-            // actions.py run_action sets portage.util.noiselimit = -1 under
-            // --quiet (next to spinner.update_quiet); writemsg only prints when
-            // noiselevel <= noiselimit, so the line is dropped. The "Couldn't
-            // find" lines use portage.writemsg(..., noiselevel=-1) and stay.
-            if !quiet {
-                out.push_str("\n>>> No packages selected for removal by unmerge\n");
-            }
+            // portage.writemsg_stdout(...) at the default noiselevel 0. The
+            // "Couldn't find" lines use portage.writemsg(..., noiselevel=-1)
+            // and stay under --quiet.
+            NoiseLimit::from_quiet(quiet).writemsg(
+                &mut out,
+                "\n>>> No packages selected for removal by unmerge\n",
+                0,
+            );
             return (out, err);
         }
         // pkgmap: one entry per argument; unordered, merged per cp in sorted
@@ -13748,13 +13767,9 @@ fn render_unsatisfied_target(
     if let Some(candidates) = masked {
         out.truncate(message_start);
         // _show_unsatisfied_dep writes the "\n!!! " lead of this line at
-        // writemsg's default noiselevel 0 and the rest at noiselevel=-1;
-        // actions.py run_action sets portage.util.noiselimit = -1 under
-        // --quiet and writemsg prints only when noiselevel <= noiselimit, so
-        // with --quiet the line starts at "All ebuilds" (legacy `-pq` output).
-        if !request.options.quiet.is_yes() {
-            out.push_str("\n!!! ");
-        }
+        // writemsg's default noiselevel 0 and the rest at noiselevel=-1, so
+        // with --quiet the line starts at "All ebuilds".
+        NoiseLimit::from_quiet(request.options.quiet.is_yes()).writemsg(out, "\n!!! ", 0);
         out.push_str(&format!(
             "All ebuilds that could satisfy \"{target}\" have been masked.\n"
         ));
