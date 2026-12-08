@@ -266,9 +266,11 @@ fn license_group_cycles_undefined_groups_and_negative_members_are_typed_errors()
         })
     );
 
+    // LicenseManager.py:110-116: an undefined or empty group stays the
+    // literal token (negated with its group), matching no license.
     assert_eq!(
-        ProfilePolicy::default().expand_license_tokens(["@MISSING"]),
-        Err(LicenseGroupError::Undefined("MISSING".into()))
+        ProfilePolicy::default().expand_license_tokens(["@MISSING", "-@MISSING"]),
+        Ok(vec!["@MISSING".to_string(), "-@MISSING".to_string()])
     );
 
     let empty = ProfilePolicy {
@@ -277,7 +279,7 @@ fn license_group_cycles_undefined_groups_and_negative_members_are_typed_errors()
     };
     assert_eq!(
         empty.expand_license_tokens(["@EMPTY"]),
-        Err(LicenseGroupError::Empty("EMPTY".into()))
+        Ok(vec!["@EMPTY".to_string()])
     );
 
     let invalid = ProfilePolicy {
