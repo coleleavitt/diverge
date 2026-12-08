@@ -628,5 +628,80 @@
         "dev-libs/foo"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an || ( ) group where one choice's atom matches an ebuild only after a USE change and another matches no package, Portage's dep_zapdeps judges availability with atom.without_use and puts the choice in an unsat_use bin ahead of the unavailable choices, so it selects it, records the USE change (or fails on it with --autounmask=n) and stops; the port treated that choice as unavailable, took the first listed choice, backtracked and resolved successfully.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "sys-apps/baz-1.5": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( =sys-apps/qux-3 sys-apps/qux[test(+)] )"
+        },
+        "sys-apps/baz-3": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "|| ( =sys-apps/qux-3 sys-apps/qux[test(+)] )"
+        },
+        "sys-apps/qux-1.5": {
+          "EAPI": "5",
+          "IUSE": "test"
+        }
+      },
+      "installed": {
+        "sys-apps/baz-3": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( =sys-apps/qux-3 sys-apps/qux[test(+)] )"
+        }
+      },
+      "world": [
+        "sys-apps/baz"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "For an || ( ) group where one choice's atom matches an ebuild only after a USE change and another matches no package, Portage's dep_zapdeps judges availability with atom.without_use and puts the choice in an unsat_use bin ahead of the unavailable choices, so it selects it, records the USE change (or fails on it with --autounmask=n) and stops; the port treated that choice as unavailable, took the first listed choice, backtracked and resolved successfully.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "sys-apps/baz-1.5": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( =sys-apps/qux-3 sys-apps/qux[test(+)] )"
+        },
+        "sys-apps/baz-3": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "|| ( =sys-apps/qux-3 sys-apps/qux[test(+)] )"
+        },
+        "sys-apps/qux-1.5": {
+          "EAPI": "5",
+          "IUSE": "test"
+        }
+      },
+      "installed": {
+        "sys-apps/baz-3": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( =sys-apps/qux-3 sys-apps/qux[test(+)] )"
+        }
+      },
+      "world": [
+        "sys-apps/baz"
+      ],
+      "user_config": {},
+      "args": [
+        "--update",
+        "--deep",
+        "--autounmask=n",
+        "@world"
+      ]
+    }
   }
 ]

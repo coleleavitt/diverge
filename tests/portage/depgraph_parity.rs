@@ -484,3 +484,107 @@ fn with_test_deps_adds_only_the_argument_packages_test_dependencies() {
             .contains(&"app-misc/transitive-test-1".to_string())
     );
 }
+
+/// Metadata with the given IUSE, for the dep_zapdeps unsat_use tests.
+fn pkg_iuse(iuse: &[&str], deps: &[(&str, &str)]) -> diverge::dbapi::PackageMetadata {
+    let mut meta = pkg(deps);
+    meta.iuse = iuse.iter().map(|flag| (*flag).to_string()).collect();
+    meta
+}
+
+fn unsatisfied_atom(outcome: &diverge::depgraph::ResolveOutcome) -> Option<String> {
+    match &outcome.error {
+        Some(ResolveFailure::Unsatisfied(atom)) => Some(atom.clone()),
+        _ => None,
+    }
+}
+
+// portage/dep/dep_check.py dep_zapdeps: a choice whose atoms only match
+// with their USE deps ignored (atom.without_use) is all_available and goes
+// to an unsat_use bin, which ranks before the choices with no package at all.
+#[test]
+fn or_choice_needing_use_change_beats_choice_with_no_package() {
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( =app-b/gone-3 app-b/lib[alpha] )")]),
+        ),
+        ("app-b/lib-1", pkg_iuse(&["alpha"], &[])),
+    ]);
+    let installed = PackageDb::new();
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-b/top"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-b/lib[alpha]")
+    );
+}
+
+// dep_zapdeps: the unsat_use bins rank after every all_use_satisfied bin, so
+// a later choice that is satisfied as configured wins.
+#[test]
+fn or_choice_satisfied_as_configured_beats_earlier_use_change() {
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( app-b/lib[alpha] app-b/plain )")]),
+        ),
+        ("app-b/lib-1", pkg_iuse(&["alpha"], &[])),
+        ("app-b/plain-1", pkg(&[])),
+    ]);
+    let installed = PackageDb::new();
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-b/top"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["app-b/plain-1", "app-b/top-1"]);
+}
+
+// dep_zapdeps: unsat_use_installed (every slot installed) ranks before
+// unsat_use_non_installed.
+#[test]
+fn or_choice_unsat_use_installed_beats_non_installed() {
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( app-b/lib[alpha] app-b/other[beta] )")]),
+        ),
+        ("app-b/lib-1", pkg_iuse(&["alpha"], &[])),
+        ("app-b/other-1", pkg_iuse(&["beta"], &[])),
+    ]);
+    let installed = db(&[("app-b/other-1", pkg_iuse(&["beta"], &[]))]);
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-b/top"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-b/other[beta]")
+    );
+
+    let nothing_installed = PackageDb::new();
+    let outcome = Resolver::new(&available, &nothing_installed, ResolveParams::default())
+        .resolve(&["app-b/top"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-b/lib[alpha]")
+    );
+}
+
+// dep_zapdeps: when the unmet USE dep needs a flag in use.mask enabled,
+// all_use_unmasked is False and the choice goes to the `other` bin.
+#[test]
+fn or_choice_needing_masked_flag_ranks_last() {
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( app-b/lib[alpha] app-b/other[beta] )")]),
+        ),
+        ("app-b/lib-1", pkg_iuse(&["alpha"], &[])),
+        ("app-b/other-1", pkg_iuse(&["beta"], &[])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_use_mask(["alpha"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-b/top"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-b/other[beta]")
+    );
+}

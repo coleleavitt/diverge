@@ -6579,6 +6579,27 @@ impl GraphBuilder<'_> {
         if let Some((selected, branch)) = ordered.first() {
             return (*selected, (*branch).clone());
         }
+        // dep_zapdeps' unsat_use bins (unsat_use_in_graph, unsat_use_installed,
+        // unsat_use_non_installed) come after every all_use_satisfied bin and
+        // before the bins of choices that are not all_available.
+        if let Some((selected, branch, _)) = branches
+            .iter()
+            .enumerate()
+            .filter(|(branch, _)| {
+                !viable.contains(branch)
+                    && self
+                        .rejected_choices
+                        .get(key)
+                        .is_none_or(|rejected| !rejected.contains(branch))
+            })
+            .filter_map(|(index, atoms)| {
+                self.unsat_use_bin(atoms, committed)
+                    .map(|bin| (index, atoms, bin))
+            })
+            .min_by_key(|(_, _, bin)| *bin)
+        {
+            return (selected, branch.clone());
+        }
         // 6. Reuse a previously tried viable branch before selecting an
         // unavailable branch merely to manufacture a different failure.
         viable
@@ -6644,6 +6665,91 @@ impl GraphBuilder<'_> {
         } else {
             3
         }
+    }
+
+    /// The dep_zapdeps unsat_use bin of a choice that is all_available only
+    /// with its USE deps ignored: 0 unsat_use_in_graph, 1 unsat_use_installed,
+    /// 2 unsat_use_non_installed. dep_zapdeps (portage/dep/dep_check.py)
+    /// judges availability with `mydbapi_match_pkgs(atom.without_use)`
+    /// ("we don't want USE settings to adversely affect || preference
+    /// evaluation"), then clears all_use_satisfied when
+    /// `mydbapi_match_pkgs(atom)` finds nothing. A choice whose unmet USE
+    /// dep needs a flag the highest match has in use.mask enabled (or in
+    /// use.force, and not masked, disabled) clears all_use_unmasked and goes
+    /// to `other` (None here, like a choice that is not all_available).
+    fn unsat_use_bin(&self, atoms: &[DependencyAtom], committed: &BTreeSet<String>) -> Option<u8> {
+        let mut all_use_satisfied = true;
+        let mut all_installed_slots = true;
+        for dependency in atoms
+            .iter()
+            .filter(|dependency| dependency.blocker.is_none())
+        {
+            let mut without_use = dependency.clone();
+            without_use.atom.use_deps = None;
+            without_use.required_iuse.clear();
+            let (avail, installed) = self.choice_package(&without_use)?;
+            let installed_db = self.resolver.installed;
+            let avail_slot = package_slot_key(
+                if installed {
+                    installed_db
+                } else {
+                    self.resolver.available
+                },
+                &avail,
+            );
+            if !installed_db
+                .cpv_all()
+                .iter()
+                .any(|cpv| package_slot_key(installed_db, cpv) == avail_slot)
+            {
+                all_installed_slots = false;
+            }
+            if dependency.atom.use_deps.is_none() || self.choice_package(dependency).is_some() {
+                continue;
+            }
+            all_use_satisfied = false;
+            let db = if installed {
+                installed_db
+            } else {
+                self.resolver.available
+            };
+            let Some(metadata) = db.metadata(&avail) else {
+                continue;
+            };
+            let params = &self.resolver.params;
+            let current = params.effective_use_for(&avail, metadata);
+            let mut scratch = BTreeSet::new();
+            let (force, masked) = params.use_force_mask_layers(&mut scratch, &avail, metadata);
+            for token in dependency
+                .atom
+                .parsed_use_deps()
+                .map(|deps| deps.tokens)
+                .unwrap_or_default()
+            {
+                let wanted = !token.negated;
+                if current.contains(&token.name) == wanted {
+                    continue;
+                }
+                let blocked = if wanted {
+                    masked.contains(&token.name)
+                } else {
+                    force.contains(&token.name) && !masked.contains(&token.name)
+                };
+                if blocked {
+                    return None;
+                }
+            }
+        }
+        if all_use_satisfied {
+            return None;
+        }
+        Some(if self.choice_in_graph(atoms, committed) {
+            0
+        } else if all_installed_slots {
+            1
+        } else {
+            2
+        })
     }
 
     /// Portage `dep_zapdeps`: within a bin of satisfiable choices, each
