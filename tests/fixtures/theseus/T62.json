@@ -281,5 +281,166 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When no choice of an || ( ) group was selectable as it is, the port treated a choice that only needs a USE change like an unavailable one and fell back to the first (or an installed-but-masked) choice, reporting 'no ebuilds'/masked for it, while Portage's dep_zapdeps puts such choices in the unsat_use bins ahead of the other_* bins and autounmask selects them with a USE change; separately the USE-change line's check_if_latest ignored newer installed packages.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( d/d c/c[bar] )"
+        },
+        "c/c-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "RDEPEND": "e/e"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--backtrack=0",
+        "a/a"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When no choice of an || ( ) group was selectable as it is, the port treated a choice that only needs a USE change like an unavailable one and fell back to the first (or an installed-but-masked) choice, reporting 'no ebuilds'/masked for it, while Portage's dep_zapdeps puts such choices in the unsat_use bins ahead of the other_* bins and autounmask selects them with a USE change; separately the USE-change line's check_if_latest ignored newer installed packages.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( b/b:1 b/b:2[foo] )"
+        },
+        "b/b-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "KEYWORDS": "~x86"
+        },
+        "b/b-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "e/e"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.accept_keywords": [
+          "=b/b-2"
+        ]
+      },
+      "args": [
+        "-pvt",
+        "a/a"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When no choice of an || ( ) group was selectable as it is, the port treated a choice that only needs a USE change like an unavailable one and fell back to the first (or an installed-but-masked) choice, reporting 'no ebuilds'/masked for it, while Portage's dep_zapdeps puts such choices in the unsat_use bins ahead of the other_* bins and autounmask selects them with a USE change; separately the USE-change line's check_if_latest ignored newer installed packages.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( c/c[bar] d/d[baz] )"
+        },
+        "c/c-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "KEYWORDS": "~x86"
+        },
+        "d/d-1": {
+          "EAPI": "7",
+          "IUSE": "baz"
+        }
+      },
+      "installed": {
+        "c/c-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pe",
+        "a/a"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When no choice of an || ( ) group was selectable as it is, the port treated a choice that only needs a USE change like an unavailable one and fell back to the first (or an installed-but-masked) choice, reporting 'no ebuilds'/masked for it, while Portage's dep_zapdeps puts such choices in the unsat_use bins ahead of the other_* bins and autounmask selects them with a USE change; separately the USE-change line's check_if_latest ignored newer installed packages.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "b/b-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "foo"
+        },
+        "b/b-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "b/b-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "b/b[foo]"
+      ]
+    }
+  },
+  {
+    "thread": "T62",
+    "root_cause": "When no choice of an || ( ) group was selectable as it is, the port treated a choice that only needs a USE change like an unavailable one and fell back to the first (or an installed-but-masked) choice, reporting 'no ebuilds'/masked for it, while Portage's dep_zapdeps puts such choices in the unsat_use bins ahead of the other_* bins and autounmask selects them with a USE change; separately the USE-change line's check_if_latest ignored newer installed packages.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "b/b[foo]"
+        },
+        "b/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "b/b-3": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pe",
+        "a/a"
+      ]
+    }
   }
 ]

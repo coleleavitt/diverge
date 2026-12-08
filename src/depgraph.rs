@@ -1185,6 +1185,16 @@ impl ResolveParams {
         force
     }
 
+    /// The use.force and use.mask flags that apply to `cpv`.
+    pub(crate) fn use_force_and_mask(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut scratch = BTreeSet::new();
+        self.use_force_mask_layers(&mut scratch, cpv, metadata)
+    }
+
     fn use_force_mask_layers(
         &self,
         flags: &mut BTreeSet<String>,
@@ -1802,6 +1812,23 @@ struct DependencyAtom {
     disjunctive: bool,
 }
 
+/// The dep_zapdeps (portage/dep/dep_check.py) bins of an `|| ( )` choice
+/// that has nothing selectable as it is, in the order its `for allow_masked
+/// in (False, True)` loop returns them: the unsat_use bins, then an
+/// all_available choice in `other` (pass one returns it before any
+/// unavailable choice), then the unavailable bins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChoiceBin {
+    UnsatUseInGraph,
+    UnsatUseInstalled,
+    UnsatUseNonInstalled,
+    OtherAvailable,
+    OtherInstalled,
+    OtherInstalledSome,
+    OtherInstalledAnySlot,
+    Other,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct DependencyPriority {
     kind: DependencyKind,
@@ -2169,6 +2196,20 @@ impl<'a> Resolver<'a> {
     /// The visible available packages matching `atom`, lowest version first.
     pub fn visible_matches(&self, atom: &Atom) -> Vec<String> {
         self.matching_visible(atom)
+    }
+
+    /// The installed packages matching `atom` that `Package.visible` accepts
+    /// (see `installed_visible`).
+    pub fn installed_visible_matches(&self, atom: &Atom) -> Vec<String> {
+        self.installed
+            .match_atom(atom)
+            .into_iter()
+            .filter(|cpv| {
+                self.installed
+                    .metadata(cpv)
+                    .is_some_and(|metadata| self.installed_visible(cpv, metadata))
+            })
+            .collect()
     }
 
     /// Portage's `_select_pkg_highest_available_imp` autounmask path with
@@ -6607,14 +6648,20 @@ impl GraphBuilder<'_> {
             .next()
             .and_then(|selected| branches.get(*selected).map(|branch| (*selected, branch)))
             .or_else(|| {
-                // 6. With nothing selectable (a masked or missing version
-                // range, or --emptytree), dep_zapdeps sorts the unavailable
-                // choices into other_installed (every atom matches an
-                // installed package), other_installed_some (some atom does),
+                // 7. With nothing selectable as it is, dep_zapdeps
+                // (portage/dep/dep_check.py) walks its remaining choice_bins
+                // in order: unsat_use_in_graph, unsat_use_installed and
+                // unsat_use_non_installed (choices available once USE deps
+                // are ignored; the USE change is then autounmask's), then
+                // other_installed (every atom matches an installed package),
+                // other_installed_some (some atom does),
                 // other_installed_any_slot (some atom's cp is installed) and
-                // other, and its allow_masked pass returns the first choice of
-                // the first non-empty bin. The failure then names that
-                // choice's masked or missing ebuild, not the first choice's.
+                // other. Its first pass (allow_masked False) returns the first
+                // all_available choice, which includes an unsat-USE choice
+                // whose change use.mask/use.force forbid (binned in `other`);
+                // the allow_masked pass returns the first choice of the first
+                // non-empty bin. The failure then names that choice's USE
+                // deps, masked or missing ebuild, not the first choice's.
                 branches
                     .iter()
                     .enumerate()
@@ -6623,18 +6670,21 @@ impl GraphBuilder<'_> {
                             .get(key)
                             .is_none_or(|rejected| !rejected.contains(branch))
                     })
-                    .min_by_key(|(_, atoms)| self.unavailable_choice_bin(atoms))
+                    .min_by_key(|(_, atoms)| {
+                        self.unsat_use_choice_bin(atoms, committed)
+                            .unwrap_or_else(|| self.unavailable_choice_bin(atoms))
+                    })
             })
             .map(|(selected, branch)| (selected, branch.clone()))
             .unwrap_or_default()
     }
 
     /// The dep_zapdeps bin of a choice that is not all_available:
-    /// 0 other_installed, 1 other_installed_some, 2 other_installed_any_slot,
-    /// 3 other. Like Portage, it asks the real vardb (vardb.match(atom), USE
+    /// other_installed, other_installed_some, other_installed_any_slot or
+    /// other. Like Portage, it asks the real vardb (vardb.match(atom), USE
     /// deps included, then vardb.match(Atom(atom.cp))), whatever --emptytree
     /// says.
-    fn unavailable_choice_bin(&self, atoms: &[DependencyAtom]) -> u8 {
+    fn unavailable_choice_bin(&self, atoms: &[DependencyAtom]) -> ChoiceBin {
         let installed = self.resolver.installed;
         let mut all_installed = true;
         let mut some_installed = false;
@@ -6649,9 +6699,9 @@ impl GraphBuilder<'_> {
             }
         }
         if all_installed {
-            0
+            ChoiceBin::OtherInstalled
         } else if some_installed {
-            1
+            ChoiceBin::OtherInstalledSome
         } else if atoms
             .iter()
             .filter(|dependency| dependency.blocker.is_none())
@@ -6661,9 +6711,9 @@ impl GraphBuilder<'_> {
                     .is_empty()
             })
         {
-            2
+            ChoiceBin::OtherInstalledAnySlot
         } else {
-            3
+            ChoiceBin::Other
         }
     }
 
@@ -7031,30 +7081,133 @@ impl GraphBuilder<'_> {
             .enumerate()
             .filter(|(_, branch)| {
                 branch.iter().all(|dependency| {
-                    dependency.blocker.is_some()
-                        || self.resolver.package_provided_satisfies(&dependency.atom)
-                        || !self.choice_installed_matches(dependency).is_empty()
-                        || self.select_dependency(dependency).is_some_and(|cpv| {
-                            // dep_zapdeps (portage/dep/dep_check.py) counts a
-                            // choice all_available only when
-                            // mydbapi_match_pkgs(atom) finds a package; the
-                            // depgraph's _dep_check_composite_db.match_pkgs
-                            // filters through _visible(), which calls
-                            // depgraph._pkg_visibility_check(pkg) with no
-                            // autounmask_level. That returns True for a
-                            // keyword-masked package only through
-                            // `trust_graph and pkg in self._dynamic_config.digraph`
-                            // (a change already recorded for it); otherwise,
-                            // with autounmask_level None, it returns False.
-                            // So an || choice needing a new keyword change
-                            // ranks after one that is visible as it is.
-                            self.selected.contains(&cpv)
-                                || self.resolver.visible_without_autounmask(&cpv)
-                        })
+                    dependency.blocker.is_some() || self.choice_atom_available(dependency)
                 })
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// dep_zapdeps' per-atom `mydbapi_match_pkgs(atom)` test: a provided,
+    /// installed or visible package matches the atom.
+    fn choice_atom_available(&self, dependency: &DependencyAtom) -> bool {
+        self.resolver.package_provided_satisfies(&dependency.atom)
+            || !self.choice_installed_matches(dependency).is_empty()
+            || self.select_dependency(dependency).is_some_and(|cpv| {
+                // dep_zapdeps (portage/dep/dep_check.py) counts a
+                // choice all_available only when
+                // mydbapi_match_pkgs(atom) finds a package; the
+                // depgraph's _dep_check_composite_db.match_pkgs
+                // filters through _visible(), which calls
+                // depgraph._pkg_visibility_check(pkg) with no
+                // autounmask_level. That returns True for a
+                // keyword-masked package only through
+                // `trust_graph and pkg in self._dynamic_config.digraph`
+                // (a change already recorded for it); otherwise,
+                // with autounmask_level None, it returns False.
+                // So an || choice needing a new keyword change
+                // ranks after one that is visible as it is.
+                self.selected.contains(&cpv) || self.resolver.visible_without_autounmask(&cpv)
+            })
+    }
+
+    /// dep_zapdeps' bins for a choice that is all_available (portage/dep/
+    /// dep_check.py: `avail_pkg = mydbapi_match_pkgs(atom.without_use)` for
+    /// every atom, "Ignore USE dependencies here since we don't want USE
+    /// settings to adversely affect || preference evaluation") but not
+    /// all_use_satisfied (`mydbapi_match_pkgs(atom)` finds nothing for some
+    /// atom). Such a choice goes to unsat_use_in_graph, unsat_use_installed
+    /// (all_installed_slots) or unsat_use_non_installed, or, when a flag the
+    /// atom needs (`atom.violated_conditionals`) is in the avail_pkg's
+    /// use.mask (to enable) or use.force (to disable), to `other`. `None` for
+    /// any other choice.
+    fn unsat_use_choice_bin(
+        &self,
+        branch: &[DependencyAtom],
+        committed: &BTreeSet<String>,
+    ) -> Option<ChoiceBin> {
+        let mut all_use_satisfied = true;
+        let mut all_use_unmasked = true;
+        let mut slots: Vec<(String, String)> = Vec::new();
+        for dependency in branch
+            .iter()
+            .filter(|dependency| dependency.blocker.is_none())
+        {
+            let mut without_use = dependency.clone();
+            without_use.atom.use_deps = None;
+            without_use.required_iuse.clear();
+            if !self.choice_atom_available(&without_use) {
+                return None;
+            }
+            let avail = if self.choice_atom_available(dependency) {
+                self.choice_package(dependency)
+            } else {
+                all_use_satisfied = false;
+                let avail = self.choice_package(&without_use);
+                if let Some((cpv, installed)) = &avail
+                    && self.use_change_masked(cpv, *installed, &dependency.atom)
+                {
+                    all_use_unmasked = false;
+                }
+                avail
+            };
+            if let Some((cpv, installed)) = avail {
+                let db = if installed {
+                    self.resolver.installed
+                } else {
+                    self.resolver.available
+                };
+                slots.push(package_slot_key(db, &cpv));
+            }
+        }
+        if all_use_satisfied {
+            return None;
+        }
+        if !all_use_unmasked {
+            return Some(ChoiceBin::OtherAvailable);
+        }
+        if self.choice_in_graph(branch, committed) {
+            return Some(ChoiceBin::UnsatUseInGraph);
+        }
+        let installed_slots: BTreeSet<(String, String)> = self
+            .resolver
+            .installed
+            .cpv_all()
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.installed, cpv))
+            .collect();
+        if self.choice_all_installed(branch)
+            && slots.iter().all(|slot| installed_slots.contains(slot))
+        {
+            Some(ChoiceBin::UnsatUseInstalled)
+        } else {
+            Some(ChoiceBin::UnsatUseNonInstalled)
+        }
+    }
+
+    /// dep_zapdeps' `all_use_unmasked` test for one atom: a flag the atom
+    /// needs enabled is in `cpv`'s use.mask, or one it needs disabled is in
+    /// its use.force and not masked.
+    fn use_change_masked(&self, cpv: &str, installed: bool, atom: &Atom) -> bool {
+        let db = if installed {
+            self.resolver.installed
+        } else {
+            self.resolver.available
+        };
+        let Some(metadata) = db.metadata(cpv) else {
+            return false;
+        };
+        let Some(deps) = atom.parsed_use_deps() else {
+            return false;
+        };
+        let (force, mask) = self.resolver.params.use_force_and_mask(cpv, metadata);
+        deps.tokens.iter().any(|token| {
+            if token.negated {
+                force.contains(&token.name) && !mask.contains(&token.name)
+            } else {
+                mask.contains(&token.name)
+            }
+        })
     }
 
     fn branch_downgrades_unmasked(&self, branch: &[DependencyAtom]) -> bool {

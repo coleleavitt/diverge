@@ -518,6 +518,135 @@ fn a_refused_argument_lists_its_use_matching_ebuilds_as_masked_by_nothing() {
     );
 }
 
+fn add_unstable_ebuild(root: &Path, cat_pkg_ver: &str, iuse: &str) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!("EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"~amd64\"\nIUSE=\"{iuse}\"\n"),
+    );
+}
+
+/// Portage `dep_zapdeps` (portage/dep/dep_check.py) bins a choice that is
+/// available once its USE deps are ignored (`mydbapi_match_pkgs(atom.without_use)`)
+/// but not as it is in unsat_use_non_installed, ahead of the `other` bin of
+/// a choice with no package at all, so autounmask selects it with a USE
+/// change instead of reporting the missing first choice.
+#[test]
+fn an_any_of_choice_needing_a_use_change_comes_before_a_missing_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        "|| ( dev-libs/D dev-libs/C[bar] )",
+    );
+    add_ebuild(dir.path(), "dev-libs/C-1", "bar", "");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A"]),
+        format!(
+            "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             >=dev-libs/C-1 bar\n"
+        )
+    );
+}
+
+/// Portage `dep_zapdeps`: under --emptytree an installed choice whose ebuild
+/// is keyword-masked is not all_available and goes to other_installed, which
+/// comes after the unsat_use bins, so the choice needing a USE change wins.
+#[test]
+fn an_any_of_choice_needing_a_use_change_comes_before_an_installed_masked_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        "|| ( dev-libs/C[bar] dev-libs/D[baz] )",
+    );
+    add_unstable_ebuild(dir.path(), "dev-libs/C-1", "bar");
+    add_installed_with_use(dir.path(), "dev-libs/C-1", "bar", "");
+    add_ebuild(dir.path(), "dev-libs/D-1", "baz", "");
+
+    assert_eq!(
+        stderr(dir.path(), &["-pe", "dev-libs/A"]),
+        format!(
+            "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             >=dev-libs/D-1 baz\n"
+        )
+    );
+}
+
+/// Portage `dep_zapdeps`: a choice whose needed flag is in use.mask
+/// (`all_use_unmasked` false) goes to `other`, but it is all_available, so
+/// the first `allow_masked=False` pass still returns it before an earlier
+/// choice with no package.
+#[test]
+fn an_any_of_choice_with_a_masked_use_change_comes_before_a_missing_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("etc/portage/make.profile/use.mask"),
+        "bar\n",
+    );
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        "|| ( dev-libs/D dev-libs/C[bar] )",
+    );
+    add_ebuild(dir.path(), "dev-libs/C-1", "bar", "");
+
+    let report = stderr(dir.path(), &["-p", "dev-libs/A"]);
+    assert!(report.contains("\"dev-libs/C[bar]\""), "{report}");
+    assert!(!report.contains("\"dev-libs/D\""), "{report}");
+}
+
+/// Portage `_display_autounmask`'s `check_if_latest(pkg, check_visibility=True)`
+/// walks every db of the depgraph (ebuilds and installed packages) and skips
+/// invisible ones: a newer installed package in the slot makes the line
+/// `=cpv`, a newer keyword-masked ebuild does not count.
+#[test]
+fn a_use_change_line_counts_newer_installed_packages_but_not_masked_ebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/A-1", "", "dev-libs/B[foo]");
+    add_ebuild(dir.path(), "dev-libs/B-1", "foo", "");
+    add_installed_with_use(dir.path(), "dev-libs/B-3", "foo", "");
+    let expected = |line: &str| {
+        format!(
+            "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             {line}\n"
+        )
+    };
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A"]),
+        expected("=dev-libs/B-1 foo")
+    );
+    assert_eq!(
+        stderr(dir.path(), &["-pe", "dev-libs/A"]),
+        expected("=dev-libs/B-1 foo")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/A-1", "", "dev-libs/B[foo]");
+    add_ebuild(dir.path(), "dev-libs/B-1", "foo", "");
+    add_unstable_ebuild(dir.path(), "dev-libs/B-2", "foo");
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A"]),
+        expected(">=dev-libs/B-1 foo")
+    );
+}
+
 fn base_with_arch_implicit(root: &Path) {
     base(root);
     write(
