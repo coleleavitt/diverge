@@ -1,0 +1,40 @@
+[
+  {
+    "thread": "T512",
+    "root_cause": "For `emerge --resume` with no resume list (and for --autounmask-only), the port returned before its GLEP 42 news check, so var/lib/gentoo/news was never created. Portage's run_action runs display_news_notification before action_build (after the pretend display under --pretend), and its count_unread_news creates that directory.",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--quiet-build=y",
+        "--resume"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "T512",
+    "root_cause": "For `emerge --resume` with no resume list (and for --autounmask-only), the port returned before its GLEP 42 news check, so var/lib/gentoo/news was never created. Portage's run_action runs display_news_notification before action_build (after the pretend display under --pretend), and its count_unread_news creates that directory.",
+    "case": {
+      "kind": "merge",
+      "args": [
+        "--pretend",
+        "--resume"
+      ],
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {}
+    }
+  }
+]

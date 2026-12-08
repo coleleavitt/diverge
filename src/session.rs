@@ -808,6 +808,9 @@ impl Session {
         }
         params = params.with_protected_atoms(protected_atoms);
         if let Some(profile) = &self.profile {
+            params = params.with_system_atoms(profile.system_set.clone());
+        }
+        if let Some(profile) = &self.profile {
             params = params
                 .with_soname_provided(profile.soname_provided())
                 .expect("stacked profile soname.provided rows are valid")
@@ -4343,6 +4346,48 @@ impl Session {
         Ok(())
     }
 
+    /// run_action's GLEP 42 news check, which runs for every non-pretend
+    /// action that gets past its option checks, before action_build looks at
+    /// the request at all (so before its "nothing to resume" return too):
+    ///
+    /// ```python
+    /// # GLEP 42 says to display news *after* an emerge --pretend
+    /// if "--pretend" not in emerge_config.opts:
+    ///     uq = UserQuery(emerge_config.opts)
+    ///     if display_news_notification(emerge_config.target_config, emerge_config.opts) ...
+    /// ```
+    ///
+    /// display_news_notification returns early without FEATURES news; else
+    /// count_unread_news updates each repository's news state, which also
+    /// creates the news state directory. Under --pretend the same check runs
+    /// after the display instead.
+    fn run_action_news(&self) -> String {
+        if !self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "news")
+        {
+            return String::new();
+        }
+        match self.news_counts() {
+            Ok(counts) => crate::news::render_news_notifications(&counts),
+            Err(error) => format!("!!! News update failed: {error}\n"),
+        }
+    }
+
+    /// An action's output with the news check around it: run_action's,
+    /// before it, without --pretend; the pretend display's, after it, with
+    /// --pretend (the check pretend_streams_status makes). Either way the
+    /// update creates the news state directory, as emerge's does.
+    fn with_action_news(&self, request: &EmergeRequest, output: String) -> String {
+        let news = self.run_action_news();
+        if request.options.pretend {
+            format!("{output}{news}")
+        } else {
+            format!("{news}{output}")
+        }
+    }
+
     fn execute_merge_request(&self, request: &EmergeRequest) -> String {
         // action_build's chk_updated_cfg_files; under --ask the pretend
         // display before the question already showed it.
@@ -4351,20 +4396,7 @@ impl Session {
         } else {
             self.updated_config_notice()
         };
-        // run_action: GLEP 42 news before action_build (not under --pretend);
-        // the update also creates the news state directory.
-        let pre_news = if self
-            .configured_tokens("FEATURES")
-            .iter()
-            .any(|feature| feature == "news")
-        {
-            match self.news_counts() {
-                Ok(counts) => crate::news::render_news_notifications(&counts),
-                Err(error) => format!("!!! News update failed: {error}\n"),
-            }
-        } else {
-            String::new()
-        };
+        let pre_news = self.run_action_news();
         let changed_deps_report = self.changed_deps_report(request);
         let mut request = request.clone();
         let request = &mut request;
@@ -5180,7 +5212,7 @@ impl Session {
         let stdout = if request.options.autounmask_only.is_yes() {
             let unsupported = self.unsupported_merge_options(request, false);
             if unsupported.is_empty() {
-                self.autounmask_only_action(request)
+                self.with_action_news(request, self.autounmask_only_action(request))
             } else {
                 format!(
                     "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
@@ -5188,7 +5220,9 @@ impl Session {
                 )
             }
         } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
-            nothing_to_resume()
+            // The news check runs even when action_build finds nothing to
+            // resume.
+            self.with_action_news(request, nothing_to_resume())
         } else if let Some(report) = self.resume_fetch_report(request) {
             report
         } else if is_resume_pretend_request(request) {

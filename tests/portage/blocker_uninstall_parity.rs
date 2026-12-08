@@ -532,6 +532,51 @@ fn merge_in_another_slot_does_not_replace_a_blocked_needed_package() {
     );
 }
 
+/// A required-set atom keeps only the package it puts in the graph.
+/// `_serialize_tasks` lets a blocker uninstall an @selected member when
+/// another graph_db package still matches its atom (`for pkg in
+/// graph_db.match_pkgs(atom): if pkg == inst_pkg: continue`), and in complete
+/// mode the SetArg selects the merge in the other slot. A slotted world atom,
+/// or any matching `@system` atom ("For packages in the system set, don't
+/// take any chances"), still refuses the uninstall.
+#[test]
+fn required_set_atom_satisfied_by_another_slot_allows_the_uninstall() {
+    let available = db(&[
+        (
+            "app-misc/A-1",
+            pkg(&[("RDEPEND", "!dev-libs/B:1 dev-libs/B:2")]),
+        ),
+        ("dev-libs/B-1", pkg_slot("1", &[])),
+        ("dev-libs/B-2", pkg_slot("2", &[])),
+    ]);
+    let installed = db(&[("dev-libs/B-1", pkg_slot("1", &[]))]);
+    let params = ResolveParams::default().with_protected_atoms(["dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/B-2",
+            "app-misc/A-1",
+            "[uninstall]dev-libs/B-1",
+            "!dev-libs/B:1"
+        ]
+    );
+
+    let params = ResolveParams::default()
+        .with_protected_atoms(["dev-libs/B"])
+        .with_system_atoms(["dev-libs/B"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/B-2", "app-misc/A-1", "!dev-libs/B:1"]
+    );
+}
+
 /// `_validate_blockers` leaves an installed owner's strong blocker against
 /// a merge unsolved (`blocker.atom.blocker.overlap.forbid`) even when nothing
 /// needs the owner, and `_serialize_tasks` lists every unsolved blocker. So
