@@ -4,15 +4,15 @@
 //! `map_metadata` copies the indexes, and `merge_owned` moves a db into an
 //! empty one, only when inserting the entries one by one (`insert_entry`)
 //! would rebuild the same indexes. A db whose legacy `insert` kept a
-//! replaced cpv's old position, or that holds an unusable loaded entry, still
-//! goes through the re-insert, so its iteration order and contents are the
-//! re-inserted ones. Session loads and resolves build these dbs for the
+//! replaced cpv's old position still goes through the re-insert, so its
+//! iteration order and contents are the re-inserted ones. Session loads and resolves build these dbs for the
 //! whole tree on every run (the scale check: `emerge --pretend <pkg>` on a
 //! real host).
 
 use std::sync::Arc;
 
 use diverge::dbapi::{
+    CorruptMetadata,
     DbKind,
     LazyCandidate,
     PackageCandidate,
@@ -39,7 +39,9 @@ fn lazy(cpv: &str, repo: &str, readable: bool) -> LazyCandidate {
     let loaded = identity.clone();
     let repo = repo.to_string();
     LazyCandidate::new(identity, move || {
-        readable.then(|| PackageCandidate::new(loaded.clone(), metadata("0", &repo), 0))
+        readable
+            .then(|| PackageCandidate::new(loaded.clone(), metadata("0", &repo), 0))
+            .ok_or_else(|| Arc::new(CorruptMetadata::default()))
     })
 }
 
@@ -124,8 +126,11 @@ fn map_metadata_reinserts_a_db_whose_legacy_insert_kept_an_old_position() {
     );
 }
 
+// A corrupt ebuild (porttree aux_get raises PortageKeyError) stays out of
+// every package query after map_metadata, and stays known as corrupt for
+// get_mask_info's "corruption" mask.
 #[test]
-fn map_metadata_drops_a_loaded_unusable_entry_like_a_reinsert() {
+fn map_metadata_keeps_a_loaded_corrupt_entry_out_of_queries() {
     let mut db = PackageDb::new();
     db.insert_lazy(lazy("sys-libs/beta-1", "main", false));
     db.insert_lazy(lazy("sys-libs/beta-2", "main", true));
@@ -137,6 +142,11 @@ fn map_metadata_drops_a_loaded_unusable_entry_like_a_reinsert() {
     );
     assert_eq!(view(&mapped).0, ["sys-libs/beta-2"]);
     assert_eq!(mapped.candidate_count(), 1);
+    assert!(
+        mapped
+            .corrupt_ebuild("sys-libs/beta-1", Some("main"))
+            .is_some()
+    );
 }
 
 #[test]

@@ -17,12 +17,12 @@
 //! - `research/portage/lib/portage/tests/dbapi/test_fakedbapi.py`
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::atom::Atom;
 use crate::dep::{DepError, SonameAtom, parse_soname_deps};
@@ -504,6 +504,47 @@ impl PackageCandidate {
     }
 }
 
+/// An ebuild whose metadata could not be generated. Portage's `aux_get`
+/// raises `PortageKeyError` for it (porttree.py `async_aux_get`: the metadata
+/// phase failed), so the depgraph never builds a `Package` for it and
+/// `get_mask_info` masks it as "corruption".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CorruptMetadata {
+    /// What the failed depend phase wrote to stderr: bash's own messages and
+    /// the `die` report. Empty when no depend phase ran.
+    pub depend_phase_output: String,
+}
+
+/// What the depend phases Portage runs during one emerge command print, with
+/// its `portdbapi._broken_ebuilds`. Clones share one log, as one emerge
+/// process shares one portdbapi and one stderr ([`PackageDb::depend_phase_log`]).
+#[derive(Debug, Clone, Default)]
+pub struct DependPhaseLog(Arc<Mutex<DependPhaseLogState>>);
+
+#[derive(Debug, Default)]
+struct DependPhaseLogState {
+    output: String,
+    broken_ebuilds: BTreeSet<PackageIdentity>,
+}
+
+impl DependPhaseLog {
+    /// `portdbapi.async_aux_get` on a corrupt ebuild: the first call runs its
+    /// metadata phase, which prints the failure, and adds the ebuild to
+    /// `_broken_ebuilds`; every later call raises `PortageKeyError` at once,
+    /// printing nothing.
+    pub fn aux_get(&self, identity: &PackageIdentity, corrupt: &CorruptMetadata) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.broken_ebuilds.insert(identity.clone()) {
+            state.output.push_str(&corrupt.depend_phase_output);
+        }
+    }
+
+    /// Takes what was printed since the last call.
+    pub fn take_output(&self) -> String {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner).output)
+    }
+}
+
 /// A package candidate whose metadata is computed on first use.
 ///
 /// Portage's `portdbapi` lists an ebuild repository's cpvs from the ebuild
@@ -511,17 +552,18 @@ impl PackageCandidate {
 /// `aux_get` asks for it, so a run touches the metadata of the packages it
 /// visits and nothing else. A lazy candidate keeps that shape: its identity is
 /// known up front, and `load` evaluates the metadata once, on the first query
-/// that needs it. A load that yields `None` (metadata that cannot be
-/// evaluated) leaves the candidate out of every query, exactly as if it had
-/// never been inserted.
+/// that needs it. A load that fails (metadata that cannot be generated) keeps
+/// the [`CorruptMetadata`] but leaves the candidate out of every package
+/// query, as Portage skips a cpv whose `aux_get` raises; only
+/// [`PackageDb::corrupt_matches`] and [`PackageDb::corrupt_ebuild`] see it.
 ///
 /// Lazy candidates are repository ebuilds; their metadata never carries the
 /// built-package `PROVIDES` key, which lets SONAME matching skip them without
 /// evaluating them.
 pub struct LazyCandidate {
     identity: PackageIdentity,
-    load: Box<dyn Fn() -> Option<PackageCandidate> + Send + Sync>,
-    cell: OnceLock<Option<PackageCandidate>>,
+    load: Box<dyn Fn() -> Result<PackageCandidate, Arc<CorruptMetadata>> + Send + Sync>,
+    cell: OnceLock<Result<PackageCandidate, Arc<CorruptMetadata>>>,
 }
 
 impl LazyCandidate {
@@ -529,7 +571,7 @@ impl LazyCandidate {
     /// The loaded candidate must carry the same identity.
     pub fn new(
         identity: PackageIdentity,
-        load: impl Fn() -> Option<PackageCandidate> + Send + Sync + 'static,
+        load: impl Fn() -> Result<PackageCandidate, Arc<CorruptMetadata>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             identity,
@@ -543,8 +585,9 @@ impl LazyCandidate {
         &self.identity
     }
 
-    /// Loads (once) and returns the candidate, or `None` when it is unusable.
-    pub fn get(&self) -> Option<&PackageCandidate> {
+    /// Loads (once) and returns the candidate, or why its metadata could not
+    /// be generated.
+    pub fn loaded(&self) -> Result<&PackageCandidate, &Arc<CorruptMetadata>> {
         self.cell
             .get_or_init(|| {
                 let mut candidate = (self.load)()?;
@@ -554,9 +597,14 @@ impl LazyCandidate {
                     .repo
                     .clone_from(&candidate.identity.repository);
                 candidate.refresh_matcher();
-                Some(candidate)
+                Ok(candidate)
             })
             .as_ref()
+    }
+
+    /// Loads (once) and returns the candidate, or `None` when it is unusable.
+    pub fn get(&self) -> Option<&PackageCandidate> {
+        self.loaded().ok()
     }
 
     fn is_loaded(&self) -> bool {
@@ -603,6 +651,13 @@ impl Entry {
         match self {
             Self::Lazy(lazy) if !lazy.is_loaded() => Some(Arc::clone(lazy)),
             _ => None,
+        }
+    }
+
+    fn corrupt(&self) -> Option<&CorruptMetadata> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Lazy(lazy) => lazy.loaded().err().map(Arc::as_ref),
         }
     }
 }
@@ -658,6 +713,7 @@ pub struct PackageDb {
     by_cpv: BTreeMap<String, Vec<usize>>,
     by_cp: BTreeMap<String, Vec<String>>,
     cpv_order: Vec<String>,
+    depend_phase_log: DependPhaseLog,
 }
 
 impl PackageDb {
@@ -735,17 +791,24 @@ impl PackageDb {
         if let Some(mapped) = self.map_metadata_in_place(&edit) {
             return mapped;
         }
-        let mut mapped = PackageDb::new();
+        let mut mapped = PackageDb {
+            depend_phase_log: self.depend_phase_log.clone(),
+            ..PackageDb::new()
+        };
         for entry in &self.entries {
             match entry {
                 Entry::Lazy(lazy) if !lazy.is_loaded() => {
                     let source = Arc::clone(lazy);
                     let edit = Arc::clone(&edit);
                     mapped.insert_lazy(LazyCandidate::new(lazy.identity().clone(), move || {
-                        let mut candidate = source.get()?.clone();
+                        let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
                         edit(&mut candidate.metadata);
-                        Some(candidate)
+                        Ok(candidate)
                     }));
+                }
+                // A corrupt ebuild stays listed, with no metadata to edit.
+                Entry::Lazy(lazy) if lazy.loaded().is_err() => {
+                    mapped.insert_entry(Entry::Lazy(Arc::clone(lazy)));
                 }
                 _ => {
                     let Some(candidate) = entry.get() else {
@@ -761,7 +824,7 @@ impl PackageDb {
     }
 
     /// [`Self::map_metadata`] without re-inserting every entry: when every
-    /// entry maps to an entry (no loaded entry is unusable) and
+    /// entry maps to an entry (a corrupt ebuild maps to itself) and
     /// [`Self::cpv_order_follows_entries`], inserting the mapped entries one
     /// by one into a new db reproduces this db's indexes exactly, so they are
     /// copied instead. Returns `None` otherwise, and the caller re-inserts.
@@ -781,12 +844,13 @@ impl PackageDb {
                     Entry::Lazy(Arc::new(LazyCandidate::new(
                         lazy.identity().clone(),
                         move || {
-                            let mut candidate = source.get()?.clone();
+                            let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
                             edit(&mut candidate.metadata);
-                            Some(candidate)
+                            Ok(candidate)
                         },
                     )))
                 }
+                Entry::Lazy(lazy) if lazy.loaded().is_err() => Entry::Lazy(Arc::clone(lazy)),
                 _ => {
                     let mut candidate = entry.get()?.clone();
                     edit(&mut candidate.metadata);
@@ -805,7 +869,15 @@ impl PackageDb {
             by_cpv: self.by_cpv.clone(),
             by_cp: self.by_cp.clone(),
             cpv_order: self.cpv_order.clone(),
+            depend_phase_log: self.depend_phase_log.clone(),
         })
+    }
+
+    /// The log of this tree's depend phases: shared by its clones and by
+    /// the dbs [`Self::map_metadata`] derives from it, as they all stand for
+    /// one portdbapi.
+    pub fn depend_phase_log(&self) -> &DependPhaseLog {
+        &self.depend_phase_log
     }
 
     /// Removes a package by cpv (mirrors `fakedbapi.cpv_remove`).
@@ -998,6 +1070,74 @@ impl PackageDb {
     pub fn cpv_matches_atom(&self, cpv: &str, atom: &Atom) -> bool {
         self.selected_candidate(cpv)
             .is_some_and(|candidate| candidate_matches(atom, candidate.as_candidate()))
+    }
+
+    /// The corrupt ebuilds (see [`CorruptMetadata`]) whose cpv matches `atom`,
+    /// highest version first: the cpvs depgraph `_iter_match_pkgs_atom` hands
+    /// to `aux_get` (`match_from_list(atom_exp, [cpv])` on the bare cpv from
+    /// `cp_list`, so only the version and the atom's repository restrict
+    /// them, never the slot or USE deps). A cpv with a usable candidate in
+    /// the atom's repository scope is not listed: queries select that one.
+    /// Wildcard atoms list nothing.
+    pub fn corrupt_matches(&self, atom: &Atom) -> Vec<(&PackageIdentity, &CorruptMetadata)> {
+        if atom.category.contains('*') || atom.package.contains('*') {
+            return Vec::new();
+        }
+        let mut cpv_only = atom.clone();
+        cpv_only.slot = None;
+        cpv_only.use_deps = None;
+        let in_scope =
+            |identity: &PackageIdentity| atom.repo.is_none() || identity.repository == atom.repo;
+        let mut matched = Vec::new();
+        for cpv in self.by_cp.get(&atom.cp()).into_iter().flatten() {
+            let entries = self.by_cpv[cpv]
+                .iter()
+                .map(|index| &self.entries[*index])
+                .filter(|entry| in_scope(entry.identity()))
+                .collect::<Vec<_>>();
+            if entries.iter().any(|entry| entry.get().is_some()) {
+                continue;
+            }
+            for entry in entries {
+                let Some(corrupt) = entry.corrupt() else {
+                    continue;
+                };
+                let identity = entry.identity();
+                let candidate = MatchCandidate {
+                    repo: identity.repository.clone(),
+                    ..MatchCandidate::new(cpv.clone())
+                };
+                if candidate_matches(&cpv_only, &candidate) {
+                    matched.push((identity, corrupt));
+                }
+            }
+        }
+        matched.sort_by(|(left, _), (right, _)| cpv_cmp(&right.cpv, &left.cpv));
+        matched
+    }
+
+    /// The corrupt ebuild stored for `cpv` in `repo` (any repository when
+    /// `None`) when `cpv` has no usable candidate there: the ebuild
+    /// `portdb.findname2(cpv, myrepo=repo)` names, whose metadata phase
+    /// fails.
+    pub fn corrupt_ebuild(
+        &self,
+        cpv: &str,
+        repo: Option<&str>,
+    ) -> Option<(&PackageIdentity, &CorruptMetadata)> {
+        let entries = self
+            .by_cpv
+            .get(cpv)?
+            .iter()
+            .map(|index| &self.entries[*index])
+            .filter(|entry| repo.is_none() || entry.identity().repository.as_deref() == repo)
+            .collect::<Vec<_>>();
+        if entries.iter().any(|entry| entry.get().is_some()) {
+            return None;
+        }
+        entries
+            .into_iter()
+            .find_map(|entry| entry.corrupt().map(|corrupt| (entry.identity(), corrupt)))
     }
 
     /// Loads the pending lazy entries of `cpvs` concurrently (see

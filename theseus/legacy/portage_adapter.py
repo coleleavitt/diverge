@@ -242,8 +242,6 @@ def emerge_env(eprefix, repositories):
 def normalize(text, eprefix):
     """The tree's path and wall-clock timings are not behavior."""
     text = text.replace(eprefix, "${EPREFIX}")
-    # The dot spinner prints a dot per stretch of work: its length is timing.
-    text = re.sub(r"Calculating dependencies  \.+ done!", "Calculating dependencies  ... done!", text)
     return re.sub(r"took [0-9]+(\.[0-9]+)? s", "took ? s", text)
 
 
