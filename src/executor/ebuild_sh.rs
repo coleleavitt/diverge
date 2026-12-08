@@ -2538,6 +2538,14 @@ impl EbuildSpawner {
         if build_dir == Path::new("/") {
             return Err("refusing to use / as PORTAGE_BUILDDIR".to_string());
         }
+        // EbuildPhase._async_start: ensure_dirs(PORTAGE_BUILDDIR/empty) for
+        // every phase with a build dir (EbuildPhase.py:161-175); ebuild.sh
+        // starts there, and _post_phase_emptydir_cleanup removes it.
+        if !matches!(phase, Phase::Clean | Phase::Depend) {
+            let empty = build_dir.join("empty");
+            std::fs::create_dir_all(&empty)
+                .map_err(|error| format!("could not create {}: {error}", empty.display()))?;
+        }
         let validate_image =
             matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package).then_some("D");
         for key in ["WORKDIR", "T"].into_iter().chain(validate_image) {
@@ -3407,16 +3415,22 @@ impl EbuildSpawner {
         Ok((log, build_log))
     }
 
-    /// EbuildPhase._start for the setup phase: the header that starts a
-    /// build's log (einfo lines, written to the log only), "Package" with
-    /// the slot, "Repository" when there is one, the package's USE (sorted,
-    /// as PORTAGE_USE is) and the enabled FEATURES of _features_display, in
-    /// that tuple's order. The log starts over with it, as the clean phase
-    /// before setup removes the old one.
-    fn write_setup_header(&self, env: &BTreeMap<String, String>) -> Result<(), String> {
-        const FEATURES_DISPLAY: [&str; 19] = [
+    /// EbuildPhase._async_start for the nofetch, pretend and setup phases
+    /// (EbuildPhase.py:177-219): the header einfo lines, written to the log
+    /// only, "Package" with the slot, "Repository" when there is one, the
+    /// package's USE (sorted, as PORTAGE_USE is) and the enabled FEATURES of
+    /// _features_display (:117-139), in that tuple's order. For setup the log
+    /// starts over with it, as the clean phase before setup removes the old
+    /// one; the other phases append.
+    fn write_setup_header(
+        &self,
+        env: &BTreeMap<String, String>,
+        starts_log: bool,
+    ) -> Result<(), String> {
+        const FEATURES_DISPLAY: [&str; 21] = [
             "ccache",
             "compressdebug",
+            "dedupdebug",
             "distcc",
             "fakeroot",
             "installsources",
@@ -3425,6 +3439,7 @@ impl EbuildSpawner {
             "network-sandbox",
             "network-sandbox-proxy",
             "nostrip",
+            "packdebug",
             "preserve-libs",
             "sandbox",
             "selinux",
@@ -3472,7 +3487,7 @@ impl EbuildSpawner {
             })?;
         }
         let header = self.filter_log(env, header.as_bytes())?;
-        self.log_bytes(env, &log, &header, false)
+        self.log_bytes(env, &log, &header, !starts_log)
     }
 
     fn append_build_log(
@@ -3850,8 +3865,10 @@ impl EbuildSpawner {
             }
         };
         Self::configure_build_log_path(&mut phase_env);
-        if phase == Phase::PkgSetup
-            && let Err(error) = self.write_setup_header(&phase_env)
+        if matches!(
+            phase,
+            Phase::PkgNofetch | Phase::PkgPretend | Phase::PkgSetup
+        ) && let Err(error) = self.write_setup_header(&phase_env, phase == Phase::PkgSetup)
         {
             return PhaseOutcome {
                 phase,
@@ -4019,6 +4036,11 @@ __diverge_compute_A() {
 	A=${files[*]}
 	export A
 }
+# ebuild.sh:204-213: start in the empty build-dir subdirectory (EAPI 8
+# requires an empty directory), so ${PWD} is sane.
+if [[ -d ${PORTAGE_BUILDDIR}/empty ]]; then
+	cd "${PORTAGE_BUILDDIR}/empty" || die
+fi
 trap __diverge_on_exit EXIT
 __diverge_enable_unprivileged_ownership
 if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
@@ -4280,6 +4302,8 @@ __diverge_record_exit
         });
         drop(capture);
         let _ = std::fs::remove_file(&capture_path);
+        // _post_phase_emptydir_cleanup (doebuild.py:2501-2503).
+        let _ = std::fs::remove_dir_all(build_dir.join("empty"));
 
         match output {
             Ok(out) => {

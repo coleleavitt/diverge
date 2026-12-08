@@ -137,6 +137,8 @@ pub enum FailedStage {
     #[default]
     Build,
     Install,
+    /// Its pkg_pretend (Scheduler._run_pkg_pretend), before any task.
+    Pretend,
 }
 
 /// The result of executing a merge plan (see [`Session::merge_action`]).
@@ -174,6 +176,20 @@ pub struct MergeReport {
     /// `--resume`: the resume list was loaded (action_build's resume
     /// branch), and the packages resume_depgraph dropped from it.
     pub resume: Option<Vec<DroppedResumeTask>>,
+    /// The pkg_pretend runs (Scheduler._run_pkg_pretend), in the order
+    /// their results were emitted.
+    pub pretended: Vec<PretendResult>,
+}
+
+/// One `_emit_pkg_pretend_result`: the package, what its pkg_pretend wrote
+/// to stdout, and whether it failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PretendResult {
+    pub cpv: String,
+    pub output: String,
+    /// Set when the pkg_pretend failed: its build log
+    /// (`_record_pkg_failure`'s build_log).
+    pub failed: Option<Option<PathBuf>>,
 }
 
 /// One package's entry in the elog echo module's summary (mod_echo's
@@ -4824,6 +4840,13 @@ impl Session {
             {
                 self.render_merge_failure(request, report)
             }
+            Ok(report)
+                if report.failed.is_some()
+                    && report.failed_stage == FailedStage::Pretend
+                    && !request.options.keep_going =>
+            {
+                self.render_pretend_failure(request, report)
+            }
             _ => render_merge(result),
         };
         output.push_str(&changed_deps_report);
@@ -4855,7 +4878,8 @@ impl Session {
             out.push('\n');
             return out;
         }
-        out.push_str(">>> Verifying ebuild manifests\n");
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
         for (index, cpv) in report.merged.iter().enumerate() {
             let repo = self
@@ -4929,7 +4953,8 @@ impl Session {
     /// failed package's elog messages.
     fn render_merge_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(">>> Verifying ebuild manifests\n");
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
         let repo_of = |cpv: &str| {
             self.available
@@ -4986,6 +5011,61 @@ impl Session {
             {
                 out.push_str(&read_failure_log(log_path));
             }
+        }
+        out.push_str(&self.render_post_emerge(report));
+        out
+    }
+
+    /// Scheduler._emit_pkg_pretend_result for each pkg_pretend, in mergelist
+    /// order: the "Running pre-merge checks for <cpv>" status message, the
+    /// phase's output, and for a failed one _record_pkg_failure's
+    /// _failed_pkg_msg (Scheduler.py:1008-1034, 1083-1086, 1352-1366).
+    fn render_pkg_pretend(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        let mut out = String::new();
+        for result in &report.pretended {
+            out.push_str(&status_msg(
+                request,
+                &format!("Running pre-merge checks for {}", result.cpv),
+            ));
+            out.push_str(&result.output);
+            if let Some(log) = &result.failed {
+                let message = failed_pkg_msg(
+                    &result.cpv,
+                    &crate::cli::program_name(),
+                    "for",
+                    &self.target_root(),
+                    locate_failure_log(log.as_deref()),
+                );
+                for line in message.lines() {
+                    out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                }
+            }
+        }
+        out
+    }
+
+    /// What emerge prints when a pkg_pretend fails (no --keep-going):
+    /// Scheduler._merge returns _run_pkg_pretend's FAILURE before any task
+    /// starts (Scheduler.py:1968-1969), so after the manifest check come
+    /// only the pretend results; then Scheduler.merge, in background mode
+    /// with one failed package, writes its whole log (:1541-1578), and
+    /// post_emerge follows. The job status display never started, so no
+    /// newline precedes the log.
+    fn render_pretend_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        let mut out = merge_preamble(request, report);
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
+        let failed: Vec<&PretendResult> = report
+            .pretended
+            .iter()
+            .filter(|result| result.failed.is_some())
+            .collect();
+        if scheduler_background(&request.options)
+            && let [result] = failed.as_slice()
+            && let Some(log_path) =
+                locate_failure_log(result.failed.as_ref().and_then(Option::as_deref))
+        {
+            out.push_str(&read_failure_log(log_path));
         }
         out.push_str(&self.render_post_emerge(report));
         out
@@ -7475,15 +7555,52 @@ impl Session {
                 }
             }
         }
+        // Scheduler._merge runs _run_pkg_pretend before any task (the
+        // --fetchonly return above stands for its `if not
+        // self._build_opts.fetchonly`); a failure returns FAILURE
+        // (Scheduler.py:1949-1969). With --keep-going, Scheduler.merge drops
+        // the failed packages, recalculates the resume list and runs _merge
+        // again, so the remaining pkg_pretends run again (:1483-1519).
+        let mut unavailable_cpvs = HashSet::new();
+        let mut pretend = MergeReport::default();
+        loop {
+            let pending: Vec<String> = mergelist
+                .iter()
+                .filter(|cpv| {
+                    !unavailable_cpvs.contains(*cpv)
+                        && !self.cpv_depends_on_unavailable(cpv, &unavailable_cpvs, request)
+                })
+                .cloned()
+                .collect();
+            let failed = self.run_pkg_pretend(
+                request,
+                &pending,
+                &plan,
+                spawner,
+                &build_root,
+                &mut pretend,
+                &mut unavailable_cpvs,
+            )?;
+            if !failed || !keep_going {
+                break;
+            }
+        }
+        let pretend_failed = pretend.failed.is_some();
+        // Scheduler.merge with --keep-going removes the failed packages from
+        // the merge list before it runs _merge again.
+        let mergelist: Vec<String> = mergelist
+            .into_iter()
+            .filter(|cpv| !(keep_going && unavailable_cpvs.contains(cpv)))
+            .collect();
         let source_mergelist = mergelist
             .iter()
             .filter(|cpv| !binary_images.contains_key(*cpv))
             .cloned()
             .collect::<Vec<_>>();
-        self.prepare_build_dirs(&source_mergelist, &build_root)?;
-        let mut report = if source_mergelist.is_empty() {
+        let mut report = if source_mergelist.is_empty() || (pretend_failed && !keep_going) {
             MergeReport::default()
         } else {
+            self.prepare_build_dirs(&source_mergelist, &build_root)?;
             crate::session_fetch::fetch_only(
                 self,
                 &plan.resolve_params,
@@ -7496,6 +7613,11 @@ impl Session {
             )?
         };
 
+        report.pretended = pretend.pretended;
+        report.failed = pretend.failed;
+        report.failed_stage = pretend.failed_stage;
+        report.failed_log = pretend.failed_log;
+        report.elog = pretend.elog;
         report.total = mergelist.len();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
@@ -7552,14 +7674,17 @@ impl Session {
                 })
                 .collect()
         };
-        let mut unavailable_cpvs = HashSet::new();
         let jobs = self.tmpdir_gated_job_count(&request.options, &build_root);
         let parallel_factory = if planned_uninstalls.is_empty() {
             spawner_factory.as_mut()
         } else {
             None
         };
-        let (scheduler_error, scheduler_cancellation) = if let Some(factory) = parallel_factory {
+        let (scheduler_error, scheduler_cancellation) = if pretend_failed && !keep_going {
+            // Nothing ran: the whole list stays for --resume.
+            report.remaining = mergelist.clone();
+            (None, None)
+        } else if let Some(factory) = parallel_factory {
             self.run_parallel_merge_loop(
                 request,
                 &mergelist,
@@ -7598,6 +7723,10 @@ impl Session {
                     }
                     ResolverPlanItem::Merge(item) => &item.cpv,
                 };
+                // A package whose pkg_pretend failed left the merge list.
+                if !mergelist.contains(cpv) {
+                    continue;
+                }
                 let index = merge_index;
                 merge_index += 1;
                 if keep_going && self.cpv_depends_on_unavailable(cpv, &unavailable_cpvs, request) {
@@ -7709,6 +7838,167 @@ impl Session {
         }
         self.persist_merged_security_advisories(request, &report.merged)?;
         Ok(report)
+    }
+
+    /// Scheduler._pkg_needs_pretend (Scheduler.py:938-944) for a merge task:
+    /// EAPI other than 0-3 and "pretend" in DEFINED_PHASES.
+    fn pkg_needs_pretend(&self, cpv: &str) -> bool {
+        self.available.metadata(cpv).is_some_and(|metadata| {
+            !matches!(
+                metadata.eapi.as_deref().unwrap_or("0"),
+                "0" | "1" | "2" | "3"
+            ) && metadata
+                .raw("DEFINED_PHASES")
+                .unwrap_or_default()
+                .split_whitespace()
+                .any(|phase| phase == "pretend")
+        })
+    }
+
+    /// One `_run_pkg_pretend` pass over `mergelist` (Scheduler.py:946-1006,
+    /// 1046-1350), run serially: with several jobs Portage runs the phases
+    /// concurrently but emits each result in mergelist order, which is what
+    /// the output shows. For each package that needs it: the clean phase
+    /// when its build dir exists (bug #390711), prepare_build_dirs,
+    /// REPLACING_VERSIONS, the pretend phase, elog_process, and the clean
+    /// phase after a success. Without buffering (one job) the phase output
+    /// goes to stdout as the phase writes it; buffered, PORTAGE_LOG_FILE
+    /// points at a capture file, so the replayed output is what the log got
+    /// (the header EbuildPhase writes for the pretend phase included).
+    /// A failure is recorded as _record_pkg_failure does. Returns whether a
+    /// pkg_pretend failed.
+    ///
+    /// `_check_temp_dir` (:1098-1102) has no counterpart: the session
+    /// creates the build dirs under PORTAGE_TMPDIR and fails the merge when
+    /// it cannot. Binary packages run the pkg_pretend of the ebuild their
+    /// phases use here (the plan's phase context), as their preinst and
+    /// postinst do; the port does not unpack a binpkg's build-info for
+    /// phases.
+    #[allow(clippy::too_many_arguments)]
+    fn run_pkg_pretend(
+        &self,
+        request: &EmergeRequest,
+        mergelist: &[String],
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+        spawner: &mut dyn crate::executor::PhaseSpawner,
+        build_root: &Path,
+        report: &mut MergeReport,
+        failed_cpvs: &mut HashSet<String>,
+    ) -> Result<bool, SessionError> {
+        use crate::executor::Phase;
+
+        let pretend_pkgs: Vec<&String> = mergelist
+            .iter()
+            .filter(|cpv| self.pkg_needs_pretend(cpv))
+            .collect();
+        // max_jobs is True (unlimited) for --jobs without a count;
+        // buffered = max(1, min(max_jobs, len(pretend_pkgs))) > 1.
+        let max_jobs = if request.options.jobs.is_none() && request.options.jobs_auto.is_yes() {
+            pretend_pkgs.len()
+        } else {
+            requested_job_count(&request.options)
+        };
+        let buffered = max_jobs.min(pretend_pkgs.len()) > 1;
+        let session_environment = self.phase_environment_for_request(request);
+        let mut failed = false;
+        for cpv in pretend_pkgs {
+            let context = plan.phase_context(cpv);
+            if build_root.join(cpv).is_dir() {
+                spawner.run_phase(Phase::Clean, &context.environment(Phase::Clean));
+            }
+            self.prepare_build_dirs(std::slice::from_ref(cpv), build_root)?;
+            let package_environment =
+                self.package_phase_environment(&context, session_environment.clone());
+            let build_log = package_environment
+                .as_ref()
+                .and_then(crate::executor::ebuild_sh::build_log_file);
+            let log_start = build_log
+                .as_deref()
+                .and_then(|log| std::fs::metadata(log).ok())
+                .map_or(0, |metadata| metadata.len());
+            let mut environment = context.environment(Phase::PkgPretend);
+            environment.insert(
+                "REPLACING_VERSIONS".to_string(),
+                self.replacing_versions(cpv).join(" "),
+            );
+            let outcome = spawner.run_phase(Phase::PkgPretend, &environment);
+            let output = if buffered {
+                build_log
+                    .as_deref()
+                    .and_then(|log| std::fs::read(log).ok())
+                    .map(|bytes| {
+                        let start = usize::try_from(log_start).unwrap_or(usize::MAX);
+                        String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::fs::read(
+                    context
+                        .dirs
+                        .temp_dir
+                        .join(format!("{}.log", Phase::PkgPretend.func_name())),
+                )
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
+            };
+            // portage.elog.elog_process(x.cpv, settings)
+            if let Some(environment) = &package_environment {
+                self.record_elog(report, cpv, environment);
+            }
+            if outcome.success {
+                spawner.run_phase(Phase::Clean, &context.environment(Phase::Clean));
+                report.pretended.push(PretendResult {
+                    cpv: cpv.clone(),
+                    output,
+                    failed: None,
+                });
+            } else {
+                failed = true;
+                record_failed_package(
+                    report,
+                    failed_cpvs,
+                    cpv,
+                    FailedStage::Pretend,
+                    package_environment.as_ref(),
+                );
+                report.pretended.push(PretendResult {
+                    cpv: cpv.clone(),
+                    output,
+                    failed: Some(build_log),
+                });
+            }
+        }
+        Ok(failed)
+    }
+
+    /// REPLACING_VERSIONS as _run_pkg_pretend_one sets it (Scheduler.py:
+    /// 1296-1302): the versions of the installed packages matching the slot
+    /// atom or `=cpv`, in the order of the Python set they are joined from.
+    fn replacing_versions(&self, cpv: &str) -> Vec<String> {
+        let (cp, _) = crate::version::split_cpv(cpv);
+        let slot = self
+            .available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.slot.clone())
+            .unwrap_or_else(|| "0".to_string());
+        let versions: Vec<String> = self
+            .installed
+            .cpv_all()
+            .into_iter()
+            .filter(|installed| {
+                let (installed_cp, _) = crate::version::split_cpv(installed);
+                installed_cp == cp
+                    && (installed == cpv
+                        || self
+                            .installed
+                            .metadata(installed)
+                            .and_then(|metadata| metadata.slot.as_deref())
+                            .unwrap_or("0")
+                            == slot)
+            })
+            .filter_map(|installed| crate::version::split_cpv(&installed).1)
+            .collect();
+        crate::pyset::str_set_order(&versions)
     }
 
     /// A package whose build failed: recorded like any failed merge, and,
@@ -11607,6 +11897,18 @@ fn locate_failure_log(build_log: Option<&Path>) -> Option<&Path> {
     let log_path = build_log.filter(|path| !path.as_os_str().is_empty())?;
     let log_size = std::fs::metadata(log_path).ok()?.len();
     (log_size != 0).then_some(log_path)
+}
+
+/// Scheduler._status_msg as the status display prints a message: ">>> " and
+/// a newline, after an empty line outside background mode
+/// (Scheduler.py:2604-2617: `if not self._background: writemsg_level("\n")`).
+fn status_msg(request: &EmergeRequest, msg: &str) -> String {
+    let newline = if scheduler_background(&request.options) {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{newline}>>> {msg}\n")
 }
 
 /// Scheduler._failed_pkg_msg, as the status display prints each message
