@@ -388,7 +388,21 @@ pub struct PackageMetadata {
     pub deps: BTreeMap<String, String>,
 }
 
+/// The metadata key that marks a binary package's metadata (set by
+/// [`PackageMetadata::mark_binary`] when a binary candidate is built).
+const BINARY_MARKER: &str = "__DIVERGE_BINARY";
+
 impl PackageMetadata {
+    /// Whether this is a binary package's metadata.
+    pub(crate) fn is_binary(&self) -> bool {
+        self.raw(BINARY_MARKER) == Some("1")
+    }
+
+    /// Marks this metadata as a binary package's.
+    pub(crate) fn mark_binary(&mut self) {
+        self.deps.insert(BINARY_MARKER.to_string(), "1".to_string());
+    }
+
     /// Borrows one raw string metadata value.
     pub fn raw(&self, key: &str) -> Option<&str> {
         self.deps.get(key).map(String::as_str)
@@ -484,9 +498,19 @@ impl PackageCandidate {
         &self.matcher
     }
 
+    /// Makes a candidate stored under `identity` consistent with it: the
+    /// metadata repo is the identity's repository and the matcher view is
+    /// rebuilt. Every stored candidate, ready or loaded lazily, goes
+    /// through this.
+    fn normalize(&mut self, identity: PackageIdentity) {
+        self.identity = identity;
+        self.metadata.repo.clone_from(&self.identity.repository);
+        self.refresh_matcher();
+    }
+
     fn refresh_matcher(&mut self) {
         let built = matches!(self.identity.source, DbKind::Installed | DbKind::Binary)
-            || crate::depgraph::is_binary_metadata(&self.metadata);
+            || self.metadata.is_binary();
         let iuse = self
             .metadata
             .valid_iuse(built)
@@ -606,12 +630,7 @@ impl LazyCandidate {
         self.cell
             .get_or_init(|| {
                 let mut candidate = (self.load)()?;
-                candidate.identity = self.identity.clone();
-                candidate
-                    .metadata
-                    .repo
-                    .clone_from(&candidate.identity.repository);
-                candidate.refresh_matcher();
+                candidate.normalize(self.identity.clone());
                 Ok(candidate)
             })
             .as_ref()
@@ -680,6 +699,39 @@ impl Entry {
         match self {
             Self::Ready(_) => None,
             Self::Lazy(lazy) => lazy.loaded().err().map(Arc::as_ref),
+        }
+    }
+}
+
+/// One entry of [`PackageDb::map_metadata`] with `edit` applied: a pending
+/// lazy entry stays lazy (`edit` runs when it loads), a corrupt one maps to
+/// itself, and a usable one is edited and normalized again. `None` for an
+/// entry with no usable candidate otherwise.
+fn map_entry(
+    entry: &Entry,
+    edit: &Arc<dyn Fn(&mut PackageMetadata) + Send + Sync>,
+) -> Option<Entry> {
+    match entry {
+        Entry::Lazy(lazy) if !lazy.is_loaded() => {
+            let source = Arc::clone(lazy);
+            let edit = Arc::clone(edit);
+            Some(Entry::Lazy(Arc::new(LazyCandidate::new(
+                lazy.identity().clone(),
+                lazy.priority,
+                move || {
+                    let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
+                    edit(&mut candidate.metadata);
+                    Ok(candidate)
+                },
+            ))))
+        }
+        Entry::Lazy(lazy) if lazy.loaded().is_err() => Some(Entry::Lazy(Arc::clone(lazy))),
+        _ => {
+            let mut candidate = entry.get()?.clone();
+            edit(&mut candidate.metadata);
+            let identity = candidate.identity.clone();
+            candidate.normalize(identity);
+            Some(Entry::Ready(candidate))
         }
     }
 }
@@ -774,11 +826,8 @@ impl PackageDb {
     /// Inserts or replaces one exact package identity while retaining sibling
     /// repositories, roots, sources, and binary BUILD_ID instances.
     pub fn insert_candidate(&mut self, mut candidate: PackageCandidate) {
-        candidate
-            .metadata
-            .repo
-            .clone_from(&candidate.identity.repository);
-        candidate.refresh_matcher();
+        let identity = candidate.identity.clone();
+        candidate.normalize(identity);
         self.insert_entry(Entry::Ready(candidate));
     }
 
@@ -821,34 +870,12 @@ impl PackageDb {
             preferred: self.preferred.clone(),
             ..PackageDb::new()
         };
-        for entry in &self.entries {
-            match entry {
-                Entry::Lazy(lazy) if !lazy.is_loaded() => {
-                    let source = Arc::clone(lazy);
-                    let edit = Arc::clone(&edit);
-                    mapped.insert_lazy(LazyCandidate::new(
-                        lazy.identity().clone(),
-                        lazy.priority,
-                        move || {
-                            let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
-                            edit(&mut candidate.metadata);
-                            Ok(candidate)
-                        },
-                    ));
-                }
-                // A corrupt ebuild stays listed, with no metadata to edit.
-                Entry::Lazy(lazy) if lazy.loaded().is_err() => {
-                    mapped.insert_entry(Entry::Lazy(Arc::clone(lazy)));
-                }
-                _ => {
-                    let Some(candidate) = entry.get() else {
-                        continue;
-                    };
-                    let mut candidate = candidate.clone();
-                    edit(&mut candidate.metadata);
-                    mapped.insert_candidate(candidate);
-                }
-            }
+        for entry in self
+            .entries
+            .iter()
+            .filter_map(|entry| map_entry(entry, &edit))
+        {
+            mapped.insert_entry(entry);
         }
         mapped
     }
@@ -865,35 +892,11 @@ impl PackageDb {
         if !self.cpv_order_follows_entries() {
             return None;
         }
-        let mut entries = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            entries.push(match entry {
-                Entry::Lazy(lazy) if !lazy.is_loaded() => {
-                    let source = Arc::clone(lazy);
-                    let edit = Arc::clone(edit);
-                    Entry::Lazy(Arc::new(LazyCandidate::new(
-                        lazy.identity().clone(),
-                        lazy.priority,
-                        move || {
-                            let mut candidate = source.loaded().map_err(Arc::clone)?.clone();
-                            edit(&mut candidate.metadata);
-                            Ok(candidate)
-                        },
-                    )))
-                }
-                Entry::Lazy(lazy) if lazy.loaded().is_err() => Entry::Lazy(Arc::clone(lazy)),
-                _ => {
-                    let mut candidate = entry.get()?.clone();
-                    edit(&mut candidate.metadata);
-                    candidate
-                        .metadata
-                        .repo
-                        .clone_from(&candidate.identity.repository);
-                    candidate.refresh_matcher();
-                    Entry::Ready(candidate)
-                }
-            });
-        }
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| map_entry(entry, edit))
+            .collect::<Option<Vec<_>>>()?;
         Some(PackageDb {
             entries,
             by_identity: self.by_identity.clone(),
@@ -1150,48 +1153,29 @@ impl PackageDb {
             .is_some_and(|candidate| candidate_matches(atom, candidate.as_candidate()))
     }
 
-    /// The corrupt ebuilds (see [`CorruptMetadata`]) whose cpv matches `atom`,
-    /// highest version first: the cpvs `_show_unsatisfied_dep` lists as
-    /// masked by "corruption" (`match_from_list` on the bare cpv from
-    /// `cp_list`, so only the version and the atom's repository restrict
-    /// them, never the slot or USE deps). A cpv with a usable candidate in
-    /// the atom's repository scope is not listed: queries select that one.
-    /// Wildcard atoms list nothing.
+    /// The corrupt ebuilds (see [`CorruptMetadata`]) whose cpv matches `atom`:
+    /// the cpvs `_show_unsatisfied_dep` lists as masked by "corruption"
+    /// (`match_from_list` on the bare cpv from `cp_list`, see
+    /// [`Self::corrupt_cp_list`]), highest version first and, for one cpv,
+    /// highest repository priority first (it walks `repo_list` from the
+    /// highest priority down). A cpv with a usable candidate in the atom's
+    /// repository scope is not listed: queries select that one. Wildcard
+    /// atoms list nothing.
     pub fn corrupt_matches(&self, atom: &Atom) -> Vec<(&PackageIdentity, &CorruptMetadata)> {
-        if atom.category.contains('*') || atom.package.contains('*') {
-            return Vec::new();
-        }
-        let mut cpv_only = atom.clone();
-        cpv_only.slot = None;
-        cpv_only.use_deps = None;
         let in_scope =
             |identity: &PackageIdentity| atom.repo.is_none() || identity.repository == atom.repo;
-        let mut matched = Vec::new();
-        for cpv in self.by_cp.get(&atom.cp()).into_iter().flatten() {
-            let entries = self.by_cpv[cpv]
+        let usable = |cpv: &str| {
+            self.by_cpv[cpv]
                 .iter()
                 .map(|index| &self.entries[*index])
-                .filter(|entry| in_scope(entry.identity()))
-                .collect::<Vec<_>>();
-            if entries.iter().any(|entry| entry.get().is_some()) {
-                continue;
-            }
-            for entry in entries {
-                let Some(corrupt) = entry.corrupt() else {
-                    continue;
-                };
-                let identity = entry.identity();
-                let candidate = MatchCandidate {
-                    repo: identity.repository.clone(),
-                    ..MatchCandidate::new(cpv.clone())
-                };
-                if candidate_matches(&cpv_only, &candidate) {
-                    matched.push((identity, corrupt));
-                }
-            }
-        }
-        matched.sort_by(|(left, _), (right, _)| cpv_cmp(&right.cpv, &left.cpv));
-        matched
+                .any(|entry| in_scope(entry.identity()) && entry.get().is_some())
+        };
+        self.corrupt_cp_list(atom)
+            .into_iter()
+            .rev()
+            .filter(|(identity, _, _)| !usable(&identity.cpv))
+            .map(|(identity, corrupt, _)| (identity, corrupt))
+            .collect()
     }
 
     /// The corrupt ebuilds among `portdbapi.cp_list(atom.cp)` whose bare cpv
@@ -1287,7 +1271,7 @@ impl PackageDb {
     ) -> Option<(&PackageIdentity, &CorruptMetadata)> {
         let ebuild = |entry: &&Entry| match entry {
             Entry::Lazy(_) => true,
-            Entry::Ready(candidate) => !crate::depgraph::is_binary_metadata(&candidate.metadata),
+            Entry::Ready(candidate) => !candidate.metadata.is_binary(),
         };
         let entry = self
             .by_cpv

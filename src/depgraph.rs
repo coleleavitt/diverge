@@ -60,7 +60,6 @@ const DYNAMIC_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", 
 
 /// `portage.const.PORTAGE_PACKAGE_ATOM`.
 pub(crate) const PORTAGE_PACKAGE_ATOM: &str = "sys-apps/portage";
-const BINARY_MARKER: &str = "__DIVERGE_BINARY";
 const BINARY_EBUILD_MARKER: &str = "__DIVERGE_BINARY_EBUILD";
 const BINARY_REMOTE_MARKER: &str = "__DIVERGE_BINARY_REMOTE";
 const MAX_AUTOUNMASK_USE_VARIABLES: usize = 12;
@@ -1037,7 +1036,7 @@ impl ResolveParams {
         &self,
         metadata: &crate::dbapi::PackageMetadata,
     ) -> Vec<InvalidMetadata> {
-        self.invalid_metadata_for(metadata, is_binary_metadata(metadata))
+        self.invalid_metadata_for(metadata, metadata.is_binary())
     }
 
     /// [`Self::invalid_metadata`] for a package whose builtness is known:
@@ -2761,9 +2760,7 @@ impl<'a> Resolver<'a> {
                     continue;
                 };
                 let mut metadata = selected.metadata.clone();
-                metadata
-                    .deps
-                    .insert(BINARY_MARKER.to_string(), "1".to_string());
+                metadata.mark_binary();
                 if source.is_some() {
                     metadata
                         .deps
@@ -2792,7 +2789,7 @@ impl<'a> Resolver<'a> {
         let implicit = self
             .available
             .metadata(cpv)
-            .filter(|metadata| !is_binary_metadata(metadata))
+            .filter(|metadata| !metadata.is_binary())
             .map(|metadata| self.params.valid_iuse_flags(metadata))
             .unwrap_or_default();
         self.available
@@ -2832,7 +2829,7 @@ impl<'a> Resolver<'a> {
             let Some(metadata) = self.available.metadata(&cpv) else {
                 continue;
             };
-            if is_binary_metadata(metadata) {
+            if metadata.is_binary() {
                 continue;
             }
             let current = self.effective_use_for(&cpv, metadata);
@@ -2927,7 +2924,7 @@ impl<'a> Resolver<'a> {
         let Some(metadata) = self.available.metadata(cpv) else {
             return false;
         };
-        if is_binary_metadata(metadata) {
+        if metadata.is_binary() {
             return false;
         }
         let without = self.effective_use_with_overrides(cpv, metadata, None);
@@ -2943,7 +2940,7 @@ impl<'a> Resolver<'a> {
     /// [`Self::selected_use`], an ebuild's computed once per cpv.
     fn selected_use_shared(&self, cpv: &str) -> Option<Rc<BTreeSet<String>>> {
         self.available.metadata(cpv).map(|metadata| {
-            if is_binary_metadata(metadata) {
+            if metadata.is_binary() {
                 Rc::new(metadata.use_enabled.iter().cloned().collect())
             } else {
                 self.effective_use_for(cpv, metadata)
@@ -2978,7 +2975,7 @@ impl<'a> Resolver<'a> {
         if !required_iuse.is_empty() {
             matches.retain(|cpv| {
                 self.available.metadata(cpv).is_some_and(|metadata| {
-                    if is_binary_metadata(metadata) {
+                    if metadata.is_binary() {
                         metadata_has_required_iuse(metadata, required_iuse, true)
                     } else {
                         let valid = self.params.valid_iuse_flags(metadata);
@@ -3025,7 +3022,7 @@ impl<'a> Resolver<'a> {
             EbuildVisibility::Ignore => {}
             EbuildVisibility::Enforce => matches.retain(|cpv| {
                 self.available.metadata(cpv).is_none_or(|metadata| {
-                    !is_binary_metadata(metadata) || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
+                    !metadata.is_binary() || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
                 })
             }),
             EbuildVisibility::Automatic
@@ -3033,15 +3030,13 @@ impl<'a> Resolver<'a> {
             {
                 let has_ebuild_match = matches.iter().any(|cpv| {
                     self.available.metadata(cpv).is_some_and(|metadata| {
-                        !is_binary_metadata(metadata)
-                            || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
+                        !metadata.is_binary() || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
                     })
                 });
                 if has_ebuild_match {
                     matches.retain(|cpv| {
                         self.available.metadata(cpv).is_none_or(|metadata| {
-                            !is_binary_metadata(metadata)
-                                || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
+                            !metadata.is_binary() || metadata.raw(BINARY_EBUILD_MARKER) == Some("1")
                         })
                     });
                 }
@@ -3117,7 +3112,7 @@ impl<'a> Resolver<'a> {
                 && self
                     .available
                     .metadata(cpv)
-                    .is_some_and(|metadata| !is_binary_metadata(metadata))
+                    .is_some_and(|metadata| !metadata.is_binary())
         });
         let mut without_use = atom.clone();
         without_use.use_deps = None;
@@ -3266,7 +3261,7 @@ impl<'a> Resolver<'a> {
                     // default the package is skipped (missing IUSE), and a
                     // default contradicting the dep sets can_adjust_use=False.
                     let valid_iuse = self.params.valid_iuse_flags(metadata);
-                    !is_binary_metadata(metadata)
+                    !metadata.is_binary()
                         && use_deps.tokens.iter().all(|token| {
                             valid_iuse.contains(token.name.as_str())
                                 || match token.default {
@@ -3664,7 +3659,7 @@ impl<'a> Resolver<'a> {
                 // nothing masks to masked_packages with no reasons, so it is
                 // listed as "(masked by: )". A built one would carry "use flag
                 // configuration mismatch" instead; that branch is not ported.
-                if is_binary_metadata(metadata) {
+                if metadata.is_binary() {
                     return None;
                 }
             }
@@ -3803,17 +3798,12 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         metadata: &PackageMetadata,
     ) -> Option<PolicyRejection> {
-        let use_flags = if is_binary_metadata(metadata) {
+        let use_flags = if metadata.is_binary() {
             Rc::new(metadata.use_enabled.iter().cloned().collect())
         } else {
             self.effective_use_for(cpv, metadata)
         };
-        self.metadata_policy_rejection_with_use(
-            cpv,
-            metadata,
-            &use_flags,
-            is_binary_metadata(metadata),
-        )
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, metadata.is_binary())
     }
 
     fn binary_metadata_policy_rejection(
@@ -4074,7 +4064,7 @@ impl<'a> Resolver<'a> {
             .candidate_sources
             .get(cpv)
             .or_else(|| self.available.metadata(cpv))
-            .filter(|live| !is_binary_metadata(live))
+            .filter(|live| !live.is_binary())
             .filter(|live| match (&installed.repo, &live.repo) {
                 (Some(installed_repo), Some(live_repo)) => installed_repo == live_repo,
                 _ => true,
@@ -4296,7 +4286,7 @@ impl<'a> Resolver<'a> {
         let Some(metadata) = self.available.metadata(cpv) else {
             return false;
         };
-        let use_enabled = if is_binary_metadata(metadata) {
+        let use_enabled = if metadata.is_binary() {
             metadata.use_enabled.iter().cloned().collect()
         } else {
             self.effective_use_with_overrides(cpv, metadata, None)
@@ -4374,7 +4364,7 @@ impl<'a> Resolver<'a> {
         let Some(binary) = self.available.metadata(available_cpv) else {
             return false;
         };
-        if !is_binary_metadata(binary) {
+        if !binary.is_binary() {
             return false;
         }
         let Some(binary_time) = metadata_number(binary, "BUILD_TIME") else {
@@ -4437,7 +4427,7 @@ impl<'a> Resolver<'a> {
             .into_iter()
             .filter(|installed| package_slot_key(self.installed, installed) == selected_slot)
             .collect();
-        if policy.if_unbuilt && !is_binary_metadata(metadata) {
+        if policy.if_unbuilt && !metadata.is_binary() {
             return true;
         }
         if policy.if_new_revision && !installed_in_slot.iter().any(|installed| installed == cpv) {
@@ -4610,7 +4600,7 @@ impl<'a> Resolver<'a> {
             .candidates_for_cpv(installed_cpv)
             .into_iter()
             .map(|candidate| &candidate.metadata)
-            .filter(|metadata| !is_binary_metadata(metadata))
+            .filter(|metadata| !metadata.is_binary())
             .collect();
         let visible =
             |metadata: &PackageMetadata| self.ebuild_copy_visible(installed_cpv, metadata);
@@ -6827,7 +6817,7 @@ impl GraphBuilder<'_> {
             .resolver
             .available
             .metadata(cpv)
-            .is_some_and(|metadata| !is_binary_metadata(metadata))
+            .is_some_and(|metadata| !metadata.is_binary())
             && let Some(failure) = self.resolver.required_use_failure(cpv)
         {
             return Err(failure);
@@ -8093,7 +8083,7 @@ impl GraphBuilder<'_> {
         metadata: &PackageMetadata,
         argument_package: bool,
     ) -> DependencyPartsResult {
-        let selected_use = if is_binary_metadata(metadata) {
+        let selected_use = if metadata.is_binary() {
             Rc::new(metadata.use_enabled.iter().cloned().collect())
         } else {
             self.resolver.effective_use_for(cpv, metadata)
@@ -8118,7 +8108,7 @@ impl GraphBuilder<'_> {
             let Some(kind) = DependencyKind::from_key(key) else {
                 continue;
             };
-            if is_binary_metadata(metadata) && kind.is_build() {
+            if metadata.is_binary() && kind.is_build() {
                 continue;
             }
             let Some(dep_str) = metadata.deps.get(key) else {
@@ -8662,7 +8652,7 @@ impl GraphBuilder<'_> {
                         .available
                         .candidates_for_cpv(cpv)
                         .iter()
-                        .all(|candidate| is_binary_metadata(&candidate.metadata))
+                        .all(|candidate| candidate.metadata.is_binary())
             })
             .cloned()
             .collect()
@@ -11246,10 +11236,6 @@ fn metadata_number(metadata: &PackageMetadata, key: &str) -> Option<u64> {
     metadata.raw(key)?.trim().parse().ok()
 }
 
-pub(crate) fn is_binary_metadata(metadata: &PackageMetadata) -> bool {
-    metadata.raw(BINARY_MARKER) == Some("1")
-}
-
 /// Portage's `pkg.iuse.is_valid_flag(atom.unevaluated_atom.use.required)`
 /// test in depgraph's package selection: every flag the atom references
 /// must be valid IUSE. A built (installed or binary) package also accepts
@@ -11269,7 +11255,7 @@ fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPackageSource {
     let Some(metadata) = db.metadata(cpv) else {
         return ResolvedPackageSource::Source;
     };
-    if !is_binary_metadata(metadata) {
+    if !metadata.is_binary() {
         return ResolvedPackageSource::Source;
     }
     ResolvedPackageSource::Binary {

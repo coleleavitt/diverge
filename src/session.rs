@@ -2119,7 +2119,7 @@ impl Session {
             let candidates = available.candidates_for_cpv(cpv);
             if candidates
                 .iter()
-                .any(|candidate| crate::depgraph::is_binary_metadata(&candidate.metadata))
+                .any(|candidate| candidate.metadata.is_binary())
             {
                 continue;
             }
@@ -8052,7 +8052,7 @@ impl Session {
             .iter()
             .filter_map(|cpv| {
                 let metadata = self.available.metadata(cpv)?;
-                let built = crate::depgraph::is_binary_metadata(metadata);
+                let built = metadata.is_binary();
                 Some(crate::matching::Candidate {
                     cpv: cpv.clone(),
                     slot: metadata.slot.clone(),
@@ -13221,7 +13221,7 @@ fn package_repr(session: &Session, cpv: &str, installed: bool, merge: bool) -> S
     let repo = metadata
         .and_then(|metadata| metadata.repo.clone())
         .unwrap_or_default();
-    let binary = metadata.is_some_and(crate::depgraph::is_binary_metadata);
+    let binary = metadata.is_some_and(crate::dbapi::PackageMetadata::is_binary);
     // A package that is not merged (operation "nomerge", e.g. an --onlydeps
     // argument) shows only its type name.
     let kind = match (installed, binary, merge) {
@@ -13828,7 +13828,7 @@ fn render_unsatisfied_parents(
             .unwrap_or_default();
         let type_name = if installed {
             "installed"
-        } else if metadata.is_some_and(crate::depgraph::is_binary_metadata) {
+        } else if metadata.is_some_and(crate::dbapi::PackageMetadata::is_binary) {
             "binary"
         } else {
             "ebuild"
