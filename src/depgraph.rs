@@ -1787,10 +1787,23 @@ struct ProbedSelection {
 /// `_needed_use_config_changes` entries do.
 pub fn merge_use_changes(into: &mut UseChanges, from: &UseChanges) {
     for (cpv, flags) in from {
-        into.entry(cpv.clone())
-            .or_default()
-            .extend(flags.iter().map(|(flag, on)| (flag.clone(), *on)));
+        add_use_change(into, cpv.clone(), flags.clone());
     }
+}
+
+/// Adds one package's changed flags to `into`; a package's flags
+/// accumulate like `_needed_use_config_changes` entries.
+pub fn add_use_change(into: &mut UseChanges, cpv: String, changes: BTreeMap<String, bool>) {
+    into.entry(cpv).or_default().extend(changes);
+}
+
+/// Where `GraphBuilder::record_use_change` files a change: a package
+/// selected for an atom (`SearchTrace::use_changes_recorded`) or a sibling
+/// ahead of a missing atom (`SearchTrace::sibling_use_changes`).
+#[derive(Debug, Clone, Copy)]
+enum UseChangeKind {
+    Selected,
+    Sibling,
 }
 
 /// A resolver result plus configuration changes discovered by autounmask.
@@ -2343,6 +2356,17 @@ struct SearchTrace {
 }
 
 impl SearchTrace {
+    /// Records that this pass selected `cpv`, and that it added it to the
+    /// graph when `added_to_graph` (see `in_graph`).
+    fn record_selection(&mut self, cpv: &str, added_to_graph: bool) {
+        if !self.selected.iter().any(|selected| selected == cpv) {
+            self.selected.push(cpv.to_string());
+        }
+        if added_to_graph {
+            self.in_graph.insert(cpv.to_string());
+        }
+    }
+
     /// Every USE change this pass recorded (`_needed_use_config_changes`).
     fn all_use_changes(&self) -> UseChanges {
         let mut all = self.use_changes_recorded.clone();
@@ -5499,10 +5523,7 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             if let Some(cpv) = builder.unmask_change_selection(atom, &no_iuse) {
-                builder.trace.in_graph.insert(cpv.clone());
-                if !builder.trace.selected.contains(&cpv) {
-                    builder.trace.selected.push(cpv);
-                }
+                builder.trace.record_selection(&cpv, true);
             }
         }
         builder.deferred = Some(Vec::new());
@@ -6470,15 +6491,20 @@ impl GraphBuilder<'_> {
     /// Only the autounmask levels with allow_use_changes record anything
     /// (`_autounmask_levels`), so --autounmask=n / --autounmask-use=n
     /// record nothing.
-    fn record_use_change(&mut self, cpv: String, changes: BTreeMap<String, bool>) {
+    fn record_use_change(
+        &mut self,
+        kind: UseChangeKind,
+        cpv: String,
+        changes: BTreeMap<String, bool>,
+    ) {
         if !self.resolver.params.autounmask_use_changes {
             return;
         }
-        self.trace
-            .use_changes_recorded
-            .entry(cpv)
-            .or_default()
-            .extend(changes);
+        let into = match kind {
+            UseChangeKind::Selected => &mut self.trace.use_changes_recorded,
+            UseChangeKind::Sibling => &mut self.trace.sibling_use_changes,
+        };
+        add_use_change(into, cpv, changes);
     }
 
     /// `Resolver::wants_reinstall` under this pass's pins and rejected
@@ -6736,14 +6762,14 @@ impl GraphBuilder<'_> {
             // an override), but the change counts as recorded by this run for
             // need_config_change.
             if let Some((cpv, changes)) = self.resolver.use_change_candidate(atom) {
-                self.record_use_change(cpv, changes);
+                self.record_use_change(UseChangeKind::Selected, cpv, changes);
             }
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };
 
         if self.resolver.use_dep_met_only_by_override(&cpv, atom) {
             let changes = self.resolver.use_override_changes(&cpv);
-            self.record_use_change(cpv.clone(), changes);
+            self.record_use_change(UseChangeKind::Selected, cpv.clone(), changes);
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
         self.trace.versions.push(VersionChoice {
@@ -6782,8 +6808,7 @@ impl GraphBuilder<'_> {
         self.expanded_selected.insert(cpv.to_string(), depth);
 
         if self.selected.insert(cpv.to_string()) {
-            self.trace.selected.push(cpv.to_string());
-            self.trace.in_graph.insert(cpv.to_string());
+            self.trace.record_selection(cpv, true);
         }
         self.edges.entry(cpv.to_string()).or_default();
         // depgraph._add_pkg checks an unbuilt package's REQUIRED_USE before
@@ -7193,26 +7218,16 @@ impl GraphBuilder<'_> {
             in_graph,
         } in probed
         {
-            if in_graph {
-                self.trace.in_graph.insert(probed_cpv.clone());
-            }
             match use_change {
                 ProbedUseChange::None => {}
                 ProbedUseChange::Override(changes) => {
-                    self.record_use_change(probed_cpv.clone(), changes);
+                    self.record_use_change(UseChangeKind::Selected, probed_cpv.clone(), changes);
                 }
                 ProbedUseChange::Sibling(changes) => {
-                    if self.resolver.params.autounmask_use_changes {
-                        merge_use_changes(
-                            &mut self.trace.sibling_use_changes,
-                            &UseChanges::from([(probed_cpv.clone(), changes)]),
-                        );
-                    }
+                    self.record_use_change(UseChangeKind::Sibling, probed_cpv.clone(), changes);
                 }
             }
-            if !self.trace.selected.contains(&probed_cpv) {
-                self.trace.selected.push(probed_cpv);
-            }
+            self.trace.record_selection(&probed_cpv, in_graph);
         }
     }
 

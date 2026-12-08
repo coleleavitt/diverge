@@ -1011,10 +1011,7 @@ impl Session {
         // from the runs backtracking went through.
         let mut use_changes = resolved.use_changes_recorded.clone();
         for change in needed {
-            use_changes
-                .entry(change.cpv)
-                .or_default()
-                .extend(change.changes);
+            crate::depgraph::add_use_change(&mut use_changes, change.cpv, change.changes);
         }
         AutounmaskState {
             has_mergelist: resolved.has_mergelist,
