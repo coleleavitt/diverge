@@ -13,7 +13,10 @@ use std::time::Duration;
 use crate::executor::spawn::{SpawnCommand, StderrMode};
 use crate::repository::RepositoryError;
 
-const WALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A backstop only: the CPU-time limit (`__dv_limit -t` in the driver) is
+/// what bounds a depend phase, so a loaded machine gets the same answer as
+/// an idle one. Portage has no limit at all.
+const WALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PROTOCOL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const PROTOCOL_HEADER: &[u8] = b"DIVERGE-METADATA-1\0";
@@ -511,7 +514,7 @@ __dv_limit -c 0
 __dv_limit -f 4096
 __dv_limit -n 64
 __dv_limit -s 8192
-__dv_limit -t 2
+__dv_limit -t 30
 __dv_limit -u 32
 __dv_limit -v 262144
 unset -f __dv_limit
