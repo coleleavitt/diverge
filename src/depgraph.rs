@@ -19,7 +19,8 @@
 //!   `test_or_choices.py`, `test_blocker.py`, `test_merge_order.py`
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 
 use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency};
 use crate::dbapi::{PackageDb, PackageMetadata};
@@ -1122,6 +1123,21 @@ impl ResolveParams {
         cpv: &str,
         metadata: &crate::dbapi::PackageMetadata,
     ) -> BTreeSet<String> {
+        self.effective_use_with_policy(
+            metadata,
+            &self.package_use_policy(cpv, metadata),
+            self.use_overrides.get(cpv),
+        )
+    }
+
+    /// `effective_use_for` with the package's profile and repository USE
+    /// policy already computed and `overrides` as its autounmask USE changes.
+    fn effective_use_with_policy(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+        policy: &PackageUsePolicy,
+        overrides: Option<&BTreeMap<String, bool>>,
+    ) -> BTreeSet<String> {
         let mut flags: BTreeSet<String> = if self.use_defaults_cleared {
             BTreeSet::new()
         } else {
@@ -1147,14 +1163,14 @@ impl ResolveParams {
                 .filter(|flag| declared.is_empty() || declared.contains(flag.as_str()))
                 .cloned(),
         );
-        let (force, masked) = self.use_force_mask_layers(&mut flags, cpv, metadata);
+        apply_use_tokens(&mut flags, policy.flag_tokens.iter().map(String::as_str));
         // Autounmask USE changes go on top of the configured USE, package.use
         // included: Portage's depgraph._pkg_use_enabled starts from
         // pkg.use.enabled (make.conf, profile and /etc/portage/package.use
         // already applied) and adds _needed_use_config_changes' enabled
         // flags, removing its disabled ones. Only use.force/use.mask, which
         // the autounmask path refuses to change, still win over them.
-        if let Some(changes) = self.use_overrides.get(cpv) {
+        if let Some(changes) = overrides {
             for (flag, enabled) in changes {
                 if *enabled {
                     flags.insert(flag.clone());
@@ -1163,8 +1179,8 @@ impl ResolveParams {
                 }
             }
         }
-        flags.extend(force);
-        flags.retain(|flag| !masked.contains(flag));
+        flags.extend(policy.force.iter().cloned());
+        flags.retain(|flag| !policy.masked.contains(flag));
         if !declared.is_empty() {
             flags.retain(|flag| declared.contains(flag));
         }
@@ -1179,28 +1195,22 @@ impl ResolveParams {
         cpv: &str,
         metadata: &crate::dbapi::PackageMetadata,
     ) -> BTreeSet<String> {
-        let mut scratch = BTreeSet::new();
-        let (mut force, masked) = self.use_force_mask_layers(&mut scratch, cpv, metadata);
+        let PackageUsePolicy {
+            mut force, masked, ..
+        } = self.package_use_policy(cpv, metadata);
         force.extend(masked);
         force
     }
 
-    /// The use.force and use.mask flags that apply to `cpv`.
-    pub(crate) fn use_force_and_mask(
+    /// The package.use tokens, forced flags and masked flags the repository
+    /// and profile layers give one package (config.regenerate's USE stacking
+    /// plus the usemask/useforce stacks of `_getUseMask`/`_getUseForce`).
+    fn package_use_policy(
         &self,
         cpv: &str,
         metadata: &crate::dbapi::PackageMetadata,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
-        let mut scratch = BTreeSet::new();
-        self.use_force_mask_layers(&mut scratch, cpv, metadata)
-    }
-
-    fn use_force_mask_layers(
-        &self,
-        flags: &mut BTreeSet<String>,
-        cpv: &str,
-        metadata: &crate::dbapi::PackageMetadata,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
+    ) -> PackageUsePolicy {
+        let mut flag_tokens = Vec::new();
         let mut force = self.use_force.clone();
         let mut masked = self.use_mask.clone();
         let stable = self.stable_for(metadata);
@@ -1209,7 +1219,7 @@ impl ResolveParams {
         {
             for layer in &policy.use_policy {
                 apply_use_policy_layer(
-                    flags,
+                    &mut flag_tokens,
                     &mut force,
                     &mut masked,
                     layer,
@@ -1220,7 +1230,15 @@ impl ResolveParams {
             }
         }
         for layer in &self.profile_policy.use_policy {
-            apply_use_policy_layer(flags, &mut force, &mut masked, layer, cpv, metadata, stable);
+            apply_use_policy_layer(
+                &mut flag_tokens,
+                &mut force,
+                &mut masked,
+                layer,
+                cpv,
+                metadata,
+                stable,
+            );
         }
         if self.profile_policy.use_policy.is_empty() && stable {
             apply_incremental_tokens(
@@ -1254,7 +1272,11 @@ impl ResolveParams {
                 );
             }
         }
-        (force, masked)
+        PackageUsePolicy {
+            flag_tokens,
+            force,
+            masked,
+        }
     }
 
     fn stable_for(&self, metadata: &crate::dbapi::PackageMetadata) -> bool {
@@ -1744,11 +1766,114 @@ impl std::fmt::Display for ResolveFailure {
 }
 
 /// The dependency resolver: holds the available and installed package stores.
+/// The profile and repository USE policy of one package: the package.use
+/// tokens stacked on its flags, then its forced and masked flags.
+#[derive(Debug)]
+struct PackageUsePolicy {
+    flag_tokens: Vec<String>,
+    force: BTreeSet<String>,
+    masked: BTreeSet<String>,
+}
+
+/// Everything `ResolveParams::package_use_policy` reads from a package:
+/// the cpv, the fields `PackageMetadata::matches_atom` matches policy atoms
+/// against, and the KEYWORDS that decide the stable layers.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct UsePolicyKey {
+    cpv: String,
+    slot: Option<String>,
+    sub_slot: Option<String>,
+    repo: Option<String>,
+    use_enabled: Vec<String>,
+    iuse: Vec<String>,
+    keywords: Vec<String>,
+}
+
+impl UsePolicyKey {
+    fn new(cpv: &str, metadata: &PackageMetadata) -> Self {
+        Self {
+            cpv: cpv.to_string(),
+            slot: metadata.slot.clone(),
+            sub_slot: metadata.sub_slot.clone(),
+            repo: metadata.repo.clone(),
+            use_enabled: metadata.use_enabled.clone(),
+            iuse: metadata.iuse.clone(),
+            keywords: metadata.keywords.clone(),
+        }
+    }
+}
+
+/// A package.mask/package.unmask pair with its atoms parsed once and grouped
+/// by `cat/pkg`; atoms with a wildcard in either part are checked for every
+/// package. An entry that does not parse never matches, as before.
+#[derive(Debug, Default)]
+struct PreparedMasks {
+    masks: PreparedAtoms,
+    unmasks: PreparedAtoms,
+}
+
+#[derive(Debug, Default)]
+struct PreparedAtoms {
+    by_cp: HashMap<String, Vec<Atom>>,
+    wildcard: Vec<Atom>,
+}
+
+impl PreparedMasks {
+    fn new(masks: &[String], unmasks: &[String]) -> Self {
+        Self {
+            masks: PreparedAtoms::new(masks),
+            unmasks: PreparedAtoms::new(unmasks),
+        }
+    }
+
+    fn masked(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        let cp = crate::version::split_cpv(cpv).0;
+        self.masks.any_matches(&cp, cpv, metadata) && !self.unmasks.any_matches(&cp, cpv, metadata)
+    }
+}
+
+impl PreparedAtoms {
+    fn new(entries: &[String]) -> Self {
+        let mut prepared = Self::default();
+        for atom in entries
+            .iter()
+            .filter_map(|entry| Atom::parse_with_options(entry, POLICY_ATOM_OPTIONS).ok())
+        {
+            if atom.category.contains('*') || atom.package.contains('*') {
+                prepared.wildcard.push(atom);
+            } else {
+                prepared
+                    .by_cp
+                    .entry(format!("{}/{}", atom.category, atom.package))
+                    .or_default()
+                    .push(atom);
+            }
+        }
+        prepared
+    }
+
+    fn any_matches(&self, cp: &str, cpv: &str, metadata: &PackageMetadata) -> bool {
+        self.by_cp
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .chain(&self.wildcard)
+            .any(|atom| metadata.matches_atom(cpv, atom))
+    }
+}
+
 pub struct Resolver<'a> {
     available: &'a PackageDb,
     installed: &'a PackageDb,
     params: ResolveParams,
     policy_rejections: RefCell<BTreeMap<String, Option<PolicyRejection>>>,
+    /// `ResolveParams::package_use_policy` per package: the profile layers
+    /// are scanned once per package instead of on every USE query.
+    use_policies: RefCell<HashMap<UsePolicyKey, Rc<PackageUsePolicy>>>,
+    /// `RepositoryPolicySet::effective_masks` per repository, atoms parsed.
+    repository_masks: RefCell<HashMap<String, Option<Rc<PreparedMasks>>>>,
+    /// The params' own package.mask/package.unmask, atoms parsed.
+    params_masks: PreparedMasks,
 }
 
 struct PreparedCandidateResolution {
@@ -2047,9 +2172,51 @@ impl<'a> Resolver<'a> {
         Self {
             available,
             installed,
+            params_masks: PreparedMasks::new(&params.masks, &params.unmasks),
             params,
             policy_rejections: RefCell::new(BTreeMap::new()),
+            use_policies: RefCell::new(HashMap::new()),
+            repository_masks: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// `ResolveParams::effective_use_for`, with the package's USE policy
+    /// computed once per resolver.
+    fn effective_use_for(&self, cpv: &str, metadata: &PackageMetadata) -> BTreeSet<String> {
+        self.effective_use_with_overrides(cpv, metadata, self.params.use_overrides.get(cpv))
+    }
+
+    /// `effective_use_for` with `overrides` in place of the params'
+    /// autounmask USE changes for `cpv`.
+    fn effective_use_with_overrides(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        overrides: Option<&BTreeMap<String, bool>>,
+    ) -> BTreeSet<String> {
+        self.params.effective_use_with_policy(
+            metadata,
+            &self.package_use_policy(cpv, metadata),
+            overrides,
+        )
+    }
+
+    /// `ResolveParams::forced_flags_for`, from the cached USE policy.
+    fn forced_flags_for(&self, cpv: &str, metadata: &PackageMetadata) -> BTreeSet<String> {
+        let policy = self.package_use_policy(cpv, metadata);
+        policy.force.union(&policy.masked).cloned().collect()
+    }
+
+    fn package_use_policy(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<PackageUsePolicy> {
+        let key = UsePolicyKey::new(cpv, metadata);
+        if let Some(policy) = self.use_policies.borrow().get(&key) {
+            return Rc::clone(policy);
+        }
+        let policy = Rc::new(self.params.package_use_policy(cpv, metadata));
+        self.use_policies
+            .borrow_mut()
+            .insert(key, Rc::clone(&policy));
+        policy
     }
 
     /// Resolves while retaining source/binary identity and BUILD_ID metadata.
@@ -2229,7 +2396,7 @@ impl<'a> Resolver<'a> {
             if is_binary_metadata(metadata) {
                 continue;
             }
-            let current = self.params.effective_use_for(&cpv, metadata);
+            let current = self.effective_use_for(&cpv, metadata);
             let mut changes = BTreeMap::new();
             let mut possible = true;
             let valid_iuse = self.params.valid_iuse_flags(metadata);
@@ -2251,13 +2418,14 @@ impl<'a> Resolver<'a> {
             if !possible || changes.is_empty() {
                 continue;
             }
-            let mut params = self.params.clone();
-            params
+            let mut overrides = self
+                .params
                 .use_overrides
-                .entry(cpv.clone())
-                .or_default()
-                .extend(changes.clone());
-            let changed = params.effective_use_for(&cpv, metadata);
+                .get(&cpv)
+                .cloned()
+                .unwrap_or_default();
+            overrides.extend(changes.clone());
+            let changed = self.effective_use_with_overrides(&cpv, metadata, Some(&overrides));
             if self.matches_with_use(&cpv, atom, &changed) {
                 return Some((cpv, changes));
             }
@@ -2323,10 +2491,8 @@ impl<'a> Resolver<'a> {
         if is_binary_metadata(metadata) {
             return false;
         }
-        let mut configured = self.params.clone();
-        configured.use_overrides.remove(cpv);
-        let without = configured.effective_use_for(cpv, metadata);
-        let with = self.params.effective_use_for(cpv, metadata);
+        let without = self.effective_use_with_overrides(cpv, metadata, None);
+        let with = self.effective_use_for(cpv, metadata);
         !self.matches_with_use(cpv, atom, &without) && self.matches_with_use(cpv, atom, &with)
     }
 
@@ -2336,7 +2502,7 @@ impl<'a> Resolver<'a> {
             if is_binary_metadata(metadata) {
                 metadata.use_enabled.iter().cloned().collect()
             } else {
-                self.params.effective_use_for(cpv, metadata)
+                self.effective_use_for(cpv, metadata)
             }
         })
     }
@@ -2671,7 +2837,7 @@ impl<'a> Resolver<'a> {
                 )));
                 continue;
             }
-            let enabled = self.params.effective_use_for(&cpv, metadata);
+            let enabled = self.effective_use_for(&cpv, metadata);
             let mut need_enable: Vec<&str> = Vec::new();
             let mut need_disable: Vec<&str> = Vec::new();
             for token in &tokens {
@@ -2869,37 +3035,35 @@ impl<'a> Resolver<'a> {
     }
 
     fn metadata_is_masked(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
-        if let Some(repository) = metadata.repo.as_deref()
-            && self.params.repository_policy.get(repository).is_some()
-            && let Ok(policy) = self
-                .params
-                .repository_policy
-                .effective_masks(repository, &self.params.profile_policy)
-        {
-            return self.mask_matches(cpv, metadata, &policy.package_mask, &policy.package_unmask);
+        match self.repository_masks(metadata) {
+            Some(masks) => masks.masked(cpv, metadata),
+            None => self.params_masks.masked(cpv, metadata),
         }
-        if self.params.masks.is_empty() {
-            return false;
-        }
-        self.mask_matches(cpv, metadata, &self.params.masks, &self.params.unmasks)
     }
 
-    fn mask_matches(
-        &self,
-        cpv: &str,
-        metadata: &PackageMetadata,
-        masks: &[String],
-        unmasks: &[String],
-    ) -> bool {
-        let cp = crate::version::split_cpv(cpv).0;
-        masks
-            .iter()
-            .filter(|mask| policy_text_may_match_cp(mask, &cp))
-            .any(|mask| self.policy_atom_matches(mask, cpv, metadata))
-            && !unmasks
-                .iter()
-                .filter(|unmask| policy_text_may_match_cp(unmask, &cp))
-                .any(|unmask| self.policy_atom_matches(unmask, cpv, metadata))
+    /// The package's repository masks composed with the profile and user
+    /// masks (`RepositoryPolicySet::effective_masks`), built once per
+    /// repository; `None` when the repository has no policy of its own.
+    fn repository_masks(&self, metadata: &PackageMetadata) -> Option<Rc<PreparedMasks>> {
+        let repository = metadata.repo.as_deref()?;
+        if let Some(cached) = self.repository_masks.borrow().get(repository) {
+            return cached.clone();
+        }
+        let prepared = self
+            .params
+            .repository_policy
+            .effective_masks(repository, &self.params.profile_policy)
+            .ok()
+            .map(|policy| {
+                Rc::new(PreparedMasks::new(
+                    &policy.package_mask,
+                    &policy.package_unmask,
+                ))
+            });
+        self.repository_masks
+            .borrow_mut()
+            .insert(repository.to_string(), prepared.clone());
+        prepared
     }
 
     fn policy_atom_matches(&self, atom: &str, cpv: &str, metadata: &PackageMetadata) -> bool {
@@ -2928,7 +3092,7 @@ impl<'a> Resolver<'a> {
         let use_flags = if is_binary_metadata(metadata) {
             metadata.use_enabled.iter().cloned().collect()
         } else {
-            self.params.effective_use_for(cpv, metadata)
+            self.effective_use_for(cpv, metadata)
         };
         self.metadata_policy_rejection_with_use(
             cpv,
@@ -3554,7 +3718,7 @@ impl<'a> Resolver<'a> {
         if self.params.changed_use_only {
             return false;
         }
-        let forced = self.params.forced_flags_for(available_cpv, cur);
+        let forced = self.forced_flags_for(available_cpv, cur);
         orig_iuse
             .symmetric_difference(&cur_iuse)
             .any(|flag| !forced.contains(*flag))
@@ -3574,7 +3738,7 @@ impl<'a> Resolver<'a> {
             return None;
         }
         let iuse: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
-        let selected_use = self.params.effective_use_for(cpv, metadata);
+        let selected_use = self.effective_use_for(cpv, metadata);
         let enabled: Vec<&str> = selected_use
             .iter()
             .map(String::as_str)
@@ -4913,7 +5077,7 @@ fn apply_matching_rules(
 }
 
 fn apply_use_policy_layer(
-    flags: &mut BTreeSet<String>,
+    flag_tokens: &mut Vec<String>,
     force: &mut BTreeSet<String>,
     masked: &mut BTreeSet<String>,
     layer: &UsePolicyLayer,
@@ -4922,7 +5086,7 @@ fn apply_use_policy_layer(
     stable: bool,
 ) {
     if stable {
-        apply_use_tokens(flags, layer.use_stable.iter().map(String::as_str));
+        flag_tokens.extend(layer.use_stable.iter().cloned());
     }
     if !cpv.is_empty() {
         for rules in [&layer.package_use]
@@ -4930,7 +5094,7 @@ fn apply_use_policy_layer(
             .chain(stable.then_some(&layer.package_use_stable))
         {
             for rule in matching_rules(rules, cpv, metadata) {
-                apply_use_tokens(flags, rule.values.iter().map(String::as_str));
+                flag_tokens.extend(rule.values.iter().cloned());
             }
         }
     }
@@ -6255,10 +6419,7 @@ impl GraphBuilder<'_> {
             let Some(metadata) = self.resolver.source_metadata(&rebuild_cpv).cloned() else {
                 continue;
             };
-            let use_flags = self
-                .resolver
-                .params
-                .effective_use_for(&rebuild_cpv, &metadata);
+            let use_flags = self.resolver.effective_use_for(&rebuild_cpv, &metadata);
             let build_deps =
                 dependency_atoms_for_keys(&metadata, &["BDEPEND", "DEPEND"], &use_flags)?;
             let Some(trigger) = triggers.iter().find(|trigger| {
@@ -6333,7 +6494,7 @@ impl GraphBuilder<'_> {
         let selected_use = if is_binary_metadata(metadata) {
             metadata.use_enabled.iter().cloned().collect()
         } else {
-            self.resolver.params.effective_use_for(cpv, metadata)
+            self.resolver.effective_use_for(cpv, metadata)
         };
         let use_list: Vec<&str> = selected_use.iter().map(String::as_str).collect();
         let options = UseReduceOptions {
@@ -6778,10 +6939,9 @@ impl GraphBuilder<'_> {
             let Some(metadata) = db.metadata(&avail) else {
                 continue;
             };
-            let params = &self.resolver.params;
-            let current = params.effective_use_for(&avail, metadata);
-            let mut scratch = BTreeSet::new();
-            let (force, masked) = params.use_force_mask_layers(&mut scratch, &avail, metadata);
+            let current = self.resolver.effective_use_for(&avail, metadata);
+            let policy = self.resolver.package_use_policy(&avail, metadata);
+            let (force, masked) = (&policy.force, &policy.masked);
             for token in dependency
                 .atom
                 .parsed_use_deps()
@@ -7212,7 +7372,8 @@ impl GraphBuilder<'_> {
         let Some(deps) = atom.parsed_use_deps() else {
             return false;
         };
-        let (force, mask) = self.resolver.params.use_force_and_mask(cpv, metadata);
+        let policy = self.resolver.package_use_policy(cpv, metadata);
+        let (force, mask) = (&policy.force, &policy.masked);
         deps.tokens.iter().any(|token| {
             if token.negated {
                 force.contains(&token.name) && !mask.contains(&token.name)
@@ -7917,7 +8078,6 @@ impl GraphBuilder<'_> {
             let mut metadata = metadata.clone();
             metadata.use_enabled = self
                 .resolver
-                .params
                 .effective_use_for(cpv, &metadata)
                 .into_iter()
                 .collect();
@@ -8027,7 +8187,6 @@ impl GraphBuilder<'_> {
                 installed_metadata.use_enabled.iter().cloned().collect();
             let source_use = self
                 .resolver
-                .params
                 .effective_use_for(&replacement_parent, &source_metadata);
             let Some(installed_atoms) = slot_operator_dependencies(
                 &installed_metadata,
@@ -8370,7 +8529,7 @@ impl GraphBuilder<'_> {
         let Some(expression) = metadata.raw("PDEPEND") else {
             return Ok(false);
         };
-        let selected_use = self.resolver.params.effective_use_for(cpv, metadata);
+        let selected_use = self.resolver.effective_use_for(cpv, metadata);
         let use_list: Vec<&str> = selected_use.iter().map(String::as_str).collect();
         let reduced = use_reduce(
             expression,
