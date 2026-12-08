@@ -109,7 +109,6 @@ fn scheduler_merge_phase_failure_recorded() {
                 eapi: "7".into(),
                 root: PathBuf::from("/r"),
                 eprefix: String::new(),
-                eprefix: String::new(),
                 dirs: BuildDirs::new(PathBuf::from("/b"), PathBuf::from("/r")),
                 use_flags: vec![],
             }

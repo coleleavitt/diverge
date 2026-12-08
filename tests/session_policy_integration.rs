@@ -309,7 +309,6 @@ fn license_session(profile_accept: Option<&str>, conf_accept: Option<&str>) -> S
         eroot: dir.path().to_path_buf(),
         eprefix: String::new(),
         calling_environment: Default::default(),
-        calling_environment: Default::default(),
         variables,
         available,
         installed: PackageDb::new(),

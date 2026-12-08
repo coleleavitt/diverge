@@ -11,7 +11,6 @@ fn session(root: &std::path::Path) -> Session {
         eroot: root.to_path_buf(),
         eprefix: String::new(),
         calling_environment: Default::default(),
-        calling_environment: Default::default(),
         variables: HashMap::new(),
         available: PackageDb::new(),
         installed: PackageDb::new(),

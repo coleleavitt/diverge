@@ -27,7 +27,6 @@ fn session(root: &Path, available: PackageDb, installed: PackageDb) -> Session {
         eroot: root.to_path_buf(),
         eprefix: String::new(),
         calling_environment: Default::default(),
-        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),

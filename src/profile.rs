@@ -1080,26 +1080,15 @@ fn expand_user_package_use(text: &str) -> (String, Vec<String>) {
     (lines, global)
 }
 
-
-
 /// [`StackedProfile::use_expand_config`] over any resolution of the
 /// incremental variables (`tokens`), such as one that also stacks make.conf.
 pub fn use_expand_config(tokens: impl Fn(&str) -> Vec<String>) -> UseExpandConfig {
-        let prefixed: BTreeSet<String> =
-        tokens("USE_EXPAND").into_iter().collect();
-    let unprefixed: BTreeSet<String> = tokens("USE_EXPAND_UNPREFIXED")
-        .into_iter()
-        .collect();
-    let implicit_vars: BTreeSet<String> = tokens("USE_EXPAND_IMPLICIT")
-        .into_iter()
-        .collect();
-    let hidden_vars: BTreeSet<String> = tokens("USE_EXPAND_HIDDEN")
-        .into_iter()
-        .collect();
+    let prefixed: BTreeSet<String> = tokens("USE_EXPAND").into_iter().collect();
+    let unprefixed: BTreeSet<String> = tokens("USE_EXPAND_UNPREFIXED").into_iter().collect();
+    let implicit_vars: BTreeSet<String> = tokens("USE_EXPAND_IMPLICIT").into_iter().collect();
+    let hidden_vars: BTreeSet<String> = tokens("USE_EXPAND_HIDDEN").into_iter().collect();
     let mut config = UseExpandConfig {
-        implicit: tokens("IUSE_IMPLICIT")
-            .into_iter()
-            .collect(),
+        implicit: tokens("IUSE_IMPLICIT").into_iter().collect(),
         ..UseExpandConfig::default()
     };
 

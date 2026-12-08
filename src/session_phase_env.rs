@@ -264,6 +264,22 @@ const ENVIRON_WHITELIST: &[&str] = &[
     "no_proxy",
 ];
 
+/// util/locale.py:21-35 `locale_categories`.
+const LOCALE_CATEGORIES: &[&str] = &[
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MONETARY",
+    "LC_MESSAGES",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_ADDRESS",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_NAME",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+];
+
 /// Whether `name` passes `environ_whitelist` or `environ_whitelist_re`.
 pub(crate) fn environ_whitelisted(name: &str) -> bool {
     ENVIRON_WHITELIST.binary_search(&name).is_ok()
@@ -315,6 +331,65 @@ pub(crate) fn config_environment(session: &Session) -> BTreeMap<String, String> 
     environment
 }
 
+/// What a session adds to a phase's own environment: config.environ()'s
+/// configuration variables ([`crate::session_phase_env`]), the session's
+/// settings (FEATURES, DISTDIR, ...) and each package's package.env.
+#[derive(Clone)]
+pub(crate) struct SessionPhaseEnvironment {
+    pub(crate) config: BTreeMap<String, String>,
+    pub(crate) session: BTreeMap<String, String>,
+    pub(crate) packages: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+}
+
+impl SessionPhaseEnvironment {
+    pub(crate) fn configure(
+        &self,
+        phase: crate::executor::Phase,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        use crate::executor::Phase;
+        // config.environ (config.py:3237-3268): once ${T}/environment holds
+        // the saved ebuild environment, only environ_whitelist variables
+        // come in from the configuration, so that variables an ebuild unset
+        // stay unset (bug #189417). Not for clean, cleanrm, depend, fetch.
+        let saved_environment = !matches!(phase, Phase::Clean | Phase::Depend | Phase::Fetch)
+            && environment
+                .get("T")
+                .is_some_and(|temp| std::path::Path::new(temp).join("environment").exists());
+        let mut configured: BTreeMap<String, String> = self
+            .config
+            .iter()
+            .filter(|(name, _)| {
+                !saved_environment || crate::session_phase_env::environ_whitelisted(name)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        configured.extend(environment.clone());
+        configured.extend(self.session.clone());
+        crate::session::apply_package_phase_environment(&mut configured, &self.packages)?;
+        // EbuildPhase._setup_locale (EbuildPhase.py:51-56) for EAPIs with
+        // posixish_locale (6 on): split_LC_ALL (util/locale.py:164-176) sets
+        // every locale category to LC_ALL, and config.environ drops the
+        // emptied LC_ALL (config.py:3337-3348). The LC_CTYPE sanity check
+        // that follows only changes a locale whose ASCII case mapping is not
+        // POSIX's.
+        let posixish = configured
+            .get("EAPI")
+            .and_then(|eapi| eapi.parse::<u32>().ok())
+            .is_some_and(|eapi| eapi >= 6);
+        // The removal happens whether or not LC_ALL is empty.
+        if posixish
+            && let Some(lc_all) = configured.remove("LC_ALL")
+            && !lc_all.is_empty()
+        {
+            for category in LOCALE_CATEGORIES {
+                configured.insert((*category).to_string(), lc_all.clone());
+            }
+        }
+        Ok(configured)
+    }
+}
+
 /// has_version and best_version against the installed packages of the
 /// root being merged to: QueryCommand.__call__
 /// (lib/portage/package/ebuild/_ipc/QueryCommand.py), which emerge's ebuild
@@ -350,7 +425,11 @@ impl crate::executor::PhaseQueries for InstalledQueries {
             .collect::<std::path::PathBuf>();
         if normalized != self.eroot.components().collect::<std::path::PathBuf>() {
             let shown = format!("{}/", normalized.to_string_lossy().trim_end_matches('/'));
-            return reply(String::new(), format!("{command}: Invalid ROOT: {shown}\n"), 3);
+            return reply(
+                String::new(),
+                format!("{command}: Invalid ROOT: {shown}\n"),
+                3,
+            );
         }
         if command != "has_version" && command != "best_version" {
             return reply(String::new(), format!("Invalid command: {command}\n"), 3);
@@ -358,7 +437,11 @@ impl crate::executor::PhaseQueries for InstalledQueries {
         // allow_repo=eapi_has_repo_deps(eapi): no released EAPI has repo
         // deps.
         let Ok(atom) = crate::atom::Atom::parse(atom) else {
-            return reply(String::new(), format!("{command}: Invalid atom: {atom}\n"), 2);
+            return reply(
+                String::new(),
+                format!("{command}: Invalid atom: {atom}\n"),
+                2,
+            );
         };
         let installed = match crate::vardb::load(crate::vardb::vdb_path(&self.eroot)) {
             Ok(installed) => installed,
@@ -372,5 +455,205 @@ impl crate::executor::PhaseQueries for InstalledQueries {
             let best = matches.last().cloned().unwrap_or_default();
             reply(format!("{best}\n"), String::new(), 0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::{SessionPhaseEnvironment, config_environment};
+    use crate::dbapi::PackageDb;
+    use crate::executor::Phase;
+    use crate::session::Session;
+
+    fn session(
+        root: &std::path::Path,
+        variables: &[(&str, &str)],
+        calling: &[(&str, &str)],
+    ) -> Session {
+        Session {
+            config_root: root.to_path_buf(),
+            eroot: root.to_path_buf(),
+            eprefix: String::new(),
+            variables: variables
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>(),
+            calling_environment: calling
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            available: PackageDb::new(),
+            installed: PackageDb::new(),
+            profile: None,
+            repos: Vec::new(),
+        }
+    }
+
+    /// config.environ (config.py:3250-3269): every configuration variable
+    /// but environ_filter and env_blacklist, the calling environment above
+    /// make.conf (USE_ORDER "env:..."), and doebuild's MAKEOPTS default
+    /// (doebuild.py:675-683).
+    #[test]
+    fn config_environment_exports_configuration_without_filtered_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(
+            dir.path(),
+            &[
+                ("CFLAGS", ""),
+                ("LDFLAGS", "-Wl,-O1"),
+                ("PORTAGE_COMPRESS", "bzip2"),
+                ("CONFIG_PROTECT", "/etc"),
+                ("ACCEPT_KEYWORDS", "x86"),
+                ("SRC_URI", "https://example.org/a.tar.gz"),
+                ("USE", "foo"),
+                ("FEATURES", "sandbox"),
+            ],
+            &[
+                ("CFLAGS", "-O1"),
+                ("PATH", "/usr/bin:/bin"),
+                ("ROOT", "/elsewhere"),
+            ],
+        );
+
+        let environment = config_environment(&session);
+
+        assert_eq!(environment["CFLAGS"], "-O1");
+        assert_eq!(environment["LDFLAGS"], "-Wl,-O1");
+        assert_eq!(environment["PORTAGE_COMPRESS"], "bzip2");
+        assert_eq!(environment["PATH"], "/usr/bin:/bin");
+        assert_eq!(environment["ACCEPT_LICENSE"], "* -@EULA");
+        for filtered in [
+            "CONFIG_PROTECT",
+            "ACCEPT_KEYWORDS",
+            "SRC_URI",
+            "ROOT",
+            "USE",
+            "FEATURES",
+        ] {
+            assert!(!environment.contains_key(filtered), "{filtered} exported");
+        }
+        assert!(environment["MAKEOPTS"].starts_with("-j"));
+        assert!(environment["GNUMAKEFLAGS"].ends_with("--output-sync=line"));
+    }
+
+    /// doebuild.py:675-676: no MAKEOPTS default when MAKEFLAGS is set.
+    #[test]
+    fn config_environment_keeps_makeflags_without_a_makeopts_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(dir.path(), &[("MAKEFLAGS", "-j3")], &[]);
+
+        let environment = config_environment(&session);
+
+        assert_eq!(environment["MAKEFLAGS"], "-j3");
+        assert!(!environment.contains_key("MAKEOPTS"));
+        assert!(!environment.contains_key("GNUMAKEFLAGS"));
+    }
+
+    /// config.environ (config.py:3237-3268): once ${T}/environment exists,
+    /// only environ_whitelist variables come from the configuration (bug
+    /// #189417), except for the clean, depend and fetch phases; the phase's
+    /// own variables always do.
+    #[test]
+    fn saved_environment_limits_configuration_to_the_whitelist() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let environment = SessionPhaseEnvironment {
+            config: BTreeMap::from([
+                ("CFLAGS".to_string(), "-O2".to_string()),
+                ("MAKEOPTS".to_string(), "-j2".to_string()),
+                ("CCACHE_DIR".to_string(), "/cache".to_string()),
+            ]),
+            session: BTreeMap::from([("FEATURES".to_string(), "sandbox".to_string())]),
+            packages: Ok(BTreeMap::new()),
+        };
+        let phase = BTreeMap::from([("T".to_string(), temp.to_string_lossy().into_owned())]);
+
+        let before = environment.configure(Phase::SrcCompile, &phase).unwrap();
+        assert_eq!(before["CFLAGS"], "-O2");
+
+        std::fs::write(temp.join("environment"), "").unwrap();
+        let after = environment.configure(Phase::SrcCompile, &phase).unwrap();
+        assert!(!after.contains_key("CFLAGS"));
+        assert_eq!(after["MAKEOPTS"], "-j2");
+        assert_eq!(after["CCACHE_DIR"], "/cache");
+        assert_eq!(after["FEATURES"], "sandbox");
+        assert_eq!(after["T"], phase["T"]);
+
+        let clean = environment.configure(Phase::Clean, &phase).unwrap();
+        assert_eq!(clean["CFLAGS"], "-O2");
+    }
+
+    /// EbuildPhase._setup_locale / split_LC_ALL: from EAPI 6 on LC_ALL
+    /// becomes the LC_* categories; before EAPI 6 it stays.
+    #[test]
+    fn lc_all_is_split_for_posixish_locale_eapis() {
+        let environment = SessionPhaseEnvironment {
+            config: BTreeMap::from([("LC_ALL".to_string(), "C.UTF-8".to_string())]),
+            session: BTreeMap::new(),
+            packages: Ok(BTreeMap::new()),
+        };
+        let phase = |eapi: &str| BTreeMap::from([("EAPI".to_string(), eapi.to_string())]);
+
+        let split = environment
+            .configure(Phase::SrcCompile, &phase("8"))
+            .unwrap();
+        assert!(!split.contains_key("LC_ALL"));
+        assert_eq!(split["LC_CTYPE"], "C.UTF-8");
+        assert_eq!(split["LC_TELEPHONE"], "C.UTF-8");
+
+        let kept = environment
+            .configure(Phase::SrcCompile, &phase("5"))
+            .unwrap();
+        assert_eq!(kept["LC_ALL"], "C.UTF-8");
+        assert!(!kept.contains_key("LC_CTYPE"));
+    }
+
+    fn install(root: &std::path::Path, cpv: &str) {
+        let dir = root.join("var/db/pkg").join(cpv);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SLOT"), "0\n").unwrap();
+        std::fs::write(dir.join("EAPI"), "8\n").unwrap();
+    }
+
+    /// QueryCommand.__call__ (_ipc/QueryCommand.py): has_version exits 0 or
+    /// 1, best_version prints the best match, an invalid atom is 2 and an
+    /// unknown root 3.
+    #[cfg(unix)]
+    #[test]
+    fn installed_queries_answer_like_query_command() {
+        use crate::executor::PhaseQueries;
+
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), "dev-build/cmake-3.31.1");
+        install(dir.path(), "dev-build/cmake-4.1.2");
+        let queries = super::InstalledQueries::new(&session(dir.path(), &[], &[]));
+        let root = dir.path().to_string_lossy().into_owned();
+
+        assert_eq!(
+            queries
+                .query("has_version", &root, ">=dev-build/cmake-4")
+                .code,
+            0
+        );
+        assert_eq!(
+            queries
+                .query("has_version", &root, ">=dev-build/cmake-5")
+                .code,
+            1
+        );
+        let best = queries.query("best_version", &root, "dev-build/cmake");
+        assert_eq!(
+            (best.stdout.as_str(), best.code),
+            ("dev-build/cmake-4.1.2\n", 0)
+        );
+        let none = queries.query("best_version", &root, "dev-build/ninja");
+        assert_eq!((none.stdout.as_str(), none.code), ("\n", 0));
+        assert_eq!(queries.query("has_version", &root, "not an atom").code, 2);
+        let other = queries.query("has_version", "/elsewhere", "dev-build/cmake");
+        assert_eq!(other.code, 3);
+        assert_eq!(other.stderr, "has_version: Invalid ROOT: /elsewhere/\n");
     }
 }

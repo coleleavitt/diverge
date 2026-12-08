@@ -57,7 +57,6 @@ fn session(
         eroot: root.to_path_buf(),
         eprefix: String::new(),
         calling_environment: Default::default(),
-        calling_environment: Default::default(),
         variables: variables
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))

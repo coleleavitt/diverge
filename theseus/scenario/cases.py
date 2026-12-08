@@ -558,17 +558,21 @@ def gentoo_alternatives():
 
 # Real ::gentoo packages with a build system, each with the distfiles its
 # SRC_URI names: small sources that build in seconds, one per build style
-# (plain make, autotools econf, cmake, meson). The case names the distfiles;
+# (plain make, autotools econf, cmake, meson). They build in the case's
+# prefix (EPREFIX is the tree), so nothing may need ${BROOT}/bin/bash
+# (sys-apps/which does). The case names the distfiles;
 # both adapters copy them from this machine's DISTDIR (HOST_DISTFILES, the
 # legacy adapter's HOST_DISTDIR) into the case's DISTDIR, where egencache
 # writes the Manifest's DIST lines from them.
 REAL_BUILDS = {
     "app-text/tree-2.2.1": ["unix-tree-2.2.1.tar.bz2"],
-    "sys-apps/which-2.23": ["which-2.23.tar.gz"],
+    "net-misc/sipcalc-1.1.6-r1": ["sipcalc-1.1.6.tar.gz"],
     "net-libs/llhttp-9.4.3": ["llhttp-release-v9.4.3.tar.gz"],
     "dev-libs/inih-62": ["inih-62.tar.gz"],
 }
 HOST_DISTFILES = "/var/cache/distfiles"
+# profiles/base/make.defaults' IUSE_IMPLICIT, as make.conf lines.
+GENTOO_IMPLICIT_IUSE = ('IUSE_IMPLICIT="prefix prefix-guest prefix-stack"',)
 
 _real_builds = None
 
@@ -580,12 +584,19 @@ def gentoo_ebuild(repo, cpv):
     pn = re.sub(r"-[0-9][^-]*(-r[0-9]+)?$", "", pf)
     text = open(os.path.join(repo, cat, pn, pf + ".ebuild")).read()
     eapi = re.search(r"^EAPI=(\S+)$", text, re.M)
-    eclasses, todo = {}, re.findall(r"^inherit (.*)$", text, re.M)
+    # Every inherit, conditional ones too ("[[ ${EAPI} == 8 ]] && inherit
+    # eapi9-pipestatus"), of the eclasses that exist.
+    eclasses, todo = {}, [text]
     while todo:
-        for ec in todo.pop().split():
-            if ec not in eclasses:
-                eclasses[ec] = open(os.path.join(repo, "eclass", ec + ".eclass")).read()
-                todo += re.findall(r"^\s*inherit (.*)$", eclasses[ec], re.M)
+        for line in todo.pop().split("\n"):
+            if line.lstrip().startswith("#"):
+                continue
+            for m in re.finditer(r"(?:^|[\s;&|])inherit\s+([^;&|#]*)", line):
+                for ec in m.group(1).split():
+                    path = os.path.join(repo, "eclass", ec + ".eclass")
+                    if ec not in eclasses and os.path.exists(path):
+                        eclasses[ec] = open(path).read()
+                        todo.append(eclasses[ec])
     return eapi.group(1), text[eapi.end() + 1:], eclasses
 
 
@@ -620,11 +631,13 @@ def gentoo_build_case(r, builds):
     eapi, body, eclasses, distfiles = builds[cpv]
     cp = cpv.rsplit("-", 2)[0] if re.search(r"-r[0-9]+$", cpv) else cpv.rsplit("-", 1)[0]
     feats = {"kind_merge": True, "gentoo_build": True, "gentoo_real_build": True}
-    user_config = {}
+    # The playground's profile has none of ::gentoo's base profile; eclasses
+    # ask for its implicit IUSE (cmake.eclass: usex prefix-guest).
+    user_config = {"make.conf": list(GENTOO_IMPLICIT_IUSE)}
     head = r.choice([["--nodeps"], ["--nodeps", "--oneshot"], ["--nodeps", "--buildpkg"]])
     feats["cmd_" + "_".join(a.lstrip("-") for a in head)] = True
     if "--buildpkg" in head:
-        user_config["make.conf"] = NO_SIGNING["make.conf"]
+        user_config["make.conf"] += NO_SIGNING["make.conf"]
     case = {"kind": "merge", "ebuilds": {cpv: {"EAPI": eapi, "MISC_CONTENT": body}}, "installed": {}, "world": [],
             "eclasses": eclasses, "host_distfiles": distfiles, "user_config": user_config,
             "args": ["--quiet-build=y", *head, cp]}

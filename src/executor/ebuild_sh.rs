@@ -345,7 +345,10 @@ enum SavedEnvironmentFilter {
 /// __filter_readonly_variables' filtered_vars (phase-functions.sh:132-191)
 /// for `eapi`, what __save_ebuild_env unsets, and the driver's own
 /// `DIVERGE_*`/`__DIVERGE_*` state.
-fn saved_environment_filters(eapi: Option<u8>, filter: SavedEnvironmentFilter) -> Vec<&'static str> {
+fn saved_environment_filters(
+    eapi: Option<u8>,
+    filter: SavedEnvironmentFilter,
+) -> Vec<&'static str> {
     let mut filters: Vec<&str> = Vec::new();
     filters.extend(PORTAGE_READONLY_VARS);
     filters.push("_portage_filter_opts");
@@ -398,7 +401,9 @@ fn saved_environment_filters(eapi: Option<u8>, filter: SavedEnvironmentFilter) -
     // portage_mutable_filtered_vars and portage_saved_readonly_vars
     // (phase-functions.sh:39-47, 186-190; EMERGE_FROM is never "binary"
     // for an ebuild phase here).
-    filters.extend(["AA", "HOSTNAME", "A", "CATEGORY", "PVR", "PF", "PN", "PR", "PV", "P"]);
+    filters.extend([
+        "AA", "HOSTNAME", "A", "CATEGORY", "PVR", "PF", "PN", "PR", "PV", "P",
+    ]);
     filters.extend(SAVE_EBUILD_ENV_UNSET);
     filters.extend(["DIVERGE_.*", "__DIVERGE_.*"]);
     filters.sort_unstable();
@@ -1829,10 +1834,12 @@ __diverge_strip_image() {
 			[[ -z ${masked} ]] || continue
 		fi
 		description=$(file -S "${file}" 2>/dev/null) || continue
-		# estrip:362-369 queues ELF files with a .symtab and every *.a.
+		# estrip:341-370 queues the ELF files install_qa_check's scanelf
+		# listed in build-info/NEEDED (every ELF object, stripped or not) and
+		# every *.a.
 		case ${description} in
 			*"current ar archive"*) [[ ${file} == *.a ]] || continue ;;
-			*ELF*", not stripped"*|*ELF*"with debug_info, not stripped"*) ;;
+			*ELF*) ;;
 			*) continue ;;
 		esac
 		if [[ -n ${banner} ]]; then
@@ -3610,13 +3617,18 @@ impl EbuildSpawner {
             }
         }
 
-        Self::filter_saved_environment(env, SavedEnvironmentFilter::Preprocess, &raw_environment, &environment)
-            .map_err(|error| {
-                format!(
-                    "could not filter installed environment {}: {error}",
-                    saved.display()
-                )
-            })
+        Self::filter_saved_environment(
+            env,
+            SavedEnvironmentFilter::Preprocess,
+            &raw_environment,
+            &environment,
+        )
+        .map_err(|error| {
+            format!(
+                "could not filter installed environment {}: {error}",
+                saved.display()
+            )
+        })
     }
 
     /// Filters a raw `declare -p`/`declare -f` dump into a sourceable
@@ -3659,13 +3671,18 @@ impl EbuildSpawner {
         }
         let environment = temp_dir.join("environment");
         Self::remove_control_file(&environment, "saved environment")?;
-        Self::filter_saved_environment(env, SavedEnvironmentFilter::AfterPhase, &raw_environment, &environment)
-            .map_err(|error| {
-                format!(
-                    "could not save the phase environment {}: {error}",
-                    environment.display()
-                )
-            })
+        Self::filter_saved_environment(
+            env,
+            SavedEnvironmentFilter::AfterPhase,
+            &raw_environment,
+            &environment,
+        )
+        .map_err(|error| {
+            format!(
+                "could not save the phase environment {}: {error}",
+                environment.display()
+            )
+        })
     }
 
     fn isolated_command(
@@ -4444,7 +4461,7 @@ impl EbuildSpawner {
             r#"
 PORTAGE_ECLASS_LOCATIONS=("${@:2}")
 declare -A ___diverge_helper_functions=()
-while read -r _ _ ___diverge_name; do
+while IFS=$' \t\n' read -r _ _ ___diverge_name; do
 	___diverge_helper_functions[${___diverge_name}]=1
 done < <(declare -F)
 __DIVERGE_RUNNING_PHASE=$1
@@ -4507,8 +4524,10 @@ trap __diverge_on_exit EXIT
 __diverge_enable_unprivileged_ownership
 # ebuild.sh:577-592, 627-629: every phase but depend (and clean, which
 # the spawner runs itself) continues from the environment the previous
-# phase saved, unless the ebuild changed or FEATURES has noauto.
-if [[ $1 != depend && -f ${T}/environment && ! -f ${PORTAGE_BUILDDIR}/.ebuild_changed ]] \
+# phase saved, unless the ebuild changed or FEATURES has noauto. The fetch
+# check is no ebuild.sh phase in Portage (doebuild fetches in Python), so it
+# reads the ebuild itself, like depend.
+if [[ $1 != @(depend|fetch) && -f ${T}/environment && ! -f ${PORTAGE_BUILDDIR}/.ebuild_changed ]] \
 	&& ! __diverge_env_has_word noauto "${FEATURES:-}"; then
 	___diverge_saved_bashopts=${BASHOPTS}
 	___diverge_saved_ifs=${IFS}
@@ -4554,15 +4573,18 @@ if [[ $1 == src_install ]]; then
 fi
 # phase-functions.sh's __ebuild_main saves the environment after each phase
 # but clean, help, info and nofetch; the spawner filters this dump into
-# ${T}/environment (__filter_readonly_variables), which die names.
+# ${T}/environment (__filter_readonly_variables), which die names. The
+# depend phase exits before __ebuild_main (ebuild.sh), and fetch is no
+# ebuild.sh phase, so neither saves one.
 case $1 in
-	pkg_info|pkg_nofetch) ;;
+	depend|fetch|pkg_info|pkg_nofetch) ;;
 	*) {
 		declare -p
 		# __save_ebuild_env (save-ebuild-env.sh:178-...) leaves out the
 		# helper functions: here every function the helper library defined
 		# before the ebuild was sourced, and the default* ones.
-		while read -r _ _ ___diverge_name; do
+		while IFS=$' \t\n' read -r _ _ ___diverge_name; do
+			[[ -n ${___diverge_name} ]] || continue
 			[[ -n ${___diverge_helper_functions[${___diverge_name}]} \
 				|| ${___diverge_name} == default || ${___diverge_name} == default_* ]] \
 				|| declare -f "${___diverge_name}"

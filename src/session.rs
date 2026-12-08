@@ -288,50 +288,10 @@ impl PostTransactionCommandRunner for ProcessPostTransactionCommandRunner {
     }
 }
 
-/// What a session adds to a phase's own environment: config.environ()'s
-/// configuration variables ([`crate::session_phase_env`]), the session's
-/// settings (FEATURES, DISTDIR, ...) and each package's package.env.
-#[derive(Clone)]
-struct SessionPhaseEnvironment {
-    config: BTreeMap<String, String>,
-    session: BTreeMap<String, String>,
-    packages: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
-}
-
-impl SessionPhaseEnvironment {
-    fn configure(
-        &self,
-        phase: crate::executor::Phase,
-        environment: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>, String> {
-        use crate::executor::Phase;
-        // config.environ (config.py:3237-3268): once ${T}/environment holds
-        // the saved ebuild environment, only environ_whitelist variables
-        // come in from the configuration, so that variables an ebuild unset
-        // stay unset (bug #189417). Not for clean, cleanrm, depend, fetch.
-        let saved_environment = !matches!(phase, Phase::Clean | Phase::Depend | Phase::Fetch)
-            && environment
-                .get("T")
-                .is_some_and(|temp| Path::new(temp).join("environment").exists());
-        let mut configured: BTreeMap<String, String> = self
-            .config
-            .iter()
-            .filter(|(name, _)| {
-                !saved_environment || crate::session_phase_env::environ_whitelisted(name)
-            })
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        configured.extend(environment.clone());
-        configured.extend(self.session.clone());
-        apply_package_phase_environment(&mut configured, &self.packages)?;
-        Ok(configured)
-    }
-}
-
 #[derive(Clone)]
 struct SessionEbuildSpawner {
     inner: crate::executor::EbuildSpawner,
-    environment: SessionPhaseEnvironment,
+    environment: crate::session_phase_env::SessionPhaseEnvironment,
 }
 
 impl SessionEbuildSpawner {
@@ -363,7 +323,7 @@ impl crate::executor::PhaseSpawner for SessionEbuildSpawner {
 
 struct BorrowedSessionPhaseSpawner<'a> {
     inner: &'a mut dyn crate::executor::PhaseSpawner,
-    environment: SessionPhaseEnvironment,
+    environment: crate::session_phase_env::SessionPhaseEnvironment,
 }
 
 impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
@@ -390,7 +350,7 @@ type PendingGlobalUpdates = (
     Vec<(String, i64)>,
 );
 
-fn apply_package_phase_environment(
+pub(crate) fn apply_package_phase_environment(
     environment: &mut BTreeMap<String, String>,
     package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
 ) -> Result<(), String> {
@@ -4573,15 +4533,16 @@ impl Session {
 
     fn ebuild_spawner_for_request(&self, request: &EmergeRequest) -> SessionEbuildSpawner {
         let mut spawner = self.ebuild_spawner();
-        spawner.environment = self.session_phase_environment(self.phase_environment_for_request(request));
+        spawner.environment =
+            self.session_phase_environment(self.phase_environment_for_request(request));
         spawner
     }
 
     fn session_phase_environment(
         &self,
         session: BTreeMap<String, String>,
-    ) -> SessionPhaseEnvironment {
-        SessionPhaseEnvironment {
+    ) -> crate::session_phase_env::SessionPhaseEnvironment {
+        crate::session_phase_env::SessionPhaseEnvironment {
             config: crate::session_phase_env::config_environment(self),
             session,
             packages: self
@@ -4640,10 +4601,8 @@ impl Session {
             if crate::depgraph::eapi_supports_iuse_effective(
                 metadata.eapi.as_deref().unwrap_or("0"),
             ) {
-                let mut iuse_effective: BTreeSet<&str> = implicit_iuse
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
+                let mut iuse_effective: BTreeSet<&str> =
+                    implicit_iuse.iter().map(String::as_str).collect();
                 iuse_effective.extend(
                     metadata
                         .iuse
@@ -7255,7 +7214,8 @@ impl Session {
         self.prepare_quickpkg_direct(request)?;
         let mut session_spawner = BorrowedSessionPhaseSpawner {
             inner: spawner,
-            environment: self.session_phase_environment(self.phase_environment_for_request(request)),
+            environment: self
+                .session_phase_environment(self.phase_environment_for_request(request)),
         };
 
         let resolve_started = std::time::Instant::now();

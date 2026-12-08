@@ -172,7 +172,6 @@ impl PackagePlan for Plan {
             eapi: "7".to_string(),
             root: PathBuf::from("/r"),
             eprefix: String::new(),
-            eprefix: String::new(),
             dirs: BuildDirs::new(PathBuf::from("/b"), PathBuf::from("/r")),
             use_flags: vec![],
         }

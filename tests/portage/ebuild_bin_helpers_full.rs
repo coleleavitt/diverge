@@ -222,7 +222,6 @@ fn phase_context(ebuild: &Path, build: &Path) -> PhaseContext {
         eapi: "8".to_string(),
         root: build.join("root"),
         eprefix: String::new(),
-        eprefix: String::new(),
         dirs: BuildDirs::new(build, ebuild),
         use_flags: Vec::new(),
     }
