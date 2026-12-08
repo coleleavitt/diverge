@@ -9886,11 +9886,16 @@ impl GraphBuilder<'_> {
         Ok(Some(last_owner))
     }
 
-    /// True when `installed` is a member of a required set or the final graph
-    /// (the selected packages plus everything installed that the required sets
-    /// reach) is satisfied through it: it is the best match of an atom on the
-    /// branch each `|| ( ... )` keeps.
+    /// True when _serialize_tasks keeps `installed`: @system refuses its
+    /// uninstall ([`Self::system_refuses_uninstall`], checked first as
+    /// _serialize_tasks does), or the final graph (the selected packages plus
+    /// everything installed that the required sets reach) is satisfied
+    /// through it: it is the best match of an atom on the branch each
+    /// `|| ( ... )` keeps.
     fn final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
+        if self.system_refuses_uninstall(installed) {
+            return Ok(true);
+        }
         let size = self.selected.len();
         if let Some((cached_size, needed)) = self.graph_needs.borrow().get(installed)
             && *cached_size == size
@@ -9916,21 +9921,22 @@ impl GraphBuilder<'_> {
             .cloned()
     }
 
-    fn walk_final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
-        // _serialize_tasks: "For packages in the system set, don't take any
-        // chances. If the conflict can't be resolved by a normal replacement
-        // operation then abort." Any @system atom matching the installed
-        // package refuses its uninstall, even when another slot satisfies it.
-        let in_system = self
-            .resolver
+    /// _serialize_tasks: "For packages in the system set, don't take any
+    /// chances. If the conflict can't be resolved by a normal replacement
+    /// operation then abort." Any @system atom matching the installed
+    /// package refuses its uninstall, even when another slot satisfies it.
+    fn system_refuses_uninstall(&self, installed: &str) -> bool {
+        self.resolver
             .params
             .system_atoms
             .iter()
             .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
-            .any(|atom| package_matches_atom(self.resolver.installed, installed, &atom));
-        if in_system {
-            return Ok(true);
-        }
+            .any(|atom| package_matches_atom(self.resolver.installed, installed, &atom))
+    }
+
+    /// Whether the final graph reaches `installed` (see
+    /// [`Self::final_graph_needs`]), without the @system refusal.
+    fn walk_final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
         let final_db = self.final_package_db();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut frontier: Vec<String> = Vec::new();
