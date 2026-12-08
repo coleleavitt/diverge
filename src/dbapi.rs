@@ -1354,25 +1354,16 @@ impl PackageDb {
         Ok(matched)
     }
 
-    /// Tests one stored package against an atom using a caller-supplied USE set.
-    pub fn matches_atom_with_use(
-        &self,
-        cpv: &str,
-        atom: &Atom,
-        use_enabled: &std::collections::BTreeSet<String>,
-    ) -> bool {
-        self.matches_atom_with_use_and_iuse(cpv, atom, use_enabled, std::iter::empty::<&str>())
-    }
-
-    /// Like `matches_atom_with_use`, with `implicit_iuse` also accepted by
-    /// the candidate's `is_valid_flag` (Package._iuse.is_valid_flag counts
-    /// implicit IUSE as valid).
+    /// Tests one stored package against an atom with a caller-supplied USE
+    /// set, `valid_iuse` added to the flags the candidate's `is_valid_flag`
+    /// accepts (Package._iuse.is_valid_flag counts implicit IUSE as valid,
+    /// so a caller passes the package's whole effective IUSE).
     pub fn matches_atom_with_use_and_iuse<'a>(
         &self,
         cpv: &str,
         atom: &Atom,
         use_enabled: &std::collections::BTreeSet<String>,
-        implicit_iuse: impl IntoIterator<Item = &'a str>,
+        valid_iuse: impl IntoIterator<Item = &'a str>,
     ) -> bool {
         let Some(entry) = self.selected_candidate(cpv) else {
             return false;
@@ -1381,7 +1372,7 @@ impl PackageDb {
         candidate.use_enabled.clone_from(use_enabled);
         candidate
             .iuse
-            .extend(implicit_iuse.into_iter().map(str::to_string));
+            .extend(valid_iuse.into_iter().map(str::to_string));
         !match_from_list(atom, &[candidate]).is_empty()
     }
 
