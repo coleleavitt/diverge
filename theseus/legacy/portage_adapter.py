@@ -162,7 +162,6 @@ def playground(case):
     # Source archives (distfiles) travel base64-encoded in the case.
     distfiles = {name: base64.b64decode(data) for name, data in case.get("distfiles", {}).items()}
     pg = ResolverPlayground(
-        eprefix=case_root(case),
         ebuilds=case.get("ebuilds", {}),
         installed=case.get("installed", {}),
         binpkgs=case.get("binpkgs", {}),
@@ -646,14 +645,10 @@ def main():
                     answer = {"eprefix": root, "env": host_env(root), "keep": True}
                 elif mode_materialize:
                     held.close()
-                    held.enter_context(case_tree(case))
                     eprefix, repositories = materialize(case)
                     answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
                     if case.get("kind") == "merge":
                         answer["wrap"] = sandboxed([], eprefix)
-                elif case.get("kind") in ("resolve", "emerge", "merge"):
-                    with case_tree(case):
-                        answer = {"steps": KINDS[case["kind"]](case)}
                 else:
                     answer = {"steps": KINDS[case["kind"]](case)}
             except Exception as e:  # noqa: BLE001
