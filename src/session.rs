@@ -2195,6 +2195,11 @@ impl Session {
         installed
     }
 
+    /// The opt-in complete-graph rerun of `resolve`: an explicit
+    /// --complete-graph-if-new-use/-ver=y or --rebuild-if-new-slot=y that
+    /// sees an installed package change, behind `_complete_graph`'s first
+    /// check ([`complete_mode_allowed`]), the same one
+    /// [`Self::portage_complete_mode`] applies.
     fn conditional_complete_graph_required(
         &self,
         request: &EmergeRequest,
@@ -2203,6 +2208,9 @@ impl Session {
         params: &ResolveParams,
         plan: &[ResolverPlanItem],
     ) -> bool {
+        if !complete_mode_allowed(request, params) {
+            return false;
+        }
         let check_use = request.options.complete_graph_if_new_use.is_yes();
         let check_version = request.options.complete_graph_if_new_ver.is_yes();
         let check_slot = request.options.rebuild_if_new_slot.is_yes();
@@ -2240,7 +2248,7 @@ impl Session {
         params: &ResolveParams,
         plan: &[ResolverPlanItem],
     ) -> bool {
-        if request.options.buildpkgonly || !params.recurse {
+        if !complete_mode_allowed(request, params) {
             return false;
         }
         let not_no = |value: crate::cli::YesNo| value != crate::cli::YesNo::No;
@@ -11225,6 +11233,14 @@ fn built_build_deps(options: &EmergeOptions) -> bool {
             options.with_bdeps_auto != crate::cli::YesNo::No && !options.usepkg
         }
     }
+}
+
+/// `_complete_graph`'s first check: `if "--buildpkgonly" in
+/// self._frozen_config.myopts or "recurse" not in
+/// self._dynamic_config.myparams: return 1`, so no complete mode under
+/// --buildpkgonly or --nodeps, whichever way it would be entered.
+fn complete_mode_allowed(request: &EmergeRequest, params: &ResolveParams) -> bool {
+    !request.options.buildpkgonly && params.recurse
 }
 
 /// create_depgraph_params' `complete` param: set by `--complete-graph`,
