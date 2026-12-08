@@ -10741,22 +10741,15 @@ impl Session {
     }
 
     /// The installed packages depclean's FakeVartree holds: one per slot,
-    /// a later cpv replacing an earlier one in the same slot
-    /// (`PackageVirtualDbapi.cpv_inject`).
+    /// the highest COUNTER (`FakeVartree._sync`, see `fake_vartree_view`),
+    /// in cpv order.
     fn depclean_fake_vardb(&self) -> Vec<String> {
+        let kept: HashSet<String> = fake_vartree_view(self.installed.candidates())
+            .into_iter()
+            .map(|candidate| candidate.identity.cpv.clone())
+            .collect();
         let mut installed = self.installed.cpv_all();
         installed.sort();
-        let mut by_slot: BTreeMap<(String, String), String> = BTreeMap::new();
-        for cpv in &installed {
-            let slot = self
-                .installed
-                .metadata(cpv)
-                .and_then(|metadata| metadata.slot.as_deref())
-                .unwrap_or("0");
-            let slot = slot.split('/').next().unwrap_or(slot).to_string();
-            by_slot.insert((crate::version::split_cpv(cpv).0, slot), cpv.clone());
-        }
-        let kept: HashSet<String> = by_slot.into_values().collect();
         installed.retain(|cpv| kept.contains(cpv));
         installed
     }

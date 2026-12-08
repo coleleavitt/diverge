@@ -1668,7 +1668,8 @@ impl std::ops::Deref for ResolvePlanOutcome {
 /// complete mode of an update): every plain atom, and for each `|| ( )`
 /// group the choice `dep_zapdeps` picks: the first whose atoms are all
 /// satisfied by packages in the graph, else the first whose atoms are all
-/// installed, else the first. `satisfied(token, in_graph)` tests one atom.
+/// installed, else the first of the unavailable choices in bin order
+/// (`unavailable_choice`). `satisfied(token, in_graph)` tests one atom.
 pub(crate) fn select_depclean_choice_atoms(
     nodes: &[Dep],
     out: &mut Vec<String>,
@@ -1691,7 +1692,7 @@ pub(crate) fn select_depclean_choice_atoms(
                             .iter()
                             .find(|choice| all_satisfied(choice, false, satisfied))
                     })
-                    .or_else(|| choices.first());
+                    .or_else(|| unavailable_choice(choices, satisfied));
                 if let Some(choice) = chosen {
                     select_depclean_choice_atoms(std::slice::from_ref(choice), out, satisfied);
                 }
@@ -1707,6 +1708,40 @@ pub(crate) fn select_depclean_choice_atoms(
             }
         }
     }
+}
+
+/// dep_zapdeps' pick among choices none of which is available
+/// (dep_check.py:713-736, 812-816): the first choice of the first non-empty
+/// bin of other_installed_some, other_installed_any_slot and other, each atom
+/// judged against the installed packages (`satisfied(token, false)`).
+fn unavailable_choice<'a>(
+    choices: &'a [Dep],
+    satisfied: &dyn Fn(&str, bool) -> bool,
+) -> Option<&'a Dep> {
+    let bin = |choice: &Dep| {
+        let mut tokens = Vec::new();
+        select_depclean_choice_atoms(std::slice::from_ref(choice), &mut tokens, satisfied);
+        let atoms: Vec<Atom> = tokens
+            .iter()
+            .filter(|token| !token.starts_with('!'))
+            .filter_map(|token| Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok())
+            .collect();
+        unavailable_choice_bin(|atom| satisfied(&atom.to_string(), false), atoms.iter())
+    };
+    let bins: Vec<ChoiceBin> = choices.iter().map(bin).collect();
+    [
+        ChoiceBin::OtherInstalled,
+        ChoiceBin::OtherInstalledSome,
+        ChoiceBin::OtherInstalledAnySlot,
+        ChoiceBin::Other,
+    ]
+    .into_iter()
+    .find_map(|wanted| {
+        bins.iter()
+            .position(|bin| *bin == wanted)
+            .map(|index| &choices[index])
+    })
+    .or_else(|| choices.first())
 }
 
 /// The failure of a run left with a slot conflict: the conflicts of its

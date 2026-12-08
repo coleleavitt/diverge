@@ -223,3 +223,43 @@ fn portage_itself_is_only_protected_on_the_live_root() {
     assert_eq!(stderr, NO_SYSTEM);
     assert_eq!(status, Some(0));
 }
+
+/// FakeVartree._sync keeps one package per slot, the highest COUNTER
+/// (_emerge/FakeVartree.py:328-367): of two versions recorded in one slot,
+/// the one with the higher COUNTER is the one whose dependency is missing.
+#[test]
+fn a_damaged_slot_keeps_the_highest_counter() {
+    let dir = tree(&["app-text/alpha"]);
+    installed(dir.path(), "app-text/alpha-2", ">=app-text/beta-3");
+    installed(dir.path(), "app-text/alpha-3", "app-text/gamma");
+    let vdb = diverge::vardb::vdb_path(dir.path());
+    write(&vdb.join("app-text/alpha-2/COUNTER"), "2\n");
+    write(&vdb.join("app-text/alpha-3/COUNTER"), "1\n");
+    let (_, stderr, status) = run(dir.path(), &["--depclean", "--pretend"]);
+    assert_eq!(status, Some(1));
+    assert!(
+        stderr.contains(" *   >=app-text/beta-3 pulled in by:\n *     app-text/alpha-2\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("app-text/gamma"), "{stderr}");
+}
+
+/// dep_zapdeps with no available choice (dep_check.py:713-736, 812-816):
+/// other_installed_any_slot (a choice whose cp is installed in another
+/// version) comes before other, whatever the order in the || group.
+#[test]
+fn an_unsatisfied_any_of_reports_the_choice_whose_cp_is_installed() {
+    let dir = tree(&["app-text/alpha"]);
+    installed(
+        dir.path(),
+        "app-text/alpha-1",
+        "|| ( app-text/nowhere <app-text/beta-1.5 )",
+    );
+    installed(dir.path(), "app-text/beta-3", "");
+    let (_, stderr, status) = run(dir.path(), &["--depclean", "--pretend"]);
+    assert_eq!(status, Some(1));
+    assert!(
+        stderr.contains(" *   <app-text/beta-1.5 pulled in by:\n *     app-text/alpha-1\n"),
+        "{stderr}"
+    );
+}
