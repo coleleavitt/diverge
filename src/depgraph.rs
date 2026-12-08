@@ -10034,8 +10034,9 @@ impl GraphBuilder<'_> {
             let metadata = if self.selected.contains(&cpv) {
                 final_db.metadata(&cpv)
             } else {
+                // Every other final_db entry is an installed package.
                 dynamic = self.resolver.installed_dependency_metadata_shared(&cpv);
-                dynamic.as_deref().or_else(|| final_db.metadata(&cpv))
+                dynamic.as_deref()
             };
             let Some(metadata) = metadata else {
                 continue;
@@ -10605,26 +10606,26 @@ impl GraphBuilder<'_> {
             .iter()
             .map(|cpv| package_slot_key(self.resolver.available, cpv))
             .collect();
-        let retained: Vec<(String, crate::dbapi::PackageMetadata)> = self
+        let retained: Vec<String> = self
             .resolver
             .installed
             .iter()
-            .filter(|(cpv, _)| {
-                !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv))
-            })
-            .map(|(cpv, metadata)| (cpv.to_string(), metadata.clone()))
+            .map(|(cpv, _)| cpv.to_string())
+            .filter(|cpv| !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv)))
             .collect();
 
         let final_db = self.final_package_db();
 
-        for (dependent, vdb_metadata) in retained {
+        for dependent in retained {
             // _complete_graph reads installed packages through the
             // FakeVartree (_apply_dynamic_deps): their repository ebuild's
             // deps, unless --dynamic-deps=n.
-            let metadata = self
+            let Some(metadata) = self
                 .resolver
-                .installed_dependency_metadata(&dependent)
-                .unwrap_or(vdb_metadata);
+                .installed_dependency_metadata_shared(&dependent)
+            else {
+                continue;
+            };
             let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
