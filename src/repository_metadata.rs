@@ -513,17 +513,19 @@ fn evaluate_bash(
         .join("portage")
         .join(category)
         .join(format!("{package}-{version}"));
-    let mut vars = crate::repository_bash::evaluate(crate::repository_bash::BashRequest {
-        roots: &roots,
-        portdir_root,
-        ebuild_path: &canonical_ebuild,
-        category,
-        package,
-        version,
-        eapi: &eapi,
-        repo_name: &cache.repo_name,
-        builddir: &builddir,
-    })?
+    let mut vars = crate::runtime::block_on(crate::repository_bash::evaluate(
+        crate::repository_bash::BashRequest {
+            roots: &roots,
+            portdir_root,
+            ebuild_path: &canonical_ebuild,
+            category,
+            package,
+            version,
+            eapi: &eapi,
+            repo_name: &cache.repo_name,
+            builddir: &builddir,
+        },
+    ))?
     .vars;
 
     if vars.get("EAPI") != Some(&eapi) || supported_eapi_number(&eapi).is_none() {

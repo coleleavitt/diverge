@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -28,11 +27,8 @@ pub fn xpak_image_archive(image: &Path, xattrs: bool) -> Result<Vec<u8>, Session
     if xattrs && gtar_supports_xattrs() {
         command.arg("--xattrs");
     }
-    let output = command
-        .arg("-C")
-        .arg(image)
-        .arg(".")
-        .output()
+    command.arg("-C").arg(image).arg(".");
+    let output = crate::runtime::block_on(crate::executor::spawn::output(command))
         .map_err(|err| io_error(image, err))?;
     if !output.status.success() {
         return Err(gtar_error("create", &output.stderr));
@@ -136,34 +132,35 @@ pub fn unpack_xpak_image_archive(
             }
         }
     }
-    let mut child = command
+    command
         .arg("-C")
         .arg(image)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let piped = crate::runtime::block_on(crate::executor::spawn::pipe_through(
+        command,
+        bytes,
+        u64::MAX,
+    ))
+    .map_err(|err| io_error(image, err))?;
+    let status = piped
+        .read
+        .and(piped.status)
         .map_err(|err| io_error(image, err))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let (output, write_result) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(bytes));
-        (child.wait_with_output(), writer.join().unwrap())
-    });
-    let output = output.map_err(|err| io_error(image, err))?;
-    if !output.status.success() {
-        return Err(gtar_error("extract", &output.stderr));
+    if !status.success() {
+        return Err(gtar_error("extract", &piped.stderr));
     }
-    write_result.map_err(|err| io_error(image, err))?;
+    piped.write.map_err(|err| io_error(image, err))?;
     Ok(())
 }
 
 fn gtar_supports_xattrs() -> bool {
-    Command::new("gtar")
-        .arg("--help")
-        .output()
-        .is_ok_and(|output| {
-            output.status.success() && output.stdout.windows(8).any(|w| w == b"--xattrs")
-        })
+    let mut command = Command::new("gtar");
+    command.arg("--help");
+    crate::runtime::block_on(crate::executor::spawn::output(command)).is_ok_and(|output| {
+        output.status.success() && output.stdout.windows(8).any(|w| w == b"--xattrs")
+    })
 }
 
 fn gtar_error(action: &str, stderr: &[u8]) -> SessionError {
