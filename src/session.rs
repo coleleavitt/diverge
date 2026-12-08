@@ -2672,8 +2672,16 @@ impl Session {
             && options.pretend
             && (options.fetchonly || options.fetch_all_uri)
         {
-            // display_problems still writes the missing set atoms to stderr.
+            // display_problems still runs: the skipped updates
+            // (_show_missed_update), then the missing set atoms.
             let mut stderr = String::new();
+            render_missed_updates(
+                &mut stderr,
+                request,
+                self,
+                &self.resolve_params(request),
+                &resolved.missed_updates,
+            );
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
             return (resolution_preamble(request, stats), stderr, false);
         }
@@ -2688,14 +2696,19 @@ impl Session {
             None,
         );
         if resolved.outcome.error.is_none() {
+            // depgraph.display_problems runs _show_missed_update before it
+            // writes the missing set arguments (_missing_args), so the
+            // skipped updates come first on stderr.
             let params = self.resolve_params(request);
+            let mut missed = String::new();
             render_missed_updates(
-                &mut stderr,
+                &mut missed,
                 request,
                 self,
                 &params,
                 &resolved.missed_updates,
             );
+            stderr.insert_str(0, &missed);
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
@@ -10980,6 +10993,10 @@ fn render_plan_streams(
                 ResolverPlanItem::Merge(item) => {
                     render_line(&mut out, &item.cpv);
                 }
+                // `Display.__call__` skips uninstall tasks under --columns
+                // (`if self.conf.columns and pkg.operation == "uninstall":
+                // continue`), and their blocker lines with them.
+                ResolverPlanItem::Uninstall { .. } if options.columns && !full_verbosity => {}
                 ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
                     out.push_str(&format!("[uninstall     ] {cpv}\n"));
                     let tag = if blocker.starts_with("!!") { "B" } else { "b" };
@@ -11343,7 +11360,27 @@ fn render_merge_list_line(
     } else {
         format!("[{}]", old_versions.join(", "))
     };
-    out.push_str(&format!("[ebuild {attrs}] {cpv} {old_best}"));
+    if options.columns {
+        // `Display._set_root_columns`: `get_ver_str` (the version without
+        // `-r0`) in its own column, and the old versions in the next.
+        let ver_str = version.strip_suffix("-r0").unwrap_or(&version);
+        if quiet {
+            // Quiet columns: `attr_display + " " + cp + " " + ver_str + " "
+            // + oldbest`, and `self.verboseadd = None` drops the USE string.
+            out.push_str(&format!("{attrs} {cp} {ver_str} {old_best}\n"));
+            return;
+        }
+        // The cp column is padded without a separator of its own, so a cp
+        // wider than the column is followed by the single space of " [".
+        let mut line = format!("[ebuild {attrs}] {cp}");
+        pad_to_column(&mut line, DISPLAY_NEW_COLUMN);
+        line.push_str(&format!(" [{ver_str}] "));
+        pad_to_column(&mut line, DISPLAY_OLD_COLUMN);
+        line.push_str(&old_best);
+        out.push_str(&line);
+    } else {
+        out.push_str(&format!("[ebuild {attrs}] {cpv} {old_best}"));
+    }
 
     // `print_use_string`: not at verbosity 1 unless --verbose.
     if let Some(metadata) = metadata
@@ -11376,6 +11413,22 @@ fn render_merge_list_line(
         }
     }
     out.push('\n');
+}
+
+/// `Display.__call__`'s column widths for --columns: `self.oldlp =
+/// self.conf.columnwidth - 30` and `self.newlp = self.oldlp - 30`, with
+/// `_DisplayConfig.columnwidth` fixed at 130 (measured against emerge:
+/// the version column starts at 71 and the old versions at 100).
+const DISPLAY_NEW_COLUMN: usize = 70;
+const DISPLAY_OLD_COLUMN: usize = 100;
+
+/// `_set_root_columns`' `if (lp - nc_len(myprint)) > 0: myprint += " " *
+/// (lp - nc_len(myprint))`; the line holds no color codes (NOCOLOR).
+fn pad_to_column(line: &mut String, column: usize) {
+    let len = line.chars().count();
+    if column > len {
+        line.push_str(&" ".repeat(column - len));
+    }
 }
 
 /// `resolver/output_helpers.py` `_create_use_string` for `USE` (not

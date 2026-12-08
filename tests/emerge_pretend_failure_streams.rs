@@ -479,6 +479,50 @@ fn a_blocker_after_slot_conflict_steps_reports_the_root_run() {
     );
 }
 
+/// depgraph.display_problems calls _show_missed_update before it writes the
+/// world set's _missing_args ("Ebuilds for the following packages are either
+/// all masked or don't exist"), so the skipped update comes first on stderr,
+/// with and without --fetchonly (action_build skips display() for
+/// --pretend --fetchonly but still runs display_problems).
+#[test]
+fn skipped_updates_precede_missing_world_atoms() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "app-office/suite-1", "");
+    add_ebuild(dir.path(), "app-office/suite-2", "app-office/gone-dep");
+    for cpv in ["app-office/suite-1", "app-misc/orphan-1"] {
+        let pkg = dir.path().join("var/db/pkg").join(cpv);
+        write(&pkg.join("SLOT"), "0\n");
+        write(&pkg.join("EAPI"), "7\n");
+        write(&pkg.join("KEYWORDS"), "amd64\n");
+        write(&pkg.join("repository"), "gentoo\n");
+    }
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "app-office/suite\napp-misc/orphan\n",
+    );
+
+    let expected = "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
+         app-office/suite:0\n\n  \
+         selected: (app-office/suite-1:0/0::gentoo, installed)\n  \
+         skipped: (app-office/suite-2:0/0::gentoo, ebuild scheduled for merge) \
+         (see unsatisfied dependency below)\n\n\
+         emerge: there are no ebuilds to satisfy \"app-office/gone-dep\".\n\
+         (dependency required by \"app-office/suite-2::gentoo\" [ebuild])\n\n\n\
+         !!! Problems have been detected with your world file\n\
+         !!! Please run emaint --check world\n\n\n\
+         !!! Ebuilds for the following packages are either all\n\
+         !!! masked or don't exist:\n\
+         app-misc/orphan\n";
+    for args in [
+        &["-puD", "@world"][..],
+        &["-puD", "--fetchonly", "@world"][..],
+    ] {
+        let (_, stderr) = streams(dir.path(), args);
+        assert_eq!(stderr, expected, "{args:?}");
+    }
+}
+
 /// depgraph._resolve pushes every argument's package on _dep_stack in
 /// argument order and _create_graph pops it last in, first out, so the last
 /// argument's dependencies are added (and fail) first. Here core's

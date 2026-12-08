@@ -1,0 +1,73 @@
+[
+  {
+    "thread": "T481",
+    "root_cause": "When a -puD run both skipped an update for an unsatisfied dependency and had @world atoms with no ebuild, the port wrote the _missing_args report before the skipped-update report on stderr, while depgraph.display_problems runs _show_missed_update first (and the --pretend --fetchonly path dropped the skipped-update report entirely).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/a-1": {
+          "IUSE": "foo",
+          "RDEPEND": "b/b"
+        },
+        "a/a-2": {
+          "IUSE": "foo",
+          "RDEPEND": "b/c"
+        },
+        "b/b-1": {}
+      },
+      "installed": {
+        "a/a-1": {
+          "IUSE": "foo",
+          "USE": "",
+          "RDEPEND": "b/b"
+        },
+        "b/b-1": {},
+        "z/z-1": {}
+      },
+      "world": [
+        "a/a",
+        "z/z"
+      ],
+      "args": [
+        "-puD",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T481",
+    "root_cause": "When a -puD run both skipped an update for an unsatisfied dependency and had @world atoms with no ebuild, the port wrote the _missing_args report before the skipped-update report on stderr, while depgraph.display_problems runs _show_missed_update first (and the --pretend --fetchonly path dropped the skipped-update report entirely).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "a/a-1": {
+          "IUSE": "foo",
+          "RDEPEND": "b/b"
+        },
+        "a/a-2": {
+          "IUSE": "foo",
+          "RDEPEND": "b/c"
+        },
+        "b/b-1": {}
+      },
+      "installed": {
+        "a/a-1": {
+          "IUSE": "foo",
+          "USE": "",
+          "RDEPEND": "b/b"
+        },
+        "b/b-1": {},
+        "z/z-1": {}
+      },
+      "world": [
+        "a/a",
+        "z/z"
+      ],
+      "args": [
+        "-puD",
+        "--fetchonly",
+        "@world"
+      ]
+    }
+  }
+]
