@@ -44,15 +44,6 @@ fn nested_use_dep_brackets_invalid() {
     assert_eq!(err("dev-libs/A[a[b]"), AtomError::InvalidUseDependency);
 }
 
-/// Portage _use_dep.__init__ accepts a repeated flag, so the old expectation
-/// below no longer holds: `err` unwraps an `Ok` and panics.
-#[test]
-#[should_panic(expected = "called `Result::unwrap_err()` on an `Ok` value")]
-fn duplicate_use_flag_invalid() {
-    // Same flag twice: valid in Portage, so err() panics.
-    assert_eq!(err("dev-libs/A[foo,foo]"), AtomError::InvalidUseDependency);
-}
-
 #[test]
 fn duplicate_use_flag_only_conflicting_defaults_invalid() {
     // Portage _use_dep.__init__ accepts a repeated flag; it refuses only a
