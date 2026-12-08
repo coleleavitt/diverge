@@ -1987,7 +1987,73 @@ impl Session {
                 }
             }
         }
+        self.prefer_selected_copies(request, &mut normalized);
         normalized
+    }
+
+    /// Chooses the repository copy the resolution uses for each cpv more
+    /// than one repository provides (`available` keeps every copy).
+    ///
+    /// Portage's depgraph sees one `Package` per repository for a cpv
+    /// (`depgraph._iter_match_pkgs_atom` yields each, in descending
+    /// repository priority), and `_select_pkg_highest_available_imp` takes
+    /// the first that passes `_pkg_visibility_check`: a keyword- or
+    /// package.mask'ed overlay copy does not hide the visible copy of a
+    /// lower-priority repository. An argument atom naming a repository
+    /// (`::repo`, from the command line or a set) only sees that
+    /// repository's copy. With no visible copy, the highest-priority one
+    /// stays, for the masked-package report.
+    fn prefer_selected_copies(&self, request: &EmergeRequest, available: &mut PackageDb) {
+        let shared = available.shared_cpvs();
+        if shared.is_empty() {
+            return;
+        }
+        let repo_atoms: Vec<Atom> = self
+            .expand_request_targets_with_origin(request)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|target| {
+                Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+            })
+            .filter(|atom| atom.repo.is_some())
+            .collect();
+        // The copy each repo-qualified argument atom matches, the first atom
+        // (and the highest-priority copy) winning.
+        let mut in_repo_atoms: BTreeMap<&str, &crate::dbapi::PackageCandidate> = BTreeMap::new();
+        for atom in &repo_atoms {
+            for candidate in available.match_candidates(atom).into_iter().rev() {
+                in_repo_atoms
+                    .entry(candidate.identity.cpv.as_str())
+                    .or_insert(candidate);
+            }
+        }
+        let installed = PackageDb::new();
+        let resolver = Resolver::new(available, &installed, self.resolve_params(request));
+        let mut preferred = Vec::new();
+        for cpv in &shared {
+            let candidates = available.candidates_for_cpv(cpv);
+            if candidates
+                .iter()
+                .any(|candidate| crate::depgraph::is_binary_metadata(&candidate.metadata))
+            {
+                continue;
+            }
+            // candidates_for_cpv lists the lowest repository priority first.
+            let in_repo = in_repo_atoms.get(cpv.as_str()).copied();
+            let chosen = in_repo.or_else(|| {
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|candidate| resolver.ebuild_copy_visible(cpv, &candidate.metadata))
+                    .copied()
+            });
+            if let Some(candidate) = chosen {
+                preferred.push(candidate.identity.clone());
+            }
+        }
+        for identity in preferred {
+            available.prefer_candidate(identity);
+        }
     }
 
     fn resolver_installed(&self, request: &EmergeRequest) -> PackageDb {
@@ -2404,7 +2470,10 @@ impl Session {
                 if !registry.contains(set) {
                     return Err(ResolveFailure::Unsatisfied(format!("@{set}")));
                 }
-                (registry.expand(set), TargetOrigin::Set(set.to_string()))
+                (
+                    registry.resolve_order(set),
+                    TargetOrigin::Set(set.to_string()),
+                )
             } else {
                 (vec![argument.clone()], TargetOrigin::Argument)
             };
@@ -11595,6 +11664,19 @@ fn render_plan_streams(
                     unsatisfied,
                 );
             }
+            ResolveFailure::RequiredUseUnsatisfied { cpv, .. } => {
+                let params = session.resolve_params(request);
+                render_required_use_unsatisfied(
+                    &mut problems,
+                    request,
+                    session,
+                    &params,
+                    cpv,
+                    unsatisfied,
+                    missing_targets,
+                );
+                return (resolution_preamble(request, stats), problems);
+            }
             _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
         }
         render_missing_set_targets(&mut problems, request, missing_targets);
@@ -11607,12 +11689,14 @@ fn render_plan_streams(
         .cloned()
         .unwrap_or_else(|| session.resolve_params(request));
     let mut display = MergeListDisplay::new(options);
+    // The repository copy of each package the resolution selected.
+    let available = session.resolver_available(request);
     if let Some(plan) = plan {
         for item in plan {
             match item {
                 ResolverPlanItem::Merge(item) => {
                     session.record_display_aux_gets(request, &item.cpv);
-                    display.merge_line(&mut out, &item.cpv, session, &params, options);
+                    display.merge_line(&mut out, &item.cpv, session, &available, &params, options);
                 }
                 ResolverPlanItem::Uninstall {
                     cpv,
@@ -11628,7 +11712,7 @@ fn render_plan_streams(
     } else {
         for cpv in &outcome.mergelist {
             session.record_display_aux_gets(request, cpv);
-            display.merge_line(&mut out, cpv, session, &params, options);
+            display.merge_line(&mut out, cpv, session, &available, &params, options);
         }
     }
     // `Display.__call__` prints the counters only at verbosity 3.
@@ -11799,6 +11883,18 @@ fn render_use_change_streams(
                     target,
                     resolved.unsatisfied_chain.as_ref(),
                 ),
+                ResolveFailure::RequiredUseUnsatisfied { cpv, .. } => {
+                    render_required_use_unsatisfied(
+                        &mut problems,
+                        request,
+                        session,
+                        params,
+                        cpv,
+                        resolved.unsatisfied_chain.as_ref(),
+                        &resolved.missing_targets,
+                    );
+                    return (resolution_preamble(request, stats), problems);
+                }
                 _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
             }
             render_missing_set_targets(&mut problems, request, &resolved.missing_targets);
@@ -12086,12 +12182,13 @@ impl MergeListDisplay {
         out: &mut String,
         cpv: &str,
         session: &Session,
+        available: &PackageDb,
         params: &ResolveParams,
         options: &crate::cli::EmergeOptions,
     ) {
         let verbosity = self.verbosity;
         let quiet = options.quiet.is_yes();
-        let metadata = session.available.metadata(cpv);
+        let metadata = available.metadata(cpv);
         let (cp, version) = crate::version::split_cpv(cpv);
         let version = version.unwrap_or_default();
         let mut installed = session.installed.match_str(&cp).unwrap_or_default();
@@ -12611,7 +12708,7 @@ fn render_unsatisfied_target(
                 candidate.cpv, candidate.repo, candidate.reason
             ));
         }
-        render_unsatisfied_parents(out, session, params, unsatisfied);
+        render_unsatisfied_parents(out, request, session, params, unsatisfied);
         return;
     }
     // The `masked_packages` branch: every match is masked.
@@ -12640,12 +12737,12 @@ fn render_unsatisfied_target(
             out.push_str(&wrap_words(&note, 75));
             out.push('\n');
         }
-        render_unsatisfied_parents(out, session, params, unsatisfied);
+        render_unsatisfied_parents(out, request, session, params, unsatisfied);
         out.push_str(MASK_DOCS);
         out.push('\n');
         return;
     }
-    render_unsatisfied_parents(out, session, params, unsatisfied);
+    render_unsatisfied_parents(out, request, session, params, unsatisfied);
 
     if let Some(matches) = misspell_suggestions(request, session, requested) {
         out.push_str("\nemerge: searching for similar names...");
@@ -12766,11 +12863,203 @@ fn package_mask_comment(session: &Session, mask_atom: &str) -> Option<(String, S
     None
 }
 
+/// `depgraph._show_unsatisfied_dep`'s `show_req_use` branch: the package
+/// `_add_pkg` selected whose REQUIRED_USE does not hold, the constraints that
+/// fail (`check_required_use(...).tounicode()`, with the whole expression
+/// when that is only part of it), then the dependency chain.
+fn render_required_use_unsatisfied(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    cpv: &str,
+    unsatisfied: Option<&UnsatisfiedParents>,
+    missing_targets: &[crate::session_targets::MissingSetTarget],
+) {
+    let available = session.resolver_available(request);
+    let installed = session.resolver_installed(request);
+    let resolver = Resolver::new(&available, &installed, params.clone());
+    let (Some(metadata), Some(reduced)) = (
+        available.metadata(cpv),
+        resolver.unsatisfied_required_use(cpv),
+    ) else {
+        out.push_str(&format!(
+            "!!! Dependency resolution failed: {cpv}: REQUIRED_USE not satisfied\n"
+        ));
+        render_missing_set_targets(out, request, missing_targets);
+        return;
+    };
+    // xinfo: the dependency's unevaluated atom, or the argument atom.
+    let xinfo = unsatisfied
+        .and_then(|chain| chain.atom.clone())
+        .unwrap_or_else(|| format!("={cpv}"));
+    let repo = metadata.repo.as_deref().unwrap_or_default();
+    // An argument's own package: `_resolve` reports the failed `_add_pkg`
+    // while it runs (need_restart() is false after an unmet REQUIRED_USE).
+    if let Some(chain) = unsatisfied.filter(|chain| chain.packages.is_empty()) {
+        let set = chain.roots.first().and_then(|root| {
+            root.strip_suffix(" [set]")
+                .map(|name| name.trim_matches('"').to_string())
+        });
+        match set {
+            Some(set) => out.push_str(&format!(
+                "\n\n!!! Problem resolving dependencies for {xinfo} from {set}\n"
+            )),
+            None => out.push_str(&format!(
+                "\n\n!!! Problem resolving dependencies for {xinfo}\n"
+            )),
+        }
+    }
+    // display_problems: the missing set atoms come before the
+    // _unsatisfied_deps_for_display entries.
+    render_missing_set_targets(out, request, missing_targets);
+    out.push_str(&format!(
+        "\n!!! The ebuild selected to satisfy \"{xinfo}\" has unmet requirements.\n"
+    ));
+    out.push_str(&format!(
+        "- {cpv}::{repo} {}\n",
+        pkg_use_display(session, params, cpv, metadata, request.options.alphabetical)
+    ));
+    out.push_str("\n  The following REQUIRED_USE flag constraints are unsatisfied:\n");
+    out.push_str(&format!("    {}\n", human_readable_required_use(&reduced)));
+    let normalized = metadata
+        .deps
+        .get("REQUIRED_USE")
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    if reduced != normalized {
+        out.push_str(
+            "\n  The above constraints are a subset of the following complete expression:\n",
+        );
+        out.push_str(&format!(
+            "    {}\n",
+            human_readable_required_use(&normalized)
+        ));
+    }
+    out.push('\n');
+    match unsatisfied {
+        // `_get_dep_chain` names a set argument (SetArg) and the sets and
+        // argument above it, but not a plain argument (AtomArg).
+        Some(chain)
+            if chain.packages.is_empty()
+                && chain
+                    .roots
+                    .first()
+                    .is_some_and(|root| root.ends_with(" [set]")) =>
+        {
+            for root in &chain.roots {
+                out.push_str(&format!("(dependency required by {root})\n"));
+            }
+        }
+        _ => render_unsatisfied_parents(out, request, session, params, unsatisfied),
+    }
+}
+
+/// `portage.dep.human_readable_required_use`.
+fn human_readable_required_use(required_use: &str) -> String {
+    required_use
+        .replace("^^", "exactly-one-of")
+        .replace("||", "any-of")
+        .replace("??", "at-most-one-of")
+}
+
+/// `_emerge.UseFlagDisplay.pkg_use_display`: `USE="..."` and one
+/// `VAR="..."` group per USE_EXPAND variable the package has flags of
+/// (USE_EXPAND_HIDDEN ones left out), enabled flags first, each group by
+/// name (or all by name with --alphabetical); forced and masked flags in
+/// parentheses, ARCH never shown.
+fn pkg_use_display(
+    session: &Session,
+    params: &ResolveParams,
+    cpv: &str,
+    metadata: &crate::dbapi::PackageMetadata,
+    alphabetical: bool,
+) -> String {
+    let forced = params.forced_flags_for(cpv, metadata);
+    let mut use_ = params.effective_use_for(cpv, metadata);
+    use_.remove(&session.arch());
+    let hidden: BTreeSet<String> = session
+        .configured_tokens("USE_EXPAND_HIDDEN")
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    // (variable, flag, display name, enabled)
+    let mut groups: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    let mut expand_flags: BTreeSet<String> = BTreeSet::new();
+    for name in session.configured_tokens("USE_EXPAND") {
+        let prefix = format!("{}_", name.to_lowercase());
+        let variable = name.to_uppercase();
+        for flag in &use_ {
+            if let Some(display) = flag.strip_prefix(&prefix) {
+                expand_flags.insert(flag.clone());
+                groups.entry(variable.clone()).or_default().push((
+                    flag.clone(),
+                    display.to_string(),
+                    true,
+                ));
+            }
+        }
+        for flag in &metadata.iuse {
+            if let Some(display) = flag.strip_prefix(&prefix) {
+                expand_flags.insert(flag.clone());
+                if !use_.contains(flag) {
+                    groups.entry(variable.clone()).or_default().push((
+                        flag.clone(),
+                        display.to_string(),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    let mut plain: Vec<(String, String, bool)> = use_
+        .iter()
+        .filter(|flag| !expand_flags.contains(*flag))
+        .map(|flag| (flag.clone(), flag.clone(), true))
+        .collect();
+    plain.extend(
+        metadata
+            .iuse
+            .iter()
+            .filter(|flag| !use_.contains(*flag) && !expand_flags.contains(*flag))
+            .map(|flag| (flag.clone(), flag.clone(), false)),
+    );
+    let mut displays = Vec::new();
+    for (variable, mut flags) in std::iter::once(("USE".to_string(), plain)).chain(groups) {
+        if hidden.contains(&variable.to_lowercase()) {
+            continue;
+        }
+        if alphabetical {
+            flags.sort_by(|left, right| left.1.cmp(&right.1));
+        } else {
+            flags.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.1.cmp(&right.1)));
+        }
+        let shown: Vec<String> = flags
+            .iter()
+            .map(|(flag, display, enabled)| {
+                let text = if *enabled {
+                    display.clone()
+                } else {
+                    format!("-{display}")
+                };
+                if forced.contains(flag) {
+                    format!("({text})")
+                } else {
+                    text
+                }
+            })
+            .collect();
+        displays.push(format!("{variable}=\"{}\"", shown.join(" ")));
+    }
+    displays.join(" ")
+}
+
 /// The "(dependency required by ...)" lines `_show_unsatisfied_dep` prints
 /// for a dependency of a selected package: each parent package, then the
 /// argument that pulled it in. Nothing for an argument atom itself.
 fn render_unsatisfied_parents(
     out: &mut String,
+    request: &EmergeRequest,
     session: &Session,
     params: &ResolveParams,
     unsatisfied: Option<&UnsatisfiedParents>,
@@ -12781,12 +13070,13 @@ fn render_unsatisfied_parents(
     if chain.packages.is_empty() {
         return;
     }
+    let available = session.resolver_available(request);
     for (index, cpv) in chain.packages.iter().enumerate() {
         let installed = chain.installed.contains(cpv);
         let metadata = if installed {
             session.installed.metadata(cpv)
         } else {
-            session.available.metadata(cpv)
+            available.metadata(cpv)
         };
         let repo = metadata
             .and_then(|metadata| metadata.repo.clone())

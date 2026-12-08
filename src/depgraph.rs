@@ -2339,7 +2339,27 @@ struct GraphBuilder<'a> {
     /// different slot (for example llvm:0 -> llvm:4).
     slot_replacements: BTreeSet<SlotKey>,
     slot_operator_conflicts: BTreeSet<ConflictDiagnostic>,
+    /// Portage's `_dep_stack` while one package's dependencies (or the
+    /// arguments) are being selected: the packages that selection newly adds
+    /// to the graph wait here, and their own dependencies are added only
+    /// after every sibling has been selected, last pushed first (see
+    /// `expand_dependency_atoms`). None outside such a selection.
+    deferred: Option<Vec<DeferredExpansion>>,
     trace: SearchTrace,
+}
+
+/// A package whose dependencies wait on Portage's `_dep_stack`: `_add_pkg`
+/// pushes a package it newly adds to the graph, and `_create_graph` pops it
+/// (last in, first out) and calls `_add_pkg_deps` on it.
+enum DeferredExpansion {
+    /// A package selected for the graph (an ebuild or binary).
+    Package {
+        cpv: String,
+        is_target: bool,
+        depth: usize,
+    },
+    /// An installed package kept for a dependency, traversed under --deep.
+    Installed { installed_cpv: String, depth: usize },
 }
 
 /// The result of one resolution pass: either a finished merge list or a slot
@@ -3639,6 +3659,16 @@ impl<'a> Resolver<'a> {
         visible
     }
 
+    /// `_pkg_visibility_check` for one repository's copy of an ebuild
+    /// (`Package.visible`: keywords, package.mask, license and the other
+    /// metadata policies), which need not be the copy
+    /// [`PackageDb::metadata`] shows for `cpv`.
+    pub(crate) fn ebuild_copy_visible(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        self.params.keyword_visible(cpv, metadata)
+            && self.metadata_policy_rejection(cpv, metadata).is_none()
+            && !self.metadata_is_masked(cpv, metadata)
+    }
+
     /// `Package.visible` for an installed package. `Package._eval_visiblity`
     /// ignores the CHOST, EAPI.deprecated, KEYWORDS, PROPERTIES and RESTRICT
     /// masks of an installed package, so only an unsupported EAPI, invalid
@@ -4164,11 +4194,8 @@ impl<'a> Resolver<'a> {
             .map(|candidate| &candidate.metadata)
             .filter(|metadata| !is_binary_metadata(metadata))
             .collect();
-        let visible = |metadata: &PackageMetadata| {
-            self.params.keyword_visible(installed_cpv, metadata)
-                && !self.metadata_is_masked(installed_cpv, metadata)
-                && self.policy_rejection(installed_cpv).is_none()
-        };
+        let visible =
+            |metadata: &PackageMetadata| self.ebuild_copy_visible(installed_cpv, metadata);
         let in_repo: Vec<&PackageMetadata> = ebuilds
             .iter()
             .copied()
@@ -4225,6 +4252,22 @@ impl<'a> Resolver<'a> {
     }
 
     fn required_use_failure(&self, cpv: &str) -> Option<ResolveFailure> {
+        let (tree, required_use) = self.required_use_tree(cpv)?;
+        (!tree.satisfied()).then(|| ResolveFailure::RequiredUseUnsatisfied {
+            cpv: cpv.to_string(),
+            required_use: required_use.to_string(),
+        })
+    }
+
+    /// `check_required_use(...).tounicode()` for an ebuild whose REQUIRED_USE
+    /// does not hold: the constraints `_show_unsatisfied_dep` lists as
+    /// unsatisfied.
+    pub(crate) fn unsatisfied_required_use(&self, cpv: &str) -> Option<String> {
+        let (tree, _) = self.required_use_tree(cpv)?;
+        (!tree.satisfied()).then(|| tree.unsatisfied())
+    }
+
+    fn required_use_tree(&self, cpv: &str) -> Option<(crate::dep::RequiredUseTree, &str)> {
         let metadata = self.available.metadata(cpv)?;
         let required_use = metadata.deps.get("REQUIRED_USE")?;
         if required_use.trim().is_empty() {
@@ -4237,17 +4280,14 @@ impl<'a> Resolver<'a> {
             .map(String::as_str)
             .filter(|flag| iuse.contains(flag))
             .collect();
-        let satisfied = crate::dep::check_required_use(
+        let tree = crate::dep::required_use_tree(
             required_use,
             &enabled,
             |flag| iuse.contains(flag),
             metadata.eapi.as_deref(),
         )
-        .unwrap_or(true);
-        (!satisfied).then(|| ResolveFailure::RequiredUseUnsatisfied {
-            cpv: cpv.to_string(),
-            required_use: required_use.clone(),
-        })
+        .ok()?;
+        Some((tree, required_use))
     }
 
     /// Finds installed packages with a slot-operator (`:slot/sub=`) dependency
@@ -4666,6 +4706,15 @@ impl<'a> Resolver<'a> {
                         outcome.use_changes_recorded = carried_use_changes;
                         return outcome;
                     }
+                    // _add_pkg: an unmet REQUIRED_USE sets _skip_restart and
+                    // _required_use_unsatisfied, so need_config_change() holds
+                    // and _backtrack_depgraph returns this run as it is.
+                    if matches!(&failure, ResolveFailure::RequiredUseUnsatisfied { .. }) {
+                        let mut outcome =
+                            ResolvePlanOutcome::failure(failure).with_unsatisfied_chain(&trace);
+                        outcome.use_changes_recorded = carried_use_changes;
+                        return outcome.halted_on_config_change(&missing_dep_masks);
+                    }
                     // Portage's _validate_blockers reports an unresolvable
                     // blocker as a conflict; it never backtracks to an older
                     // version (or the installed one) to avoid it.
@@ -5033,19 +5082,19 @@ impl<'a> Resolver<'a> {
             expansion_path: Vec::new(),
             current_target: None,
             greedy_argument_atoms: Vec::new(),
+            deferred: None,
             trace: SearchTrace::default(),
         };
 
-        // depgraph._resolve adds every argument's package to the graph and
-        // pushes it on _dep_stack in argument order; _create_graph then pops
-        // the stack last in, first out, so the last argument's dependencies
-        // are walked (and fail) first. The roots keep argument order: the
-        // digraph met the argument packages in that order.
-        // _resolve selects every argument's package before _create_graph
-        // pops any, so a keyword or package.mask change an argument needs is
-        // recorded even when an argument popped before it fails
-        // (unmask_change_selection). _resolve adds each of them to the graph
-        // (_add_pkg), so _have_autounmask_changes counts its change.
+        // depgraph._resolve adds every argument's package to the graph (and
+        // the _greedy_slots atoms') and pushes it on _dep_stack in argument
+        // order before _create_graph adds any dependency; _create_graph then
+        // pops the stack last in, first out, so the last argument's
+        // dependencies are walked (and fail) first. A keyword or
+        // package.mask change an argument needs is recorded even when an
+        // argument selected before it fails (unmask_change_selection);
+        // _resolve adds each of them to the graph (_add_pkg), so
+        // _have_autounmask_changes counts its change.
         let no_iuse = BTreeSet::new();
         for atom in targets {
             if atom.blocker.is_some()
@@ -5060,14 +5109,28 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        let mut argument_roots: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
-        for (index, atom) in targets.iter().enumerate().rev() {
+        builder.deferred = Some(Vec::new());
+        let mut argument_expansions: Vec<(Atom, bool, DeferredExpansion)> = Vec::new();
+        for atom in targets {
             if self.params.update_if_installed && self.installed.match_atom(atom).is_empty() {
                 continue;
             }
-            let roots_before = builder.roots.len();
             builder.current_target = Some(atom.clone());
-            if let Err(failure) = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0) {
+            let expanded = builder.expand_atom(atom, &BTreeSet::new(), true, None, 0);
+            argument_expansions.extend(
+                builder
+                    .take_deferred()
+                    .into_iter()
+                    .map(|item| (atom.clone(), false, item)),
+            );
+            if let Err(failure) = expanded {
+                // _show_unsatisfied_dep names an argument package's unmet
+                // REQUIRED_USE by the argument (its AtomArg parent).
+                if matches!(failure, ResolveFailure::RequiredUseUnsatisfied { .. })
+                    && builder.trace.missing_chain.is_empty()
+                {
+                    builder.trace.missing_atom = Some(atom_to_request(atom));
+                }
                 if matches!(failure, ResolveFailure::Unsatisfied(_)) {
                     builder.trace.chain_entry(&failure).target = Some(atom_to_request(atom));
                 }
@@ -5131,9 +5194,14 @@ impl<'a> Resolver<'a> {
                     if command_line {
                         builder.greedy_argument_atoms.push(slot_atom.clone());
                     }
-                    if let Err(failure) =
-                        builder.expand_atom(&slot_atom, &BTreeSet::new(), true, None, 0)
-                    {
+                    let expanded = builder.expand_atom(&slot_atom, &BTreeSet::new(), true, None, 0);
+                    argument_expansions.extend(
+                        builder
+                            .take_deferred()
+                            .into_iter()
+                            .map(|item| (atom.clone(), true, item)),
+                    );
+                    if let Err(failure) = expanded {
                         builder.trace.missing_argument = Some(atom_to_request(atom));
                         return PassResult::Failed {
                             failure,
@@ -5142,11 +5210,19 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            argument_roots[index] = builder.roots.split_off(roots_before);
         }
-        for root in argument_roots.into_iter().flatten() {
-            if !builder.roots.contains(&root) {
-                builder.roots.push(root);
+        builder.deferred = None;
+        while let Some((atom, greedy, item)) = argument_expansions.pop() {
+            builder.current_target = Some(atom.clone());
+            if let Err(failure) = builder.run_deferred(item) {
+                if !greedy && matches!(failure, ResolveFailure::Unsatisfied(_)) {
+                    builder.trace.chain_entry(&failure).target = Some(atom_to_request(&atom));
+                }
+                builder.trace.missing_argument = Some(atom_to_request(&atom));
+                return PassResult::Failed {
+                    failure,
+                    trace: builder.trace,
+                };
             }
         }
 
@@ -6327,7 +6403,79 @@ impl GraphBuilder<'_> {
             self.trace.in_graph.insert(cpv.to_string());
         }
         self.edges.entry(cpv.to_string()).or_default();
+        // depgraph._add_pkg checks an unbuilt package's REQUIRED_USE before
+        // adding its dependencies; an unmet one fails the run right there.
+        if self
+            .resolver
+            .available
+            .metadata(cpv)
+            .is_some_and(|metadata| !is_binary_metadata(metadata))
+            && let Some(failure) = self.resolver.required_use_failure(cpv)
+        {
+            return Err(failure);
+        }
+        if let Some(deferred) = self.deferred.as_mut() {
+            deferred.push(DeferredExpansion::Package {
+                cpv: cpv.to_string(),
+                is_target,
+                depth,
+            });
+            return Ok(());
+        }
+        self.add_package_dependencies(cpv, is_target, depth)
+    }
 
+    /// The packages the current selection pushed on `_dep_stack`, in push
+    /// order.
+    fn take_deferred(&mut self) -> Vec<DeferredExpansion> {
+        self.deferred
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Pops one `_dep_stack` entry: adds the package's dependencies unless
+    /// it was meanwhile reached (and expanded) at a smaller depth.
+    fn run_deferred(&mut self, item: DeferredExpansion) -> Result<(), ResolveFailure> {
+        match item {
+            DeferredExpansion::Package {
+                cpv,
+                is_target,
+                depth,
+            } => {
+                if self
+                    .expanded_selected
+                    .get(&cpv)
+                    .is_some_and(|expanded_depth| *expanded_depth < depth)
+                {
+                    return Ok(());
+                }
+                self.add_package_dependencies(&cpv, is_target, depth)
+            }
+            DeferredExpansion::Installed {
+                installed_cpv,
+                depth,
+            } => {
+                if self
+                    .expanded_installed
+                    .get(&installed_cpv)
+                    .is_some_and(|expanded_depth| *expanded_depth < depth)
+                {
+                    return Ok(());
+                }
+                self.add_installed_dependencies(&installed_cpv, depth)
+            }
+        }
+    }
+
+    /// Portage `_add_pkg_deps` for a selected package popped from
+    /// `_dep_stack`.
+    fn add_package_dependencies(
+        &mut self,
+        cpv: &str,
+        is_target: bool,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
         let (dep_atoms, choices) = match self.resolver.available.metadata(cpv) {
             Some(metadata) => {
                 let argument_package = self.is_argument_package(cpv, false);
@@ -6424,13 +6572,22 @@ impl GraphBuilder<'_> {
         let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
         self.record_probed(probed);
         let child_depth = dependency_depth(cpv, depth);
-        for dependency in dep_atoms {
+        // `_add_pkg_deps` selects a package for every atom of the popped
+        // package (`_add_dep` -> `_add_pkg`) before `_create_graph` pops any
+        // of them: each package newly added to the graph is pushed on
+        // `_dep_stack`, and the last one pushed has its dependencies added
+        // first. So every sibling is in the graph (its REQUIRED_USE checked,
+        // its keyword or USE change recorded) before a child's own dependency
+        // can fail.
+        let outer = self.deferred.replace(Vec::new());
+        let mut pushed: Vec<(usize, DeferredExpansion)> = Vec::new();
+        for (index, dependency) in dep_atoms.iter().enumerate() {
             if dependency.blocker.is_some() {
                 // Portage never merges an --onlydeps argument package, so
                 // _validate_blockers has no blocker of its to resolve.
                 if !(self.resolver.params.onlydeps && is_target && depth == 0) {
                     self.blockers
-                        .push((dependency.atom, cpv.to_string(), false));
+                        .push((dependency.atom.clone(), cpv.to_string(), false));
                 }
                 continue;
             }
@@ -6444,7 +6601,7 @@ impl GraphBuilder<'_> {
                 continue;
             }
             // Record an edge: the dependency package must precede this one.
-            if let Some(dep_cpv) = self.select_dependency(&dependency) {
+            if let Some(dep_cpv) = self.select_dependency(dependency) {
                 let direct_runtime_self = dep_cpv == cpv
                     && !dependency.kind.is_build()
                     && dependency.atom.category != "virtual";
@@ -6476,29 +6633,10 @@ impl GraphBuilder<'_> {
                 child_depth,
             );
             self.expansion_path.pop();
+            pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
             if let Err(failure) = expanded {
-                if matches!(
-                    failure,
-                    ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
-                ) {
-                    if self.trace.missing_parent.is_none() {
-                        self.trace.missing_parent = Some(cpv.to_string());
-                    }
-                    if self.trace.missing_chain.is_empty()
-                        && !self.trace.missing_chain_broken
-                        && failure == ResolveFailure::Unsatisfied(atom_to_request(&dependency.atom))
-                    {
-                        self.trace.missing_atom = Some(dependency.unevaluated.clone());
-                    }
-                    self.trace.missing_chain.push(cpv.to_string());
-                }
-                if matches!(failure, ResolveFailure::Unsatisfied(_)) {
-                    self.trace.chain_entry(&failure).parents.push(ChainParent {
-                        cpv: cpv.to_string(),
-                        atom: atom_to_request(&dependency.atom),
-                        unevaluated: dependency.unevaluated.clone(),
-                    });
-                }
+                self.deferred = outer;
+                self.note_dependency_failure(cpv, dependency, &failure, false);
                 return Err(failure);
             }
             if let Some(child) = self.record_ordering_child(cpv, dependency.kind, &dependency.atom)
@@ -6508,7 +6646,83 @@ impl GraphBuilder<'_> {
                     .insert((cpv.to_string(), dependency.kind, child));
             }
         }
+        self.deferred = outer;
+        self.run_pushed(cpv, &dep_atoms, pushed, false)
+    }
+
+    /// Pops what one package's dependencies pushed on `_dep_stack`, last
+    /// pushed first, each under the dependency that pushed it.
+    fn run_pushed(
+        &mut self,
+        cpv: &str,
+        dep_atoms: &[DependencyAtom],
+        mut pushed: Vec<(usize, DeferredExpansion)>,
+        installed: bool,
+    ) -> Result<(), ResolveFailure> {
+        while let Some((index, item)) = pushed.pop() {
+            let dependency = &dep_atoms[index];
+            // expand_installed_dependencies keeps no frames for an installed
+            // parent.
+            if !installed {
+                self.expansion_path.push((
+                    cpv.to_string(),
+                    dependency.atom.clone(),
+                    dependency.unevaluated.clone(),
+                ));
+            }
+            let expanded = self.run_deferred(item);
+            if !installed {
+                self.expansion_path.pop();
+            }
+            if let Err(failure) = expanded {
+                self.note_dependency_failure(cpv, dependency, &failure, installed);
+                return Err(failure);
+            }
+        }
         Ok(())
+    }
+
+    /// Records `cpv` (and the dependency it was adding) in the failure's
+    /// dependency chain, the way `_add_dep` names the parent of the
+    /// unsatisfied atom; an installed parent is named `[installed]`.
+    fn note_dependency_failure(
+        &mut self,
+        cpv: &str,
+        dependency: &DependencyAtom,
+        failure: &ResolveFailure,
+        installed: bool,
+    ) {
+        // An unmet REQUIRED_USE (`_add_pkg`'s show_req_use) is shown with
+        // the same dependency chain, but records no backtrack info.
+        let required_use = matches!(failure, ResolveFailure::RequiredUseUnsatisfied { .. });
+        if required_use
+            || matches!(
+                failure,
+                ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
+            )
+        {
+            if !required_use && self.trace.missing_parent.is_none() {
+                self.trace.missing_parent = Some(cpv.to_string());
+            }
+            if self.trace.missing_chain.is_empty()
+                && !self.trace.missing_chain_broken
+                && (required_use
+                    || *failure == ResolveFailure::Unsatisfied(atom_to_request(&dependency.atom)))
+            {
+                self.trace.missing_atom = Some(dependency.unevaluated.clone());
+            }
+            self.trace.missing_chain.push(cpv.to_string());
+            if installed {
+                self.trace.missing_chain_installed.push(cpv.to_string());
+            }
+        }
+        if required_use || matches!(failure, ResolveFailure::Unsatisfied(_)) {
+            self.trace.chain_entry(failure).parents.push(ChainParent {
+                cpv: cpv.to_string(),
+                atom: atom_to_request(&dependency.atom),
+                unevaluated: dependency.unevaluated.clone(),
+            });
+        }
     }
 
     /// Records the packages `_minimize_children`'s `_select_package` calls
@@ -6573,7 +6787,7 @@ impl GraphBuilder<'_> {
         // `_pop_disjunction` resolves them once the plain atoms are in the
         // graph, so a DEPEND atom's package can satisfy an RDEPEND choice.
         kinds.sort_by_key(|kind| kind.portage_add_order());
-        self.minimize_children(&dep_atoms, kinds, None)
+        self.minimize_children(&dep_atoms, kinds)
     }
 
     /// `depgraph._minimize_children` over each dependency string (the atoms
@@ -6582,13 +6796,11 @@ impl GraphBuilder<'_> {
     /// come first, then the atoms that select a package. Also returns the
     /// packages `_select_package` picked before the first missing atom (every
     /// selectable atom of the earlier strings and those before it in its own
-    /// string), with whether each needed a USE change. `expansion_kinds`,
-    /// when given, orders the selectable atoms by string instead.
+    /// string), with whether each needed a USE change.
     fn minimize_children(
         &self,
         dep_atoms: &[DependencyAtom],
         kinds: Vec<DependencyKind>,
-        expansion_kinds: Option<&[DependencyKind]>,
     ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
         // `_add_pkg_deps` calls `_add_pkg_dep_string` for each string in
         // turn, and `_add_dep` only adds a selected child to the graph and
@@ -6701,9 +6913,6 @@ impl GraphBuilder<'_> {
             probed.retain(|probe| {
                 probe.use_change != ProbedUseChange::None || unmask_changes.contains(&probe.cpv)
             });
-        }
-        if let Some(order) = expansion_kinds {
-            rest.sort_by_key(|dependency| order.iter().position(|kind| *kind == dependency.kind));
         }
         first.extend(rest);
         first.extend(unreached);
@@ -6876,6 +7085,24 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         self.expanded_installed.insert(installed_cpv.clone(), depth);
+        if let Some(deferred) = self.deferred.as_mut() {
+            deferred.push(DeferredExpansion::Installed {
+                installed_cpv,
+                depth,
+            });
+            return Ok(());
+        }
+        self.add_installed_dependencies(&installed_cpv, depth)
+    }
+
+    /// Portage `_add_pkg_deps` for an installed package popped from
+    /// `_dep_stack` (traversed under --deep).
+    fn add_installed_dependencies(
+        &mut self,
+        installed_cpv: &str,
+        depth: usize,
+    ) -> Result<(), ResolveFailure> {
+        let installed_cpv = installed_cpv.to_string();
         let Some(metadata) = self
             .resolver
             .installed_dependency_metadata_shared(&installed_cpv)
@@ -6921,68 +7148,43 @@ impl GraphBuilder<'_> {
         // through the same _add_pkg_dep_string / _minimize_children path as
         // an ebuild's, in the same RDEPEND, PDEPEND, DEPEND, BDEPEND order,
         // so which atom fails the parent (and which USE changes come before
-        // it) is decided in that order. The atoms that select a package keep
-        // the order dependencies_from_metadata gives them for their
-        // expansion: that order stands for the children's _dep_stack pops
-        // (the installed-instance backtrack fixtures of T60 were recorded
-        // with it), which is left to its own thread.
-        let expansion_kinds = dependency_kinds(&dependencies);
-        let mut kinds = expansion_kinds.clone();
+        // it) is decided in that order, and the selected children are
+        // pushed on _dep_stack in it.
+        let mut kinds = dependency_kinds(&dependencies);
         kinds.sort_by_key(|kind| kind.portage_add_order());
-        let (dependencies, probed) =
-            self.minimize_children(&dependencies, kinds, Some(&expansion_kinds));
+        let (dependencies, probed) = self.minimize_children(&dependencies, kinds);
         self.record_probed(probed);
-        for dependency in dependencies {
+        // As for an ebuild (expand_dependency_atoms): every atom selects its
+        // package before the pushed children are popped, last first.
+        let outer = self.deferred.replace(Vec::new());
+        let mut pushed: Vec<(usize, DeferredExpansion)> = Vec::new();
+        for (index, dependency) in dependencies.iter().enumerate() {
+            // The blockers of every installed package are collected in
+            // `collect_installed_blockers`, traversed or not.
             if dependency.blocker.is_some() {
-                // The blockers of every installed package are collected in
-                // `collect_installed_blockers`, traversed or not.
                 continue;
-            } else {
-                if let Err(failure) = self.expand_atom(
-                    &dependency.atom,
-                    &dependency.required_iuse,
-                    false,
-                    Some(&installed_cpv),
-                    child_depth,
-                ) {
-                    // Portage's _add_dep records "missing dependency"
-                    // backtrack info for the installed parent too
-                    // (runtime_pkg_mask then masks that installed instance).
-                    // and _show_unsatisfied_dep names it in the chain as
-                    // `[installed]`.
-                    if matches!(
-                        failure,
-                        ResolveFailure::Unsatisfied(_) | ResolveFailure::PolicyRejected { .. }
-                    ) {
-                        if self.trace.missing_parent.is_none() {
-                            self.trace.missing_parent = Some(installed_cpv.clone());
-                        }
-                        if self.trace.missing_chain.is_empty()
-                            && !self.trace.missing_chain_broken
-                            && failure
-                                == ResolveFailure::Unsatisfied(atom_to_request(&dependency.atom))
-                        {
-                            self.trace.missing_atom = Some(dependency.unevaluated.clone());
-                        }
-                        self.trace.missing_chain.push(installed_cpv.clone());
-                        self.trace
-                            .missing_chain_installed
-                            .push(installed_cpv.clone());
-                    }
-                    if matches!(failure, ResolveFailure::Unsatisfied(_)) {
-                        self.trace.chain_entry(&failure).parents.push(ChainParent {
-                            cpv: installed_cpv.clone(),
-                            atom: atom_to_request(&dependency.atom),
-                            unevaluated: dependency.unevaluated.clone(),
-                        });
-                    }
-                    return Err(failure);
-                }
-                let _ =
-                    self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom);
             }
+            let expanded = self.expand_atom(
+                &dependency.atom,
+                &dependency.required_iuse,
+                false,
+                Some(&installed_cpv),
+                child_depth,
+            );
+            pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
+            if let Err(failure) = expanded {
+                // Portage's _add_dep records "missing dependency" backtrack
+                // info for the installed parent too (runtime_pkg_mask then
+                // masks that installed instance), and _show_unsatisfied_dep
+                // names it in the chain as `[installed]`.
+                self.deferred = outer;
+                self.note_dependency_failure(&installed_cpv, dependency, &failure, true);
+                return Err(failure);
+            }
+            let _ = self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom);
         }
-        Ok(())
+        self.deferred = outer;
+        self.run_pushed(&installed_cpv, &dependencies, pushed, true)
     }
 
     fn initially_unsatisfied_soname_rebuild(
