@@ -64,6 +64,20 @@ impl ExpandedTarget {
             .any(|origin| matches!(origin, TargetOrigin::Set(_)))
     }
 
+    /// Whether `depgraph._resolve` keeps the installed package for this
+    /// target when no ebuild is visible: it comes only from @selected,
+    /// @system or @world (depgraph.py:5648-5652).
+    pub fn kept_installed_without_ebuild(&self) -> bool {
+        !self.origins.is_empty()
+            && self.origins.iter().all(|origin| {
+                matches!(
+                    origin,
+                    TargetOrigin::Set(name)
+                        if name == "selected" || name == "system" || name == "world"
+                )
+            })
+    }
+
     pub fn comes_from_set(&self, name: &str) -> bool {
         self.origins
             .iter()

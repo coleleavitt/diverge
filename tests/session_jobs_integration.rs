@@ -164,9 +164,20 @@ fn parallel_keep_going_merges_independent_work_and_resumes_blocked_dependents() 
     let _allow = UnsafeEbuild::enable();
     let output = session.dispatch(&request);
 
-    assert!(output.contains("Merged app-misc/good-1"), "{output}");
+    // Scheduler.merge under --keep-going (Scheduler.py:1483-1519,
+    // 2656-2760): the failure, the resume with blocked dropped, then good
+    // merged in the next pass.
+    let program = diverge::cli::program_name();
     assert!(
-        output.contains("Failed to merge app-misc/fail-1"),
+        output.contains(&format!("Failed to {program} app-misc/fail-1")),
+        "{output}"
+    );
+    assert!(
+        output.contains("emerge --keep-going: app-misc/blocked-1"),
+        "{output}"
+    );
+    assert!(
+        output.contains(">>> Completed (1 of 1) app-misc/good-1::gentoo"),
         "{output}"
     );
     assert!(!root.path().join("blocked-ran").exists());

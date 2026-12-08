@@ -681,3 +681,111 @@ fn an_installed_instance_with_another_use_is_reported_next_to_the_ebuild() {
         "\n!!! Multiple package instances within a single package slot have been pulled\n!!! into the dependency graph, resulting in a slot conflict:\n\ndev-libs/A:0\n\n  (dev-libs/A-1:0/0::test_repo, ebuild scheduled for merge) USE=\"-foo\" pulled in by\n    dev-libs/A (Argument)\n    dev-libs/A[foo=] required by (dev-libs/D-1:0/0::test_repo, ebuild scheduled for merge) USE=\"-foo\"\n               ^^^^                                                                                   \n\n  (dev-libs/A-1:0/0::test_repo, installed) USE=\"foo\" pulled in by\n    dev-libs/A[foo] required by (dev-libs/C-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"\n               ^^^                                                                               \n\n\nIt might be possible to solve this slot collision\nby applying all of the following changes:\n   - dev-libs/A-1 (Change USE: +foo)\n   - dev-libs/D-1 (Change USE: +foo)\n\n"
     );
 }
+
+/// _backtrack_depgraph (depgraph.py:12420-12439): a failed run that
+/// backtracked, even only through the resolver's own retries, is reported
+/// from get_best_run's rerun with allow_backtracking=False, so the advice
+/// suggests a larger --backtrack (depgraph.py:1765-1773).
+#[test]
+fn a_conflict_reached_by_backtracking_suggests_a_larger_backtrack() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "media-libs/core-2",
+                &[
+                    ("BDEPEND", "<media-libs/foo-1.5"),
+                    ("EAPI", "7"),
+                    ("IUSE", "+gtk"),
+                    (
+                        "RDEPEND",
+                        "gtk? ( <media-libs/foo-2[ssl(+)] ) || ( =sys-apps/bar-2 >=sys-apps/bar-2[ipv6(+)] )",
+                    ),
+                    ("KEYWORDS", "x86"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "media-libs/foo-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "~x86"),
+                    ("RDEPEND", "|| ( sys-apps/bar sys-apps/bar ) sys-apps/bar"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "media-libs/foo-2",
+                &[
+                    (
+                        "BDEPEND",
+                        "|| ( sys-apps/bar sys-apps/bar ) !!sys-apps/bar || ( >=media-libs/core-2:1 =sys-apps/bar-1.5 )",
+                    ),
+                    ("EAPI", "6"),
+                    (
+                        "RDEPEND",
+                        "=media-libs/core-1.5 || ( sys-apps/bar media-libs/core[gtk?] ) || ( =media-libs/core-3 sys-apps/bar[-ssl] )",
+                    ),
+                    ("KEYWORDS", "x86"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "media-libs/foo-2-r1",
+                &[
+                    ("BDEPEND", "|| ( >=media-libs/core-2:= sys-apps/bar )"),
+                    ("EAPI", "7"),
+                    ("SLOT", "0/2"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "sys-apps/bar-1",
+                &[
+                    ("EAPI", "8"),
+                    ("PDEPEND", "<media-libs/core-1.5[qt]"),
+                    ("SLOT", "0/1"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "sys-apps/bar-1.5",
+                &[
+                    ("EAPI", "8"),
+                    (
+                        "RDEPEND",
+                        "|| ( media-libs/foo =media-libs/foo-2 ) >=media-libs/foo-2 !media-libs/core:1",
+                    ),
+                    ("KEYWORDS", "x86"),
+                    ("SLOT", "0"),
+                ],
+            ),
+        ],
+        &[(
+            "media-libs/foo-1",
+            &[
+                ("COUNTER", "1"),
+                ("EAPI", "8"),
+                ("SLOT", "0"),
+                ("RDEPEND", "|| ( sys-apps/bar sys-apps/bar ) sys-apps/bar"),
+            ],
+        )],
+    );
+
+    let (stdout, stderr) = streams(
+        dir.path(),
+        &["--pretend", "media-libs/foo", "media-libs/core"],
+    );
+
+    assert!(stdout.contains("(backtrack: 1/20)"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "the dependencies of two different packages, then those packages can\n\
+             not be installed simultaneously. You may want to try a larger value of\n\
+             the --backtrack option, such as --backtrack=30, in order to see if\n\
+             that will solve this conflict automatically.\n"
+        ),
+        "{stderr}"
+    );
+}

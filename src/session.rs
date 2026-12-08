@@ -140,6 +140,8 @@ pub enum FailedStage {
     #[default]
     Build,
     Install,
+    /// Its pkg_pretend (Scheduler._run_pkg_pretend), before any task.
+    Pretend,
 }
 
 /// The result of executing a merge plan (see [`Session::merge_action`]).
@@ -177,6 +179,33 @@ pub struct MergeReport {
     /// `--resume`: the resume list was loaded (action_build's resume
     /// branch), and the packages resume_depgraph dropped from it.
     pub resume: Option<Vec<DroppedResumeTask>>,
+    /// The pkg_pretend runs (Scheduler._run_pkg_pretend), in the order
+    /// their results were emitted.
+    pub pretended: Vec<PretendResult>,
+    /// The merge list the Scheduler started with (the packages to merge).
+    pub merge_order: Vec<String>,
+    /// Each package the Scheduler built and installed or failed, in the
+    /// order it finished.
+    pub attempts: Vec<MergeAttempt>,
+}
+
+/// One package the Scheduler finished: merged, or failed with its build
+/// log (`_failed_pkg.build_log`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeAttempt {
+    pub cpv: String,
+    pub failed: Option<Option<PathBuf>>,
+}
+
+/// One `_emit_pkg_pretend_result`: the package, what its pkg_pretend wrote
+/// to stdout, and whether it failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PretendResult {
+    pub cpv: String,
+    pub output: String,
+    /// Set when the pkg_pretend failed: its build log
+    /// (`_record_pkg_failure`'s build_log).
+    pub failed: Option<Option<PathBuf>>,
 }
 
 /// One package's entry in the elog echo module's summary (mod_echo's
@@ -406,6 +435,10 @@ struct SessionResolveOutcome {
     /// The masked installed packages of the final graph
     /// (`ResolvePlanOutcome::masked_installed`).
     masked_installed: Vec<crate::depgraph::MaskedCandidate>,
+    /// The @selected/@system/@world members kept as their installed package
+    /// for lack of a visible ebuild, which `_resolve` puts in
+    /// `_unsatisfied_deps_for_display` (depgraph.py:5632-5652).
+    unsatisfied_set_members: Vec<crate::session_targets::ExpandedTarget>,
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
@@ -423,6 +456,8 @@ struct SessionResolveOutcome {
     /// over from the runs backtracking went through
     /// (`ResolvePlanOutcome::use_changes_recorded`).
     use_changes_recorded: crate::depgraph::UseChanges,
+    /// The digraph --tree displays (`ResolvePlanOutcome::display_graph`).
+    display_graph: crate::depgraph::DisplayGraph,
     /// The run's "slot conflict" backtrack info
     /// (`ResolvePlanOutcome::slot_conflict`).
     slot_conflict: Vec<crate::depgraph::SlotConflictChoice>,
@@ -664,6 +699,9 @@ struct UnsatisfiedParents {
     /// Each parent's dependency atom the failure came through (evaluated and
     /// as written), aligned with `packages` when the traces agree.
     use_atoms: Vec<crate::depgraph::ChainParent>,
+    /// The dependency's parent is a SetArg, whose chain `_show_unsatisfied_dep`
+    /// prints (it skips only an AtomArg parent).
+    set_parent: bool,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -1045,6 +1083,7 @@ impl Session {
             .with_built_build_deps(built_build_deps(&request.options))
             .with_emptytree(request.options.emptytree)
             .with_tree_mode(request.options.tree)
+            .with_cross_root(self.has_target_root())
             // create_depgraph_params pops 'selective' for --emptytree
             // (`if "--emptytree" in myopts: ... myparams.pop("selective", None)`)
             // and, last of all, for --selective=n
@@ -1338,6 +1377,17 @@ impl Session {
             resolved.backtrack_steps = backtracked;
         }
         self.count_internal_masks(request, &mut resolved);
+        // `if backtracked and not success and not
+        // mydepgraph.need_display_problems()` (depgraph.py:12420-12439): the
+        // reported run is get_best_run's rerun with allow_backtracking=False,
+        // also when only the resolver's own retries backtracked.
+        if resolved.backtracked > 0
+            && resolved.outcome.error.is_some()
+            && !self.needs_config_change(request, &resolved)
+            && let Some(graph) = resolved.conflict_graph.as_mut()
+        {
+            graph.allow_backtracking = false;
+        }
         resolved
     }
 
@@ -1481,11 +1531,13 @@ impl Session {
                     backtrack_steps: 0,
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
+                    unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     trigger_reinstall_steps: 0,
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    display_graph: crate::depgraph::DisplayGraph::default(),
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                 };
@@ -1517,11 +1569,13 @@ impl Session {
                     backtrack_steps: 0,
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
+                    unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     trigger_reinstall_steps: 0,
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    display_graph: crate::depgraph::DisplayGraph::default(),
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                 };
@@ -1543,25 +1597,58 @@ impl Session {
                     crate::session_targets::TargetOrigin::Argument => None,
                 })
         }));
-        let resolver =
-            Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
+        let mut unsatisfied_set_members = Vec::new();
         let mut resolved = loop {
             let target_refs: Vec<&str> = targets
                 .targets
                 .iter()
                 .map(|target| target.atom.as_str())
                 .collect();
-            let resolved = resolver.resolve_plan(&target_refs);
+            let resolved =
+                Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .resolve_plan(&target_refs);
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
                 break resolved;
             };
-            let Some(index) = targets
-                .targets
-                .iter()
-                .position(|target| target.atom == *atom && target.allows_missing_ebuild())
-            else {
+            let Some(index) = targets.targets.iter().position(|target| {
+                target.atom == *atom
+                    && !unsatisfied_set_members
+                        .iter()
+                        .any(|kept: &crate::session_targets::ExpandedTarget| kept.atom == *atom)
+            }) else {
                 break resolved;
             };
+            // depgraph._resolve (depgraph.py:5541-5652): with no visible
+            // ebuild, `_select_package` returns the installed package. Outside
+            // selective mode an installed argument package goes to
+            // `_unsatisfied_deps_for_display`, and only a member of
+            // @selected, @system or @world keeps it in the graph instead of
+            // failing; @selected/@world members are listed in `_missing_args`
+            // too. Without an installed match, a @selected/@world member is
+            // only a missing argument.
+            let kept_installed = targets.targets[index].kept_installed_without_ebuild()
+                && !params.selective
+                && !params.emptytree
+                && Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    .is_ok_and(|parsed| !installed.match_atom(&parsed).is_empty());
+            if kept_installed {
+                let target = targets.targets[index].clone();
+                if target.allows_missing_ebuild() {
+                    let world_file_entry = self.is_world_file_target(request, &target);
+                    targets.push_missing(&target, world_file_entry);
+                }
+                let mut members = params.installed_set_members.clone();
+                members.extend(Atom::parse_with_options(
+                    atom,
+                    SESSION_DEPENDENCY_ATOM_OPTIONS,
+                ));
+                params = params.with_installed_set_members(members);
+                unsatisfied_set_members.push(target);
+                continue;
+            }
+            if !targets.targets[index].allows_missing_ebuild() {
+                break resolved;
+            }
             let target = targets.targets.remove(index);
             let world_file_entry = self.is_world_file_target(request, &target);
             targets.push_missing(&target, world_file_entry);
@@ -1595,6 +1682,7 @@ impl Session {
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
         let mut masked_installed = resolved.masked_installed.clone();
+        let display_graph = resolved.display_graph.clone();
         if resolved.error.is_none()
             && self.portage_complete_mode(request, available, installed, &params, &resolved.plan)
         {
@@ -1628,6 +1716,7 @@ impl Session {
                 roots,
                 atom: chain.atom,
                 installed: chain.installed,
+                set_parent: false,
             }
         });
         let mut plan = resolved.plan;
@@ -1685,6 +1774,7 @@ impl Session {
             missing_parent,
             missed_updates: Vec::new(),
             masked_installed,
+            unsatisfied_set_members,
             missing_dep_masks,
             trigger_reinstall_steps,
             autounmask_change_recorded,
@@ -1694,6 +1784,7 @@ impl Session {
             unsatisfied_chain,
             has_mergelist,
             backtracked: 0,
+            display_graph,
             backtrack_steps: 0,
             slot_conflict,
             conflict_graph,
@@ -3321,7 +3412,12 @@ impl Session {
         let matches = self.package_name_matches(target);
         match matches.as_slice() {
             [expanded] => Ok(expanded.clone()),
-            [] => Err(ResolveFailure::Unsatisfied(target.to_string())),
+            // depgraph._select_files (depgraph.py:5342-5357): a name no db
+            // has becomes `null/<name>` (or `virtual/<name>` when the
+            // profiles' old-style virtuals name it, `get_virts_p`), which
+            // `_resolve` then reports in argument order.
+            [] if self.profile_virtual_names().contains(target) => Ok(format!("virtual/{target}")),
+            [] => Ok(format!("null/{target}")),
             _ => Err(ResolveFailure::Unsatisfied(format!(
                 "ambiguous package name {target}: {}",
                 matches.join(", ")
@@ -3556,9 +3652,28 @@ impl Session {
             && options.pretend
             && (options.fetchonly || options.fetch_all_uri)
         {
-            // display_problems still runs.
-            let stderr = self.resolved_display_problems(request, &resolved);
-            return (resolution_preamble(request, stats), stderr, false);
+            // display_problems still runs. A skipped update report starts
+            // with _show_merge_list (depgraph.py:1606-1610, 1665-1669), which
+            // displays the serialized merge list nothing displayed yet
+            // (:10644-10650).
+            let (stderr, missed_shown) = self.resolved_display_problems(request, &resolved);
+            let stdout = if missed_shown {
+                render_plan_streams(
+                    request,
+                    &resolved.outcome,
+                    self,
+                    &resolved.missing_targets,
+                    Some(&resolved.plan),
+                    stats,
+                    None,
+                    None,
+                    Some(&resolved.display_graph),
+                )
+                .0
+            } else {
+                resolution_preamble(request, stats)
+            };
+            return (stdout, stderr, false);
         }
         let success = resolved.outcome.error.is_none();
         let (mut stdout, mut stderr) = render_plan_streams(
@@ -3576,9 +3691,10 @@ impl Session {
             stats,
             unsatisfied,
             None,
+            Some(&resolved.display_graph),
         );
         if success {
-            stderr.push_str(&self.resolved_display_problems(request, &resolved));
+            stderr.push_str(&self.resolved_display_problems(request, &resolved).0);
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
@@ -3586,26 +3702,37 @@ impl Session {
 
     /// `depgraph._display_problems` for a run that resolved, in its order:
     /// the updates backtracking skipped (_show_missed_update), the missing
-    /// set arguments (_missing_args), then the masked installed packages
-    /// (_masked_installed). The failure sections a resolved run cannot have
-    /// (circular deps, slot conflicts, unsatisfied blockers and deps) are
-    /// rendered on the failure paths.
+    /// set arguments (_missing_args), the masked installed packages
+    /// (_masked_installed), then _unsatisfied_deps_for_display's set
+    /// members. The failure sections a resolved run cannot have (circular
+    /// deps, slot conflicts, unsatisfied blockers and deps) are rendered on
+    /// the failure paths. Also says whether a skipped-update report was
+    /// written.
     fn resolved_display_problems(
         &self,
         request: &EmergeRequest,
         resolved: &SessionResolveOutcome,
-    ) -> String {
+    ) -> (String, bool) {
+        let params = self.resolve_params(request);
         let mut stderr = String::new();
         render_missed_updates(
             &mut stderr,
             request,
             self,
-            &self.resolve_params(request),
+            &params,
             &resolved.missed_updates,
         );
+        let missed_shown = !stderr.is_empty();
         render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
         render_masked_installed(&mut stderr, self, &resolved.masked_installed);
-        stderr
+        render_unsatisfied_set_members(
+            &mut stderr,
+            request,
+            self,
+            &params,
+            &resolved.unsatisfied_set_members,
+        );
+        (stderr, missed_shown)
     }
 
     /// Portage's autounmask USE path: when an atom with USE dependencies
@@ -4979,6 +5106,7 @@ impl Session {
                     ))
                 })
                 .collect(),
+            repo_revisions: self.repo_revisions(),
         }
     }
 
@@ -5013,9 +5141,9 @@ impl Session {
                     .settings(files, &initial)
                     .map_err(|error| SessionError::Config(error.to_string()))?
             };
-            // config.setcpv puts the ebuild's metadata (SLOT) and its
-            // repository (PORTAGE_REPO_NAME) into the phase environment; the
-            // setup header and die's report name them.
+            // config.setcpv puts the ebuild's metadata (SLOT, DEFINED_PHASES)
+            // and its repository (PORTAGE_REPO_NAME) into the phase
+            // environment; the setup header and die's report name them.
             if let Some(slot) = &metadata.slot {
                 let slot = match &metadata.sub_slot {
                     Some(sub_slot) => format!("{slot}/{sub_slot}"),
@@ -5025,6 +5153,12 @@ impl Session {
             }
             if let Some(repo) = &metadata.repo {
                 settings.insert("PORTAGE_REPO_NAME".to_string(), repo.clone());
+            }
+            // DEFINED_PHASES is one of config._setcpv_aux_keys
+            // (package/ebuild/config.py:168-186); __has_phase_defined_up_to
+            // reads it.
+            if let Some(defined) = metadata.raw("DEFINED_PHASES") {
+                settings.insert("DEFINED_PHASES".to_string(), defined.to_string());
             }
             // config.setcpv (config.py:2190-2199): from EAPI 5 on,
             // IUSE_EFFECTIVE is the explicit IUSE plus _calc_iuse_effective's
@@ -5048,6 +5182,24 @@ impl Session {
             environments.insert(cpv, settings);
         }
         Ok(environments)
+    }
+
+    /// What `_setup_repo_revisions` reads: the configured repositories and
+    /// each repository ebuild's INHERITED.
+    fn repo_revisions(&self) -> crate::session_repo_revisions::RepoRevisions {
+        let Ok(config) = self.typed_config() else {
+            return crate::session_repo_revisions::RepoRevisions::default();
+        };
+        let inherited = self
+            .available
+            .cpv_all()
+            .into_iter()
+            .filter_map(|cpv| {
+                let inherited = self.available.metadata(&cpv)?.raw("INHERITED")?.to_string();
+                Some((cpv, inherited))
+            })
+            .collect();
+        crate::session_repo_revisions::RepoRevisions::new(&config, inherited)
     }
 
     fn typed_config(&self) -> Result<PortageConfig, SessionError> {
@@ -5205,14 +5357,6 @@ impl Session {
         }
     }
 
-    /// Runs the merge and renders what emerge prints, with the exit status
-    /// when the run decides it: Scheduler.merge returns 1 (and so does
-    /// emerge) when a package failed.
-    fn execute_merge_request(&self, request: &EmergeRequest) -> (String, Option<i32>) {
-        let (stdout, stderr, failed) = self.execute_merge_request_streams(request);
-        (stdout + &stderr, failed.then_some(1))
-    }
-
     /// The merge's stdout, its stderr (the resume branch's report of
     /// dropped tasks) and whether the merge failed: an error, or a package
     /// that did not merge (MergeReport.failed).
@@ -5237,10 +5381,11 @@ impl Session {
         // for serial execution and allocate per task when builds are parallel.
         let serial_control = (jobs == 1).then(crate::executor::spawn::ProcessGroupControl::default);
         let merge_control = serial_control.clone().unwrap_or_default();
-        let mut merge_spawner = self
-            .ebuild_spawner_for_request(request)
-            .with_process_control(merge_control);
+        // The build tasks and the merge share one spawner state, as the
+        // package's phases share its config (PORTAGE_REPO_REVISIONS is set
+        // once per package).
         let template = self.ebuild_spawner_for_request(request);
+        let mut merge_spawner = template.clone().with_process_control(merge_control);
         let mut factory = move |_cpv: &str, _cancellation| {
             let control = serial_control.clone().unwrap_or_default();
             crate::executor::ScheduledTask::new(Box::new(
@@ -5258,7 +5403,7 @@ impl Session {
         let vdb_changed = result
             .as_ref()
             .is_ok_and(|report| !report.merged.is_empty() || !report.unmerged.is_empty());
-        let stderr = match &result {
+        let mut stderr = match &result {
             Ok(MergeReport {
                 resume: Some(dropped),
                 ..
@@ -5285,6 +5430,22 @@ impl Session {
                     && !request.options.keep_going =>
             {
                 self.render_merge_failure(request, report)
+            }
+            Ok(report)
+                if report.failed.is_some()
+                    && report.failed_stage == FailedStage::Pretend
+                    && !request.options.keep_going =>
+            {
+                self.render_pretend_failure(request, report)
+            }
+            Ok(report)
+                if report.failed.is_some()
+                    && report.failed_stage != FailedStage::Pretend
+                    && request.options.keep_going =>
+            {
+                let (out, err) = self.render_keep_going_failure(request, report);
+                stderr.push_str(&err);
+                out
             }
             _ => render_merge(result),
         };
@@ -5345,7 +5506,8 @@ impl Session {
             out.push('\n');
             return out;
         }
-        out.push_str(">>> Verifying ebuild manifests\n");
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
         out.push_str(&self.merged_progress_lines(report, total));
         // The job status display ends with a newline.
@@ -5391,6 +5553,198 @@ impl Session {
         out
     }
 
+    /// What emerge prints when a package fails under --keep-going
+    /// (Scheduler.merge, Scheduler.py:1413-1652). A failure ends the
+    /// Scheduler's pass (`_keep_scheduling` stops on a failed package);
+    /// Scheduler.merge removes the failed package from the resume list and
+    /// `_calc_resume_list` (:2656-2760) prints "*** Resuming merge...",
+    /// runs resume_depgraph (with its timing line), and for each task it
+    /// drops writes `emerge --keep-going: <cpv> dropped because it requires
+    /// <atoms>` (textwrap.wrap(msg, 75), eerror with phase "other", so the
+    /// lines also join the elog summary) before the next pass merges the
+    /// rest, counted from 1 again. At the end: the whole log of a single
+    /// failed package in background mode, the elog summary, and on stderr
+    /// the list of every failed package (including the dropped ones).
+    fn render_keep_going_failure(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+    ) -> (String, String) {
+        let mut out = merge_preamble(request, report);
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
+        let repo_of = |cpv: &str| {
+            self.available
+                .metadata(cpv)
+                .and_then(|metadata| metadata.repo.clone())
+                .unwrap_or_default()
+        };
+        let params = self.resolve_params(request);
+        let mut remaining = report.merge_order.clone();
+        let mut total = remaining.len();
+        let mut index = 0;
+        let mut pass_open = false;
+        // _failed_pkgs_all, and the elog messages of the dropped tasks.
+        let mut failed_all: Vec<(String, Option<PathBuf>)> = Vec::new();
+        let mut dropped_elog: Vec<(String, ElogEntry)> = Vec::new();
+        for attempt in &report.attempts {
+            index += 1;
+            pass_open = true;
+            remaining.retain(|cpv| *cpv != attempt.cpv);
+            let repo = repo_of(&attempt.cpv);
+            let cpv = &attempt.cpv;
+            out.push_str(&format!(
+                ">>> Emerging ({index} of {total}) {cpv}::{repo}\n"
+            ));
+            let Some(build_log) = &attempt.failed else {
+                out.push_str(&format!(
+                    ">>> Installing ({index} of {total}) {cpv}::{repo}\n"
+                ));
+                for (_, atom) in report
+                    .world_recorded
+                    .iter()
+                    .filter(|(merged, _)| merged == cpv)
+                {
+                    out.push_str(&format!(
+                        ">>> Recording {atom} in \"world\" favorites file...\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    ">>> Completed ({index} of {total}) {cpv}::{repo}\n"
+                ));
+                continue;
+            };
+            let log_path = locate_failure_log(build_log.as_deref());
+            out.push_str(&failed_pkg_msg(
+                cpv,
+                &crate::cli::program_name(),
+                "for",
+                &self.target_root(),
+                log_path,
+            ));
+            failed_all.push((cpv.clone(), log_path.map(Path::to_path_buf)));
+            // The job status display ends the pass with a newline.
+            out.push('\n');
+            pass_open = false;
+            // "if not mergelist: break"
+            if remaining.is_empty() {
+                break;
+            }
+            out.push_str("*** Resuming merge...\n");
+            if shows_dependency_spinner(&request.options) {
+                out.push_str("Calculating dependencies ... done!\n");
+                out.push_str("Dependency resolution took 0.00 s.\n\n");
+            }
+            let deep = params.deep;
+            let update = params.update;
+            let Ok((pruned, dropped)) =
+                self.prune_resume_mergelist(&params, deep, update, remaining.clone())
+            else {
+                break;
+            };
+            for task in dropped {
+                let mut msg = format!("emerge --keep-going: {}", task.cpv);
+                if self.target_root() != Path::new("/") {
+                    msg.push_str(&format!(
+                        " for {}/",
+                        self.target_root().to_string_lossy().trim_end_matches('/')
+                    ));
+                }
+                if task.atoms.is_empty() {
+                    msg.push_str(" dropped because it is masked or unavailable");
+                } else {
+                    msg.push_str(&format!(
+                        " dropped because it requires {}",
+                        crate::pyset::str_set_order(&task.atoms).join(", ")
+                    ));
+                }
+                let lines = python_textwrap(&msg, 75);
+                for line in &lines {
+                    out.push_str(&format!(" * {line}\n"));
+                }
+                dropped_elog.push((
+                    cpv.clone(),
+                    ElogEntry {
+                        cpv: task.cpv.clone(),
+                        log_file: None,
+                        messages: lines
+                            .into_iter()
+                            .map(|line| ("ERROR".to_string(), line))
+                            .collect(),
+                    },
+                ));
+                failed_all.push((task.cpv, None));
+            }
+            remaining = pruned;
+            total = remaining.len();
+            index = 0;
+            // "if not self._mergelist: break"
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if pass_open {
+            out.push('\n');
+        }
+        // Scheduler.merge: with one failed package in background mode, its
+        // whole log (:1541-1578).
+        if scheduler_background(&request.options)
+            && let [(_, Some(log_path))] = failed_all.as_slice()
+            && request.options.quiet_fail != crate::cli::YesNo::Yes
+        {
+            out.push_str(&read_failure_log(log_path));
+        }
+        // mod_echo's summary: the dropped tasks' messages follow the package
+        // whose failure dropped them.
+        let mut summary = report.clone();
+        summary.elog = Vec::new();
+        for entry in &report.elog {
+            summary.elog.push(entry.clone());
+            for (after, dropped) in &dropped_elog {
+                if *after == entry.cpv {
+                    summary.elog.push(dropped.clone());
+                }
+            }
+        }
+        for (after, dropped) in &dropped_elog {
+            if !report.elog.iter().any(|entry| entry.cpv == *after) {
+                summary.elog.push(dropped.clone());
+            }
+        }
+        out.push_str(&self.render_post_emerge(&summary));
+        // `if len(self._failed_pkgs_all) > 1 or (self._failed_pkgs_all and
+        // keep_going)`: the list, on stderr (EOutput.eerror).
+        let mut err = String::new();
+        if !failed_all.is_empty() {
+            let msg = if failed_all.len() > 1 {
+                format!(
+                    "The following {} packages have failed to build, install, or execute postinst:",
+                    failed_all.len()
+                )
+            } else {
+                "The following package has failed to build, install, or execute postinst:"
+                    .to_string()
+            };
+            err.push_str(" * \n");
+            for line in python_textwrap(&msg, 72) {
+                err.push_str(&format!(" * {line}\n"));
+            }
+            err.push_str(" * \n");
+            for (cpv, log_path) in &failed_all {
+                let mut line = format!(" {}", package_repr(self, cpv, false, true));
+                if log_path.is_some() {
+                    line.push_str(", Log file:");
+                }
+                err.push_str(&format!(" * {line}\n"));
+                if let Some(log_path) = log_path {
+                    err.push_str(&format!(" *   '{}'\n", log_path.display()));
+                }
+            }
+            err.push_str(" * \n");
+        }
+        (out, err)
+    }
+
     /// What emerge prints when a build fails and the Scheduler stops there
     /// (no --keep-going): the progress lines of the packages merged before
     /// it, "Emerging" for the failed one, then Scheduler._task_complete's
@@ -5403,7 +5757,8 @@ impl Session {
     /// failed package's elog messages.
     fn render_merge_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(">>> Verifying ebuild manifests\n");
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
         out.push_str(&self.merged_progress_lines(report, total));
         if let Some(failed) = &report.failed {
@@ -5440,6 +5795,61 @@ impl Session {
             {
                 out.push_str(&read_failure_log(log_path));
             }
+        }
+        out.push_str(&self.render_post_emerge(report));
+        out
+    }
+
+    /// Scheduler._emit_pkg_pretend_result for each pkg_pretend, in mergelist
+    /// order: the "Running pre-merge checks for <cpv>" status message, the
+    /// phase's output, and for a failed one _record_pkg_failure's
+    /// _failed_pkg_msg (Scheduler.py:1008-1034, 1083-1086, 1352-1366).
+    fn render_pkg_pretend(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        let mut out = String::new();
+        for result in &report.pretended {
+            out.push_str(&status_msg(
+                request,
+                &format!("Running pre-merge checks for {}", result.cpv),
+            ));
+            out.push_str(&result.output);
+            if let Some(log) = &result.failed {
+                let message = failed_pkg_msg(
+                    &result.cpv,
+                    &crate::cli::program_name(),
+                    "for",
+                    &self.target_root(),
+                    locate_failure_log(log.as_deref()),
+                );
+                for line in message.lines() {
+                    out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                }
+            }
+        }
+        out
+    }
+
+    /// What emerge prints when a pkg_pretend fails (no --keep-going):
+    /// Scheduler._merge returns _run_pkg_pretend's FAILURE before any task
+    /// starts (Scheduler.py:1968-1969), so after the manifest check come
+    /// only the pretend results; then Scheduler.merge, in background mode
+    /// with one failed package, writes its whole log (:1541-1578), and
+    /// post_emerge follows. The job status display never started, so no
+    /// newline precedes the log.
+    fn render_pretend_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        let mut out = merge_preamble(request, report);
+        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&self.render_pkg_pretend(request, report));
+        let failed: Vec<&PretendResult> = report
+            .pretended
+            .iter()
+            .filter(|result| result.failed.is_some())
+            .collect();
+        if scheduler_background(&request.options)
+            && let [result] = failed.as_slice()
+            && let Some(log_path) =
+                locate_failure_log(result.failed.as_ref().and_then(Option::as_deref))
+        {
+            out.push_str(&read_failure_log(log_path));
         }
         out.push_str(&self.render_post_emerge(report));
         out
@@ -5723,8 +6133,8 @@ impl Session {
         {
             self.merge_action_streams(request)
         } else if request.action == EmergeAction::Sync {
-            let (stdout, status) = self.sync_action_configured(request);
-            (stdout, String::new(), Some(status))
+            let (stdout, stderr, status) = self.sync_action_configured(request);
+            (stdout, stderr, Some(status))
         } else {
             (self.dispatch_action(request), String::new(), None)
         }
@@ -5938,9 +6348,11 @@ impl Session {
 
     fn merge_action_streams_inner(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         let mut status = None;
+        let mut stderr = String::new();
         let mut execute = |request: &EmergeRequest| {
-            let (stdout, merge_status) = self.execute_merge_request(request);
-            status = merge_status;
+            let (stdout, merge_stderr, failed) = self.execute_merge_request_streams(request);
+            status = failed.then_some(1);
+            stderr = merge_stderr;
             stdout
         };
         let stdout = if request.options.autounmask_only.is_yes() {
@@ -6016,7 +6428,7 @@ impl Session {
                 )
             }
         };
-        (stdout, String::new(), status)
+        (stdout, stderr, status)
     }
 
     fn dispatch_action(&self, request: &EmergeRequest) -> String {
@@ -6213,46 +6625,63 @@ impl Session {
 
     /// `action_sync`: the stdout and the exit status (`os.EX_OK if success
     /// else 1`).
-    fn sync_action_configured(&self, request: &EmergeRequest) -> (String, i32) {
+    fn sync_action_configured(&self, request: &EmergeRequest) -> (String, String, i32) {
         use crate::sync::{SyncConfig, SyncDispatcher, SyncOptions, SyncType};
 
         let mut out = String::new();
-        let mut synced = 0usize;
-        let mut failed = 0usize;
+        let mut err = String::new();
         let repo_options = load_repo_option_maps(&self.config_root);
+        // action_sync: return_messages = "--quiet" not in emerge_config.opts
+        let return_messages = !request.options.quiet.is_yes();
         let selected = match self.selected_sync_repositories(request) {
             Ok(selected) => selected,
             Err(error) => {
-                // action_sync: `return_messages = "--quiet" not in
-                // emerge_config.opts`; without it SyncRepos.repo returns
+                // Without return_messages SyncRepos.repo returns
                 // `(False, None)`, so nothing is printed. With it,
                 // `print_results(msgs)` prints the one message on stdout.
-                let out = if request.options.quiet.is_yes() {
-                    String::new()
-                } else {
-                    format!("{error}\n")
-                };
-                return (out, 1);
+                if return_messages {
+                    out.push_str(&format!("{error}\n"));
+                }
+                return (out, err, 1);
             }
         };
-        let mut outcomes = (0..selected.len()).map(|_| None).collect::<Vec<_>>();
+        // SyncRepos._sync (portage/emaint/modules/sync/sync.py:198-267).
+        let mut msgs = Vec::new();
+        if selected.is_empty() {
+            if return_messages {
+                out.push_str("Nothing to sync... returning\n");
+            }
+            return (out, err, 0);
+        }
+        // adjust_config sets PORTAGE_QUIET=1 for --quiet
+        // (_emerge/actions.py:3053-3055); make.conf can set it too.
+        let portage_quiet =
+            request.options.quiet.is_yes() || self.configured_value("PORTAGE_QUIET") == Some("1");
+        // run_action: --quiet sets portage.util.noiselimit = -1 unless
+        // PORTAGE_DEBUG=1 resets it (_emerge/actions.py:4178-4203), which
+        // hides writemsg_level's default-level messages.
+        let silent =
+            request.options.quiet.is_yes() && self.configured_value("PORTAGE_DEBUG") != Some("1");
+        let mut finished = Vec::new();
         let mut jobs = Vec::new();
         for (index, repo) in selected.iter().copied().enumerate() {
             let uri = repo
                 .sync_uri
                 .as_ref()
                 .expect("selected repositories have a sync URI");
-            let sync_type = match repo
-                .sync_type
-                .as_deref()
-                .unwrap_or("local")
-                .parse::<SyncType>()
-            {
-                Ok(sync_type) => sync_type,
-                Err(error) => {
-                    outcomes[index] = Some(Err(error.to_string()));
-                    continue;
-                }
+            let type_name = repo.sync_type.as_deref().unwrap_or("local");
+            let Ok(sync_type) = type_name.parse::<SyncType>() else {
+                // SyncManager.sync returns this message, which
+                // SyncScheduler._task_exit adds to msgs, with exitcode 1
+                // (portage/sync/controller.py:134-141).
+                msgs.push(format!(
+                    "\nERROR: Sync module '{type_name}' is not an installed/known type'\n"
+                ));
+                finished.push((
+                    repo.name.clone(),
+                    ConfiguredSyncResult::failed(String::new()),
+                ));
+                continue;
             };
             let config = SyncConfig {
                 name: repo.name.clone(),
@@ -6264,16 +6693,42 @@ impl Session {
                 match self.configured_sync_options(request, repo, sync_type, &repo_options) {
                     Ok(options) => options,
                     Err(error) => {
-                        outcomes[index] = Some(Err(error.to_string()));
+                        finished.push((
+                            repo.name.clone(),
+                            ConfiguredSyncResult::failed(format!("!!! {error}\n")),
+                        ));
                         continue;
                     }
                 };
+            let git = (sync_type == SyncType::Git).then(|| {
+                let setting =
+                    |key: &str| repo_option(&repo_options, &repo.name, key).map(str::to_string);
+                // RepoConfig.sync_depth / clone_depth, which CheckGitConfig
+                // checks are numbers (portage/sync/modules/git/__init__.py).
+                let depth = |key: &str| setting(key).and_then(|value| value.trim().parse().ok());
+                crate::sync::GitRepoSettings {
+                    sync_depth: depth("sync-depth"),
+                    clone_depth: depth("clone-depth"),
+                    clone_extra_opts: setting("sync-git-clone-extra-opts"),
+                    pull_extra_opts: setting("sync-git-pull-extra-opts"),
+                    env: setting("sync-git-env"),
+                    clone_env: setting("sync-git-clone-env"),
+                    pull_env: setting("sync-git-pull-env"),
+                    verify_max_age_days: setting("sync-git-verify-max-age-days"),
+                    quiet: portage_quiet,
+                    silent,
+                    verbose: request.options.verbose,
+                }
+            });
             jobs.push(ConfiguredSyncJob {
                 index,
                 name: repo.name.clone(),
                 masters: repo.masters.clone(),
                 config,
                 options,
+                git,
+                eroot: self.eroot.clone(),
+                silent,
             });
         }
         let parallel = self
@@ -6285,59 +6740,66 @@ impl Session {
         } else {
             1
         };
-        for (index, result) in run_configured_sync_jobs(jobs, max_jobs) {
-            outcomes[index] = Some(result);
-        }
+        finished.extend(
+            run_configured_sync_jobs(jobs, max_jobs)
+                .into_iter()
+                .map(|(index, result)| (selected[index].name.clone(), result)),
+        );
 
-        for (repo, result) in selected.iter().zip(outcomes) {
-            out.push_str(&format!(
-                ">>> Syncing repository '{}' into '{}'...\n",
-                repo.name,
-                repo.location.display()
-            ));
-            match result.expect("every selected repository has a result") {
-                Ok(outcome) => {
-                    synced += 1;
-                    if outcome.updated {
-                        out.push_str(&format!(
-                            ">>> Repository '{}' updated ({} file(s) changed).\n",
-                            repo.name,
-                            outcome.changed_files.len()
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            ">>> Repository '{}' is already up to date.\n",
-                            repo.name
-                        ));
-                    }
-                }
-                Err(error) => {
-                    failed += 1;
-                    out.push_str(&format!("!!! Sync error in '{}': {error}\n", repo.name));
-                }
-            }
+        // Each repository's output, in the order the syncs finished.
+        let mut success = true;
+        for (_, result) in &finished {
+            out.push_str(&result.stdout);
+            err.push_str(&result.stderr);
+            success &= result.exitcode == 0;
         }
-        if synced > 0
-            && request.options.package_moves != crate::cli::YesNo::No
+        // msgs.extend(self.rmessage(retvals, "sync"))
+        msgs.extend(finished.iter().map(|(name, result)| {
+            format!(
+                "Action: sync for repo: {name}, returned code = {}",
+                result.exitcode
+            )
+        }));
+        // The post_sync hook one last time, for the hooks that run only at
+        // sync completion.
+        let backend = SyncDispatcher::configured(
+            SyncOptions::default().with_post_sync_hooks(&self.config_root),
+        );
+        if let Err(error) = backend.run_global_post_sync_hooks() {
+            err.push_str(&format!("!!! Global post-sync hook error: {error}\n"));
+            msgs.push("Action: post-sync for repo: None, returned code = 1".to_string());
+            success = false;
+        }
+        // self._do_pkg_moves()
+        if request.options.package_moves != crate::cli::YesNo::No
             && self.append_global_update_report(&mut out)
         {
-            failed += 1;
+            success = false;
         }
-        if synced + failed > 0 {
-            let backend = SyncDispatcher::configured(
-                SyncOptions::default().with_post_sync_hooks(&self.config_root),
-            );
-            if let Err(error) = backend.run_global_post_sync_hooks() {
-                failed += 1;
-                out.push_str(&format!("!!! Global post-sync hook error: {error}\n"));
+        // display_news_notification: count_unread_news updates every
+        // repository's news state (NewsManager.updateItems creates the
+        // unread directory).
+        if self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "news")
+        {
+            match self.news_counts() {
+                Ok(counts) => out.push_str(&crate::news::render_news_notifications(&counts)),
+                Err(error) => err.push_str(&format!("!!! News update failed: {error}\n")),
             }
         }
-        if synced == 0 && failed == 0 {
-            out.push_str("No repositories with a configured sync source.\n");
-        } else {
-            out.push_str(&format!("\nActions: {synced} synced, {failed} failed.\n"));
+        // action_sync: print_results(msgs) prints "\n".join(msgs); under
+        // --quiet the messages go to stderr only when the sync failed.
+        if return_messages {
+            out.push_str(&msgs.join("\n"));
+            out.push('\n');
+        } else if !success {
+            for line in &msgs {
+                err.push_str(&format!("{line}\n"));
+            }
         }
-        (out, i32::from(failed > 0))
+        (out, err, i32::from(!success))
     }
 
     /// Port of `SyncRepos._get_repos` (portage/emaint/modules/sync/sync.py):
@@ -6420,9 +6882,10 @@ impl Session {
             .with_post_sync_hooks(&self.config_root)
             .with_hooks_only_on_change(repo.sync_hooks_only_on_change)
             .with_submodules(request.options.sync_submodule.clone());
-        if parse_sync_bool(setting("volatile"), "volatile")? {
-            options = options.with_volatile(true);
-        }
+        options = options.with_volatile(crate::sync::repository_volatile(
+            setting("volatile"),
+            &repo.location,
+        ));
 
         let mut mirrors = setting("sync-uri")
             .into_iter()
@@ -7421,10 +7884,15 @@ impl Session {
             ));
         }
         self.prepare_quickpkg_direct(request)?;
+        // PORTAGE_REPO_REVISIONS is computed once per package for all of its
+        // phases (config.configdict["pkg"]); the session's own spawners hold
+        // that state, so this wrapper does not compute it a second time.
         let mut session_spawner = BorrowedSessionPhaseSpawner {
             inner: spawner,
-            environment: self
-                .session_phase_environment(self.phase_environment_for_request(request)),
+            environment: crate::session_phase_env::SessionPhaseEnvironment {
+                repo_revisions: Default::default(),
+                ..self.session_phase_environment(self.phase_environment_for_request(request))
+            },
         };
 
         let resolve_started = std::time::Instant::now();
@@ -7664,15 +8132,52 @@ impl Session {
                 }
             }
         }
+        // Scheduler._merge runs _run_pkg_pretend before any task (the
+        // --fetchonly return above stands for its `if not
+        // self._build_opts.fetchonly`); a failure returns FAILURE
+        // (Scheduler.py:1949-1969). With --keep-going, Scheduler.merge drops
+        // the failed packages, recalculates the resume list and runs _merge
+        // again, so the remaining pkg_pretends run again (:1483-1519).
+        let mut unavailable_cpvs = HashSet::new();
+        let mut pretend = MergeReport::default();
+        loop {
+            let pending: Vec<String> = mergelist
+                .iter()
+                .filter(|cpv| {
+                    !unavailable_cpvs.contains(*cpv)
+                        && !self.cpv_depends_on_unavailable(cpv, &unavailable_cpvs, request)
+                })
+                .cloned()
+                .collect();
+            let failed = self.run_pkg_pretend(
+                request,
+                &pending,
+                &plan,
+                spawner,
+                &build_root,
+                &mut pretend,
+                &mut unavailable_cpvs,
+            )?;
+            if !failed || !keep_going {
+                break;
+            }
+        }
+        let pretend_failed = pretend.failed.is_some();
+        // Scheduler.merge with --keep-going removes the failed packages from
+        // the merge list before it runs _merge again.
+        let mergelist: Vec<String> = mergelist
+            .into_iter()
+            .filter(|cpv| !(keep_going && unavailable_cpvs.contains(cpv)))
+            .collect();
         let source_mergelist = mergelist
             .iter()
             .filter(|cpv| !binary_images.contains_key(*cpv))
             .cloned()
             .collect::<Vec<_>>();
-        self.prepare_build_dirs(&source_mergelist, &build_root)?;
-        let mut report = if source_mergelist.is_empty() {
+        let mut report = if source_mergelist.is_empty() || (pretend_failed && !keep_going) {
             MergeReport::default()
         } else {
+            self.prepare_build_dirs(&source_mergelist, &build_root)?;
             crate::session_fetch::fetch_only(
                 self,
                 &plan.resolve_params,
@@ -7685,7 +8190,13 @@ impl Session {
             )?
         };
 
+        report.pretended = pretend.pretended;
+        report.failed = pretend.failed;
+        report.failed_stage = pretend.failed_stage;
+        report.failed_log = pretend.failed_log;
+        report.elog = pretend.elog;
         report.total = mergelist.len();
+        report.merge_order = mergelist.clone();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
         report.resolve_millis = resolve_millis;
@@ -7741,14 +8252,17 @@ impl Session {
                 })
                 .collect()
         };
-        let mut unavailable_cpvs = HashSet::new();
         let jobs = self.tmpdir_gated_job_count(&request.options, &build_root);
         let parallel_factory = if planned_uninstalls.is_empty() {
             spawner_factory.as_mut()
         } else {
             None
         };
-        let (scheduler_error, scheduler_cancellation) = if let Some(factory) = parallel_factory {
+        let (scheduler_error, scheduler_cancellation) = if pretend_failed && !keep_going {
+            // Nothing ran: the whole list stays for --resume.
+            report.remaining = mergelist.clone();
+            (None, None)
+        } else if let Some(factory) = parallel_factory {
             self.run_parallel_merge_loop(
                 request,
                 &mergelist,
@@ -7787,8 +8301,16 @@ impl Session {
                     }
                     ResolverPlanItem::Merge(item) => &item.cpv,
                 };
+                // A package whose pkg_pretend failed left the merge list.
+                if !mergelist.contains(cpv) {
+                    continue;
+                }
                 let index = merge_index;
                 merge_index += 1;
+                // Dropped by resume_depgraph after an earlier failure.
+                if unavailable_cpvs.contains(cpv) {
+                    continue;
+                }
                 if keep_going && self.cpv_depends_on_unavailable(cpv, &unavailable_cpvs, request) {
                     report.remaining.push(cpv.clone());
                     unavailable_cpvs.insert(cpv.clone());
@@ -7809,6 +8331,12 @@ impl Session {
                             &plan,
                         );
                         if keep_going {
+                            self.keep_going_drop(
+                                request,
+                                &mergelist[index + 1..],
+                                &mut report,
+                                &mut unavailable_cpvs,
+                            );
                             continue;
                         }
                         report.remaining = mergelist[index + 1..].to_vec();
@@ -7845,6 +8373,12 @@ impl Session {
                         &plan,
                     );
                     if keep_going {
+                        self.keep_going_drop(
+                            request,
+                            &mergelist[index + 1..],
+                            &mut report,
+                            &mut unavailable_cpvs,
+                        );
                         continue;
                     }
                     report.remaining = mergelist[index + 1..].to_vec();
@@ -7898,6 +8432,167 @@ impl Session {
         }
         self.persist_merged_security_advisories(request, &report.merged)?;
         Ok(report)
+    }
+
+    /// Scheduler._pkg_needs_pretend (Scheduler.py:938-944) for a merge task:
+    /// EAPI other than 0-3 and "pretend" in DEFINED_PHASES.
+    fn pkg_needs_pretend(&self, cpv: &str) -> bool {
+        self.available.metadata(cpv).is_some_and(|metadata| {
+            !matches!(
+                metadata.eapi.as_deref().unwrap_or("0"),
+                "0" | "1" | "2" | "3"
+            ) && metadata
+                .raw("DEFINED_PHASES")
+                .unwrap_or_default()
+                .split_whitespace()
+                .any(|phase| phase == "pretend")
+        })
+    }
+
+    /// One `_run_pkg_pretend` pass over `mergelist` (Scheduler.py:946-1006,
+    /// 1046-1350), run serially: with several jobs Portage runs the phases
+    /// concurrently but emits each result in mergelist order, which is what
+    /// the output shows. For each package that needs it: the clean phase
+    /// when its build dir exists (bug #390711), prepare_build_dirs,
+    /// REPLACING_VERSIONS, the pretend phase, elog_process, and the clean
+    /// phase after a success. Without buffering (one job) the phase output
+    /// goes to stdout as the phase writes it; buffered, PORTAGE_LOG_FILE
+    /// points at a capture file, so the replayed output is what the log got
+    /// (the header EbuildPhase writes for the pretend phase included).
+    /// A failure is recorded as _record_pkg_failure does. Returns whether a
+    /// pkg_pretend failed.
+    ///
+    /// `_check_temp_dir` (:1098-1102) has no counterpart: the session
+    /// creates the build dirs under PORTAGE_TMPDIR and fails the merge when
+    /// it cannot. Binary packages run the pkg_pretend of the ebuild their
+    /// phases use here (the plan's phase context), as their preinst and
+    /// postinst do; the port does not unpack a binpkg's build-info for
+    /// phases.
+    #[allow(clippy::too_many_arguments)]
+    fn run_pkg_pretend(
+        &self,
+        request: &EmergeRequest,
+        mergelist: &[String],
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+        spawner: &mut dyn crate::executor::PhaseSpawner,
+        build_root: &Path,
+        report: &mut MergeReport,
+        failed_cpvs: &mut HashSet<String>,
+    ) -> Result<bool, SessionError> {
+        use crate::executor::Phase;
+
+        let pretend_pkgs: Vec<&String> = mergelist
+            .iter()
+            .filter(|cpv| self.pkg_needs_pretend(cpv))
+            .collect();
+        // max_jobs is True (unlimited) for --jobs without a count;
+        // buffered = max(1, min(max_jobs, len(pretend_pkgs))) > 1.
+        let max_jobs = if request.options.jobs.is_none() && request.options.jobs_auto.is_yes() {
+            pretend_pkgs.len()
+        } else {
+            requested_job_count(&request.options)
+        };
+        let buffered = max_jobs.min(pretend_pkgs.len()) > 1;
+        let session_environment = self.phase_environment_for_request(request);
+        let mut failed = false;
+        for cpv in pretend_pkgs {
+            let context = plan.phase_context(cpv);
+            if build_root.join(cpv).is_dir() {
+                spawner.run_phase(Phase::Clean, &context.environment(Phase::Clean));
+            }
+            self.prepare_build_dirs(std::slice::from_ref(cpv), build_root)?;
+            let package_environment =
+                self.package_phase_environment(&context, session_environment.clone());
+            let build_log = package_environment
+                .as_ref()
+                .and_then(crate::executor::ebuild_sh::build_log_file);
+            let log_start = build_log
+                .as_deref()
+                .and_then(|log| std::fs::metadata(log).ok())
+                .map_or(0, |metadata| metadata.len());
+            let mut environment = context.environment(Phase::PkgPretend);
+            environment.insert(
+                "REPLACING_VERSIONS".to_string(),
+                self.replacing_versions(cpv).join(" "),
+            );
+            let outcome = spawner.run_phase(Phase::PkgPretend, &environment);
+            let output = if buffered {
+                build_log
+                    .as_deref()
+                    .and_then(|log| std::fs::read(log).ok())
+                    .map(|bytes| {
+                        let start = usize::try_from(log_start).unwrap_or(usize::MAX);
+                        String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::fs::read(
+                    context
+                        .dirs
+                        .temp_dir
+                        .join(format!("{}.log", Phase::PkgPretend.func_name())),
+                )
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default()
+            };
+            // portage.elog.elog_process(x.cpv, settings)
+            if let Some(environment) = &package_environment {
+                self.record_elog(report, cpv, environment);
+            }
+            if outcome.success {
+                spawner.run_phase(Phase::Clean, &context.environment(Phase::Clean));
+                report.pretended.push(PretendResult {
+                    cpv: cpv.clone(),
+                    output,
+                    failed: None,
+                });
+            } else {
+                failed = true;
+                record_failed_package(
+                    report,
+                    failed_cpvs,
+                    cpv,
+                    FailedStage::Pretend,
+                    package_environment.as_ref(),
+                );
+                report.pretended.push(PretendResult {
+                    cpv: cpv.clone(),
+                    output,
+                    failed: Some(build_log),
+                });
+            }
+        }
+        Ok(failed)
+    }
+
+    /// REPLACING_VERSIONS as _run_pkg_pretend_one sets it (Scheduler.py:
+    /// 1296-1302): the versions of the installed packages matching the slot
+    /// atom or `=cpv`, in the order of the Python set they are joined from.
+    fn replacing_versions(&self, cpv: &str) -> Vec<String> {
+        let (cp, _) = crate::version::split_cpv(cpv);
+        let slot = self
+            .available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.slot.clone())
+            .unwrap_or_else(|| "0".to_string());
+        let versions: Vec<String> = self
+            .installed
+            .cpv_all()
+            .into_iter()
+            .filter(|installed| {
+                let (installed_cp, _) = crate::version::split_cpv(installed);
+                installed_cp == cp
+                    && (installed == cpv
+                        || self
+                            .installed
+                            .metadata(installed)
+                            .and_then(|metadata| metadata.slot.as_deref())
+                            .unwrap_or("0")
+                            == slot)
+            })
+            .filter_map(|installed| crate::version::split_cpv(&installed).1)
+            .collect();
+        crate::pyset::str_set_order(&versions)
     }
 
     /// A package whose build failed: recorded like any failed merge, and,
@@ -8168,6 +8863,13 @@ impl Session {
                         stop = true;
                         break;
                     }
+                    let rest: Vec<String> = mergelist
+                        .iter()
+                        .filter(|cpv| pending.contains(*cpv))
+                        .cloned()
+                        .collect();
+                    self.keep_going_drop(request, &rest, report, unavailable_cpvs);
+                    pending.retain(|cpv| !unavailable_cpvs.contains(cpv));
                     continue;
                 }
 
@@ -8206,6 +8908,13 @@ impl Session {
                         stop = true;
                         break;
                     }
+                    let rest: Vec<String> = mergelist
+                        .iter()
+                        .filter(|cpv| pending.contains(*cpv))
+                        .cloned()
+                        .collect();
+                    self.keep_going_drop(request, &rest, report, unavailable_cpvs);
+                    pending.retain(|cpv| !unavailable_cpvs.contains(cpv));
                 }
             }
             if stop {
@@ -8280,7 +8989,7 @@ impl Session {
             p_mask_changes: Vec::new(),
         };
         let (stdout, stderr) =
-            render_plan_streams(request, &outcome, self, &[], None, stats, None, None);
+            render_plan_streams(request, &outcome, self, &[], None, stats, None, None, None);
         let stderr = render_dropped_resume_tasks(self, &dropped) + &stderr;
         (stdout, stderr, Some(i32::from(outcome.error.is_some())))
     }
@@ -8568,6 +9277,36 @@ impl Session {
         self.eroot.join("var/cache/diverge/resume-options")
     }
 
+    /// Scheduler.merge under --keep-going after a failure (Scheduler.py:
+    /// 1483-1519): the packages not yet merged go through resume_depgraph
+    /// (`_calc_resume_list`), and the tasks it drops for an unsatisfied
+    /// dependency never run.
+    fn keep_going_drop(
+        &self,
+        request: &EmergeRequest,
+        rest: &[String],
+        report: &mut MergeReport,
+        unavailable_cpvs: &mut HashSet<String>,
+    ) {
+        let remaining: Vec<String> = rest
+            .iter()
+            .filter(|cpv| !unavailable_cpvs.contains(*cpv))
+            .cloned()
+            .collect();
+        let params = self.resolve_params(request);
+        let (deep, update) = (params.deep, params.update);
+        let dropped = match self.prune_resume_mergelist(&params, deep, update, remaining.clone()) {
+            Ok((_, dropped)) => dropped.into_iter().map(|task| task.cpv).collect(),
+            // The UnsatisfiedResumeDep ends the run: nothing more is merged.
+            Err(_) => remaining,
+        };
+        for cpv in dropped {
+            if unavailable_cpvs.insert(cpv.clone()) {
+                report.remaining.push(cpv);
+            }
+        }
+    }
+
     fn cpv_depends_on_unavailable(
         &self,
         cpv: &str,
@@ -8700,6 +9439,10 @@ impl Session {
             Some(&context.use_flags),
         )?;
         report.merged.push(cpv.to_string());
+        report.attempts.push(MergeAttempt {
+            cpv: cpv.to_string(),
+            failed: None,
+        });
         if record_world {
             report.world_recorded.push((cpv.to_string(), cp.clone()));
         }
@@ -9176,15 +9919,21 @@ impl Session {
         crate::sets::WorldFile::parse(&content).atoms().to_vec()
     }
 
-    /// Port of `emerge --list-sets`: lists the known package set names.
+    /// `emerge --list-sets` (_emerge/actions.py:4111-4115): the names of
+    /// `root_config.sets`, which is `setconfig.getSets()`, sorted.
     pub fn list_sets(&self) -> String {
-        let mut sets = vec!["security", "selected", "system", "world"];
-        sets.sort_unstable();
-        let mut out = String::new();
-        for s in sets {
-            out.push_str(&format!("{s}\n"));
-        }
-        out
+        let names = crate::sets_conf::set_names(&crate::sets_conf::SetConfigInputs {
+            config_root: &self.config_root,
+            eprefix: &self.eprefix,
+            eroot: &self.eroot,
+            repositories: self
+                .repos
+                .iter()
+                .map(|repo| (repo.name.clone(), repo.location.clone()))
+                .collect(),
+            installed: &self.installed,
+        });
+        names.into_iter().map(|name| format!("{name}\n")).collect()
     }
 
     /// Port of a minimal `emerge --info`: key configuration variables.
@@ -9578,7 +10327,7 @@ fn preserved_libs_error(error: crate::preserved_libs::PreservedLibsError) -> Ses
 /// versions in one slot is damaged (a merge never leaves that); Portage keeps
 /// whichever its unordered cpv set visits last on a COUNTER tie, so a tie
 /// here keeps the higher version.
-fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::PackageCandidate>>(
+pub(crate) fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::PackageCandidate>>(
     candidates: impl Iterator<Item = &'a C>,
 ) -> Vec<&'a C> {
     let counter = |candidate: &crate::dbapi::PackageCandidate| {
@@ -10149,9 +10898,16 @@ fn record_failed_package(
     stage: FailedStage,
     environment: Option<&BTreeMap<String, String>>,
 ) {
+    let build_log = environment.and_then(crate::executor::ebuild_sh::build_log_file);
     if report.failed.is_none() {
         report.failed_stage = stage;
-        report.failed_log = environment.and_then(crate::executor::ebuild_sh::build_log_file);
+        report.failed_log = build_log.clone();
+    }
+    if stage != FailedStage::Pretend {
+        report.attempts.push(MergeAttempt {
+            cpv: cpv.to_string(),
+            failed: Some(build_log),
+        });
     }
     record_failed_merge(report, failed_cpvs, cpv);
 }
@@ -10515,6 +11271,18 @@ fn locate_failure_log(build_log: Option<&Path>) -> Option<&Path> {
     (log_size != 0).then_some(log_path)
 }
 
+/// Scheduler._status_msg as the status display prints a message: ">>> " and
+/// a newline, after an empty line outside background mode
+/// (Scheduler.py:2604-2617: `if not self._background: writemsg_level("\n")`).
+fn status_msg(request: &EmergeRequest, msg: &str) -> String {
+    let newline = if scheduler_background(&request.options) {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{newline}>>> {msg}\n")
+}
+
 /// Scheduler._failed_pkg_msg, as the status display prints each message
 /// (">>> " and a newline):
 ///
@@ -10605,14 +11373,92 @@ struct ConfiguredSyncJob {
     masters: Vec<String>,
     config: crate::sync::SyncConfig,
     options: crate::sync::SyncOptions,
+    /// Set for sync-type=git: the repository runs Portage's `GitSync`
+    /// ([`crate::sync::portage_git_sync`]) in place.
+    git: Option<crate::sync::GitRepoSettings>,
+    eroot: PathBuf,
+    /// writemsg_level's default-level messages are hidden (`--quiet`).
+    silent: bool,
+}
+
+/// One repository's `SyncManager.sync` (portage/sync/controller.py:126-169):
+/// what it printed on each stream and its exit code.
+struct ConfiguredSyncResult {
+    stdout: String,
+    stderr: String,
+    exitcode: i32,
+}
+
+impl ConfiguredSyncResult {
+    fn failed(stderr: String) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr,
+            exitcode: 1,
+        }
+    }
+}
+
+fn run_configured_sync_job(job: ConfiguredSyncJob) -> ConfiguredSyncResult {
+    use crate::sync::SyncBackend;
+
+    let info = |line: String| if job.silent { String::new() } else { line };
+    // pre_sync (controller.py:211-214)
+    let mut result = ConfiguredSyncResult {
+        stdout: info(format!(
+            ">>> Syncing repository '{}' into '{}'...\n",
+            job.name,
+            job.config.location.display()
+        )),
+        stderr: String::new(),
+        exitcode: 0,
+    };
+    let Some(settings) = &job.git else {
+        let mut backend = crate::sync::SyncDispatcher::configured(job.options);
+        if let Err(error) = backend.sync(&job.config) {
+            result
+                .stderr
+                .push_str(&format!("!!! Sync error in '{}': {error}\n", job.name));
+            result.exitcode = 1;
+        } else {
+            result
+                .stdout
+                .push_str(&info(format!("=== Sync completed for {}\n", job.name)));
+        }
+        return result;
+    };
+    let report = crate::sync::portage_git_sync(&job.config, &job.options, settings);
+    result.stdout.push_str(&report.stdout);
+    result.stderr.push_str(&report.stderr);
+    result.exitcode = report.exitcode;
+    // do_callback (controller.py:171-181)
+    if report.exitcode == 0 {
+        result
+            .stdout
+            .push_str(&info(format!("=== Sync completed for {}\n", job.name)));
+    }
+    // get_repo_revision_history(self.settings["EROOT"], [repo])
+    // (controller.py:163)
+    crate::sync::update_git_revision_history(
+        &job.eroot,
+        &job.name,
+        &job.config.location,
+        job.options.is_volatile(),
+    );
+    // perform_post_sync_hook (controller.py:165-167) runs whatever the sync
+    // returned; a failing hook does not change the sync's exit code.
+    if let Err(error) =
+        crate::sync::run_repository_post_sync_hooks(&job.config, &job.options, report.updated)
+    {
+        result.stderr.push_str(&format!("!!! {error}\n"));
+    }
+    result
 }
 
 fn run_configured_sync_jobs(
     jobs: Vec<ConfiguredSyncJob>,
     max_jobs: usize,
-) -> Vec<(usize, Result<crate::sync::SyncOutcome, String>)> {
-    use crate::sync::SyncBackend;
-
+) -> Vec<(usize, ConfiguredSyncResult)> {
     if jobs.is_empty() {
         return Vec::new();
     }
@@ -10651,12 +11497,14 @@ fn run_configured_sync_jobs(
                 let job = slots[index].take().expect("pending sync job exists");
                 workers.spawn_blocking(move || {
                     let name = job.name.clone();
+                    let job_index = job.index;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut backend = crate::sync::SyncDispatcher::configured(job.options);
-                        backend.sync(&job.config).map_err(|error| error.to_string())
+                        run_configured_sync_job(job)
                     }))
-                    .unwrap_or_else(|_| Err("sync worker panicked".to_string()));
-                    (job.index, name, result)
+                    .unwrap_or_else(|_| {
+                        ConfiguredSyncResult::failed("!!! sync worker panicked\n".to_string())
+                    });
+                    (job_index, name, result)
                 });
             }
 
@@ -10667,7 +11515,7 @@ fn run_configured_sync_jobs(
             }
         }
     });
-    results.sort_by_key(|(index, _)| *index);
+    // SyncScheduler._task_exit appends each retval as its sync finishes.
     results
 }
 
@@ -10864,6 +11712,16 @@ fn load_repositories(
     depcachedir: &Path,
 ) -> Result<PackageDb, SessionError> {
     let indexed = repos.iter().enumerate().collect::<Vec<_>>();
+    // RepoConfigLoader's prepos: each configured repository by name and
+    // alias, for the masters lookup (portage/repository/config.py:1244-1261).
+    let configured = repos
+        .iter()
+        .flat_map(|repo| {
+            std::iter::once(&repo.name)
+                .chain(&repo.aliases)
+                .map(|name| (name.clone(), repo.location.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
     let loaded = crate::parallel::parallel_map(&indexed, |(index, repo)| {
         repo.location
             .is_dir()
@@ -10874,6 +11732,7 @@ fn load_repositories(
                     i32::try_from(*index).unwrap_or(i32::MAX),
                     portage_tmpdir,
                     Some(depcachedir),
+                    Some(configured.clone()),
                 )
                 .ok()
                 .map(|repository| repository.db)
@@ -11109,6 +11968,81 @@ fn profile_paths(config_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
 }
 
 impl Session {
+    /// The package names of `VirtualsManager.get_virts_p()`: the old-style
+    /// virtuals the profiles' `virtuals` files define
+    /// (`_read_dirVirtuals`, VirtualsManager.py:45-109), stacked
+    /// incrementally (`stack_dictlist(..., incremental=True)`), whose
+    /// provider list is not empty. The vartree adds none
+    /// (`vartree.get_all_provides()` returns `{}`, vartree.py:1804-1805).
+    fn profile_virtual_names(&self) -> BTreeSet<String> {
+        let Ok(mut profiles) = profile_paths(&self.config_root) else {
+            return BTreeSet::new();
+        };
+        if profiles.is_empty() {
+            return BTreeSet::new();
+        }
+        let custom_profile = self.config_root.join("etc/portage/profile");
+        if custom_profile.is_dir() {
+            profiles.push(custom_profile);
+        }
+        let mut stacked: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for profile in profiles {
+            let text = std::fs::read_to_string(profile.join("virtuals")).unwrap_or_default();
+            // grabdict: the first word keys the rest; a later line replaces.
+            let mut file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in text.lines() {
+                let words: Vec<&str> = line
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect();
+                if let [key, values @ ..] = words.as_slice()
+                    && !values.is_empty()
+                {
+                    file.insert(
+                        key.to_string(),
+                        values.iter().map(|v| v.to_string()).collect(),
+                    );
+                }
+            }
+            for (key, values) in file {
+                // The key must be a plain cp atom, each provider an atom
+                // (a leading "-" allowed); invalid entries are skipped.
+                let valid_key = Atom::parse(&key)
+                    .is_ok_and(|atom| atom.blocker.is_none() && atom.to_string() == atom.cp());
+                if !valid_key {
+                    continue;
+                }
+                let providers: Vec<String> = values
+                    .into_iter()
+                    .filter(|value| {
+                        let atom = value.strip_prefix('-').unwrap_or(value);
+                        Atom::parse(atom).is_ok_and(|atom| atom.blocker.is_none())
+                    })
+                    .collect();
+                if providers.is_empty() {
+                    continue;
+                }
+                let list = stacked.entry(key).or_default();
+                for provider in providers {
+                    if provider == "-*" {
+                        list.clear();
+                    } else if let Some(removed) = provider.strip_prefix('-') {
+                        list.retain(|existing| existing != removed);
+                    } else if !list.contains(&provider) {
+                        list.push(provider);
+                    }
+                }
+            }
+        }
+        stacked
+            .into_iter()
+            .filter(|(_, providers)| !providers.is_empty())
+            .filter_map(|(key, _)| key.split_once('/').map(|(_, name)| name.to_string()))
+            .collect()
+    }
+
     /// The profile Portage names in the descriptions of the @system and
     /// @profile sets: the last profile of the stack, /etc/portage/profile
     /// left out (`PackagesSystemSet`'s `desc_profile`).
@@ -11239,6 +12173,7 @@ fn render_plan_with_missing_targets(
         ResolutionStats::default(),
         None,
         None,
+        None,
     );
     stdout + &stderr
 }
@@ -11352,6 +12287,7 @@ fn render_plan_streams(
     stats: ResolutionStats,
     unsatisfied: Option<&UnsatisfiedParents>,
     display_params: Option<&ResolveParams>,
+    display_graph: Option<&crate::depgraph::DisplayGraph>,
 ) -> (String, String) {
     let mut out = String::new();
 
@@ -11404,8 +12340,44 @@ fn render_plan_streams(
     let mut display = MergeListDisplay::new(options);
     // The repository copy of each package the resolution selected.
     let available = session.resolver_available(request);
-    // A failed run's list (a slot conflict's) has no plan, only its cpvs.
-    if let Some(plan) = plan.filter(|plan| !plan.is_empty() || outcome.error.is_none()) {
+    // action_build drops --tree under --nodeps.
+    let tree_graph = display_graph.filter(|_| options.tree && !options.nodeps);
+    if let (Some(plan), Some(graph)) = (plan, tree_graph) {
+        for (node, depth, ordered) in tree_display(plan, graph, options.unordered_display) {
+            match node {
+                TreeNode::Package(cpv) => {
+                    let installed = graph.installed.contains(&cpv);
+                    if !installed {
+                        session.record_display_aux_gets(request, &cpv);
+                    }
+                    display.package_line(
+                        &mut out,
+                        &cpv,
+                        session,
+                        &available,
+                        &params,
+                        options,
+                        TreePosition {
+                            depth,
+                            ordered,
+                            installed,
+                        },
+                    );
+                }
+                TreeNode::Uninstall(cpv) => {
+                    display.uninstall_line(&mut out, &cpv, session, options, depth);
+                }
+                TreeNode::Blocker(blocker) => {
+                    let parent = tree_blocker_parents(plan, &blocker)
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    display.satisfied_blocker_line(&mut out, &blocker, &parent, options, depth);
+                }
+            }
+        }
+    } else if let Some(plan) = plan.filter(|plan| !plan.is_empty() || outcome.error.is_none()) {
+        // A failed run's list (a slot conflict's) has no plan, only its cpvs.
         for item in plan {
             match item {
                 ResolverPlanItem::Merge(item) => {
@@ -11418,8 +12390,8 @@ fn render_plan_streams(
                     blocker_parent,
                     ..
                 } => {
-                    display.uninstall_line(&mut out, cpv, session, options);
-                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options);
+                    display.uninstall_line(&mut out, cpv, session, options, 0);
+                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options, 0);
                 }
             }
         }
@@ -11567,9 +12539,17 @@ fn render_use_change_streams(
                 stats,
                 None,
                 Some(params),
+                Some(&resolved.display_graph),
             );
             problems.push_str(&missing);
             render_masked_installed(&mut problems, session, &resolved.masked_installed);
+            render_unsatisfied_set_members(
+                &mut problems,
+                request,
+                session,
+                params,
+                &resolved.unsatisfied_set_members,
+            );
             (stdout, problems)
         }
         Some(err) => {
@@ -11693,6 +12673,39 @@ struct PackageCounters {
     totalsize: u64,
 }
 
+impl PackageCounters {
+    /// Adds the package counts of one entry.
+    fn add(&mut self, other: &Self) {
+        self.upgrades += other.upgrades;
+        self.downgrades += other.downgrades;
+        self.new += other.new;
+        self.newslot += other.newslot;
+        self.reinst += other.reinst;
+        self.interactive += other.interactive;
+        self.restrict_fetch += other.restrict_fetch;
+        self.restrict_fetch_satisfied += other.restrict_fetch_satisfied;
+    }
+}
+
+/// Where `Display.__call__` shows an entry: `depgraph._tree_display`'s
+/// (node, depth, ordered) tuple, plus whether a package node is an
+/// installed (nomerge) package.
+#[derive(Debug, Clone, Copy)]
+struct TreePosition {
+    depth: usize,
+    ordered: bool,
+    installed: bool,
+}
+
+impl TreePosition {
+    /// Every entry outside --tree: `(x, 0, True)`.
+    const FLAT: Self = Self {
+        depth: 0,
+        ordered: true,
+        installed: false,
+    };
+}
+
 impl std::fmt::Display for PackageCounters {
     /// `PackageCounters.__str__`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -11785,6 +12798,350 @@ fn display_slot(metadata: Option<&crate::dbapi::PackageMetadata>) -> (String, St
     (slot, sub_slot)
 }
 
+/// A node of `depgraph._tree_display`'s graph: a package (merged, or a
+/// nomerge parent), an uninstall task, or a blocker.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TreeNode {
+    Package(String),
+    Uninstall(String),
+    Blocker(String),
+}
+
+/// The packages whose dependencies hold `blocker`
+/// (`_blocker_parents.parent_nodes(blocker)`), in plan order.
+fn tree_blocker_parents(plan: &[ResolverPlanItem], blocker: &str) -> Vec<String> {
+    let mut parents: Vec<String> = Vec::new();
+    for item in plan {
+        if let ResolverPlanItem::Uninstall {
+            blocker: other,
+            blocker_parent,
+            ..
+        } = item
+            && other == blocker
+            && !parents.contains(blocker_parent)
+        {
+            parents.push(blocker_parent.clone());
+        }
+    }
+    parents
+}
+
+/// `depgraph._tree_display`'s copy of the digraph (`mygraph`), as parent
+/// lists in `parent_nodes` order.
+struct TreeGraph {
+    parents: HashMap<TreeNode, Vec<TreeNode>>,
+    children: HashMap<TreeNode, Vec<TreeNode>>,
+    nodes: Vec<TreeNode>,
+    set_nodes: BTreeSet<String>,
+}
+
+impl TreeGraph {
+    /// `mygraph = self._dynamic_config.digraph.copy()`, then for each
+    /// uninstall task with blocker parents in `_blocker_uninstalls`:
+    /// `mygraph.remove(inst_pkg)` (the installed package it removes),
+    /// `mygraph.remove(uninstall)`, and "Expand Package -> Uninstall edges
+    /// into Package -> Blocker -> Uninstall edges": `mygraph.add(uninstall,
+    /// blocker)` for each blocker it solves and `mygraph.add(blocker,
+    /// parent)` for each `_blocker_parents.parent_nodes(blocker)` other
+    /// than inst_pkg.
+    ///
+    /// Two branches of that loop add nothing here. `inst_pkg_blockers`
+    /// (`_blocker_parents.child_nodes(inst_pkg)`, the uninstalled package's
+    /// own blockers) are not in the plan, which holds only the blockers
+    /// an uninstall solves. "display Blocker -> Upgrade edges" runs only
+    /// when `uninstall not in executed_uninstalls`, and every uninstall of
+    /// the plan is an entry of mylist, so executed.
+    fn new(plan: &[ResolverPlanItem], graph: &crate::depgraph::DisplayGraph) -> Self {
+        let uninstalled: BTreeSet<&String> = plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv),
+                ResolverPlanItem::Merge(_) => None,
+            })
+            .collect();
+        let mut parents: HashMap<TreeNode, Vec<TreeNode>> = HashMap::new();
+        let mut order: Vec<TreeNode> = Vec::new();
+        for (child, owners) in &graph.parents {
+            if uninstalled.contains(child) {
+                continue;
+            }
+            let node = TreeNode::Package(child.clone());
+            order.push(node.clone());
+            parents.insert(
+                node,
+                owners
+                    .iter()
+                    .filter(|owner| !uninstalled.contains(owner))
+                    .map(|owner| TreeNode::Package(owner.clone()))
+                    .collect(),
+            );
+        }
+        let add = |parents: &mut HashMap<TreeNode, Vec<TreeNode>>,
+                   order: &mut Vec<TreeNode>,
+                   node: TreeNode,
+                   parent: TreeNode| {
+            let list = parents.entry(node.clone()).or_insert_with(|| {
+                order.push(node);
+                Vec::new()
+            });
+            if !list.contains(&parent) {
+                list.push(parent);
+            }
+        };
+        for item in plan {
+            if let ResolverPlanItem::Uninstall { cpv, blocker, .. } = item {
+                let uninstall = TreeNode::Uninstall(cpv.clone());
+                let blocker_node = TreeNode::Blocker(blocker.clone());
+                add(&mut parents, &mut order, uninstall, blocker_node.clone());
+                for parent in tree_blocker_parents(plan, blocker) {
+                    if parent != *cpv {
+                        add(
+                            &mut parents,
+                            &mut order,
+                            blocker_node.clone(),
+                            TreeNode::Package(parent),
+                        );
+                    }
+                }
+            }
+        }
+        // child_nodes order: the package edges in the order they joined the
+        // digraph, then the Package -> Blocker -> Uninstall edges added
+        // above.
+        let mut children: HashMap<TreeNode, Vec<TreeNode>> = HashMap::new();
+        for (owner, owned) in &graph.children {
+            if uninstalled.contains(owner) {
+                continue;
+            }
+            children.insert(
+                TreeNode::Package(owner.clone()),
+                owned
+                    .iter()
+                    .filter(|child| !uninstalled.contains(child))
+                    .map(|child| TreeNode::Package(child.clone()))
+                    .collect(),
+            );
+        }
+        for node in order
+            .iter()
+            .filter(|node| !matches!(node, TreeNode::Package(_)))
+        {
+            for parent in parents.get(node).into_iter().flatten() {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(node.clone());
+            }
+        }
+        // The node order: the digraph's packages, then the blockers and
+        // uninstall tasks `mygraph.add` appended.
+        let nodes = graph
+            .nodes
+            .iter()
+            .filter(|cpv| !uninstalled.contains(cpv))
+            .map(|cpv| TreeNode::Package(cpv.clone()))
+            .chain(
+                order
+                    .iter()
+                    .filter(|node| !matches!(node, TreeNode::Package(_)))
+                    .cloned(),
+            )
+            .collect();
+        Self {
+            parents,
+            children,
+            nodes,
+            set_nodes: graph.set_nodes.clone(),
+        }
+    }
+
+    /// `digraph.root_nodes()`: the nodes without parents, in node order.
+    fn root_nodes(&self) -> Vec<TreeNode> {
+        self.nodes
+            .iter()
+            .filter(|node| self.parents.get(*node).is_none_or(Vec::is_empty))
+            .cloned()
+            .collect()
+    }
+
+    fn is_child(&self, node: &TreeNode, parent: &TreeNode) -> bool {
+        self.children
+            .get(parent)
+            .is_some_and(|children| children.contains(node))
+    }
+}
+
+/// `depgraph._tree_display` then `_prune_tree_display`: the merge list
+/// reversed ("in reverse order"), each entry placed under the previous
+/// entry it is a child of, or else shown under a chain of parents
+/// (`add_parents`, which shows them unordered), then the unordered and
+/// trailing entries that lead to no merge pruned.
+fn tree_display(
+    plan: &[ResolverPlanItem],
+    graph: &crate::depgraph::DisplayGraph,
+    unordered: bool,
+) -> Vec<(TreeNode, usize, bool)> {
+    let mygraph = TreeGraph::new(plan, graph);
+    // output_helpers.py:400-403: `conf.unordered_display` (--unordered-display)
+    // walks the graph from its roots instead of the merge list.
+    if unordered {
+        return prune_tree_display(unordered_tree_display(&mygraph), &graph.installed);
+    }
+    let mut mylist: Vec<TreeNode> = Vec::new();
+    for item in plan {
+        match item {
+            ResolverPlanItem::Merge(item) => mylist.push(TreeNode::Package(item.cpv.clone())),
+            ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
+                mylist.push(TreeNode::Uninstall(cpv.clone()));
+                mylist.push(TreeNode::Blocker(blocker.clone()));
+            }
+        }
+    }
+    mylist.reverse();
+
+    struct Walk<'g> {
+        graph: &'g TreeGraph,
+        shown_edges: HashSet<(TreeNode, TreeNode)>,
+        traversed_nodes: HashSet<TreeNode>,
+        tree_nodes: Vec<TreeNode>,
+        display_list: Vec<(TreeNode, usize, bool)>,
+    }
+
+    impl Walk<'_> {
+        /// `add_parents`: "Do not traverse to parents if this node is an
+        /// an argument or a direct member of a set that has been specified
+        /// as an argument"; otherwise pick the first parent not yet
+        /// traversed that is not also a child ("First, try to avoid a
+        /// direct cycle"), else the first one not traversed ("A direct
+        /// cycle is unavoidable"), skipping shown edges, and show it first.
+        fn add_parents(&mut self, current: &TreeNode, ordered: bool) {
+            let is_set_node =
+                matches!(current, TreeNode::Package(cpv) if self.graph.set_nodes.contains(cpv));
+            let parent_nodes: Vec<TreeNode> = if is_set_node {
+                Vec::new()
+            } else {
+                self.graph.parents.get(current).cloned().unwrap_or_default()
+            };
+            let pick = |walk: &Self, avoid_children: bool| {
+                parent_nodes
+                    .iter()
+                    .find(|node| {
+                        !walk.traversed_nodes.contains(*node)
+                            && !(avoid_children && walk.graph.is_child(node, current))
+                            && !walk
+                                .shown_edges
+                                .contains(&(current.clone(), (*node).clone()))
+                    })
+                    .cloned()
+            };
+            let selected = pick(self, true).or_else(|| pick(self, false));
+            if let Some(parent) = selected {
+                self.shown_edges.insert((current.clone(), parent.clone()));
+                self.traversed_nodes.insert(parent.clone());
+                self.add_parents(&parent, false);
+            }
+            self.display_list
+                .push((current.clone(), self.tree_nodes.len(), ordered));
+            self.tree_nodes.push(current.clone());
+        }
+    }
+
+    let mut walk = Walk {
+        graph: &mygraph,
+        shown_edges: HashSet::new(),
+        traversed_nodes: HashSet::new(),
+        tree_nodes: Vec::new(),
+        display_list: Vec::new(),
+    };
+    for node in mylist {
+        let mut depth = walk.tree_nodes.len();
+        while depth > 0 && !mygraph.is_child(&node, &walk.tree_nodes[depth - 1]) {
+            depth -= 1;
+        }
+        if depth > 0 {
+            walk.tree_nodes.truncate(depth);
+            walk.tree_nodes.push(node.clone());
+            walk.display_list.push((node.clone(), depth, true));
+            let parent = walk.tree_nodes[depth - 1].clone();
+            walk.shown_edges.insert((node, parent));
+        } else {
+            walk.traversed_nodes = HashSet::from([node.clone()]);
+            walk.tree_nodes = Vec::new();
+            walk.add_parents(&node, true);
+        }
+    }
+    prune_tree_display(walk.display_list, &graph.installed)
+}
+
+/// `_unordered_tree_display` (output_helpers.py:410-431): each node once,
+/// depth-first from every root node through `child_nodes`, every entry
+/// ordered (a Package or Blocker node is shown; the graph holds no other
+/// kind here).
+fn unordered_tree_display(mygraph: &TreeGraph) -> Vec<(TreeNode, usize, bool)> {
+    fn print_node(
+        mygraph: &TreeGraph,
+        node: &TreeNode,
+        depth: usize,
+        seen: &mut HashSet<TreeNode>,
+        display_list: &mut Vec<(TreeNode, usize, bool)>,
+    ) {
+        if !seen.insert(node.clone()) {
+            return;
+        }
+        display_list.push((node.clone(), depth, true));
+        for child in mygraph.children.get(node).into_iter().flatten() {
+            print_node(mygraph, child, depth + 1, seen, display_list);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut display_list = Vec::new();
+    for root in mygraph.root_nodes() {
+        print_node(mygraph, &root, 0, &mut seen, &mut display_list);
+    }
+    display_list
+}
+
+/// `depgraph._prune_tree_display`: walking backwards, drop an unordered
+/// depth-0 node that repeats the entry before it, keep ordered merges and
+/// uninstalls (not installed nomerge packages, which only
+/// _unordered_tree_display lists as ordered), and drop any other entry at or below the last merge's depth
+/// or not followed by a deeper entry.
+fn prune_tree_display(
+    mut display_list: Vec<(TreeNode, usize, bool)>,
+    nomerge: &BTreeSet<String>,
+) -> Vec<(TreeNode, usize, bool)> {
+    let mut last_merge_depth = 0;
+    for index in (0..display_list.len()).rev() {
+        let (node, depth, ordered) = display_list[index].clone();
+        if !ordered
+            && depth == 0
+            && index > 0
+            && display_list[index - 1].0 == node
+            && display_list[index - 1].1 == 0
+        {
+            display_list.remove(index);
+            continue;
+        }
+        // `isinstance(node, Package) and node.operation in ("merge",
+        // "uninstall")`: an installed (nomerge) package does not count.
+        let merge_or_uninstall = match &node {
+            TreeNode::Package(cpv) => !nomerge.contains(cpv),
+            TreeNode::Uninstall(_) => true,
+            TreeNode::Blocker(_) => false,
+        };
+        if ordered && merge_or_uninstall {
+            last_merge_depth = depth;
+            continue;
+        }
+        if depth >= last_merge_depth
+            || (index + 1 < display_list.len() && depth >= display_list[index + 1].1)
+        {
+            display_list.remove(index);
+        }
+    }
+    display_list
+}
+
 /// `resolver/output.py` `Display`: renders merge-list entries one by one
 /// and keeps its `PackageCounters` and fetch list (`self.myfetchlist`).
 struct MergeListDisplay {
@@ -11826,6 +13183,7 @@ impl MergeListDisplay {
         cpv: &str,
         session: &Session,
         options: &crate::cli::EmergeOptions,
+        depth: usize,
     ) {
         if options.columns {
             return;
@@ -11857,7 +13215,11 @@ impl MergeListDisplay {
             }
         }
         // `pkg_info.operation.ljust(13)`.
-        let mut line = format!("[uninstall    {}] {pkg_str} ", Self::mask_space(options));
+        let mut line = format!(
+            "[uninstall    {}] {}{pkg_str} ",
+            Self::mask_space(options),
+            " ".repeat(depth)
+        );
         if !verboseadd.is_empty() {
             line.push(' ');
             line.push_str(&verboseadd);
@@ -11876,6 +13238,7 @@ impl MergeListDisplay {
         blocker: &str,
         parent: &str,
         options: &crate::cli::EmergeOptions,
+        depth: usize,
     ) {
         self.counters.blocks += 1;
         self.counters.blocks_satisfied += 1;
@@ -11889,8 +13252,9 @@ impl MergeListDisplay {
             "soft blocking"
         };
         out.push_str(&format!(
-            "[blocks b     {}] {resolved} (\"{resolved}\" is {desc} {parent})\n",
-            Self::mask_space(options)
+            "[blocks b     {}] {}{resolved} (\"{resolved}\" is {desc} {parent})\n",
+            Self::mask_space(options),
+            " ".repeat(depth)
         ));
     }
 
@@ -11906,12 +13270,59 @@ impl MergeListDisplay {
         params: &ResolveParams,
         options: &crate::cli::EmergeOptions,
     ) {
+        self.package_line(
+            out,
+            cpv,
+            session,
+            available,
+            params,
+            options,
+            TreePosition::FLAT,
+        );
+    }
+
+    /// A package entry of `Display.__call__` at a `--tree` position:
+    /// `self.indent = " " * depth` goes after the bracket column, and
+    /// `set_pkg_info` makes `pkg_info.merge = ordered and operation ==
+    /// "merge"`; a package that is not merged prints as `operation.ljust(13)`
+    /// "nomerge" without attributes or `verbose_size`, and
+    /// `_get_installed_best` counts only ordered packages.
+    fn package_line(
+        &mut self,
+        out: &mut String,
+        cpv: &str,
+        session: &Session,
+        available: &PackageDb,
+        params: &ResolveParams,
+        options: &crate::cli::EmergeOptions,
+        position: TreePosition,
+    ) {
         let verbosity = self.verbosity;
         let quiet = options.quiet.is_yes();
-        let metadata = available.metadata(cpv);
+        let merge = position.ordered && !position.installed;
+        let indent = " ".repeat(position.depth);
+        // An installed nomerge node is the installed Package: its own vdb
+        // entry, with nothing to fetch.
+        let metadata = if position.installed {
+            session.installed.metadata(cpv)
+        } else {
+            available.metadata(cpv)
+        };
         let (cp, version) = crate::version::split_cpv(cpv);
         let version = version.unwrap_or_default();
+        // Display reads the depgraph's FakeVartree (`_frozen_config.trees`),
+        // which holds one installed package per slot (FakeVartree._sync).
+        let in_fake_vartree: BTreeSet<&str> = fake_vartree_view(
+            session
+                .installed
+                .candidates()
+                .filter(|candidate| crate::version::split_cpv(&candidate.identity.cpv).0 == cp),
+        )
+        .into_iter()
+        .map(|candidate| candidate.identity.cpv.as_str())
+        .collect();
         let mut installed = session.installed.match_str(&cp).unwrap_or_default();
+        installed.retain(|other| in_fake_vartree.contains(other.as_str()));
         installed.sort_by(|a, b| {
             crate::version::vercmp(
                 &crate::version::split_cpv(a).1.unwrap_or_default(),
@@ -11935,7 +13346,9 @@ impl MergeListDisplay {
             .filter(|other| installed_slot(other).0 == pkg_slot.0)
             .collect();
 
-        // `_get_installed_best`; every entry is `ordered` outside --tree.
+        // `_get_installed_best`; it counts only `ordered` packages (every
+        // entry outside --tree).
+        let mut counters = PackageCounters::default();
         let replace = installed.iter().any(|other| other == cpv);
         let (mut new, mut new_slot, mut new_version, mut downgrade) = (false, false, false, false);
         let mut old_best: Vec<&String> = Vec::new();
@@ -11945,50 +13358,56 @@ impl MergeListDisplay {
             if installed_slot(cpv) != pkg_slot || installed_repo(cpv) != pkg_repo {
                 old_best = installed.iter().filter(|other| *other == cpv).collect();
             }
-            self.counters.reinst += 1;
+            counters.reinst += 1;
         } else if installed.is_empty() {
             new = true;
-            self.counters.new += 1;
+            counters.new += 1;
         } else if let Some(best) = in_slot.last() {
             new_version = true;
             let best_version = crate::version::split_cpv(best).1.unwrap_or_default();
             downgrade = crate::version::vercmp(&version, &best_version).is_lt();
             if downgrade {
-                self.counters.downgrades += 1;
+                counters.downgrades += 1;
             } else {
-                self.counters.upgrades += 1;
+                counters.upgrades += 1;
             }
             old_best = in_slot.clone();
         } else {
             new = true;
             new_slot = true;
-            self.counters.newslot += 1;
+            counters.newslot += 1;
             old_best = installed.iter().collect();
         }
         let old_slots: Vec<(String, String)> =
             old_best.iter().map(|other| installed_slot(other)).collect();
 
-        let fetch = crate::session_fetch::display_fetch_info(session, params, cpv);
-        if fetch.interactive {
-            self.counters.interactive += 1;
+        let fetch = (!position.installed)
+            .then(|| crate::session_fetch::display_fetch_info(session, params, cpv));
+        let interactive = fetch.as_ref().is_some_and(|fetch| fetch.interactive);
+        if interactive {
+            counters.interactive += 1;
         }
         // 'f' when nothing is left to fetch (getfetchsizes is empty), 'F'
         // otherwise.
-        let fetch_symbol = if fetch.fetch_restrict {
-            self.counters.restrict_fetch += 1;
-            if fetch.sizes.is_empty() {
-                self.counters.restrict_fetch_satisfied += 1;
-                'f'
-            } else {
-                'F'
+        let fetch_symbol = match &fetch {
+            Some(fetch) if fetch.fetch_restrict => {
+                counters.restrict_fetch += 1;
+                if fetch.sizes.is_empty() {
+                    counters.restrict_fetch_satisfied += 1;
+                    'f'
+                } else {
+                    'F'
+                }
             }
-        } else {
-            ' '
+            _ => ' ',
         };
+        if merge {
+            self.counters.add(&counters);
+        }
         // `AttributeDisplay.__str__`.
         let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
         let mut attrs = String::new();
-        attrs.push(flag(fetch.interactive, 'I'));
+        attrs.push(flag(interactive, 'I'));
         attrs.push(flag(new, 'N'));
         attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
         attrs.push(fetch_symbol);
@@ -12035,6 +13454,11 @@ impl MergeListDisplay {
         if options.columns {
             // `Display._set_root_columns`: `get_ver_str` (the version without
             // `-r0`) in its own column, and the old versions in the next.
+            // Its `self.indent` is always empty here: run_action refuses
+            // --tree with --columns (`if "--tree" in emerge_config.opts and
+            // "--columns" in emerge_config.opts: print('emerge: can't
+            // specify both of "--tree" and "--columns".')`, actions.py:
+            // 4166-4168), and only a tree walk shows nomerge entries.
             let ver_str = format!(
                 "{}{verbose_suffix}",
                 version.strip_suffix("-r0").unwrap_or(&version)
@@ -12054,8 +13478,14 @@ impl MergeListDisplay {
             line.push_str(&format!(" [{ver_str}] "));
             pad_to_column(&mut line, DISPLAY_OLD_COLUMN);
             line.push_str(&old_best);
+        } else if merge {
+            line = format!("[ebuild {attrs}] {indent}{cpv}{verbose_suffix} {old_best}");
         } else {
-            line = format!("[ebuild {attrs}] {cpv}{verbose_suffix} {old_best}");
+            // `_set_no_columns` for a package that is not merged.
+            line = format!(
+                "[nomerge      {}] {indent}{cpv}{verbose_suffix} {old_best}",
+                Self::mask_space(options)
+            );
         }
 
         let mut verboseadd = String::new();
@@ -12069,8 +13499,19 @@ impl MergeListDisplay {
                 .copied()
                 .or_else(|| installed.last())
                 .and_then(|other| session.installed.metadata(other));
-            let forced = params.forced_flags_for(cpv, metadata);
-            let cur_use = params.effective_use_for(cpv, metadata);
+            // A built package's USE is its own; forced flags as the
+            // uninstall entry reads them.
+            let (forced, cur_use) = if position.installed {
+                (
+                    BTreeSet::new(),
+                    metadata.use_enabled.iter().cloned().collect(),
+                )
+            } else {
+                (
+                    params.forced_flags_for(cpv, metadata),
+                    params.effective_use_for(cpv, metadata),
+                )
+            };
             // `self.conf.reinstall_nodes.get(pkg)`: `_select_pkg_highest_available_imp`
             // stores `_reinstall_for_flags` for an ebuild whose cpv is
             // installed when `reinstall_use` ("--newuse" or "--reinstall" in
@@ -12118,8 +13559,12 @@ impl MergeListDisplay {
                 reinstall_for_flags.as_ref(),
             ));
         }
-        // `verbose_size`: the distfiles no earlier entry listed.
-        if verbosity == 3 {
+        // `verbose_size`: the distfiles no earlier entry listed, for a
+        // package that is merged.
+        if verbosity == 3
+            && merge
+            && let Some(fetch) = &fetch
+        {
             let mut size = 0;
             for (file, bytes) in &fetch.sizes {
                 if self.myfetchlist.insert(file.clone()) {
@@ -12597,6 +14042,7 @@ fn render_missed_updates(
             roots: Vec::new(),
             atom: Some(update.atom.clone()),
             installed: Vec::new(),
+            set_parent: false,
         };
         render_unsatisfied_target(out, request, session, params, &update.atom, Some(&chain));
         out.push('\n');
@@ -12659,10 +14105,12 @@ fn render_unsatisfied_target(
     });
     let requested = target;
     // It names a package's dependency by `atom.unevaluated_atom`, its USE
-    // conditionals unbound.
+    // conditionals unbound, and "Discard null/ from failed cpv_expand
+    // category expansion" (depgraph.py:6515-6516).
     let target = unsatisfied
         .and_then(|chain| chain.atom.as_deref())
-        .unwrap_or(requested);
+        .unwrap_or(requested)
+        .replace("null/", "");
     let message_start = out.len();
     out.push_str(&format!(
         "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
@@ -12753,6 +14201,30 @@ pub(crate) fn wrap_words(text: &str, width: usize) -> String {
 /// packages (`show_masked_packages`), `show_mask_docs`, then a blank line.
 /// It iterates the set of Package instances, so the packages come in the
 /// order of `masked_installed_order`.
+/// `_unsatisfied_deps_for_display` of the @selected/@system/@world members
+/// `_resolve` kept as their installed package: `_show_unsatisfied_dep` with
+/// the SetArg as parent, whose dep chain names the sets
+/// (depgraph.py:7095-7107; only an AtomArg parent shows no chain).
+fn render_unsatisfied_set_members(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    members: &[crate::session_targets::ExpandedTarget],
+) {
+    for member in members {
+        let chain = UnsatisfiedParents {
+            use_atoms: Vec::new(),
+            packages: Vec::new(),
+            roots: member.roots.clone(),
+            atom: None,
+            installed: Vec::new(),
+            set_parent: true,
+        };
+        render_unsatisfied_target(out, request, session, params, &member.atom, Some(&chain));
+    }
+}
+
 fn render_masked_installed(
     out: &mut String,
     session: &Session,
@@ -13138,7 +14610,7 @@ fn render_unsatisfied_parents(
     let Some(chain) = unsatisfied else {
         return;
     };
-    if chain.packages.is_empty() {
+    if chain.packages.is_empty() && !chain.set_parent {
         return;
     }
     let available = session.resolver_available(request);
@@ -13197,7 +14669,15 @@ fn misspell_suggestions(
     target: &str,
 ) -> Option<Vec<String>> {
     if request.options.misspell_suggestions == crate::cli::YesNo::No
-        || !request.raw_targets.iter().any(|raw| raw == target)
+        || !request.raw_targets.iter().any(|raw| {
+            // _select_files turned a short name no db has into
+            // `null/<name>` or `virtual/<name>` (depgraph.py:5342-5357).
+            raw == target
+                || (!raw.contains('/')
+                    && [format!("null/{raw}"), format!("virtual/{raw}")]
+                        .iter()
+                        .any(|expanded| expanded == target))
+        })
     {
         return None;
     }

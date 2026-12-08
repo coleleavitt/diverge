@@ -69,6 +69,13 @@ fn session_info_and_list_sets() {
         &dir.path().join("etc/portage/make.conf"),
         "ARCH=\"amd64\"\n",
     );
+    write(
+        &dir.path()
+            .join("usr/share/portage/config/sets/portage.conf"),
+        "[world]\nclass = portage.sets.base.DummyPackageSet\npackages = @selected @system\n\n\
+         [selected]\nclass = portage.sets.files.WorldSelectedSet\n\n\
+         [system]\nclass = portage.sets.profiles.PackagesSystemSet\n",
+    );
     let s = Session::load(dir.path(), dir.path()).unwrap();
     let info = s.info();
     assert!(info.contains("ARCH=amd64"));

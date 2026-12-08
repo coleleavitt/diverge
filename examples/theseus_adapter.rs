@@ -349,11 +349,12 @@ fn mask_timings(text: &str) -> String {
     out
 }
 
-/// Writes the line numbers of `ebuild.sh` call-stack frames and the
-/// ` * Working directory: '...'` value of a depend-phase die report as `?`,
-/// as the legacy adapter does: they locate the legacy's own installation
-/// (its bin/ebuild.sh and PORTAGE_PYM_PATH), which diverge's driver cannot
-/// share.
+/// Writes the line numbers of `ebuild.sh` and `environment` call-stack
+/// frames and the ` * Working directory: '...'` value of a depend-phase die
+/// report as `?`, as the legacy adapter does: they locate the legacy's own
+/// installation (its bin/ebuild.sh, PORTAGE_PYM_PATH, and the
+/// installation-specific variables and functions of its saved
+/// environment), which diverge's driver cannot share.
 fn mask_legacy_install(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -363,14 +364,17 @@ fn mask_legacy_install(text: &str) -> String {
         };
         if body.starts_with(" * Working directory: '") && body.ends_with('\'') {
             out.push_str(" * Working directory: '?'");
-        } else if let Some(at) = body.find("ebuild.sh, line ") {
-            let after = &body[at + "ebuild.sh, line ".len()..];
+        } else if let Some((at, marker)) = ["ebuild.sh, line ", "environment, line "]
+            .into_iter()
+            .find_map(|marker| body.find(marker).map(|at| (at, marker)))
+        {
+            let after = &body[at + marker.len()..];
             let spaces = after.len() - after.trim_start_matches(' ').len();
             let digits = after[spaces..]
                 .find(|c: char| !c.is_ascii_digit())
                 .unwrap_or(after.len() - spaces);
             if digits > 0 && after[spaces + digits..].starts_with(':') {
-                out.push_str(&body[..at + "ebuild.sh, line ".len() + spaces]);
+                out.push_str(&body[..at + marker.len() + spaces]);
                 out.push('?');
                 out.push_str(&after[spaces + digits..]);
             } else {

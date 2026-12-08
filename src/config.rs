@@ -2072,7 +2072,7 @@ fn validate_repository_name(name: &str, path: &Path, line: usize) -> Result<(), 
 }
 
 #[derive(Default)]
-struct IniConfig {
+pub(crate) struct IniConfig {
     defaults: BTreeMap<String, String>,
     sections: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -2085,7 +2085,15 @@ struct PendingIniOption {
 }
 
 impl IniConfig {
-    fn parse_file(&mut self, path: &Path, content: &str) -> Result<(), ConfigLoadError> {
+    pub(crate) fn sections(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
+        &self.sections
+    }
+
+    pub(crate) fn defaults(&self) -> &BTreeMap<String, String> {
+        &self.defaults
+    }
+
+    pub(crate) fn parse_file(&mut self, path: &Path, content: &str) -> Result<(), ConfigLoadError> {
         let mut section = None::<String>;
         let mut saw_section = false;
         let mut sections_seen = BTreeSet::new();
@@ -2202,7 +2210,7 @@ fn root_ini_defaults(root: &Path) -> BTreeMap<String, String> {
     ])
 }
 
-fn materialize_ini_values(
+pub(crate) fn materialize_ini_values(
     values: &BTreeMap<String, String>,
     scope: &BTreeMap<String, String>,
     builtins: &BTreeMap<String, String>,

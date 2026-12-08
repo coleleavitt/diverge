@@ -63,11 +63,15 @@ fn prefixed_build_sees_configuration_and_merges_under_the_prefix() {
     let prefix = dir.path().join("prefix");
     let repo = prefix.join("var/db/repos/gentoo");
     write(&repo.join("profiles/repo_name"), "gentoo\n");
+    // Nothing is unpacked, so S is the WORKDIR: with src_configure defined,
+    // __dyn_configure dies when ${S} does not exist (phase-functions.sh:
+    // 482-490).
     write(
         &repo.join("app-misc/hello/hello-1.ebuild"),
         r#"EAPI=8
 SLOT="0"
 KEYWORDS="amd64"
+S="${WORKDIR}"
 src_configure() { export CONFIGURED_BY=src_configure; }
 src_compile() {
 	printf '%s|%s|%s\n' "${CFLAGS}" "${CONFIGURED_BY}" "$(usex prefix-guest yes no)" > settings || die

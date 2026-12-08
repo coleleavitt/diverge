@@ -436,6 +436,7 @@ fn a_failed_depend_phase_keeps_the_ebuild_as_corrupt() {
         0,
         Path::new("/var/tmp"),
         None,
+        None,
     )
     .unwrap();
     assert!(loaded.db.metadata("app-misc/demo-1").is_none());

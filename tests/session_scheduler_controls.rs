@@ -679,7 +679,10 @@ fn sync_move_fixture(disabled: bool) -> SyncMoveResult {
         diverge::parse(["--sync"]).unwrap()
     };
     let output = session.dispatch(&request);
-    assert!(output.contains("1 synced, 0 failed"), "{output}");
+    assert!(
+        output.contains("Action: sync for repo: gentoo, returned code = 0\n"),
+        "{output}"
+    );
     SyncMoveResult { root, output }
 }
 

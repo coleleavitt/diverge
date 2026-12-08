@@ -34,7 +34,11 @@ fn emerge_sync_runs_config_root_postsync_hooks() {
     let request = diverge::parse(["--sync"]).unwrap();
     let output = session.dispatch(&request);
 
-    assert!(output.contains("1 synced, 0 failed"), "{output}");
+    // SyncRepos._sync's rmessage (portage/emaint/modules/sync/sync.py:418-425).
+    assert!(
+        output.contains("Action: sync for repo: gentoo, returned code = 0\n"),
+        "{output}"
+    );
     assert_eq!(
         fs::read_to_string(root.path().join("hook-ran")).unwrap(),
         format!("gentoo\n{}\n{}\n", source.display(), destination.display())
@@ -79,14 +83,24 @@ fn sync_jobs_respect_parallel_fetch_masters_auto_sync_and_aliases() {
     let session = Session::load(root.path(), root.path()).unwrap();
     let output = session.dispatch(&diverge::parse(["--sync", "--jobs=2"]).unwrap());
 
-    assert!(output.contains("3 synced, 0 failed"), "{output}");
+    for name in ["master", "independent", "child"] {
+        assert!(
+            output.contains(&format!(
+                "Action: sync for repo: {name}, returned code = 0\n"
+            )),
+            "{output}"
+        );
+    }
     assert!(root.path().join("master.started").exists());
     assert!(root.path().join("independent.started").exists());
     assert!(root.path().join("master.done").exists());
     assert!(!root.path().join("var/db/repos/manual").exists());
 
     let output = session.dispatch(&diverge::parse(["--sync", "manual-alias"]).unwrap());
-    assert!(output.contains("1 synced, 0 failed"), "{output}");
+    assert!(
+        output.contains("Action: sync for repo: manual, returned code = 0\n"),
+        "{output}"
+    );
     assert!(root.path().join("var/db/repos/manual").exists());
 
     let output = session.dispatch(&diverge::parse(["--sync", "missing"]).unwrap());
@@ -186,7 +200,12 @@ fn sync_is_serial_without_explicit_jobs_even_with_parallel_fetch() {
     let session = Session::load(root.path(), root.path()).unwrap();
     let output = session.dispatch(&diverge::parse(["--sync"]).unwrap());
 
-    assert!(output.contains("2 synced, 0 failed"), "{output}");
+    // SyncScheduler appends each retval as its sync finishes, so the serial
+    // run reports them in order.
+    assert!(
+        output.contains("Action: sync for repo: first, returned code = 0\nAction: sync for repo: second, returned code = 0\n"),
+        "{output}"
+    );
 }
 
 #[cfg(unix)]
@@ -243,9 +262,19 @@ fn configured_sync_wires_submodules_umask_retries_timeout_and_verification() {
 
     let session = Session::load(root.path(), root.path()).unwrap();
     let request = diverge::parse(["--sync", "--sync-submodule", "profiles"]).unwrap();
-    let output = session.dispatch(&request);
+    let (output, errors, status) = session.dispatch_streams_status(&request);
 
-    assert!(output.contains("1 synced, 2 failed"), "{output}");
+    assert_eq!(status, Some(1));
+    for (name, code) in [("gentoo", 0), ("retry", 1), ("signed", 1)] {
+        assert!(
+            output.contains(&format!(
+                "Action: sync for repo: {name}, returned code = {code}\n"
+            )),
+            "{output}"
+        );
+    }
+    // Sync errors are written at ERROR level, on stderr.
+    let output = errors;
     assert!(output.contains("after 3 attempts"), "{output}");
     assert!(
         output.contains("rsync Manifest verification requires sync-openpgp-key-path"),
@@ -302,9 +331,19 @@ fn configured_sync_orders_mirrors_and_accepts_key_path_as_the_trust_root() {
     );
 
     let session = Session::load(root.path(), root.path()).unwrap();
-    let output = session.dispatch(&diverge::parse(["--sync"]).unwrap());
+    let (output, errors, status) =
+        session.dispatch_streams_status(&diverge::parse(["--sync"]).unwrap());
 
-    assert!(output.contains("1 synced, 1 failed"), "{output}");
+    assert_eq!(status, Some(1));
+    assert!(
+        output.contains("Action: sync for repo: gentoo, returned code = 0\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Action: sync for repo: signed, returned code = 1\n"),
+        "{output}"
+    );
+    let output = errors;
     assert!(output.contains("GLEP 74 Manifest is missing"), "{output}");
     assert!(!output.contains("key-fingerprint"), "{output}");
     assert_eq!(

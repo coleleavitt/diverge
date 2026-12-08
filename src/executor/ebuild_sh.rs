@@ -2435,71 +2435,58 @@ __eapi6_src_install() {
 	einstalldocs
 }
 __diverge_phase_funcs() {
+	# phase-functions.sh __ebuild_phase_funcs (:916-1018), called after the
+	# ebuild or the saved environment is sourced: default_* for this phase,
+	# and the EAPI's default phase functions where none is declared.
 	local eapi="$1" phase
 	__DIVERGE_PHASE_FUNC="$2"
-	for phase in pkg_pretend pkg_setup pkg_nofetch src_unpack src_prepare src_configure src_compile src_test \
-		src_install pkg_preinst pkg_postinst pkg_prerm pkg_postrm pkg_config pkg_info; do
+	for phase in src_compile pkg_config src_configure pkg_info src_install pkg_nofetch \
+		pkg_postinst pkg_postrm pkg_preinst src_prepare pkg_prerm pkg_pretend pkg_setup \
+		src_test src_unpack; do
 		eval "default_${phase}() { die \"default_${phase}() is not supported in EAPI ${eapi} in phase ${__DIVERGE_PHASE_FUNC}\"; }"
 	done
-	default() { "default_${__DIVERGE_PHASE_FUNC}" "$@"; }
-	case "${__DIVERGE_PHASE_FUNC}" in
-		pkg_nofetch)
-			if (( eapi <= 1 )); then
-				pkg_nofetch() { __eapi0_pkg_nofetch; }
-			else
-				default_pkg_nofetch() { __eapi0_pkg_nofetch; }
-				pkg_nofetch() { default; }
+	default() { "default_${__DIVERGE_PHASE_FUNC}"; }
+	case "${eapi}" in
+		0|1)
+			for phase in pkg_nofetch src_unpack src_test; do
+				declare -F "${phase}" >/dev/null || eval "${phase}() { __eapi0_${phase}; }"
+			done
+			if ! declare -F src_compile >/dev/null; then
+				if [[ ${eapi} == 0 ]]; then
+					src_compile() { __eapi0_src_compile; }
+				else
+					src_compile() { __eapi1_src_compile; }
+				fi
 			fi
 			;;
-		src_unpack)
-			if (( eapi <= 1 )); then
-				src_unpack() { __eapi0_src_unpack; }
-			else
-				default_src_unpack() { __eapi0_src_unpack; }
-				src_unpack() { default; }
+		*)
+			[[ ${__DIVERGE_PHASE_FUNC} == pkg_nofetch ]] && default_pkg_nofetch() { __eapi0_pkg_nofetch; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_unpack ]] && default_src_unpack() { __eapi0_src_unpack; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_test ]] && default_src_test() { __eapi0_src_test; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_prepare ]] && default_src_prepare() { __eapi2_src_prepare; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_configure ]] && default_src_configure() { __eapi2_src_configure; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_compile ]] && default_src_compile() { __eapi2_src_compile; }
+			declare -F pkg_nofetch >/dev/null || pkg_nofetch() { default; }
+			declare -F src_unpack >/dev/null || src_unpack() { default; }
+			declare -F src_prepare >/dev/null || src_prepare() { default; }
+			declare -F src_configure >/dev/null || src_configure() { default; }
+			declare -F src_compile >/dev/null || src_compile() { default; }
+			declare -F src_test >/dev/null || src_test() { default; }
+			if [[ ${eapi} != [23] ]]; then
+				[[ ${__DIVERGE_PHASE_FUNC} == src_install ]] && default_src_install() { __eapi4_src_install; }
+				declare -F src_install >/dev/null || src_install() { default; }
+			fi
+			if [[ ${eapi} != [2-5] ]]; then
+				[[ ${__DIVERGE_PHASE_FUNC} == src_prepare ]] && default_src_prepare() { __eapi6_src_prepare; }
+				[[ ${__DIVERGE_PHASE_FUNC} == src_install ]] && default_src_install() { __eapi6_src_install; }
+				declare -F src_prepare >/dev/null || src_prepare() { default; }
+			fi
+			if [[ ${eapi} != [2-7] ]]; then
+				[[ ${__DIVERGE_PHASE_FUNC} == src_prepare ]] && default_src_prepare() { __eapi8_src_prepare; }
 			fi
 			;;
-		src_prepare) if (( eapi >= 2 )); then
-			if (( eapi >= 8 )); then
-				default_src_prepare() { __eapi8_src_prepare; }
-			elif (( eapi >= 6 )); then
-				default_src_prepare() { __eapi6_src_prepare; }
-			else
-				default_src_prepare() { __eapi2_src_prepare; }
-			fi
-			src_prepare() { default; }
-		fi ;;
-		src_configure) if (( eapi >= 2 )); then
-			default_src_configure() { __eapi2_src_configure; }
-			src_configure() { default; }
-		fi ;;
-		src_compile)
-			if (( eapi == 0 )); then
-				src_compile() { __eapi0_src_compile; }
-			elif (( eapi == 1 )); then
-				src_compile() { __eapi1_src_compile; }
-			else
-				default_src_compile() { __eapi2_src_compile; }
-				src_compile() { default; }
-			fi
-			;;
-		src_test)
-			if (( eapi <= 1 )); then
-				src_test() { __eapi0_src_test; }
-			else
-				default_src_test() { __eapi0_src_test; }
-				src_test() { default; }
-			fi
-			;;
-		src_install) if (( eapi >= 4 )); then
-			if (( eapi >= 6 )); then
-				default_src_install() { __eapi6_src_install; }
-			else
-				default_src_install() { __eapi4_src_install; }
-			fi
-			src_install() { default; }
-		fi ;;
 	esac
+	return 0
 }
 "#;
 
@@ -3091,6 +3078,28 @@ impl EbuildSpawner {
         .map_err(|error| format!("could not resolve PORTAGE_BUILDDIR: {error}"))?;
         if build_dir == Path::new("/") {
             return Err("refusing to use / as PORTAGE_BUILDDIR".to_string());
+        }
+        // EbuildPhase._async_start for every phase with a build dir
+        // (EbuildPhase.py:161-175). It also ensures PORTAGE_BUILDDIR/empty,
+        // where ebuild.sh starts and which _post_phase_emptydir_cleanup
+        // removes.
+        if !matches!(phase, Phase::Clean | Phase::Depend) {
+            // A phase that really runs (its `.<phase>ed` file is absent)
+            // first drops stale elog messages from a previous run
+            // (EbuildPhase.py:164-174).
+            let name = phase
+                .func_name()
+                .trim_start_matches("pkg_")
+                .trim_start_matches("src_");
+            let completed = build_dir.join(format!(".{}ed", name.trim_end_matches('e')));
+            if !completed.exists()
+                && let Some(temp) = env.get("T")
+            {
+                let _ = std::fs::remove_file(Path::new(temp).join("logging").join(name));
+            }
+            let empty = build_dir.join("empty");
+            std::fs::create_dir_all(&empty)
+                .map_err(|error| format!("could not create {}: {error}", empty.display()))?;
         }
         let validate_image =
             matches!(phase, Phase::SrcInstall | Phase::InstPrep | Phase::Package).then_some("D");
@@ -3896,16 +3905,22 @@ impl EbuildSpawner {
         Ok((log, build_log))
     }
 
-    /// EbuildPhase._start for the setup phase: the header that starts a
-    /// build's log (einfo lines, written to the log only), "Package" with
-    /// the slot, "Repository" when there is one, the package's USE (sorted,
-    /// as PORTAGE_USE is) and the enabled FEATURES of _features_display, in
-    /// that tuple's order. The log starts over with it, as the clean phase
-    /// before setup removes the old one.
-    fn write_setup_header(&self, env: &BTreeMap<String, String>) -> Result<(), String> {
-        const FEATURES_DISPLAY: [&str; 19] = [
+    /// EbuildPhase._async_start for the nofetch, pretend and setup phases
+    /// (EbuildPhase.py:177-219): the header einfo lines, written to the log
+    /// only, "Package" with the slot, "Repository" when there is one, the
+    /// package's USE (sorted, as PORTAGE_USE is) and the enabled FEATURES of
+    /// _features_display (:117-139), in that tuple's order. For setup the log
+    /// starts over with it, as the clean phase before setup removes the old
+    /// one; the other phases append.
+    fn write_setup_header(
+        &self,
+        env: &BTreeMap<String, String>,
+        starts_log: bool,
+    ) -> Result<(), String> {
+        const FEATURES_DISPLAY: [&str; 21] = [
             "ccache",
             "compressdebug",
+            "dedupdebug",
             "distcc",
             "fakeroot",
             "installsources",
@@ -3914,6 +3929,7 @@ impl EbuildSpawner {
             "network-sandbox",
             "network-sandbox-proxy",
             "nostrip",
+            "packdebug",
             "preserve-libs",
             "sandbox",
             "selinux",
@@ -3961,7 +3977,7 @@ impl EbuildSpawner {
             })?;
         }
         let header = self.filter_log(env, header.as_bytes())?;
-        self.log_bytes(env, &log, &header, false)
+        self.log_bytes(env, &log, &header, !starts_log)
     }
 
     fn append_build_log(
@@ -4339,8 +4355,10 @@ impl EbuildSpawner {
             }
         };
         Self::configure_build_log_path(&mut phase_env);
-        if phase == Phase::PkgSetup
-            && let Err(error) = self.write_setup_header(&phase_env)
+        if matches!(
+            phase,
+            Phase::PkgNofetch | Phase::PkgPretend | Phase::PkgSetup
+        ) && let Err(error) = self.write_setup_header(&phase_env, phase == Phase::PkgSetup)
         {
             return PhaseOutcome {
                 phase,
@@ -4486,6 +4504,11 @@ __diverge_on_exit() {
 	fi
 	exit "${status}"
 }
+# ebuild.sh:204-213: start in the empty build-dir subdirectory (EAPI 8
+# requires an empty directory), so ${PWD} is sane.
+if [[ -d ${PORTAGE_BUILDDIR}/empty ]]; then
+	cd "${PORTAGE_BUILDDIR}/empty" || die
+fi
 trap __diverge_on_exit EXIT
 __diverge_enable_unprivileged_ownership
 # ebuild.sh:577-592, 627-629: every phase but depend (and clean, which
@@ -4497,19 +4520,78 @@ if [[ $1 != @(depend|fetch) && -f ${T}/environment && ! -f ${PORTAGE_BUILDDIR}/.
 	&& ! __diverge_env_has_word noauto "${FEATURES:-}"; then
 	___diverge_saved_bashopts=${BASHOPTS}
 	___diverge_saved_ifs=${IFS}
-	builtin source "${T}/environment" || die "could not source saved environment"
+	builtin source "${T}/environment" || die "error sourcing environment"
 	[[ ${BASHOPTS} == "${___diverge_saved_bashopts}" ]] || \
 		eqawarn "QA Notice: saved environment changed global shell options"
 	[[ ${IFS} == "${___diverge_saved_ifs}" ]] || \
 		eqawarn "QA Notice: saved environment changed global IFS"
 	unset ___diverge_saved_bashopts ___diverge_saved_ifs
-else
+	[[ -n ${EAPI} ]] || EAPI=0
+fi
+# ebuild.sh:627-629: the ebuild itself is sourced for setup and depend,
+# without a saved environment, after the ebuild changed, or with
+# FEATURES=noauto.
+if [[ $1 == pkg_setup || $1 == depend || ! -f ${T}/environment \
+	|| -f ${PORTAGE_BUILDDIR}/.ebuild_changed \
+	|| " ${FEATURES:-} " == *" noauto "* ]]; then
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
 fi
+# phase-functions.sh __has_phase_defined_up_to (:428-436): whether
+# DEFINED_PHASES names a src phase up to and including $1.
+__diverge_has_phase_defined_up_to() {
+	local phase
+	for phase in unpack prepare configure compile test install; do
+		[[ " ${DEFINED_PHASES:-} " == *" ${phase} "* ]] && return 0
+		[[ ${phase} == "$1" ]] && return 1
+	done
+	return 1
+}
+# EbuildExecuter._can_skip_source_phases (EbuildExecuter.py:32-65): with
+# nothing to unpack, no ebuild-defined unpack..test phase, no PATCHES and
+# neither FEATURES=noauto nor PROPERTIES=live, unpack and src_prepare..
+# src_test are not run at all (_setup_exit goes straight to install).
+# DEFINED_PHASES comes from the package metadata (config.setcpv); without it
+# every phase runs.
+__diverge_can_skip_source_phases() {
+	[[ -n ${DEFINED_PHASES+set} ]] || return 1
+	[[ " ${FEATURES:-} " == *" noauto "* ]] && return 1
+	[[ " ${PROPERTIES:-} " == *" live "* ]] && return 1
+	[[ -n ${A//[[:space:]]/} ]] && return 1
+	local phase
+	for phase in unpack prepare configure compile test; do
+		[[ " ${DEFINED_PHASES} " == *" ${phase} "* ]] && return 1
+	done
+	[[ -e ${PORTAGE_BUILDDIR}/.src_patches ]] && return 1
+	return 0
+}
 case "$1" in
-	src_unpack) cd "$WORKDIR" || die "could not enter WORKDIR" ;;
-	src_*) if [[ -d $S ]]; then cd "$S"; else cd "$WORKDIR"; fi \
-		|| die "could not enter source directory" ;;
+	src_unpack|src_prepare|src_configure|src_compile|src_test)
+		if __diverge_can_skip_source_phases; then
+			__diverge_record_exit
+			exit 0
+		fi ;;
+esac
+case "$1" in
+	src_unpack)
+		# __ebuild_main enters PORTAGE_BUILDDIR before every src phase
+		# (phase-functions.sh:1118-1119), then __dyn_unpack enters WORKDIR.
+		[[ -d ${PORTAGE_BUILDDIR} ]] && cd "${PORTAGE_BUILDDIR}"
+		cd "$WORKDIR" || die "could not enter WORKDIR" ;;
+	# __dyn_prepare/configure/compile/test/install (phase-functions.sh:446-454,
+	# 482-490, 514-522, 548-556, 640-648): ${S}, else ${WORKDIR} for EAPI 0-3
+	# (___eapi_has_S_WORKDIR_fallback) or when nothing is unpacked and no src
+	# phase up to this one is defined; otherwise die.
+	src_*)
+		[[ -d ${PORTAGE_BUILDDIR} ]] && cd "${PORTAGE_BUILDDIR}"
+		if [[ -d $S ]]; then
+			cd "$S"
+		elif [[ ${EAPI:-0} == [0-3] ]]; then
+			cd "$WORKDIR"
+		elif [[ -z ${A} ]] && ! __diverge_has_phase_defined_up_to "${1#src_}"; then
+			cd "$WORKDIR"
+		else
+			die "The source directory '${S}' doesn't exist"
+		fi || die "could not enter source directory" ;;
 esac
 if [[ $1 == src_test ]] && ! __diverge_should_run_test; then
 	__diverge_record_exit
@@ -4528,6 +4610,11 @@ set -e
 if (( ___diverge_phase_status != 0 )); then
 	__diverge_record_exit
 	exit "${___diverge_phase_status}"
+fi
+# __ebuild_main (phase-functions.sh:1185-1190): pkg_setup records that
+# PATCHES is set, so the source phases are not skipped.
+if [[ $1 == pkg_setup && -n ${PATCHES} ]]; then
+	: > "${PORTAGE_BUILDDIR}/.src_patches"
 fi
 if [[ $1 == src_prepare ]] && (( EAPI >= 6 )) \
 	&& [[ ! -f ${T}/.portage_user_patches_applied ]]; then
@@ -4728,6 +4815,8 @@ __diverge_record_exit
         });
         drop(capture);
         let _ = std::fs::remove_file(&capture_path);
+        // _post_phase_emptydir_cleanup (doebuild.py:2501-2503).
+        let _ = std::fs::remove_dir_all(build_dir.join("empty"));
 
         match output {
             Ok(out) => {

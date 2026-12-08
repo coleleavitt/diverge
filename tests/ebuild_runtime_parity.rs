@@ -2416,3 +2416,193 @@ fn builtin_qa_rejects_world_writable_setid_files() {
     let log = std::fs::read_to_string(context.dirs.temp_dir.join("src_install.log")).unwrap();
     assert!(log.contains("setid and world writable"), "{log}");
 }
+
+/// __dyn_install (phase-functions.sh:640-648): without ${S}, EAPI 4+ enters
+/// ${WORKDIR} only when nothing is unpacked and no src phase up to install is
+/// defined (DEFINED_PHASES, __has_phase_defined_up_to :428-436); an ebuild
+/// that defines src_install dies, and EAPI 0-3 always falls back
+/// (___eapi_has_S_WORKDIR_fallback). __ebuild_main enters PORTAGE_BUILDDIR
+/// first (:1118-1119), which die reports as the working directory.
+#[test]
+fn missing_source_directory_follows_the_s_workdir_rules() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    for (eapi, defined, succeeds) in [
+        ("8", "install", false),
+        ("8", "-", true),
+        ("3", "install", true),
+    ] {
+        let (_dir, context) =
+            ebuild_fixture("src_install() { pwd > \"${T}/install-dir\"; }\n", eapi, &[]);
+        let mut env = context.environment(Phase::SrcInstall);
+        env.insert("DEFINED_PHASES".to_string(), defined.to_string());
+
+        let outcome = EbuildSpawner::new().run_phase(Phase::SrcInstall, &env);
+
+        assert_eq!(
+            outcome.success, succeeds,
+            "EAPI {eapi} {defined}: {:?}",
+            outcome.message
+        );
+        let log =
+            std::fs::read_to_string(context.dirs.temp_dir.join("build.log")).unwrap_or_default();
+        if succeeds {
+            assert_eq!(
+                std::fs::read_to_string(context.dirs.temp_dir.join("install-dir"))
+                    .unwrap()
+                    .trim(),
+                context.dirs.work_dir.display().to_string()
+            );
+        } else {
+            assert!(log.contains("doesn't exist"), "{log}");
+            assert!(
+                log.contains(&format!(
+                    "Working directory: '{}'",
+                    context.dirs.build_dir.display()
+                )),
+                "{log}"
+            );
+        }
+    }
+}
+
+/// EbuildExecuter._can_skip_source_phases (EbuildExecuter.py:32-65): with no
+/// A, no defined unpack..test phase, no PATCHES (.src_patches, written by
+/// __ebuild_main after pkg_setup, phase-functions.sh:1185-1190) and neither
+/// FEATURES=noauto nor PROPERTIES=live, the source phases do not run; any of
+/// those runs them.
+#[test]
+fn source_phases_are_skipped_only_without_anything_to_do() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let marker = ": > \"${T}/prepared\"";
+    for (body, defined, features, patches, runs) in [
+        ("", "-", "", false, false),
+        (
+            "SRC_URI=\"https://example.org/a.tar\"\n",
+            "-",
+            "",
+            false,
+            true,
+        ),
+        ("PROPERTIES=\"live\"\n", "-", "", false, true),
+        ("", "-", "noauto", false, true),
+        ("", "-", "", true, true),
+        ("", "compile", "", false, true),
+    ] {
+        let (_dir, context) = ebuild_fixture(
+            &format!("{body}eapply() {{ :; }}\npre_src_prepare() {{ {marker}; }}\n"),
+            "8",
+            &[],
+        );
+        if patches {
+            std::fs::write(context.dirs.build_dir.join(".src_patches"), "").unwrap();
+        }
+        std::fs::create_dir_all(context.dirs.work_dir.join("pkg-1")).unwrap();
+        let mut env = context.environment(Phase::SrcPrepare);
+        env.insert("DEFINED_PHASES".to_string(), defined.to_string());
+        env.insert("FEATURES".to_string(), features.to_string());
+
+        let outcome = EbuildSpawner::new().run_phase(Phase::SrcPrepare, &env);
+
+        assert!(outcome.success, "{body:?}: {:?}", outcome.message);
+        assert_eq!(
+            context.dirs.temp_dir.join("prepared").exists(),
+            runs,
+            "{body:?} defined={defined} features={features} patches={patches}"
+        );
+    }
+}
+
+// ebuild.sh:577-592 and 627-629: after setup, a phase starts from the saved
+// ${T}/environment instead of sourcing the ebuild again (unless the ebuild
+// changed, .ebuild_changed, or FEATURES=noauto), so a die in it names a line
+// of "environment" and quotes the declare -f text. The saved environment
+// leaves out the library's own functions and default/default_*
+// (save-ebuild-env.sh:175-260), so the frame that calls the phase stays in
+// ebuild.sh.
+#[test]
+fn later_phases_run_from_the_saved_environment() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture(
+        "src_compile() {\n\tdie \"compile is broken\"\n}\n",
+        "8",
+        &[],
+    );
+    let setup = EbuildSpawner::new().run_phase(
+        Phase::PkgSetup,
+        &build_environment(&context, Phase::PkgSetup),
+    );
+    assert!(setup.success, "{:?}", setup.message);
+    let saved = std::fs::read_to_string(context.dirs.temp_dir.join("environment")).unwrap();
+    assert!(saved.contains("src_compile ()"), "{saved}");
+    for library in [
+        "__qa_call ()",
+        "die ()",
+        "default ()",
+        "default_src_compile ()",
+    ] {
+        assert!(!saved.contains(library), "{library} in {saved}");
+    }
+    // The ebuild changes after setup; the compile phase still runs the
+    // saved src_compile.
+    std::fs::write(
+        &context.ebuild,
+        "EAPI=8\nsrc_compile() {\n\t: > \"${T}/changed\"\n}\n",
+    )
+    .unwrap();
+
+    let compiled = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+
+    assert!(!compiled.success);
+    assert!(!context.dirs.temp_dir.join("changed").exists());
+    let log = std::fs::read_to_string(temp_build_log(&context)).unwrap();
+    let stack = log
+        .lines()
+        .skip_while(|line| *line != " * Call stack:")
+        .take(5)
+        .collect::<Vec<_>>();
+    assert!(
+        stack[1].contains("ebuild.sh, line ") && stack[1].ends_with("Called src_compile"),
+        "{log}"
+    );
+    assert!(
+        stack[2].contains("environment, line ") && stack[2].ends_with("Called die"),
+        "{log}"
+    );
+    assert_eq!(stack[4], " *       die \"compile is broken\"", "{log}");
+
+    // With .ebuild_changed the ebuild is sourced again.
+    std::fs::write(context.dirs.build_dir.join(".ebuild_changed"), "").unwrap();
+    let rerun = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+    assert!(rerun.success, "{:?}", rerun.message);
+    assert!(context.dirs.temp_dir.join("changed").exists());
+}
+
+// EbuildPhase._async_start (EbuildPhase.py:164-174): a phase that really
+// runs (no .<phase>ed file) drops its stale ${T}/logging/<phase> messages
+// first, so an earlier failed attempt's messages are not reported again.
+#[test]
+fn a_phase_that_runs_drops_its_stale_elog_messages() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture("src_compile() { :; }\n", "8", &[]);
+    let logging = context.dirs.temp_dir.join("logging");
+    std::fs::create_dir_all(&logging).unwrap();
+    std::fs::write(logging.join("compile"), "ERROR: stale\n").unwrap();
+
+    let outcome = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    assert!(!logging.join("compile").exists());
+}

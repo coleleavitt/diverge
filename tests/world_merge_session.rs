@@ -233,6 +233,7 @@ KEYWORDS=amd64
 IUSE=feature
 SRC_URI="{src_uri}"
 BDEPEND="dev-build/tool"
+S="${{WORKDIR}}"
 src_unpack() {{ :; }}
 src_install() {{
     mkdir -p "${{D}}/usr/share/world-acceptance"

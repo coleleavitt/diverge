@@ -172,6 +172,7 @@ impl Repository {
             false,
             Path::new(DEFAULT_PORTAGE_TMPDIR),
             None,
+            None,
         )
     }
 
@@ -181,13 +182,17 @@ impl Repository {
     /// which names the depend phase's build directories. With `depcachedir`
     /// (`PORTAGE_DEPCACHEDIR`), metadata no current md5-cache entry describes
     /// is read from the dependency cache there and regenerated metadata is
-    /// kept in it.
+    /// kept in it. `configured` maps the configured repositories' names to
+    /// their locations; with it the repository's masters and
+    /// eclass-overrides resolve through them, otherwise through its sibling
+    /// directories.
     pub fn load_best_effort(
         root: impl AsRef<Path>,
         root_role: RootRole,
         priority: i32,
         portage_tmpdir: &Path,
         depcachedir: Option<&Path>,
+        configured: Option<BTreeMap<String, PathBuf>>,
     ) -> Result<Self, RepositoryError> {
         Self::load_for_with_mode(
             root,
@@ -197,9 +202,11 @@ impl Repository {
             true,
             portage_tmpdir,
             depcachedir,
+            configured,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_for_with_mode(
         root: impl AsRef<Path>,
         root_role: RootRole,
@@ -208,6 +215,7 @@ impl Repository {
         tolerate_metadata_errors: bool,
         portage_tmpdir: &Path,
         depcachedir: Option<&Path>,
+        configured: Option<BTreeMap<String, PathBuf>>,
     ) -> Result<Self, RepositoryError> {
         let root = root.as_ref();
         if !root.is_dir() {
@@ -222,7 +230,10 @@ impl Repository {
         let mut db = PackageDb::new();
         // The eclass-resolved metadata cache, if the repo ships one.
         let cache_root = root.join("metadata").join("md5-cache");
-        let metadata_cache = metadata_eval::MetadataCache::new(root, &name, portage_tmpdir);
+        let mut metadata_cache = metadata_eval::MetadataCache::new(root, &name, portage_tmpdir);
+        if let Some(configured) = configured {
+            metadata_cache = metadata_cache.with_configured_repositories(configured);
+        }
         let metadata_cache = std::sync::Arc::new(match depcachedir {
             Some(depcachedir) => metadata_cache.with_depcache(depcachedir),
             None => metadata_cache,

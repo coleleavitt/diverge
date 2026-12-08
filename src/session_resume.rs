@@ -89,9 +89,27 @@ impl Session {
         // create_depgraph_params, so a run started with --deep resumes deep.
         let deep = params.deep || self.resume_option_enabled("deep")?;
         let update = params.update || self.resume_option_enabled("update")?;
+        Ok(
+            match self.prune_resume_mergelist(&params, deep, update, mergelist) {
+                Ok((mergelist, dropped)) => ResumePlan::Loaded { mergelist, dropped },
+                Err(unsatisfied) => ResumePlan::Unsatisfied(unsatisfied),
+            },
+        )
+    }
+
+    /// resume_depgraph's loop over `_loadResumeCommand` with
+    /// skip_unsatisfied=True: the list left and the tasks dropped, or the
+    /// UnsatisfiedResumeDep it re-raises when pruning cannot shrink the list.
+    pub(crate) fn prune_resume_mergelist(
+        &self,
+        params: &ResolveParams,
+        deep: bool,
+        update: bool,
+        mut mergelist: Vec<String>,
+    ) -> Result<(Vec<String>, Vec<DroppedResumeTask>), Vec<UnsatisfiedResumeDep>> {
         let mut dropped: Vec<DroppedResumeTask> = Vec::new();
         loop {
-            let graph = self.resume_graph(&params, deep, update && deep, &mergelist);
+            let graph = self.resume_graph(params, deep, update && deep, &mergelist);
             if graph.unsatisfied.is_empty() {
                 break;
             }
@@ -144,7 +162,7 @@ impl Session {
                     .any(|(node, _)| !node.installed && node.cpv == *cpv)
             });
             if mergelist.len() == before {
-                return Ok(ResumePlan::Unsatisfied(graph.unsatisfied));
+                return Err(graph.unsatisfied);
             }
             // dropped_tasks.update(... if pkg.operation != "nomerge")
             dropped.extend(
@@ -157,7 +175,7 @@ impl Session {
                     }),
             );
         }
-        Ok(ResumePlan::Loaded { mergelist, dropped })
+        Ok((mergelist, dropped))
     }
 
     /// The resume depgraph `_loadResumeCommand` builds: every task of the

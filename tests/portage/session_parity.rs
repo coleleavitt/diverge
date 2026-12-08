@@ -325,9 +325,10 @@ fn dispatch_routes_each_action() {
     let moo = EmergeRequest::parse(["--moo"]).unwrap();
     assert!(session.dispatch(&moo).contains("mooed"));
 
+    // --list-sets prints the sets the root's sets.conf configures
+    // (_emerge/actions.py:4111-4115); this root has none.
     let list_sets = EmergeRequest::parse(["--list-sets"]).unwrap();
-    let sets = session.dispatch(&list_sets);
-    assert!(sets.contains("world") && sets.contains("system"));
+    assert_eq!(session.dispatch(&list_sets), "");
 
     let info = EmergeRequest::parse(["--info"]).unwrap();
     let info_out = session.dispatch(&info);

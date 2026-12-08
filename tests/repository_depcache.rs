@@ -70,6 +70,7 @@ fn description(repo: &Path, depcache: &Path) -> String {
         0,
         Path::new(DEFAULT_PORTAGE_TMPDIR),
         Some(depcache),
+        None,
     )
     .unwrap();
     loaded

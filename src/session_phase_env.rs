@@ -341,6 +341,7 @@ pub(crate) struct SessionPhaseEnvironment {
     pub(crate) packages: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
     /// Each ebuild's SRC_URI, for doebuild's `A`.
     pub(crate) sources: BTreeMap<String, PackageSources>,
+    pub(crate) repo_revisions: crate::session_repo_revisions::RepoRevisions,
 }
 
 /// What doebuild reads to compute a package's `A`: its SRC_URI, IUSE and
@@ -401,6 +402,7 @@ impl SessionPhaseEnvironment {
                 });
             configured.insert("A".to_string(), distfiles.unwrap_or_default());
         }
+        self.repo_revisions.apply(&mut configured);
         // EbuildPhase._setup_locale (EbuildPhase.py:51-56) for EAPIs with
         // posixish_locale (6 on): split_LC_ALL (util/locale.py:164-176) sets
         // every locale category to LC_ALL, and config.environ drops the
@@ -603,6 +605,7 @@ mod tests {
             session: BTreeMap::from([("FEATURES".to_string(), "sandbox".to_string())]),
             packages: Ok(BTreeMap::new()),
             sources: BTreeMap::new(),
+            repo_revisions: Default::default(),
         };
         let phase = BTreeMap::from([("T".to_string(), temp.to_string_lossy().into_owned())]);
 
@@ -630,6 +633,7 @@ mod tests {
             session: BTreeMap::new(),
             packages: Ok(BTreeMap::new()),
             sources: BTreeMap::new(),
+            repo_revisions: Default::default(),
         };
         let phase = |eapi: &str| BTreeMap::from([("EAPI".to_string(), eapi.to_string())]);
 
@@ -703,6 +707,7 @@ mod tests {
             config: BTreeMap::new(),
             session: BTreeMap::new(),
             packages: Ok(BTreeMap::new()),
+            repo_revisions: Default::default(),
             sources: BTreeMap::from([(
                 "app-misc/p-1".to_string(),
                 super::PackageSources {
