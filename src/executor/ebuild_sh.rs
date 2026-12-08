@@ -47,6 +47,12 @@ const SAVED_ENVIRONMENT_FILTERS: &[&str] = &[
     "COMP_.*",
     "DIVERGE_.*",
     "DISTCC_SOCKS_PROXY",
+    // The driver's own state and save-ebuild-env.sh:136-137's
+    // "variables set directly in bash following ebuild.sh execution",
+    // which a phase sourcing the saved environment sets afresh.
+    "__DIVERGE_.*",
+    "EBUILD_MASTER_PID",
+    "ECLASS_DEPTH",
     "HIST.*",
     "LC_.*",
     "LD_.*",
@@ -1897,71 +1903,58 @@ __eapi6_src_install() {
 	einstalldocs
 }
 __diverge_phase_funcs() {
+	# phase-functions.sh __ebuild_phase_funcs (:916-1018), called after the
+	# ebuild or the saved environment is sourced: default_* for this phase,
+	# and the EAPI's default phase functions where none is declared.
 	local eapi="$1" phase
 	__DIVERGE_PHASE_FUNC="$2"
-	for phase in pkg_pretend pkg_setup pkg_nofetch src_unpack src_prepare src_configure src_compile src_test \
-		src_install pkg_preinst pkg_postinst pkg_prerm pkg_postrm pkg_config pkg_info; do
+	for phase in src_compile pkg_config src_configure pkg_info src_install pkg_nofetch \
+		pkg_postinst pkg_postrm pkg_preinst src_prepare pkg_prerm pkg_pretend pkg_setup \
+		src_test src_unpack; do
 		eval "default_${phase}() { die \"default_${phase}() is not supported in EAPI ${eapi} in phase ${__DIVERGE_PHASE_FUNC}\"; }"
 	done
-	default() { "default_${__DIVERGE_PHASE_FUNC}" "$@"; }
-	case "${__DIVERGE_PHASE_FUNC}" in
-		pkg_nofetch)
-			if (( eapi <= 1 )); then
-				pkg_nofetch() { __eapi0_pkg_nofetch; }
-			else
-				default_pkg_nofetch() { __eapi0_pkg_nofetch; }
-				pkg_nofetch() { default; }
+	default() { "default_${__DIVERGE_PHASE_FUNC}"; }
+	case "${eapi}" in
+		0|1)
+			for phase in pkg_nofetch src_unpack src_test; do
+				declare -F "${phase}" >/dev/null || eval "${phase}() { __eapi0_${phase}; }"
+			done
+			if ! declare -F src_compile >/dev/null; then
+				if [[ ${eapi} == 0 ]]; then
+					src_compile() { __eapi0_src_compile; }
+				else
+					src_compile() { __eapi1_src_compile; }
+				fi
 			fi
 			;;
-		src_unpack)
-			if (( eapi <= 1 )); then
-				src_unpack() { __eapi0_src_unpack; }
-			else
-				default_src_unpack() { __eapi0_src_unpack; }
-				src_unpack() { default; }
+		*)
+			[[ ${__DIVERGE_PHASE_FUNC} == pkg_nofetch ]] && default_pkg_nofetch() { __eapi0_pkg_nofetch; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_unpack ]] && default_src_unpack() { __eapi0_src_unpack; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_test ]] && default_src_test() { __eapi0_src_test; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_prepare ]] && default_src_prepare() { __eapi2_src_prepare; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_configure ]] && default_src_configure() { __eapi2_src_configure; }
+			[[ ${__DIVERGE_PHASE_FUNC} == src_compile ]] && default_src_compile() { __eapi2_src_compile; }
+			declare -F pkg_nofetch >/dev/null || pkg_nofetch() { default; }
+			declare -F src_unpack >/dev/null || src_unpack() { default; }
+			declare -F src_prepare >/dev/null || src_prepare() { default; }
+			declare -F src_configure >/dev/null || src_configure() { default; }
+			declare -F src_compile >/dev/null || src_compile() { default; }
+			declare -F src_test >/dev/null || src_test() { default; }
+			if [[ ${eapi} != [23] ]]; then
+				[[ ${__DIVERGE_PHASE_FUNC} == src_install ]] && default_src_install() { __eapi4_src_install; }
+				declare -F src_install >/dev/null || src_install() { default; }
+			fi
+			if [[ ${eapi} != [2-5] ]]; then
+				[[ ${__DIVERGE_PHASE_FUNC} == src_prepare ]] && default_src_prepare() { __eapi6_src_prepare; }
+				[[ ${__DIVERGE_PHASE_FUNC} == src_install ]] && default_src_install() { __eapi6_src_install; }
+				declare -F src_prepare >/dev/null || src_prepare() { default; }
+			fi
+			if [[ ${eapi} != [2-7] ]]; then
+				[[ ${__DIVERGE_PHASE_FUNC} == src_prepare ]] && default_src_prepare() { __eapi8_src_prepare; }
 			fi
 			;;
-		src_prepare) if (( eapi >= 2 )); then
-			if (( eapi >= 8 )); then
-				default_src_prepare() { __eapi8_src_prepare; }
-			elif (( eapi >= 6 )); then
-				default_src_prepare() { __eapi6_src_prepare; }
-			else
-				default_src_prepare() { __eapi2_src_prepare; }
-			fi
-			src_prepare() { default; }
-		fi ;;
-		src_configure) if (( eapi >= 2 )); then
-			default_src_configure() { __eapi2_src_configure; }
-			src_configure() { default; }
-		fi ;;
-		src_compile)
-			if (( eapi == 0 )); then
-				src_compile() { __eapi0_src_compile; }
-			elif (( eapi == 1 )); then
-				src_compile() { __eapi1_src_compile; }
-			else
-				default_src_compile() { __eapi2_src_compile; }
-				src_compile() { default; }
-			fi
-			;;
-		src_test)
-			if (( eapi <= 1 )); then
-				src_test() { __eapi0_src_test; }
-			else
-				default_src_test() { __eapi0_src_test; }
-				src_test() { default; }
-			fi
-			;;
-		src_install) if (( eapi >= 4 )); then
-			if (( eapi >= 6 )); then
-				default_src_install() { __eapi6_src_install; }
-			else
-				default_src_install() { __eapi4_src_install; }
-			fi
-			src_install() { default; }
-		fi ;;
 	esac
+	return 0
 }
 "#;
 
@@ -2538,10 +2531,24 @@ impl EbuildSpawner {
         if build_dir == Path::new("/") {
             return Err("refusing to use / as PORTAGE_BUILDDIR".to_string());
         }
-        // EbuildPhase._async_start: ensure_dirs(PORTAGE_BUILDDIR/empty) for
-        // every phase with a build dir (EbuildPhase.py:161-175); ebuild.sh
-        // starts there, and _post_phase_emptydir_cleanup removes it.
+        // EbuildPhase._async_start for every phase with a build dir
+        // (EbuildPhase.py:161-175). It also ensures PORTAGE_BUILDDIR/empty,
+        // where ebuild.sh starts and which _post_phase_emptydir_cleanup
+        // removes.
         if !matches!(phase, Phase::Clean | Phase::Depend) {
+            // A phase that really runs (its `.<phase>ed` file is absent)
+            // first drops stale elog messages from a previous run
+            // (EbuildPhase.py:164-174).
+            let name = phase
+                .func_name()
+                .trim_start_matches("pkg_")
+                .trim_start_matches("src_");
+            let completed = build_dir.join(format!(".{}ed", name.trim_end_matches('e')));
+            if !completed.exists()
+                && let Some(temp) = env.get("T")
+            {
+                let _ = std::fs::remove_file(Path::new(temp).join("logging").join(name));
+            }
             let empty = build_dir.join("empty");
             std::fs::create_dir_all(&empty)
                 .map_err(|error| format!("could not create {}: {error}", empty.display()))?;
@@ -3158,7 +3165,15 @@ impl EbuildSpawner {
         raw_environment: &Path,
         environment: &Path,
     ) -> io::Result<()> {
-        let mut filters: Vec<String> = env.keys().chain(self.base_env.keys()).cloned().collect();
+        // The phase environment is the driver's to set again, except S: the
+        // ebuild may assign it, and Portage's saved environment keeps it
+        // (phase-functions.sh:17-37 does not list it as read-only).
+        let mut filters: Vec<String> = env
+            .keys()
+            .chain(self.base_env.keys())
+            .filter(|key| key.as_str() != "S")
+            .cloned()
+            .collect();
         filters.extend(
             SAVED_ENVIRONMENT_FILTERS
                 .iter()
@@ -3989,7 +4004,10 @@ impl EbuildSpawner {
             r#"
 PORTAGE_ECLASS_LOCATIONS=("${@:2}")
 __DIVERGE_RUNNING_PHASE=$1
-__diverge_phase_funcs "$EAPI" "$1"
+___diverge_library_functions=" "
+while read -r _ _ ___diverge_name; do
+	___diverge_library_functions+="${___diverge_name} "
+done < <(declare -F)
 export EBUILD_MASTER_PID=${BASHPID}
 trap 'exit 1' SIGTERM
 __diverge_on_exit() {
@@ -4043,20 +4061,31 @@ if [[ -d ${PORTAGE_BUILDDIR}/empty ]]; then
 fi
 trap __diverge_on_exit EXIT
 __diverge_enable_unprivileged_ownership
-if [[ $1 == pkg_config || $1 == pkg_prerm || $1 == pkg_postrm ]] \
-	&& [[ -f ${T}/environment ]]; then
+# ebuild.sh:577-592: every phase but depend and an ebuild's setup starts
+# from the environment the previous phase saved, when there is one.
+if [[ $1 != depend && $1 != pkg_setup && -f ${T}/environment ]]; then
 	___diverge_saved_bashopts=${BASHOPTS}
 	___diverge_saved_ifs=${IFS}
-	builtin source "${T}/environment" || die "could not source saved environment"
+	builtin source "${T}/environment" || die "error sourcing environment"
 	[[ ${BASHOPTS} == "${___diverge_saved_bashopts}" ]] || \
 		eqawarn "QA Notice: saved environment changed global shell options"
 	[[ ${IFS} == "${___diverge_saved_ifs}" ]] || \
 		eqawarn "QA Notice: saved environment changed global IFS"
 	unset ___diverge_saved_bashopts ___diverge_saved_ifs
-else
+	[[ -n ${EAPI} ]] || EAPI=0
+fi
+# ebuild.sh:627-629: the ebuild itself is sourced for setup and depend,
+# without a saved environment, after the ebuild changed, or with
+# FEATURES=noauto.
+if [[ $1 == pkg_setup || $1 == depend || ! -f ${T}/environment \
+	|| -f ${PORTAGE_BUILDDIR}/.ebuild_changed \
+	|| " ${FEATURES:-} " == *" noauto "* ]]; then
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
 	[[ -n ${A+set} ]] || __diverge_compute_A
 fi
+# __ebuild_main binds the phase functions once the ebuild or the saved
+# environment is in place (phase-functions.sh:1071).
+__diverge_phase_funcs "$EAPI" "$1"
 # phase-functions.sh __has_phase_defined_up_to (:428-436): whether
 # DEFINED_PHASES names a src phase up to and including $1.
 __diverge_has_phase_defined_up_to() {
@@ -4149,7 +4178,17 @@ fi
 # ${T}/environment (__filter_readonly_variables), which die names.
 case $1 in
 	pkg_info|pkg_nofetch) ;;
-	*) { declare -p; declare -f; } > "${T}/.environment.raw" 2>/dev/null || : ;;
+	*) {
+		declare -p
+		# __save_ebuild_env (save-ebuild-env.sh:175-260) leaves out the
+		# library's own functions, default and default_*.
+		while read -r _ _ ___diverge_name; do
+			[[ ${___diverge_library_functions} == *" ${___diverge_name} "* \
+				|| ${___diverge_name} == default || ${___diverge_name} == default_* ]] \
+				&& continue
+			declare -f "${___diverge_name}"
+		done < <(declare -F)
+	} > "${T}/.environment.raw" 2>/dev/null || : ;;
 esac
 __diverge_record_exit
 "#,

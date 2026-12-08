@@ -264,9 +264,14 @@ def normalize(text, eprefix):
     """The tree's path and wall-clock timings are not behavior, nor is where
     the legacy itself is installed: a depend-phase die report names line
     numbers in Portage's own bin/ebuild.sh and its working directory
-    (PORTAGE_PYM_PATH, the portage package's directory)."""
+    (PORTAGE_PYM_PATH, the portage package's directory). A die in a phase
+    that sourced the saved environment names a line of ${T}/environment,
+    whose length depends on the installation too: its PATH and PYTHONPATH,
+    the sandbox variables, and the QA interceptor functions ebuild.sh
+    defines for the build tools found on the host (ebuild.sh:540-570)."""
     text = text.replace(eprefix, "${EPREFIX}")
     text = re.sub(r"(ebuild\.sh, line +)[0-9]+:", r"\1?:", text)
+    text = re.sub(r"(environment, line +)[0-9]+:", r"\1?:", text)
     text = re.sub(r"^( \* Working directory: ').*'$", r"\1?'", text, flags=re.M)
     return re.sub(r"took [0-9]+(\.[0-9]+)? s", "took ? s", text)
 

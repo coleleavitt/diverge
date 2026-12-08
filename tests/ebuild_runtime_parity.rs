@@ -2535,3 +2535,96 @@ fn source_phases_are_skipped_only_without_anything_to_do() {
         );
     }
 }
+
+// ebuild.sh:577-592 and 627-629: after setup, a phase starts from the saved
+// ${T}/environment instead of sourcing the ebuild again (unless the ebuild
+// changed, .ebuild_changed, or FEATURES=noauto), so a die in it names a line
+// of "environment" and quotes the declare -f text. The saved environment
+// leaves out the library's own functions and default/default_*
+// (save-ebuild-env.sh:175-260), so the frame that calls the phase stays in
+// ebuild.sh.
+#[test]
+fn later_phases_run_from_the_saved_environment() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture(
+        "src_compile() {\n\tdie \"compile is broken\"\n}\n",
+        "8",
+        &[],
+    );
+    let setup = EbuildSpawner::new().run_phase(
+        Phase::PkgSetup,
+        &build_environment(&context, Phase::PkgSetup),
+    );
+    assert!(setup.success, "{:?}", setup.message);
+    let saved = std::fs::read_to_string(context.dirs.temp_dir.join("environment")).unwrap();
+    assert!(saved.contains("src_compile ()"), "{saved}");
+    for library in [
+        "__qa_call ()",
+        "die ()",
+        "default ()",
+        "default_src_compile ()",
+    ] {
+        assert!(!saved.contains(library), "{library} in {saved}");
+    }
+    // The ebuild changes after setup; the compile phase still runs the
+    // saved src_compile.
+    std::fs::write(
+        &context.ebuild,
+        "EAPI=8\nsrc_compile() {\n\t: > \"${T}/changed\"\n}\n",
+    )
+    .unwrap();
+
+    let compiled = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+
+    assert!(!compiled.success);
+    assert!(!context.dirs.temp_dir.join("changed").exists());
+    let log = std::fs::read_to_string(temp_build_log(&context)).unwrap();
+    let stack = log
+        .lines()
+        .skip_while(|line| *line != " * Call stack:")
+        .take(5)
+        .collect::<Vec<_>>();
+    assert!(
+        stack[1].contains("ebuild.sh, line ") && stack[1].ends_with("Called src_compile"),
+        "{log}"
+    );
+    assert!(
+        stack[2].contains("environment, line ") && stack[2].ends_with("Called die"),
+        "{log}"
+    );
+    assert_eq!(stack[4], " *       die \"compile is broken\"", "{log}");
+
+    // With .ebuild_changed the ebuild is sourced again.
+    std::fs::write(context.dirs.build_dir.join(".ebuild_changed"), "").unwrap();
+    let rerun = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+    assert!(rerun.success, "{:?}", rerun.message);
+    assert!(context.dirs.temp_dir.join("changed").exists());
+}
+
+// EbuildPhase._async_start (EbuildPhase.py:164-174): a phase that really
+// runs (no .<phase>ed file) drops its stale ${T}/logging/<phase> messages
+// first, so an earlier failed attempt's messages are not reported again.
+#[test]
+fn a_phase_that_runs_drops_its_stale_elog_messages() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture("src_compile() { :; }\n", "8", &[]);
+    let logging = context.dirs.temp_dir.join("logging");
+    std::fs::create_dir_all(&logging).unwrap();
+    std::fs::write(logging.join("compile"), "ERROR: stale\n").unwrap();
+
+    let outcome = EbuildSpawner::new().run_phase(
+        Phase::SrcCompile,
+        &build_environment(&context, Phase::SrcCompile),
+    );
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    assert!(!logging.join("compile").exists());
+}
