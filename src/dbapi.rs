@@ -713,6 +713,9 @@ pub struct PackageDb {
     by_cpv: BTreeMap<String, Vec<usize>>,
     by_cp: BTreeMap<String, Vec<String>>,
     cpv_order: Vec<String>,
+    /// cpv -> the identity `metadata(cpv)` and the cpv-keyed queries show
+    /// instead of the default (highest repository priority) one.
+    preferred: BTreeMap<String, PackageIdentity>,
     depend_phase_log: DependPhaseLog,
 }
 
@@ -793,6 +796,7 @@ impl PackageDb {
         }
         let mut mapped = PackageDb {
             depend_phase_log: self.depend_phase_log.clone(),
+            preferred: self.preferred.clone(),
             ..PackageDb::new()
         };
         for entry in &self.entries {
@@ -869,6 +873,7 @@ impl PackageDb {
             by_cpv: self.by_cpv.clone(),
             by_cp: self.by_cp.clone(),
             cpv_order: self.cpv_order.clone(),
+            preferred: self.preferred.clone(),
             depend_phase_log: self.depend_phase_log.clone(),
         })
     }
@@ -908,21 +913,13 @@ impl PackageDb {
             .collect()
     }
 
-    /// Removes the exact package `identities`, re-indexing once. A cpv stays
-    /// listed while another identity still stores it.
-    pub fn remove_candidates(&mut self, identities: &[PackageIdentity]) {
-        if identities.is_empty() {
-            return;
+    /// Makes `identity` the candidate the cpv-keyed queries (`metadata`,
+    /// `match_atom`, `iter`) show for its cpv; the other candidates stay
+    /// stored and listed by [`Self::candidates_for_cpv`].
+    pub fn prefer_candidate(&mut self, identity: PackageIdentity) {
+        if self.by_identity.contains_key(&identity) {
+            self.preferred.insert(identity.cpv.clone(), identity);
         }
-        self.entries
-            .retain(|entry| !identities.contains(entry.identity()));
-        let stored: std::collections::HashSet<&str> = self
-            .entries
-            .iter()
-            .map(|entry| entry.identity().cpv.as_str())
-            .collect();
-        self.cpv_order.retain(|cpv| stored.contains(cpv.as_str()));
-        self.rebuild_indexes();
     }
 
     /// Returns true while some entry for `cpv` is a lazy candidate whose
@@ -1099,18 +1096,16 @@ impl PackageDb {
             self.load_all();
             self.cpv_order
                 .iter()
-                .filter_map(|cpv| self.selected_candidate(cpv))
-                .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
-                .map(|candidate| candidate.identity.cpv.clone())
+                .filter(|cpv| self.cpv_matches_atom(cpv, atom))
+                .cloned()
                 .collect::<Vec<_>>()
         } else {
             let cpvs = self.by_cp.get(&atom.cp());
             self.preload(cpvs.into_iter().flatten().map(String::as_str));
             cpvs.into_iter()
                 .flatten()
-                .filter_map(|cpv| self.selected_candidate(cpv))
-                .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
-                .map(|candidate| candidate.identity.cpv.clone())
+                .filter(|cpv| self.cpv_matches_atom(cpv, atom))
+                .cloned()
                 .collect::<Vec<_>>()
         };
         matched.sort_by(|a, b| cpv_cmp(a, b));
@@ -1121,7 +1116,21 @@ impl PackageDb {
     /// the same answer as `match_atom(atom).contains(cpv)` (every match
     /// operator also checks the candidate's cp), without loading the
     /// metadata of the other versions of the atom's package.
+    ///
+    /// An atom naming a repository (`::repo`) matches the cpv when that
+    /// repository's copy matches, as `portdbapi.xmatch` lists the cpvs of
+    /// that repository's tree (`cp_list(mytree=...)`) whichever copy the
+    /// cpv-keyed queries show.
     pub fn cpv_matches_atom(&self, cpv: &str, atom: &Atom) -> bool {
+        if atom.repo.is_some() {
+            return self
+                .by_cpv
+                .get(cpv)
+                .into_iter()
+                .flatten()
+                .filter_map(|index| self.entries[*index].get())
+                .any(|candidate| candidate_matches(atom, candidate.as_candidate()));
+        }
         self.selected_candidate(cpv)
             .is_some_and(|candidate| candidate_matches(atom, candidate.as_candidate()))
     }
@@ -1303,6 +1312,13 @@ impl PackageDb {
     }
 
     fn selected_candidate(&self, cpv: &str) -> Option<&PackageCandidate> {
+        if let Some(candidate) = self
+            .preferred
+            .get(cpv)
+            .and_then(|identity| self.candidate(identity))
+        {
+            return Some(candidate);
+        }
         self.by_cpv
             .get(cpv)?
             .iter()

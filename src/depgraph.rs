@@ -3636,9 +3636,11 @@ impl<'a> Resolver<'a> {
         visible
     }
 
-    /// `Package.visible` for one repository's copy of an available ebuild,
-    /// which need not be the copy [`PackageDb::metadata`] selects for `cpv`.
-    pub(crate) fn candidate_visible(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+    /// `_pkg_visibility_check` for one repository's copy of an ebuild
+    /// (`Package.visible`: keywords, package.mask, license and the other
+    /// metadata policies), which need not be the copy
+    /// [`PackageDb::metadata`] shows for `cpv`.
+    pub(crate) fn ebuild_copy_visible(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
         self.params.keyword_visible(cpv, metadata)
             && self.metadata_policy_rejection(cpv, metadata).is_none()
             && !self.metadata_is_masked(cpv, metadata)
@@ -4169,11 +4171,8 @@ impl<'a> Resolver<'a> {
             .map(|candidate| &candidate.metadata)
             .filter(|metadata| !is_binary_metadata(metadata))
             .collect();
-        let visible = |metadata: &PackageMetadata| {
-            self.params.keyword_visible(installed_cpv, metadata)
-                && !self.metadata_is_masked(installed_cpv, metadata)
-                && self.policy_rejection(installed_cpv).is_none()
-        };
+        let visible =
+            |metadata: &PackageMetadata| self.ebuild_copy_visible(installed_cpv, metadata);
         let in_repo: Vec<&PackageMetadata> = ebuilds
             .iter()
             .copied()

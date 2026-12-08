@@ -511,7 +511,7 @@ impl Session {
             .map(|db| package_db_for_root(&db, root_role, crate::dbapi::DbKind::Installed))
             .map_err(|e| SessionError::Vardb(e.to_string()))?;
 
-        let mut session = Self {
+        Ok(Self {
             config_root,
             eroot,
             eprefix: String::new(),
@@ -520,9 +520,7 @@ impl Session {
             installed,
             profile,
             repos,
-        };
-        session.drop_shadowing_masked_copies();
-        Ok(session)
+        })
     }
 
     /// The system arch keyword (`ARCH`), defaulting to `amd64` when unset.
@@ -1961,55 +1959,67 @@ impl Session {
                 }
             }
         }
+        self.prefer_selected_copies(request, &mut normalized);
         normalized
     }
 
-    /// Removes each repository's copy of an ebuild that is not visible while
-    /// a lower-priority repository's copy of the same cpv is.
+    /// Chooses the repository copy the resolution uses for each cpv more
+    /// than one repository provides (`available` keeps every copy).
     ///
     /// Portage's depgraph sees one `Package` per repository for a cpv
-    /// (`portdbapi.cp_list` lists every repository's ebuilds, and
-    /// `depgraph._iter_match_pkgs_atom` yields each in descending (version,
-    /// repository priority) order); `_select_pkg_highest_available_imp`
-    /// takes the first visible one. So a keyword- or package.mask'ed overlay
-    /// copy does not hide the visible copy in a lower-priority repository.
-    /// diverge keys a session's packages by cpv, showing the highest-priority
-    /// copy, so the masked copies above the visible one are dropped once, for
-    /// the resolver, the merge list display and the merge alike.
-    fn drop_shadowing_masked_copies(&mut self) {
-        let shared = self.available.shared_cpvs();
+    /// (`depgraph._iter_match_pkgs_atom` yields each, in descending
+    /// repository priority), and `_select_pkg_highest_available_imp` takes
+    /// the first that passes `_pkg_visibility_check`: a keyword- or
+    /// package.mask'ed overlay copy does not hide the visible copy of a
+    /// lower-priority repository. An argument atom naming a repository
+    /// (`::repo`, from the command line or a set) only sees that
+    /// repository's copy. With no visible copy, the highest-priority one
+    /// stays, for the masked-package report.
+    fn prefer_selected_copies(&self, request: &EmergeRequest, available: &mut PackageDb) {
+        let shared = available.shared_cpvs();
         if shared.is_empty() {
             return;
         }
-        let Ok(request) = EmergeRequest::parse(std::iter::empty::<&str>()) else {
-            return;
-        };
+        let repo_atoms: Vec<Atom> = self
+            .expand_request_targets_with_origin(request)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|target| {
+                Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+            })
+            .filter(|atom| atom.repo.is_some())
+            .collect();
         let installed = PackageDb::new();
-        let resolver = Resolver::new(&self.available, &installed, self.resolve_params(&request));
-        let mut shadowing = Vec::new();
+        let resolver = Resolver::new(available, &installed, self.resolve_params(request));
+        let mut preferred = Vec::new();
         for cpv in &shared {
-            let candidates = self.available.candidates_for_cpv(cpv);
+            let candidates = available.candidates_for_cpv(cpv);
             if candidates
                 .iter()
                 .any(|candidate| crate::depgraph::is_binary_metadata(&candidate.metadata))
             {
                 continue;
             }
-            // Ascending preference: every copy above the most preferred
-            // visible one shadows it.
-            let Some(visible) = candidates
-                .iter()
-                .rposition(|candidate| resolver.candidate_visible(cpv, &candidate.metadata))
-            else {
-                continue;
-            };
-            shadowing.extend(
-                candidates[visible + 1..]
+            // candidates_for_cpv lists the lowest repository priority first.
+            let in_repo = repo_atoms.iter().find_map(|atom| {
+                candidates.iter().rev().find(|candidate| {
+                    candidate.identity.repository == atom.repo
+                        && available.cpv_matches_atom(cpv, atom)
+                })
+            });
+            let chosen = in_repo.or_else(|| {
+                candidates
                     .iter()
-                    .map(|candidate| candidate.identity.clone()),
-            );
+                    .rev()
+                    .find(|candidate| resolver.ebuild_copy_visible(cpv, &candidate.metadata))
+            });
+            if let Some(candidate) = chosen {
+                preferred.push(candidate.identity.clone());
+            }
         }
-        self.available.remove_candidates(&shadowing);
+        for identity in preferred {
+            available.prefer_candidate(identity);
+        }
     }
 
     fn resolver_installed(&self, request: &EmergeRequest) -> PackageDb {
@@ -11250,12 +11260,14 @@ fn render_plan_streams(
         .cloned()
         .unwrap_or_else(|| session.resolve_params(request));
     let mut display = MergeListDisplay::new(options);
+    // The repository copy of each package the resolution selected.
+    let available = session.resolver_available(request);
     if let Some(plan) = plan {
         for item in plan {
             match item {
                 ResolverPlanItem::Merge(item) => {
                     session.record_display_aux_gets(request, &item.cpv);
-                    display.merge_line(&mut out, &item.cpv, session, &params, options);
+                    display.merge_line(&mut out, &item.cpv, session, &available, &params, options);
                 }
                 ResolverPlanItem::Uninstall {
                     cpv,
@@ -11271,7 +11283,7 @@ fn render_plan_streams(
     } else {
         for cpv in &outcome.mergelist {
             session.record_display_aux_gets(request, cpv);
-            display.merge_line(&mut out, cpv, session, &params, options);
+            display.merge_line(&mut out, cpv, session, &available, &params, options);
         }
     }
     // `Display.__call__` prints the counters only at verbosity 3.
@@ -11739,12 +11751,13 @@ impl MergeListDisplay {
         out: &mut String,
         cpv: &str,
         session: &Session,
+        available: &PackageDb,
         params: &ResolveParams,
         options: &crate::cli::EmergeOptions,
     ) {
         let verbosity = self.verbosity;
         let quiet = options.quiet.is_yes();
-        let metadata = session.available.metadata(cpv);
+        let metadata = available.metadata(cpv);
         let (cp, version) = crate::version::split_cpv(cpv);
         let version = version.unwrap_or_default();
         let mut installed = session.installed.match_str(&cp).unwrap_or_default();
@@ -12264,7 +12277,7 @@ fn render_unsatisfied_target(
                 candidate.cpv, candidate.repo, candidate.reason
             ));
         }
-        render_unsatisfied_parents(out, session, params, unsatisfied);
+        render_unsatisfied_parents(out, request, session, params, unsatisfied);
         return;
     }
     // The `masked_packages` branch: every match is masked.
@@ -12293,12 +12306,12 @@ fn render_unsatisfied_target(
             out.push_str(&wrap_words(&note, 75));
             out.push('\n');
         }
-        render_unsatisfied_parents(out, session, params, unsatisfied);
+        render_unsatisfied_parents(out, request, session, params, unsatisfied);
         out.push_str(MASK_DOCS);
         out.push('\n');
         return;
     }
-    render_unsatisfied_parents(out, session, params, unsatisfied);
+    render_unsatisfied_parents(out, request, session, params, unsatisfied);
 
     if let Some(matches) = misspell_suggestions(request, session, requested) {
         out.push_str("\nemerge: searching for similar names...");
@@ -12502,7 +12515,7 @@ fn render_required_use_unsatisfied(
                 out.push_str(&format!("(dependency required by {root})\n"));
             }
         }
-        _ => render_unsatisfied_parents(out, session, params, unsatisfied),
+        _ => render_unsatisfied_parents(out, request, session, params, unsatisfied),
     }
 }
 
@@ -12610,6 +12623,7 @@ fn pkg_use_display(
 /// argument that pulled it in. Nothing for an argument atom itself.
 fn render_unsatisfied_parents(
     out: &mut String,
+    request: &EmergeRequest,
     session: &Session,
     params: &ResolveParams,
     unsatisfied: Option<&UnsatisfiedParents>,
@@ -12620,12 +12634,13 @@ fn render_unsatisfied_parents(
     if chain.packages.is_empty() {
         return;
     }
+    let available = session.resolver_available(request);
     for (index, cpv) in chain.packages.iter().enumerate() {
         let installed = chain.installed.contains(cpv);
         let metadata = if installed {
             session.installed.metadata(cpv)
         } else {
-            session.available.metadata(cpv)
+            available.metadata(cpv)
         };
         let repo = metadata
             .and_then(|metadata| metadata.repo.clone())

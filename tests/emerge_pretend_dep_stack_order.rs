@@ -230,3 +230,57 @@ fn the_last_selected_sibling_is_walked_first() {
         "{stderr}"
     );
 }
+
+#[test]
+fn an_argument_naming_the_masked_copys_repository_reports_it_masked() {
+    // The ::overlay atom only sees the overlay's copy (cp_list(mytree=...)),
+    // which is ~amd64: _show_unsatisfied_dep lists it as masked although
+    // the main repository's copy of the cpv is visible.
+    let dir = tempfile::tempdir().unwrap();
+    root_with(dir.path(), &[("gentoo", -1000), ("overlay", 0)], &[]);
+    ebuild(dir.path(), "gentoo", "dev-libs/A-1", &[]);
+    ebuild(
+        dir.path(),
+        "overlay",
+        "dev-libs/A-1",
+        &[("KEYWORDS", "~amd64")],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "=dev-libs/A-1::overlay"]);
+    assert_eq!(backtracks(&stdout), "0", "{stdout}");
+    assert_eq!(
+        stderr,
+        "\n!!! All ebuilds that could satisfy \"=dev-libs/A-1::overlay\" have been masked.\n\
+         !!! One of the following masked packages is required to complete your request:\n\
+         - dev-libs/A-1::overlay (masked by: ~amd64 keyword)\n\
+         \n\
+         For more information, see the MASKED PACKAGES section in the emerge\n\
+         man page or refer to the Gentoo Handbook.\n\
+         \n"
+    );
+}
+
+#[test]
+fn an_argument_naming_a_repository_selects_that_repositorys_copy() {
+    // dev-libs/A::gentoo matches the gentoo copy of A-1 although the
+    // higher-priority overlay also provides (a visible) A-1, and A-2 is
+    // ~amd64: the gentoo copy of A-1 is merged.
+    let dir = tempfile::tempdir().unwrap();
+    root_with(dir.path(), &[("gentoo", -1000), ("overlay", 0)], &[]);
+    ebuild(dir.path(), "gentoo", "dev-libs/A-1", &[]);
+    ebuild(dir.path(), "overlay", "dev-libs/A-1", &[]);
+    ebuild(
+        dir.path(),
+        "gentoo",
+        "dev-libs/A-2",
+        &[("KEYWORDS", "~amd64")],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-pv", "dev-libs/A::gentoo"]);
+    let lines = merge_lines(&stdout);
+    assert_eq!(lines.len(), 1, "{stdout}{stderr}");
+    assert!(
+        lines[0].starts_with("[ebuild  N     ] dev-libs/A-1::gentoo "),
+        "{stdout}"
+    );
+}
