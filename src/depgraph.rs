@@ -1696,6 +1696,20 @@ enum ProbedUseChange {
     Sibling(BTreeMap<String, bool>),
 }
 
+/// A package `_minimize_children`'s `_select_package` picked for a sibling
+/// atom (GraphBuilder::minimize_children).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbedSelection {
+    cpv: String,
+    use_change: ProbedUseChange,
+    /// Whether `_add_pkg_dep_string` adds it to the graph (`_add_dep`) before
+    /// the run goes on: true for the atoms of a string with no missing atom,
+    /// false for those the failing string selected ahead of its missing
+    /// atom, which `_minimize_children` keeps in atom_pkg_map and never
+    /// yields once the missing atom has ended the parent.
+    in_graph: bool,
+}
+
 /// Adds `from`'s changes to `into`, a package's flags accumulating the way
 /// `_needed_use_config_changes` entries do.
 pub fn merge_use_changes(into: &mut UseChanges, from: &UseChanges) {
@@ -1760,13 +1774,6 @@ impl ResolveOutcome {
     pub fn needs_autounmask(&self) -> bool {
         !self.unstable_keywords.is_empty()
             && matches!(self.error, None | Some(ResolveFailure::AutounmaskRequired))
-    }
-
-    /// True when autounmask recorded a keyword or package.mask change
-    /// (`_needed_unstable_keywords` / `_needed_p_mask_changes`, two of the
-    /// sets `_have_autounmask_changes` checks).
-    pub fn has_unmask_changes(&self) -> bool {
-        !self.unstable_keywords.is_empty() || !self.p_mask_changes.is_empty()
     }
 }
 
@@ -2222,6 +2229,16 @@ struct SearchTrace {
     /// Every package this pass selected, in selection order (the packages
     /// Portage's depgraph had already added when it gave up).
     selected: Vec<String>,
+    /// The packages this pass added to Portage's graph: expanded ones
+    /// (expand_cpv), the argument packages `_resolve` adds before any is
+    /// popped, and the siblings `_add_dep` adds from a string with no missing
+    /// atom before their own dependencies are walked
+    /// (ProbedSelection::in_graph). `selected` also holds the siblings the
+    /// failing string's `_select_package` picked ahead of its missing atom,
+    /// which are never added; `_have_autounmask_changes` counts only changes
+    /// of packages in `digraph.nodes`, so only these feed the keyword /
+    /// package.mask term of the need_config_change gate.
+    in_graph: BTreeSet<String>,
     /// The packages this pass selected for a dependency atom whose USE deps
     /// hold only with an autounmask USE change, each with the flags changed:
     /// the changes this run put in `_needed_use_config_changes`
@@ -4908,14 +4925,17 @@ impl<'a> Resolver<'a> {
     }
 
     /// Whether a pass of the relaxed autounmask resolver recorded a keyword
-    /// or package.mask change: it selected a package that only the added
-    /// `~arch` or the ignored package.mask makes visible (Portage's
-    /// `_needed_unstable_keywords` / `_needed_p_mask_changes`, filled in
-    /// `_pkg_visibility_check` as soon as autounmask selects the package).
-    /// Always false outside that resolver.
+    /// or package.mask change that need_config_change sees: it added to the
+    /// graph a package that only the added `~arch` or the ignored
+    /// package.mask makes visible (Portage's `_needed_unstable_keywords` /
+    /// `_needed_p_mask_changes`, filled in `_pkg_visibility_check` as soon as
+    /// autounmask selects the package). `_have_autounmask_changes` only
+    /// counts entries `in digraph_nodes`, so a sibling `_minimize_children`
+    /// selected ahead of a missing atom (never added) does not stop
+    /// backtracking. Always false outside that resolver.
     fn recorded_unmask_change(&self, trace: &SearchTrace) -> bool {
         trace
-            .selected
+            .in_graph
             .iter()
             .any(|cpv| self.selected_by_autounmask(cpv))
     }
@@ -5042,6 +5062,11 @@ impl<'a> Resolver<'a> {
         }
         if relaxed_outcome.outcome.error.is_none() {
             relaxed_outcome.outcome.error = Some(ResolveFailure::AutounmaskRequired);
+            // A complete graph's changes all belong to its merges, which are
+            // in `digraph.nodes`, so need_config_change holds
+            // (`_have_autounmask_changes`). A failed relaxed run carries the
+            // flag its own gate set (halted_on_config_change).
+            relaxed_outcome.autounmask_change_recorded = true;
         }
         relaxed_outcome.outcome.unstable_keywords = unstable_keywords;
         relaxed_outcome.outcome.p_mask_changes = p_mask_changes;
@@ -5098,7 +5123,8 @@ impl<'a> Resolver<'a> {
         // _resolve selects every argument's package before _create_graph
         // pops any, so a keyword or package.mask change an argument needs is
         // recorded even when an argument popped before it fails
-        // (unmask_change_selection).
+        // (unmask_change_selection). _resolve adds each of them to the graph
+        // (_add_pkg), so _have_autounmask_changes counts its change.
         let no_iuse = BTreeSet::new();
         for atom in targets {
             if atom.blocker.is_some()
@@ -5106,10 +5132,11 @@ impl<'a> Resolver<'a> {
             {
                 continue;
             }
-            if let Some(cpv) = builder.unmask_change_selection(atom, &no_iuse)
-                && !builder.trace.selected.contains(&cpv)
-            {
-                builder.trace.selected.push(cpv);
+            if let Some(cpv) = builder.unmask_change_selection(atom, &no_iuse) {
+                builder.trace.in_graph.insert(cpv.clone());
+                if !builder.trace.selected.contains(&cpv) {
+                    builder.trace.selected.push(cpv);
+                }
             }
         }
         let mut argument_roots: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
@@ -6451,6 +6478,7 @@ impl GraphBuilder<'_> {
 
         if self.selected.insert(cpv.to_string()) {
             self.trace.selected.push(cpv.to_string());
+            self.trace.in_graph.insert(cpv.to_string());
         }
         self.edges.entry(cpv.to_string()).or_default();
 
@@ -6640,8 +6668,16 @@ impl GraphBuilder<'_> {
     /// Records the packages `_minimize_children`'s `_select_package` calls
     /// picked (see minimize_children): each is selected, and its USE change,
     /// if it needed one, is recorded.
-    fn record_probed(&mut self, probed: Vec<(String, ProbedUseChange)>) {
-        for (probed_cpv, use_change) in probed {
+    fn record_probed(&mut self, probed: Vec<ProbedSelection>) {
+        for ProbedSelection {
+            cpv: probed_cpv,
+            use_change,
+            in_graph,
+        } in probed
+        {
+            if in_graph {
+                self.trace.in_graph.insert(probed_cpv.clone());
+            }
             match use_change {
                 ProbedUseChange::None => {}
                 ProbedUseChange::Override(changes) => {
@@ -6679,7 +6715,7 @@ impl GraphBuilder<'_> {
     fn unselectable_first(
         &self,
         dep_atoms: Vec<DependencyAtom>,
-    ) -> (Vec<DependencyAtom>, Vec<(String, ProbedUseChange)>) {
+    ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
         let mut kinds = dependency_kinds(&dep_atoms);
         // `_add_pkg_deps` adds a package's dependency strings in the order
         // RDEPEND, PDEPEND, DEPEND, BDEPEND and stops at the first string that
@@ -6707,7 +6743,7 @@ impl GraphBuilder<'_> {
         dep_atoms: &[DependencyAtom],
         kinds: Vec<DependencyKind>,
         expansion_kinds: Option<&[DependencyKind]>,
-    ) -> (Vec<DependencyAtom>, Vec<(String, ProbedUseChange)>) {
+    ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
         // `_add_pkg_deps` calls `_add_pkg_dep_string` for each string in
         // turn, and `_add_dep` only adds a selected child to the graph and
         // pushes it on `_dep_stack`: no child's own dependencies are walked
@@ -6767,7 +6803,11 @@ impl GraphBuilder<'_> {
                         } else {
                             ProbedUseChange::None
                         };
-                        probed.push((cpv, use_change));
+                        probed.push(ProbedSelection {
+                            cpv,
+                            use_change,
+                            in_graph: !string_fails,
+                        });
                     }
                     rest.push(dependency.clone());
                 } else if self
@@ -6787,7 +6827,11 @@ impl GraphBuilder<'_> {
                         && let Some((cpv, changes)) =
                             self.resolver.use_change_candidate(&dependency.atom)
                     {
-                        probed.push((cpv, ProbedUseChange::Sibling(changes)));
+                        probed.push(ProbedSelection {
+                            cpv,
+                            use_change: ProbedUseChange::Sibling(changes),
+                            in_graph: false,
+                        });
                     }
                     rest.push(dependency.clone());
                 }
@@ -6808,8 +6852,8 @@ impl GraphBuilder<'_> {
                     self.unmask_change_selection(&dependency.atom, &dependency.required_iuse)
                 })
                 .collect();
-            probed.retain(|(cpv, use_change)| {
-                *use_change != ProbedUseChange::None || unmask_changes.contains(cpv)
+            probed.retain(|probe| {
+                probe.use_change != ProbedUseChange::None || unmask_changes.contains(&probe.cpv)
             });
         }
         if let Some(order) = expansion_kinds {

@@ -1,0 +1,122 @@
+[
+  {
+    "thread": "T574",
+    "root_cause": "With --autounmask=y, a ~arch or package.mask'ed sibling that _minimize_children selected ahead of a missing atom (recorded but never added to the graph) stopped backtracking in the port, both in the relaxed resolver's gate (trace.selected) and in the session gate (the reported unstable_keywords/p_mask_changes lists), while Portage's _have_autounmask_changes counts only changed packages `in digraph_nodes`, so emerge backtracks past that run.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B dev-libs/Y"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T574",
+    "root_cause": "With --autounmask=y, a ~arch or package.mask'ed sibling that _minimize_children selected ahead of a missing atom (recorded but never added to the graph) stopped backtracking in the port, both in the relaxed resolver's gate (trace.selected) and in the session gate (the reported unstable_keywords/p_mask_changes lists), while Portage's _have_autounmask_changes counts only changed packages `in digraph_nodes`, so emerge backtracks past that run.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B dev-libs/Y"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "dev-libs/B"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T574",
+    "root_cause": "With --autounmask=y, a ~arch or package.mask'ed sibling that _minimize_children selected ahead of a missing atom (recorded but never added to the graph) stopped backtracking in the port, both in the relaxed resolver's gate (trace.selected) and in the session gate (the reported unstable_keywords/p_mask_changes lists), while Portage's _have_autounmask_changes counts only changed packages `in digraph_nodes`, so emerge backtracks past that run.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B dev-libs/Z"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B dev-libs/Y"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T574",
+    "root_cause": "With --autounmask=y, a ~arch or package.mask'ed sibling that _minimize_children selected ahead of a missing atom (recorded but never added to the graph) stopped backtracking in the port, both in the relaxed resolver's gate (trace.selected) and in the session gate (the reported unstable_keywords/p_mask_changes lists), while Portage's _have_autounmask_changes counts only changed packages `in digraph_nodes`, so emerge backtracks past that run.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B dev-libs/Z"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B dev-libs/Y"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "dev-libs/B"
+        ]
+      },
+      "args": [
+        "-p",
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
