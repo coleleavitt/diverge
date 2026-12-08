@@ -1418,6 +1418,17 @@ impl Session {
             resolved.backtrack_steps = backtracked;
         }
         self.count_internal_masks(request, &mut resolved);
+        // `if backtracked and not success and not
+        // mydepgraph.need_display_problems()` (depgraph.py:12420-12439): the
+        // reported run is get_best_run's rerun with allow_backtracking=False,
+        // also when only the resolver's own retries backtracked.
+        if resolved.backtracked > 0
+            && resolved.outcome.error.is_some()
+            && !self.needs_config_change(request, &resolved)
+            && let Some(graph) = resolved.conflict_graph.as_mut()
+        {
+            graph.allow_backtracking = false;
+        }
         resolved
     }
 
