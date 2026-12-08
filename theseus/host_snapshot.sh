@@ -41,4 +41,12 @@ if [ -d "$conf" ]; then files=("$conf"/*); else files=("$conf"); fi
 for f in "${files[@]}"; do
     [ -f "$f" ] && sed -i -E "s#^([[:space:]]*location[[:space:]]*=[[:space:]]*)(/.*)#\1$dest\2#" "$f"
 done
+# Portage lets make.conf's PORTDIR override the gentoo repository's location
+# (it wins over repos.conf), so it must point into the copy as well, or
+# emerge on the copy reads the live tree's ebuilds and eclasses.
+mc="$dest/etc/portage/make.conf"
+if [ -d "$mc" ]; then files=("$mc"/*); else files=("$mc"); fi
+for f in "${files[@]}"; do
+    [ -f "$f" ] && sed -i -E "s#^([[:space:]]*(export[[:space:]]+)?PORTDIR=[\"']?)/#\1$dest/#" "$f"
+done
 echo "host snapshot: $dest ($(find "$dest/var/db/pkg" -mindepth 2 -maxdepth 2 | wc -l) installed packages, ${#locations[@]} repositories)"
