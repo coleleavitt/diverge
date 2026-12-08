@@ -104,6 +104,14 @@ directory. Portage's sync also tries `git config --system` (adding a
 safe.directory); the sandbox keeps `/etc/gitconfig` read-only, so that fails
 the same way every run.
 
+A few merge cases build real Gentoo code: an `app-alternatives/*` ebuild
+(no `SRC_URI`, so nothing to fetch) and the eclasses it inherits, copied from
+the host snapshot's `::gentoo` into the case (`eclasses`), so the case stays
+the same after the snapshot is refreshed. They are drawn only when the
+snapshot exists. Packages with source archives are not used: they need the
+network or the host's distfiles, and a toolchain build of real sources takes
+far longer than a case may run.
+
 ## How a host case runs (this machine, copied)
 
 `theseus/host_snapshot.sh` copies this machine's Portage state, `/etc/portage`,

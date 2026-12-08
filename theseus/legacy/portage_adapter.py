@@ -140,6 +140,7 @@ def playground(case):
         world=case.get("world", []),
         profile=case.get("profile", {}),
         user_config=case.get("user_config", {}),
+        eclasses=case.get("eclasses", {}),
     )
     # Files already in the root before the command (config files a merge may
     # protect, say), owned by no package.

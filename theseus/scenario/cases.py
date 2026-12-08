@@ -15,6 +15,7 @@ packages, slots and sub-slots, keywords, IUSE defaults, USE-conditional and
 import json
 import os
 import random
+import re
 import sys
 
 
@@ -518,6 +519,62 @@ def sync_case(r):
     return case, feats
 
 
+_gentoo = None
+
+
+def gentoo_alternatives():
+    """{cpv: (EAPI, the ebuild after its EAPI line, {eclass: text})} for the
+    app-alternatives/* ebuilds of the host snapshot's ::gentoo, or None.
+    They have no SRC_URI: real Gentoo ebuild and eclass code that builds
+    without fetching anything."""
+    global _gentoo
+    if _gentoo is None:
+        repo = os.path.join(HOST_ROOT, "var", "db", "repos", "gentoo")
+        found = {}
+        for cat_pkg in sorted(os.listdir(os.path.join(repo, "app-alternatives"))) if os.path.isdir(
+                os.path.join(repo, "app-alternatives")) else []:
+            d = os.path.join(repo, "app-alternatives", cat_pkg)
+            for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+                if not name.endswith(".ebuild"):
+                    continue
+                text = open(os.path.join(d, name)).read()
+                eapi = re.search(r"^EAPI=(\S+)$", text, re.M)
+                if not eapi or "SRC_URI" in text:
+                    continue
+                eclasses, todo = {}, re.findall(r"^inherit (.*)$", text, re.M)
+                while todo:
+                    for ec in todo.pop().split():
+                        if ec not in eclasses:
+                            eclasses[ec] = open(os.path.join(repo, "eclass", ec + ".eclass")).read()
+                            todo += re.findall(r"^\s*inherit (.*)$", eclasses[ec], re.M)
+                body = text[eapi.end() + 1:]
+                found[f"app-alternatives/{name[:-len('.ebuild')]}"] = (eapi.group(1), body, eclasses)
+        _gentoo = found
+    return _gentoo or None
+
+
+def gentoo_case(r, ebuilds):
+    """A real ::gentoo ebuild and its eclasses (copied into the case), built
+    and merged: an app-alternatives/* package, whose alternative is a USE flag."""
+    cpv = r.choice(sorted(ebuilds))
+    eapi, body, eclasses = ebuilds[cpv]
+    cp = cpv.rsplit("-", 2)[0] if re.search(r"-r[0-9]+$", cpv) else cpv.rsplit("-", 1)[0]
+    flags = re.findall(r'^\s*"?([a-z0-9]+):', re.search(r"ALTERNATIVES=\((.*?)\)", body, re.S).group(1), re.M)
+    feats = {"kind_merge": True, "gentoo_build": True}
+    user_config = {}
+    if len(flags) > 1 and r.random() < 0.4:
+        # Another alternative than the default (the first).
+        user_config["package.use"] = [f"{cp} -{flags[0]} {r.choice(flags[1:])}"]
+        feats["gentoo_alternative"] = True
+    head = r.choice([["--nodeps"], ["--nodeps", "--oneshot"], ["--nodeps", "--buildpkg"]])
+    feats["cmd_" + "_".join(a.lstrip("-") for a in head)] = True
+    if "--buildpkg" in head:
+        user_config["make.conf"] = NO_SIGNING["make.conf"]
+    case = {"kind": "merge", "ebuilds": {cpv: {"EAPI": eapi, "MISC_CONTENT": body}}, "installed": {}, "world": [],
+            "eclasses": eclasses, "user_config": user_config, "args": ["--quiet-build=y", *head, cp]}
+    return case, feats
+
+
 def make_case(r):
     # A few cases a pass run on the copy of this machine, when there is one.
     # The draw happens either way, so a machine without a snapshot generates
@@ -526,6 +583,11 @@ def make_case(r):
         host = host_packages()
         if host:
             return host_case(r, host)
+    # A real ::gentoo build, from the same copy.
+    if r.random() < 0.015 * BOOST.get("merge", 1.0):
+        gentoo = gentoo_alternatives()
+        if gentoo:
+            return gentoo_case(r, gentoo)
     shares = [("merge", 0.05 * BOOST.get("merge", 1.0)), ("jobs", 0.02 * BOOST.get("merge", 1.0)),
               ("resume", 0.02 * BOOST.get("merge", 1.0)), ("sync", 0.02 * BOOST.get("sync", 1.0)), ("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
               ("atom", 0.1 * BOOST.get("atom", 1.0)), ("resolve", 0.45 * BOOST.get("resolve", 1.0))]
