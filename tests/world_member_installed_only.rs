@@ -1,0 +1,101 @@
+//! depgraph._resolve for a @selected/@world member no visible ebuild
+//! satisfies (_emerge/depgraph.py:5541-5652): `_select_package` returns the
+//! installed package, which outside selective mode goes to
+//! `_missing_args` and `_unsatisfied_deps_for_display` and stays in the
+//! graph, so --deep still walks its dependencies; `_show_unsatisfied_dep`
+//! names the SetArg chain (:7095-7107).
+
+use std::fs;
+use std::path::Path;
+
+fn write(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn session(root: &Path) -> diverge::session::Session {
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    for (cpv, metadata) in [
+        (
+            "app-misc/bar-2",
+            "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\nRDEPEND=app-misc/dep\n",
+        ),
+        ("app-misc/dep-1", "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n"),
+    ] {
+        let (cp, version) = cpv.rsplit_once('-').unwrap();
+        let package = cp.rsplit_once('/').unwrap().1;
+        write(
+            &repo.join(cp).join(format!("{package}-{version}.ebuild")),
+            metadata,
+        );
+        write(&repo.join("metadata/md5-cache").join(cpv), metadata);
+    }
+    let vdb = root.join("var/db/pkg/app-misc/bar-2");
+    for (key, value) in [
+        ("SLOT", "0"),
+        ("EAPI", "8"),
+        ("repository", "gentoo"),
+        ("COUNTER", "1"),
+        ("CONTENTS", ""),
+        ("RDEPEND", "app-misc/dep"),
+    ] {
+        write(&vdb.join(key), &format!("{value}\n"));
+    }
+    write(&root.join("var/lib/portage/world"), "app-misc/bar\n");
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
+    diverge::session::Session::load(root, root).unwrap()
+}
+
+#[test]
+fn a_world_member_without_a_visible_ebuild_keeps_its_installed_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(dir.path());
+
+    let (stdout, stderr, status) =
+        session.dispatch_streams_status(&diverge::parse(["-p", "--deep", "@world"]).unwrap());
+
+    assert_eq!(status, Some(0));
+    assert!(
+        stdout.contains("[ebuild  N     ] app-misc/dep-1"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(
+            "!!! Ebuilds for the following packages are either all\n\
+             !!! masked or don't exist:\napp-misc/bar\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "- app-misc/bar-2::gentoo (masked by: ~amd64 keyword)\n\n\
+             (dependency required by \"@selected\" [set])\n\
+             (dependency required by \"@world\" [argument])\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn without_deep_the_installed_world_member_adds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(dir.path());
+
+    let (stdout, stderr, status) =
+        session.dispatch_streams_status(&diverge::parse(["-p", "@world"]).unwrap());
+
+    assert_eq!(status, Some(0));
+    assert!(!stdout.contains("app-misc/dep-1"), "{stdout}");
+    assert!(
+        stderr.contains("(dependency required by \"@selected\" [set])"),
+        "{stderr}"
+    );
+}

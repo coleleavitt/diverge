@@ -449,6 +449,10 @@ struct SessionResolveOutcome {
     /// The masked installed packages of the final graph
     /// (`ResolvePlanOutcome::masked_installed`).
     masked_installed: Vec<crate::depgraph::MaskedCandidate>,
+    /// The @selected/@system/@world members kept as their installed package
+    /// for lack of a visible ebuild, which `_resolve` puts in
+    /// `_unsatisfied_deps_for_display` (depgraph.py:5632-5652).
+    unsatisfied_set_members: Vec<crate::session_targets::ExpandedTarget>,
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
@@ -514,6 +518,9 @@ struct UnsatisfiedParents {
     /// Each parent's dependency atom the failure came through (evaluated and
     /// as written), aligned with `packages` when the traces agree.
     use_atoms: Vec<crate::depgraph::ChainParent>,
+    /// The dependency's parent is a SetArg, whose chain `_show_unsatisfied_dep`
+    /// prints (it skips only an AtomArg parent).
+    set_parent: bool,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -1294,6 +1301,7 @@ impl Session {
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
+                    unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
@@ -1327,6 +1335,7 @@ impl Session {
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
                     masked_installed: Vec::new(),
+                    unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
@@ -1360,25 +1369,58 @@ impl Session {
                     Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
                 }),
         );
-        let resolver =
-            Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
+        let mut unsatisfied_set_members = Vec::new();
         let mut resolved = loop {
             let target_refs: Vec<&str> = targets
                 .targets
                 .iter()
                 .map(|target| target.atom.as_str())
                 .collect();
-            let resolved = resolver.resolve_plan(&target_refs);
+            let resolved =
+                Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .resolve_plan(&target_refs);
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
                 break resolved;
             };
-            let Some(index) = targets
-                .targets
-                .iter()
-                .position(|target| target.atom == *atom && target.allows_missing_ebuild())
-            else {
+            let Some(index) = targets.targets.iter().position(|target| {
+                target.atom == *atom
+                    && !unsatisfied_set_members
+                        .iter()
+                        .any(|kept: &crate::session_targets::ExpandedTarget| kept.atom == *atom)
+            }) else {
                 break resolved;
             };
+            // depgraph._resolve (depgraph.py:5541-5652): with no visible
+            // ebuild, `_select_package` returns the installed package. Outside
+            // selective mode an installed argument package goes to
+            // `_unsatisfied_deps_for_display`, and only a member of
+            // @selected, @system or @world keeps it in the graph instead of
+            // failing; @selected/@world members are listed in `_missing_args`
+            // too. Without an installed match, a @selected/@world member is
+            // only a missing argument.
+            let kept_installed = targets.targets[index].kept_installed_without_ebuild()
+                && !params.selective
+                && !params.emptytree
+                && Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                    .is_ok_and(|parsed| !installed.match_atom(&parsed).is_empty());
+            if kept_installed {
+                let target = targets.targets[index].clone();
+                if target.allows_missing_ebuild() {
+                    let world_file_entry = self.is_world_file_target(request, &target);
+                    targets.push_missing(&target, world_file_entry);
+                }
+                let mut members = params.installed_set_members.clone();
+                members.extend(Atom::parse_with_options(
+                    atom,
+                    SESSION_DEPENDENCY_ATOM_OPTIONS,
+                ));
+                params = params.with_installed_set_members(members);
+                unsatisfied_set_members.push(target);
+                continue;
+            }
+            if !targets.targets[index].allows_missing_ebuild() {
+                break resolved;
+            }
             let target = targets.targets.remove(index);
             let world_file_entry = self.is_world_file_target(request, &target);
             targets.push_missing(&target, world_file_entry);
@@ -1446,6 +1488,7 @@ impl Session {
                 roots,
                 atom: chain.atom,
                 installed: chain.installed,
+                set_parent: false,
             }
         });
         let mut plan = resolved.plan;
@@ -1504,6 +1547,7 @@ impl Session {
             missing_parent_installed,
             missed_updates: Vec::new(),
             masked_installed,
+            unsatisfied_set_members,
             missing_dep_masks,
             autounmask_change_recorded,
             runtime_masks: Vec::new(),
@@ -3209,6 +3253,13 @@ impl Session {
             };
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
             render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+            render_unsatisfied_set_members(
+                &mut stderr,
+                request,
+                self,
+                &self.resolve_params(request),
+                &resolved.unsatisfied_set_members,
+            );
             return (stdout, stderr, false);
         }
         let (mut stdout, mut stderr) = render_plan_streams(
@@ -3235,8 +3286,16 @@ impl Session {
                 &resolved.missed_updates,
             );
             stderr.insert_str(0, &missed);
-            // Then the masked installed packages (_masked_installed).
+            // Then the masked installed packages (_masked_installed), then
+            // _unsatisfied_deps_for_display.
             render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+            render_unsatisfied_set_members(
+                &mut stderr,
+                request,
+                self,
+                &params,
+                &resolved.unsatisfied_set_members,
+            );
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
@@ -13235,6 +13294,13 @@ fn render_use_change_streams(
             );
             problems.push_str(&missing);
             render_masked_installed(&mut problems, session, &resolved.masked_installed);
+            render_unsatisfied_set_members(
+                &mut problems,
+                request,
+                session,
+                params,
+                &resolved.unsatisfied_set_members,
+            );
             (stdout, problems)
         }
         Some(err) => {
@@ -14268,6 +14334,7 @@ fn render_missed_updates(
             roots: Vec::new(),
             atom: Some(update.atom.clone()),
             installed: Vec::new(),
+            set_parent: false,
         };
         render_unsatisfied_target(out, request, session, params, &update.atom, Some(&chain));
         out.push('\n');
@@ -14428,6 +14495,30 @@ fn wrap_words(text: &str, width: usize) -> String {
 /// packages (`show_masked_packages`), `show_mask_docs`, then a blank line.
 /// It iterates the set of Package instances, so the packages come in the
 /// order of `masked_installed_order`.
+/// `_unsatisfied_deps_for_display` of the @selected/@system/@world members
+/// `_resolve` kept as their installed package: `_show_unsatisfied_dep` with
+/// the SetArg as parent, whose dep chain names the sets
+/// (depgraph.py:7095-7107; only an AtomArg parent shows no chain).
+fn render_unsatisfied_set_members(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    members: &[crate::session_targets::ExpandedTarget],
+) {
+    for member in members {
+        let chain = UnsatisfiedParents {
+            use_atoms: Vec::new(),
+            packages: Vec::new(),
+            roots: member.roots.clone(),
+            atom: None,
+            installed: Vec::new(),
+            set_parent: true,
+        };
+        render_unsatisfied_target(out, request, session, params, &member.atom, Some(&chain));
+    }
+}
+
 fn render_masked_installed(
     out: &mut String,
     session: &Session,
@@ -14794,7 +14885,7 @@ fn render_unsatisfied_parents(
     let Some(chain) = unsatisfied else {
         return;
     };
-    if chain.packages.is_empty() {
+    if chain.packages.is_empty() && !chain.set_parent {
         return;
     }
     let available = session.resolver_available(request);

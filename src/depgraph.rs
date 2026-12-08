@@ -381,6 +381,11 @@ pub struct ResolveParams {
     /// `--tree`: `_serialize_tasks` pops one ready package at a time instead
     /// of every ready package at once.
     pub tree_mode: bool,
+    /// Atoms of the @selected, @system and @world members that no visible
+    /// ebuild satisfies: depgraph._resolve keeps the installed package
+    /// `_select_package` returns for them (and reports the atom) instead of
+    /// failing (depgraph.py:5632-5652).
+    pub installed_set_members: Vec<Atom>,
     /// depgraph._cross(root): the resolved root is not the running root
     /// (ROOT is not "/"), so slot-operator runtime edges become ignorable.
     pub cross_root: bool,
@@ -505,6 +510,7 @@ impl Default for ResolveParams {
             built_build_deps: true,
             emptytree: false,
             tree_mode: false,
+            installed_set_members: Vec::new(),
             cross_root: false,
             eroot: "/".to_string(),
             with_test_deps: false,
@@ -824,6 +830,12 @@ impl ResolveParams {
         I: IntoIterator<Item = Atom>,
     {
         self.argument_atoms = atoms.into_iter().collect();
+        self
+    }
+
+    /// See [`ResolveParams::installed_set_members`].
+    pub fn with_installed_set_members(mut self, atoms: Vec<Atom>) -> Self {
+        self.installed_set_members = atoms;
         self
     }
 
@@ -6807,7 +6819,9 @@ impl GraphBuilder<'_> {
         // normally not re-merged. With --deep/--update/--newuse we look deeper:
         // recurse to consider an upgrade or a USE-driven reinstall.
         if self.resolver.installed_satisfies_for(atom, required_iuse)
-            && (!is_target || self.resolver.selective_target())
+            && (!is_target
+                || self.resolver.selective_target()
+                || self.resolver.params.installed_set_members.contains(atom))
             && !installed_rejected
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
                 || !self.wants_reinstall(atom, required_iuse))
@@ -6862,11 +6876,12 @@ impl GraphBuilder<'_> {
             // never falls back to an installed package: Portage reinstalls
             // arguments, so with no visible ebuild it reports the atom as
             // missing (or masked) instead.
-            let installed_satisfies = if is_target {
-                self.installed_wanted_for_argument(atom, required_iuse)
-            } else {
-                self.resolver.installed_satisfies_for(atom, required_iuse)
-            };
+            let installed_satisfies =
+                if is_target && !self.resolver.params.installed_set_members.contains(atom) {
+                    self.installed_wanted_for_argument(atom, required_iuse)
+                } else {
+                    self.resolver.installed_satisfies_for(atom, required_iuse)
+                };
             if installed_satisfies
                 && !self.resolver.use_change_preferred(
                     atom,
