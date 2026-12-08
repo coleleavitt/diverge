@@ -17,8 +17,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const LOCK_EX: c_int = 2;
@@ -168,45 +166,43 @@ pub enum AsyncLockState {
 }
 
 pub struct AsyncAdvisoryLock {
-    receiver: Receiver<Result<AdvisoryLock, LockError>>,
-    worker: Option<JoinHandle<()>>,
+    waiter: Option<tokio::task::JoinHandle<Result<AdvisoryLock, LockError>>>,
     cancelled: Arc<AtomicBool>,
     outcome: Option<Result<AdvisoryLock, LockError>>,
     released: bool,
 }
 
 impl AsyncAdvisoryLock {
+    /// Starts waiting for the lock in a task on the runtime, which retries a
+    /// non-blocking `flock` every 5 ms until it is acquired or cancelled.
     pub fn start(root: impl AsRef<Path>, path: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
         let path = path.as_ref().to_path_buf();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let (sender, receiver) = sync_channel(1);
-        let worker = thread::spawn(move || {
-            let outcome = loop {
-                if worker_cancelled.load(Ordering::Acquire) {
-                    break Err(cancelled_error());
+        let waiter_cancelled = Arc::clone(&cancelled);
+        let waiter = crate::runtime::handle().spawn(async move {
+            loop {
+                if waiter_cancelled.load(Ordering::Acquire) {
+                    return Err(cancelled_error());
                 }
                 match AdvisoryLock::try_acquire(&root, &path) {
                     Ok(lock) => {
-                        if worker_cancelled.load(Ordering::Acquire) {
+                        if waiter_cancelled.load(Ordering::Acquire) {
                             drop(lock);
-                            break Err(cancelled_error());
+                            return Err(cancelled_error());
                         }
-                        break Ok(lock);
+                        return Ok(lock);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    Err(error) => break Err(error),
+                    Err(error) => return Err(error),
                 }
-            };
-            let _ = sender.send(outcome);
+            }
         });
 
         Self {
-            receiver,
-            worker: Some(worker),
+            waiter: Some(waiter),
             cancelled,
             outcome: None,
             released: false,
@@ -223,7 +219,6 @@ impl AsyncAdvisoryLock {
             return Ok(());
         }
         self.receive(true);
-        self.join_finished_worker();
         match self
             .outcome
             .as_ref()
@@ -251,29 +246,18 @@ impl AsyncAdvisoryLock {
         if self.outcome.is_some() || self.released {
             return;
         }
-
-        let received = if blocking {
-            Some(self.receiver.recv().unwrap_or_else(|_| {
-                Err(LockError::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "asynchronous lock worker disconnected",
-                ))
-            }))
-        } else {
-            match self.receiver.try_recv() {
-                Ok(outcome) => Some(outcome),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(LockError::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "asynchronous lock worker disconnected",
-                ))),
-            }
+        let Some(waiter) = self
+            .waiter
+            .take_if(|waiter| blocking || waiter.is_finished())
+        else {
+            return;
         };
-
-        if let Some(outcome) = received {
-            self.outcome = Some(outcome);
-            self.join_finished_worker();
-        }
+        self.outcome = Some(crate::runtime::block_on(waiter).unwrap_or_else(|_| {
+            Err(LockError::new(
+                std::io::ErrorKind::BrokenPipe,
+                "asynchronous lock worker disconnected",
+            ))
+        }));
     }
 
     fn state(&self) -> AsyncLockState {
@@ -288,12 +272,6 @@ impl AsyncAdvisoryLock {
                 }
                 Some(Err(_)) => AsyncLockState::Failed,
             }
-        }
-    }
-
-    fn join_finished_worker(&mut self) {
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            let _ = self.worker.take().expect("checked worker").join();
         }
     }
 }

@@ -4770,7 +4770,7 @@ impl Session {
             for second in (1..=delay).rev() {
                 print!(" {second}");
                 let _ = std::io::stdout().flush();
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                crate::runtime::sleep(std::time::Duration::from_secs(1));
             }
             println!();
         }
@@ -7926,7 +7926,7 @@ impl Session {
                     for second in (1..=delay).rev() {
                         print!(" {second}");
                         let _ = std::io::stdout().flush();
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        crate::runtime::sleep(std::time::Duration::from_secs(1));
                     }
                     println!();
                 }
