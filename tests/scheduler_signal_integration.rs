@@ -50,11 +50,18 @@ impl PackagePlan for Plan {
 
 struct WaitingSpawner {
     process: SpawnProcess,
+    /// Written by the worker once its INT/TERM trap is set.
+    armed: PathBuf,
+    /// Tells the parent to signal: written here, inside a scheduler run, so
+    /// the scheduler's handlers are installed before the signal arrives.
+    ready: PathBuf,
     exit_status: PathBuf,
 }
 
 impl PhaseSpawner for WaitingSpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
+        wait_until_exists(&self.armed);
+        fs::write(&self.ready, b"").expect("write ready marker");
         let status = block_on(self.process.wait()).expect("wait for package worker");
         let rendered = match (status.code(), status.signal()) {
             (Some(code), _) => format!("code:{code}"),
@@ -151,6 +158,7 @@ fn scheduler_signal_helper() {
 
 fn run_scheduler_round(directory: &Path, round: usize, mode: &str, signal: i32) {
     let ready = directory.join(format!("ready-{round}"));
+    let armed = directory.join(format!("armed-{round}"));
     let term_seen = directory.join(format!("term-{round}"));
     let worker_pid = directory.join(format!("worker-{round}.pid"));
     let exit_status = directory.join(format!("exit-{round}"));
@@ -172,7 +180,7 @@ while :; do sleep 1; done
         .arg("-c")
         .arg(script)
         .arg("diverge-signal-worker")
-        .arg(&ready)
+        .arg(&armed)
         .arg(&term_seen)
         .arg(&worker_pid)
         .spawn_controlled(&process_control)
@@ -181,6 +189,8 @@ while :; do sleep 1; done
     let mut factory = move |_cpv: &str, _cancellation| {
         ScheduledTask::new(Box::new(WaitingSpawner {
             process: process.take().expect("one scheduled package"),
+            armed: armed.clone(),
+            ready: ready.clone(),
             exit_status: exit_status.clone(),
         }))
         .with_process_control(process_control.clone())
@@ -232,6 +242,9 @@ fn run_parent(mode: &str, signals: &[i32]) {
     let status = wait_child(&mut child, Duration::from_secs(30));
     if status.is_none() {
         let _ = send_signal(child.id(), SIGKILL);
+    }
+    // A helper that failed or hung left its workers' groups running.
+    if !status.is_some_and(|status| status.success()) {
         cleanup_worker_groups(directory.path(), signals.len());
     }
     assert!(
@@ -255,8 +268,11 @@ fn run_parent(mode: &str, signals: &[i32]) {
 fn assert_prior_handlers_restored() {
     let before_int = PRIOR_SIGINT.load(Ordering::Acquire);
     let before_term = PRIOR_SIGTERM.load(Ordering::Acquire);
-    send_signal(std::process::id(), SIGINT).expect("raise SIGINT");
-    send_signal(std::process::id(), SIGTERM).expect("raise SIGTERM");
+    // raise(3), not kill(getpid()): the runtime's threads could take a
+    // process-directed signal after this check; raise runs the handler on
+    // this thread before it returns.
+    raise_signal(SIGINT);
+    raise_signal(SIGTERM);
     assert_eq!(PRIOR_SIGINT.load(Ordering::Acquire), before_int + 1);
     assert_eq!(PRIOR_SIGTERM.load(Ordering::Acquire), before_term + 1);
 }
@@ -294,6 +310,15 @@ fn set_signal_handler(signal: i32, handler: usize) -> usize {
     }
     // SAFETY: the handler uses the C ABI and only lock-free atomics.
     unsafe { libc_signal(signal, handler) }
+}
+
+fn raise_signal(signal: i32) {
+    unsafe extern "C" {
+        #[link_name = "raise"]
+        fn libc_raise(signal: i32) -> i32;
+    }
+    // SAFETY: a valid signal number; the installed handler is async-signal-safe.
+    assert_eq!(unsafe { libc_raise(signal) }, 0, "raise signal {signal}");
 }
 
 fn send_signal(pid: u32, signal: i32) -> std::io::Result<()> {

@@ -5,8 +5,6 @@
 # process deadlines) and fail at random when several workers build at once;
 # a test binary that failed is run again, alone and single-threaded, up to
 # twice, and fails the suite only when every rerun fails too.
-# (scheduler_signal_integration's repeated-handler test also fails about one
-# run in four on an idle machine: a signal race worth its own look.)
 set -u
 # Several workers test at once: each test binary gets a few threads, not one per core.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
