@@ -273,13 +273,23 @@ fn blockers_and_intersects_match_representative_portage_cases() {
     }
 }
 
+/// An atom, the other package's USE and IUSE, the parent's USE, and the
+/// violated atom.
+type ViolatedCase<'a> = (
+    &'a str,
+    &'a [&'a str],
+    &'a [&'a str],
+    Option<&'a [&'a str]>,
+    &'a str,
+);
+
 /// `Atom.violated_conditionals` (test_atom.py `test_violated_conditionals`,
 /// the cases with a parent USE or no conditionals): the USE dependency items
 /// a package with `other_use` and the given IUSE does not satisfy, as the
 /// slot conflict handler reads them.
 #[test]
 fn violated_conditionals_match_portage() {
-    let cases: &[(&str, &[&str], &[&str], Option<&[&str]>, &str)] = &[
+    let cases: &[ViolatedCase] = &[
         ("dev-libs/A", &["foo"], &["foo"], None, "dev-libs/A"),
         ("dev-libs/A[foo]", &[], &["foo"], None, "dev-libs/A[foo]"),
         ("dev-libs/A[foo]", &["foo"], &["foo"], None, "dev-libs/A"),

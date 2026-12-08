@@ -324,7 +324,7 @@ fn textwrap(text: &str, width: usize) -> Vec<String> {
         let space = chunk.starts_with(' ');
         if line.len() + chunk.len() > width && !line.is_empty() {
             lines.push(line.trim_end().to_string());
-            line = String::new();
+            line.clear();
         }
         if space && line.is_empty() {
             continue;
