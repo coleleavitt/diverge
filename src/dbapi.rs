@@ -1096,16 +1096,18 @@ impl PackageDb {
             self.load_all();
             self.cpv_order
                 .iter()
-                .filter(|cpv| self.cpv_matches_atom(cpv, atom))
-                .cloned()
+                .filter_map(|cpv| self.selected_candidate(cpv))
+                .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
+                .map(|candidate| candidate.identity.cpv.clone())
                 .collect::<Vec<_>>()
         } else {
             let cpvs = self.by_cp.get(&atom.cp());
             self.preload(cpvs.into_iter().flatten().map(String::as_str));
             cpvs.into_iter()
                 .flatten()
-                .filter(|cpv| self.cpv_matches_atom(cpv, atom))
-                .cloned()
+                .filter_map(|cpv| self.selected_candidate(cpv))
+                .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
+                .map(|candidate| candidate.identity.cpv.clone())
                 .collect::<Vec<_>>()
         };
         matched.sort_by(|a, b| cpv_cmp(a, b));
@@ -1116,21 +1118,7 @@ impl PackageDb {
     /// the same answer as `match_atom(atom).contains(cpv)` (every match
     /// operator also checks the candidate's cp), without loading the
     /// metadata of the other versions of the atom's package.
-    ///
-    /// An atom naming a repository (`::repo`) matches the cpv when that
-    /// repository's copy matches, as `portdbapi.xmatch` lists the cpvs of
-    /// that repository's tree (`cp_list(mytree=...)`) whichever copy the
-    /// cpv-keyed queries show.
     pub fn cpv_matches_atom(&self, cpv: &str, atom: &Atom) -> bool {
-        if atom.repo.is_some() {
-            return self
-                .by_cpv
-                .get(cpv)
-                .into_iter()
-                .flatten()
-                .filter_map(|index| self.entries[*index].get())
-                .any(|candidate| candidate_matches(atom, candidate.as_candidate()));
-        }
         self.selected_candidate(cpv)
             .is_some_and(|candidate| candidate_matches(atom, candidate.as_candidate()))
     }

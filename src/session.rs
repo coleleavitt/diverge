@@ -1989,6 +1989,16 @@ impl Session {
             })
             .filter(|atom| atom.repo.is_some())
             .collect();
+        // The copy each repo-qualified argument atom matches, the first atom
+        // (and the highest-priority copy) winning.
+        let mut in_repo_atoms: BTreeMap<&str, &crate::dbapi::PackageCandidate> = BTreeMap::new();
+        for atom in &repo_atoms {
+            for candidate in available.match_candidates(atom).into_iter().rev() {
+                in_repo_atoms
+                    .entry(candidate.identity.cpv.as_str())
+                    .or_insert(candidate);
+            }
+        }
         let installed = PackageDb::new();
         let resolver = Resolver::new(available, &installed, self.resolve_params(request));
         let mut preferred = Vec::new();
@@ -2001,17 +2011,13 @@ impl Session {
                 continue;
             }
             // candidates_for_cpv lists the lowest repository priority first.
-            let in_repo = repo_atoms.iter().find_map(|atom| {
-                candidates.iter().rev().find(|candidate| {
-                    candidate.identity.repository == atom.repo
-                        && available.cpv_matches_atom(cpv, atom)
-                })
-            });
+            let in_repo = in_repo_atoms.get(cpv.as_str()).copied();
             let chosen = in_repo.or_else(|| {
                 candidates
                     .iter()
                     .rev()
                     .find(|candidate| resolver.ebuild_copy_visible(cpv, &candidate.metadata))
+                    .copied()
             });
             if let Some(candidate) = chosen {
                 preferred.push(candidate.identity.clone());
