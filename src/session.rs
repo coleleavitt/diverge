@@ -7746,22 +7746,19 @@ impl Session {
     }
 
     /// The environment SessionEbuildSpawner::run_phase gives a package's
-    /// phases: its context's, the session's (`session_environment`), then
-    /// its package.env and config.setcpv settings. None when package.env
-    /// fails, as the phases did then.
+    /// pkg_setup, built by the same SessionPhaseEnvironment::configure (the
+    /// configuration, its context's, the session's `session_environment`,
+    /// then its package.env and config.setcpv settings). None when
+    /// package.env fails, as the phases did then.
     fn package_phase_environment(
         &self,
         context: &crate::executor::PhaseContext,
         session_environment: BTreeMap<String, String>,
     ) -> Option<BTreeMap<String, String>> {
-        let mut environment = context.environment(crate::executor::Phase::PkgSetup);
-        environment.extend(session_environment);
-        let package_environments = self
-            .package_phase_environments()
-            .map_err(|error| error.to_string());
-        apply_package_phase_environment(&mut environment, &package_environments)
+        let phase = crate::executor::Phase::PkgSetup;
+        self.session_phase_environment(session_environment)
+            .configure(phase, &context.environment(phase))
             .ok()
-            .map(|()| environment)
     }
 
     fn fail_clean_enabled(&self, options: &EmergeOptions) -> bool {
