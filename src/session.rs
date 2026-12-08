@@ -4764,16 +4764,14 @@ impl Session {
         }
     }
 
-    /// An action's output with the news check around it: run_action's,
-    /// before it, without --pretend; the pretend display's, after it, with
-    /// --pretend (the check pretend_streams_status makes). Either way the
-    /// update creates the news state directory, as emerge's does.
-    fn with_action_news(&self, request: &EmergeRequest, output: String) -> String {
-        let news = self.run_action_news();
+    /// An action's output with post_emerge's news check after it under
+    /// --pretend (the check pretend_streams_status makes); without
+    /// --pretend, `merge_action_streams` ran run_action's check before it.
+    fn with_pretend_news(&self, request: &EmergeRequest, output: String) -> String {
         if request.options.pretend {
-            format!("{output}{news}")
+            output + &self.run_action_news()
         } else {
-            format!("{news}{output}")
+            output
         }
     }
 
@@ -4796,7 +4794,6 @@ impl Session {
         } else {
             self.updated_config_notice()
         };
-        let pre_news = self.run_action_news();
         let changed_deps_report = self.changed_deps_report(request);
         let mut request = request.clone();
         let request = &mut request;
@@ -4865,7 +4862,7 @@ impl Session {
         if vdb_changed {
             output.push_str(&self.run_action_news());
         }
-        (format!("{cfg_notice}{pre_news}{output}"), stderr, failed)
+        (format!("{cfg_notice}{output}"), stderr, failed)
     }
 
     /// The Scheduler's "Emerging", "Installing" and "Completed" lines of each
@@ -5634,8 +5631,24 @@ impl Session {
     /// Runs a merge action, keeping emerge's split between the report on
     /// stdout and the resolution problems it writes to stderr, plus the exit
     /// status when the action decides it (`None`: derived from the output).
+    /// run_action's merge branch: without --pretend the news check runs
+    /// before action_build ("GLEP 42 says to display news *after* an emerge
+    /// --pretend", actions.py:4536-4560), so its output comes first, before
+    /// action_build's own chk_updated_cfg_files. With --pretend, post_emerge
+    /// shows the news after the display (post_emerge.py:112-117).
     fn merge_action_streams(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
-        self.merge_action_streams_inner(request)
+        let mut news = if request.options.pretend {
+            String::new()
+        } else {
+            self.run_action_news()
+        };
+        if request.options.ask.is_yes() && !request.options.pretend {
+            // The --ask path prints its pretend display before it returns.
+            print!("{news}");
+            news.clear();
+        }
+        let (stdout, stderr, status) = self.merge_action_streams_inner(request);
+        (news + &stdout, stderr, status)
     }
 
     /// `chk_updated_cfg_files(EROOT, ["/etc/portage"])`, which action_build
@@ -5683,7 +5696,7 @@ impl Session {
         let stdout = if request.options.autounmask_only.is_yes() {
             let unsupported = self.unsupported_merge_options(request, false);
             if unsupported.is_empty() {
-                self.with_action_news(request, self.autounmask_only_action(request))
+                self.with_pretend_news(request, self.autounmask_only_action(request))
             } else {
                 format!(
                     "!!! The following merge option(s) are parsed but not yet wired for execution: {}\n",
@@ -5691,9 +5704,9 @@ impl Session {
                 )
             }
         } else if is_empty_resume_request(request) && self.saved_resume_is_empty() {
-            // The news check runs even when action_build finds nothing to
-            // resume.
-            self.with_action_news(request, nothing_to_resume())
+            // post_emerge's news check runs even when action_build finds
+            // nothing to resume.
+            self.with_pretend_news(request, nothing_to_resume())
         } else if let Some(report) = self.resume_fetch_report(request) {
             report
         } else if is_resume_pretend_request(request) {

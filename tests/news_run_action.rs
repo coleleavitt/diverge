@@ -106,3 +106,24 @@ fn autounmask_only_runs_the_news_check() {
     assert!(notice < calculating, "{stdout}");
     assert!(root.join("var/lib/gentoo/news").is_dir());
 }
+
+/// Without --pretend, run_action's news check comes before action_build,
+/// which starts with chk_updated_cfg_files(EROOT, ["/etc/portage"])
+/// (actions.py:4536-4560 then :441); both print to stdout.
+#[test]
+fn news_check_comes_before_action_builds_config_file_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = tree(root);
+    write(
+        &root.join("etc/portage/._cfg0000_make.conf"),
+        b"FEATURES=news\n",
+    );
+    let (stdout, _, _) =
+        session.dispatch_streams_status(&diverge::parse(["app-misc/missing"]).unwrap());
+    let notice = stdout.find(NOTICE).unwrap_or_else(|| panic!("{stdout}"));
+    let important = stdout
+        .find("* IMPORTANT: config file")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(notice < important, "{stdout}");
+}
