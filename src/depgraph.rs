@@ -2215,6 +2215,10 @@ struct GraphBuilder<'a> {
     /// versions, which stay fixed for the pass (Portage's
     /// `_highest_pkg_cache`).
     selections: RefCell<HashMap<AtomKey, Option<String>>>,
+    /// `final_graph_needs` per installed cpv, with the selection size.
+    graph_needs: RefCell<HashMap<String, (usize, bool)>>,
+    /// `final_package_db` with the selection size it was built for.
+    final_db: RefCell<Option<(usize, Rc<PackageDb>)>>,
     /// `wants_reinstall` under the same pins and rejected versions.
     reinstalls: RefCell<HashMap<AtomKey, bool>>,
     /// Portage's BacktrackParameter.slot_operator_replace_installed: the
@@ -4824,6 +4828,8 @@ impl<'a> Resolver<'a> {
             rejected_versions: rejected_versions.clone(),
             selections: RefCell::default(),
             reinstalls: RefCell::default(),
+            final_db: RefCell::default(),
+            graph_needs: RefCell::default(),
             replace_installed: replace_installed.clone(),
             constraints_by_slot: BTreeMap::new(),
             soname_requirements: Vec::new(),
@@ -8527,6 +8533,20 @@ impl GraphBuilder<'_> {
     /// reach) is satisfied through it: it is the best match of an atom on the
     /// branch each `|| ( ... )` keeps.
     fn final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
+        let size = self.selected.len();
+        if let Some((cached_size, needed)) = self.graph_needs.borrow().get(installed)
+            && *cached_size == size
+        {
+            return Ok(*needed);
+        }
+        let needed = self.walk_final_graph_needs(installed)?;
+        self.graph_needs
+            .borrow_mut()
+            .insert(installed.to_string(), (size, needed));
+        Ok(needed)
+    }
+
+    fn walk_final_graph_needs(&self, installed: &str) -> Result<bool, ResolveFailure> {
         let final_db = self.final_package_db();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut frontier: Vec<String> = Vec::new();
@@ -8614,7 +8634,21 @@ impl GraphBuilder<'_> {
         Ok(false)
     }
 
-    fn final_package_db(&self) -> PackageDb {
+    /// The installed packages the selection does not replace plus the
+    /// selected packages with their USE, built once per selection size
+    /// (`selected` only grows, and nothing else it reads changes in a pass).
+    fn final_package_db(&self) -> Rc<PackageDb> {
+        if let Some((size, final_db)) = &*self.final_db.borrow()
+            && *size == self.selected.len()
+        {
+            return Rc::clone(final_db);
+        }
+        let final_db = Rc::new(self.build_final_package_db());
+        *self.final_db.borrow_mut() = Some((self.selected.len(), Rc::clone(&final_db)));
+        final_db
+    }
+
+    fn build_final_package_db(&self) -> PackageDb {
         let replaced_slots: BTreeSet<SlotKey> = self
             .selected
             .iter()
