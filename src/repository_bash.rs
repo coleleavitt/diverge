@@ -13,7 +13,10 @@ use std::time::Duration;
 use crate::executor::spawn::{SpawnCommand, StderrMode};
 use crate::repository::RepositoryError;
 
-const WALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A backstop only: the CPU-time limit (`__dv_limit -t` in the driver) is
+/// what bounds a depend phase, so a loaded machine gets the same answer as
+/// an idle one. Portage has no limit at all.
+const WALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PROTOCOL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const PROTOCOL_HEADER: &[u8] = b"DIVERGE-METADATA-1\0";
@@ -514,7 +517,7 @@ __dv_limit -c 0
 __dv_limit -f 4096
 __dv_limit -n 64
 __dv_limit -s 8192
-__dv_limit -t 2
+__dv_limit -t 30
 __dv_limit -u 32
 __dv_limit -v 262144
 unset -f __dv_limit
@@ -1122,6 +1125,9 @@ inherit() {
 			done
 		fi
 		__dv_append_unique __dv_inherited "${ECLASS}"
+		# ebuild.sh inherit: an eclass is in INHERITED as soon as it is
+		# sourced, so a later eclass of the chain can test for it.
+		contains_word "${ECLASS}" "${INHERITED-}" || INHERITED+=" ${ECLASS}"
 		(( ECLASS_DEPTH == 0 )) && __dv_append_unique __dv_explicit "${ECLASS}"
 
 		shift
@@ -1151,7 +1157,6 @@ fi
 (( __dv_eapi_number >= 7 )) || unset BDEPEND
 (( __dv_eapi_number >= 8 )) || unset IDEPEND
 (( __dv_eapi_number >= 4 )) || unset REQUIRED_USE
-SLOT=${SLOT:-0}
 
 DEFINED_PHASES=
 for phase in src_compile pkg_config src_configure pkg_info src_install pkg_nofetch pkg_postinst pkg_postrm pkg_preinst src_prepare pkg_prerm pkg_pretend pkg_setup src_test src_unpack; do

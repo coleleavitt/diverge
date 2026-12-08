@@ -5194,10 +5194,10 @@ impl<'a> Resolver<'a> {
         let installed_alternative = !self.params.emptytree
             && self
                 .installed
-                .cpv_all()
+                .cp_list(&slot_key.0)
                 .iter()
                 .any(|cpv| package_slot_key(self.installed, cpv) == *slot_key && other(cpv));
-        let available_alternative = self.available.cpv_all().iter().any(|cpv| {
+        let available_alternative = self.available.cp_list(&slot_key.0).iter().any(|cpv| {
             package_slot_key(self.available, cpv) == *slot_key
                 && other(cpv)
                 && self
@@ -5280,7 +5280,7 @@ impl<'a> Resolver<'a> {
         constraints: &[ProviderConstraint],
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) -> Option<String> {
-        let mut candidates = self.available.cpv_all();
+        let mut candidates = self.available.cp_list(&slot_key.0);
         candidates.retain(|cpv| package_slot_key(self.available, cpv) == *slot_key);
         candidates.retain(|cpv| {
             self.available
@@ -7960,6 +7960,7 @@ impl GraphBuilder<'_> {
             self.resolver
                 .installed
                 .cp_list(&slot_key.0)
+                .iter()
                 .any(|installed| {
                     package_slot_key(self.resolver.installed, installed) == slot_key
                         && crate::version::cpv_cmp(installed, &candidate)
@@ -8827,22 +8828,19 @@ impl GraphBuilder<'_> {
                         continue;
                     }
 
-                    // The highest installed package of the cp in that slot:
-                    // the last match in cpv_all's ascending order.
                     let old_child = self
                         .resolver
                         .installed
                         .cp_list(&source_atom.cp())
-                        .filter(|cpv| {
+                        .into_iter()
+                        .rfind(|cpv| {
                             self.resolver
                                 .installed
                                 .metadata(cpv)
                                 .and_then(|metadata| metadata.slot.as_deref())
                                 .unwrap_or("0")
                                 == installed_slot
-                        })
-                        .max_by(|left, right| crate::version::cpv_cmp(left, right))
-                        .map(str::to_string);
+                        });
                     let child_downgrade = old_child.as_ref().is_some_and(|old| {
                         crate::version::cpv_cmp(&child, old) == std::cmp::Ordering::Less
                             && !self.resolver.is_masked(old)

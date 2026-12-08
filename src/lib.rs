@@ -162,9 +162,15 @@ where
     }
 
     // Configured defaults cannot redirect the session selected by explicit argv.
-    let session = session::Session::load(&config_root, &eroot)
-        .map_err(RunError::Session)?
-        .with_eprefix(eprefix);
+    let session = session::Session::load_with_depcachedir(
+        &config_root,
+        &eroot,
+        std::env::var_os("PORTAGE_DEPCACHEDIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+    )
+    .map_err(RunError::Session)?
+    .with_eprefix(eprefix);
     let default_opts = session
         .variables
         .get("EMERGE_DEFAULT_OPTS")

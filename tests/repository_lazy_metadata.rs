@@ -52,6 +52,23 @@ fn tree(root: &Path) {
     }
 }
 
+/// `cp_list` (portdbapi.cp_list) reads one package's versions; the
+/// resolver's slot-conflict feedback uses it instead of the whole tree.
+#[test]
+fn cp_list_reads_only_that_package() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(dir.path());
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    assert_eq!(
+        session.available.cp_list("sys-apps/alpha"),
+        ["sys-apps/alpha-1", "sys-apps/alpha-2"]
+    );
+    assert!(session.available.cp_list("sys-apps/missing").is_empty());
+    for cpv in ["sys-libs/beta-1", "sys-libs/gamma-3", "media-gfx/delta-0.5"] {
+        assert!(session.available.is_pending(cpv), "{cpv} read by cp_list");
+    }
+}
+
 #[test]
 fn pretend_nodeps_reads_only_the_argument_package() {
     let dir = tempfile::tempdir().unwrap();

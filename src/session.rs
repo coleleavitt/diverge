@@ -450,13 +450,30 @@ impl Session {
         config_root: impl AsRef<Path>,
         eroot: impl AsRef<Path>,
     ) -> Result<Self, SessionError> {
+        Self::load_with_depcachedir(config_root, eroot, None)
+    }
+
+    /// [`Session::load`] with `PORTAGE_DEPCACHEDIR` taken from the
+    /// environment, which overrides make.conf as in Portage's config.
+    ///
+    /// Without either, the dependency cache is `${EROOT}/var/cache/edb/dep`.
+    /// Portage uses `${EPREFIX}/var/cache/edb/dep` and moves under ROOT only
+    /// when that is not writable; diverge always stays under ROOT, so a run
+    /// against a separate ROOT never writes the host's cache. Either location
+    /// changes only which ebuilds are regenerated, not the metadata.
+    pub fn load_with_depcachedir(
+        config_root: impl AsRef<Path>,
+        eroot: impl AsRef<Path>,
+        depcachedir: Option<PathBuf>,
+    ) -> Result<Self, SessionError> {
         let config_root = config_root.as_ref().to_path_buf();
         let eroot = eroot.as_ref().to_path_buf();
 
         let (profile, profile_paths) = load_profile(&config_root)?;
         let config = PortageConfig::load(&config_root, &profile_paths)
             .map_err(|error| SessionError::Config(error.to_string()))?;
-        let variables = config.variables.values.clone().into_iter().collect();
+        let variables: HashMap<String, String> =
+            config.variables.values.clone().into_iter().collect();
         let repos = repo_configs_from_typed(&config_root, &config);
         let profile = profile
             .map(|profile| {
@@ -481,7 +498,15 @@ impl Session {
             || PathBuf::from(crate::repository::DEFAULT_PORTAGE_TMPDIR),
             PathBuf::from,
         );
-        let available = load_repositories(&repos, root_role, &portage_tmpdir)?;
+        let depcachedir = depcachedir
+            .or_else(|| {
+                variables
+                    .get("PORTAGE_DEPCACHEDIR")
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| eroot.join("var/cache/edb/dep"));
+        let available = load_repositories(&repos, root_role, &portage_tmpdir, &depcachedir)?;
         let installed = vardb::load(vardb::vdb_path(&eroot))
             .map(|db| package_db_for_root(&db, root_role, crate::dbapi::DbKind::Installed))
             .map_err(|e| SessionError::Vardb(e.to_string()))?;
@@ -10517,6 +10542,7 @@ fn load_repositories(
     repos: &[RepoConfig],
     root_role: RootRole,
     portage_tmpdir: &Path,
+    depcachedir: &Path,
 ) -> Result<PackageDb, SessionError> {
     let indexed = repos.iter().enumerate().collect::<Vec<_>>();
     let loaded = crate::parallel::parallel_map(&indexed, |(index, repo)| {
@@ -10528,6 +10554,7 @@ fn load_repositories(
                     root_role,
                     i32::try_from(*index).unwrap_or(i32::MAX),
                     portage_tmpdir,
+                    Some(depcachedir),
                 )
                 .ok()
                 .map(|repository| repository.db)

@@ -8,6 +8,9 @@ use std::time::UNIX_EPOCH;
 
 use super::{MetadataBackend, RepositoryError};
 
+#[path = "repository_depcache.rs"]
+mod depcache;
+
 const ALWAYS_INCREMENTAL: &[&str] = &[
     "IUSE",
     "REQUIRED_USE",
@@ -120,6 +123,9 @@ struct EclassProvenance {
     name: String,
     md5: String,
     mtime_ns: u128,
+    /// The `eclass` directory the eclass was found in (Portage's
+    /// `hashed_path.eclass_dir`).
+    dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -130,9 +136,15 @@ struct SourceProvenance {
 }
 
 impl EvaluatedMetadata {
-    pub(super) fn vars(&self) -> HashMap<String, String> {
+    /// The variables this metadata reads as. A dependency cache entry drops
+    /// empty values, so they are dropped here too, and a cache hit and a
+    /// fresh evaluation describe the package the same way. (Variables the
+    /// entry does not store at all, such as an ebuild's own CHOST, are kept
+    /// as before.)
+    pub(super) fn entry_vars(&self) -> HashMap<String, String> {
         self.vars
             .iter()
+            .filter(|(key, value)| !(value.is_empty() && CACHE_KEYS.contains(&key.as_str())))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     }
@@ -220,6 +232,7 @@ pub(super) struct MetadataCache {
     portage_tmpdir: PathBuf,
     canonical_root: Mutex<Option<PathBuf>>,
     lookup: Mutex<Option<EclassLookup>>,
+    depcache: Option<depcache::DepCache>,
 }
 
 impl MetadataCache {
@@ -230,6 +243,88 @@ impl MetadataCache {
             portage_tmpdir: portage_tmpdir.to_path_buf(),
             canonical_root: Mutex::new(None),
             lookup: Mutex::new(None),
+            depcache: None,
+        }
+    }
+
+    /// A cache that also reads and writes Portage's dependency cache under
+    /// `depcachedir` (`PORTAGE_DEPCACHEDIR`), so emerge and diverge reuse
+    /// each other's entries.
+    pub(super) fn with_depcache(mut self, depcachedir: &Path) -> Self {
+        self.depcache = self
+            .canonical_root()
+            .ok()
+            .and_then(|root| depcache::DepCache::new(depcachedir, &root));
+        self
+    }
+
+    /// `portdbapi._pull_valid_cache` after the pregenerated cache: the
+    /// dependency cache entry of `<category>/<pf>`, when its EAPI is
+    /// supported and `validate_entry` accepts it (the ebuild's md5 and the
+    /// md5 of every eclass it inherited still match), as metadata variables.
+    pub(super) fn depcache_vars(
+        &self,
+        ebuild_path: &Path,
+        category: &str,
+        pf: &str,
+    ) -> Option<HashMap<String, String>> {
+        self.valid_entry(self.depcache.as_ref()?, ebuild_path, category, pf)
+    }
+
+    fn valid_entry(
+        &self,
+        cache: &depcache::DepCache,
+        ebuild_path: &Path,
+        category: &str,
+        pf: &str,
+    ) -> Option<HashMap<String, String>> {
+        let entry = cache.read(category, pf)?;
+        let mut values = entry.values;
+        let eapi = values.get("EAPI").map_or("", |eapi| eapi.trim());
+        let eapi = if eapi.is_empty() { "0" } else { eapi }.to_string();
+        supported_eapi_number(&eapi)?;
+        values.insert("EAPI".to_string(), eapi);
+        let canonical_root = self.canonical_root().ok()?;
+        let ebuild = read_contained(&canonical_root, ebuild_path).ok()?;
+        if md5(&ebuild.content) != entry.ebuild_md5 {
+            return None;
+        }
+        let lookup = self.lookup(canonical_root).ok()?;
+        for (name, expected) in &entry.eclasses {
+            let (root, path) = lookup.find(name).ok()??;
+            if lookup.memo.read(&root.path, &path).ok()?.md5 != *expected {
+                return None;
+            }
+        }
+        // porttree._aux_get_return: INHERITED is the cached eclasses' names.
+        values.insert(
+            "INHERITED".to_string(),
+            entry
+                .eclasses
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        Some(values)
+    }
+
+    /// `portdbapi._write_cache` after `EbuildMetadataPhase`: stores freshly
+    /// evaluated metadata in the dependency cache (a no-op without one).
+    pub(super) fn store_depcache(&self, category: &str, pf: &str, metadata: &EvaluatedMetadata) {
+        let Some(depcache) = &self.depcache else {
+            return;
+        };
+        let supported = metadata
+            .vars
+            .get("EAPI")
+            .is_some_and(|eapi| supported_eapi_number(eapi).is_some());
+        if supported {
+            depcache.write(
+                category,
+                pf,
+                &depcache::entry_body(&metadata.vars, &metadata.eclasses, &metadata.ebuild_md5),
+            );
         }
     }
 
@@ -467,6 +562,7 @@ fn evaluate_bash(
             name: name.to_string(),
             md5: source.md5.clone(),
             mtime_ns: source.mtime_ns,
+            dir: root.path.join("eclass"),
         });
     }
     for name in vars
@@ -482,8 +578,6 @@ fn evaluate_bash(
             ));
         }
     }
-    vars.entry("SLOT".to_string())
-        .or_insert_with(|| "0".to_string());
     for key in CACHE_KEYS {
         if let Some(value) = vars.get_mut(*key) {
             *value = normalize(value);
@@ -1897,12 +1991,24 @@ impl Evaluator {
             self.save_local(&name);
             return self.handle_declaration(arguments, path, line);
         }
-        if let Some((name, append, rhs)) = assignment(arguments)
-            && rhs.trim_start().starts_with('(')
-        {
-            self.save_local(name);
-            let values = array_assignment_value(rhs, &mut self.vars, &self.arrays, path, line)?;
-            self.assign_array(name, append, values, path, line)?;
+        let raw_words = top_level_words(arguments)
+            .ok_or_else(|| metadata_error(path, line, "unbalanced local arguments"))?;
+        let is_array = |raw: &str| assignment(raw).is_some_and(|(_, _, rhs)| rhs.starts_with('('));
+        if raw_words.iter().any(|raw| is_array(raw)) {
+            // `local stable=() unstable=()` (llvm-r1.eclass): one assignment
+            // per word, each array literal kept whole.
+            for raw in raw_words {
+                if let Some((name, append, rhs)) = assignment(raw)
+                    && rhs.starts_with('(')
+                {
+                    self.save_local(name);
+                    let values =
+                        array_assignment_value(rhs, &mut self.vars, &self.arrays, path, line)?;
+                    self.assign_array(name, append, values, path, line)?;
+                } else {
+                    self.handle_local(raw, path, line)?;
+                }
+            }
             return Ok(true);
         }
         let words = shell_words(arguments, path, line)?;
@@ -2603,6 +2709,7 @@ impl Evaluator {
             });
         };
         let source = self.lookup.memo.read(&root.path, &path)?;
+        let eclass_dir = root.path.join("eclass");
         self.account_sourced_file(&path, source.content.len())?;
         let digest = source.md5.clone();
         let content = String::from_utf8_lossy(&source.content).into_owned();
@@ -2650,10 +2757,14 @@ impl Evaluator {
         result?;
 
         if self.loaded_eclasses.insert(name.to_string()) {
+            // ebuild.sh inherit: INHERITED lists each eclass as soon as it
+            // is sourced, so a later eclass of the chain can test for it.
+            append_word(self.vars.entry("INHERITED".to_string()).or_default(), name);
             self.inherited.push(EclassProvenance {
                 name: name.to_string(),
                 md5: digest,
                 mtime_ns: source.mtime_ns,
+                dir: eclass_dir,
             });
         }
         Ok(())
@@ -2786,9 +2897,6 @@ impl Evaluator {
 
     fn finish(mut self, ebuild_md5: String) -> Result<EvaluatedMetadata, RepositoryError> {
         self.vars.retain(|key, _| !key.starts_with('\0'));
-        self.vars
-            .entry("SLOT".to_string())
-            .or_insert_with(|| "0".to_string());
 
         if self.eapi_number <= 3 && !self.vars.contains_key("RDEPEND") {
             let depend = self.vars.get("DEPEND").cloned().unwrap_or_default();
@@ -3770,6 +3878,13 @@ fn evaluate_condition(
     if let Some(expression) = arithmetic_body(input) {
         return Ok(expanded_arithmetic_value(expression, vars, arrays, path, line)? != 0);
     }
+    if input.trim_start().starts_with("[[") && partly_quoted_glob(input) {
+        return Err(metadata_error(
+            path,
+            line,
+            "partly quoted patterns are unsupported",
+        ));
+    }
     let mut words = shell_words(input, path, line)?
         .into_iter()
         .map(|word| {
@@ -3852,6 +3967,44 @@ fn evaluate_condition(
         }
     };
     Ok(result != negate)
+}
+
+/// Whether a word of `input` has both quoted parts and an unquoted glob
+/// character, like `"${PV}"*`: bash matches the quoted parts literally and
+/// the rest as a pattern, which [`evaluate_test_expression`] does not model
+/// (it treats a word as all pattern or all literal).
+fn partly_quoted_glob(input: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    let (mut quoted_part, mut glob) = (false, false);
+    for current in input.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, current) {
+            (Some(open), _) if current == open => quote = None,
+            (Some('"'), '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\\') => {
+                escaped = true;
+                quoted_part = true;
+            }
+            (None, '\'' | '"') => {
+                quote = Some(current);
+                quoted_part = true;
+            }
+            (None, '*' | '?' | '[') => glob = true,
+            (None, _) if current.is_whitespace() => {
+                if quoted_part && glob {
+                    return true;
+                }
+                (quoted_part, glob) = (false, false);
+            }
+            (None, _) => {}
+        }
+    }
+    quoted_part && glob
 }
 
 fn evaluate_test_expression(
@@ -4670,6 +4823,7 @@ fn array_at_word(
     if !valid_variable_name(name) {
         return Ok(None);
     }
+    refuse_associative_listing(name, arrays, path, line)?;
     if indices {
         if !operator.is_empty() {
             return Err(metadata_error(
@@ -4712,6 +4866,30 @@ fn array_at_word(
         }
     }
     Ok(Some(values))
+}
+
+/// Bash lists an associative array's keys and values in its hash table's
+/// order, which this evaluator does not model (it keeps them sorted). A
+/// listing of more than one element is refused, so the Bash backend
+/// evaluates the ebuild instead.
+fn refuse_associative_listing(
+    name: &str,
+    arrays: &ShellArrays,
+    path: &Path,
+    line: usize,
+) -> Result<(), RepositoryError> {
+    if arrays
+        .associative
+        .get(name)
+        .is_some_and(|array| array.len() > 1)
+    {
+        return Err(metadata_error(
+            path,
+            line,
+            "listing an associative array is unsupported",
+        ));
+    }
+    Ok(())
 }
 
 fn array_values(
@@ -4918,6 +5096,69 @@ fn array_index(
     Ok(index as usize)
 }
 
+/// `input` split at unquoted whitespace outside parentheses, so an array
+/// literal stays one word; `None` when quotes or parentheses do not balance.
+fn top_level_words(input: &str) -> Option<Vec<&str>> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (index, current) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        let boundary = quote.is_none() && depth == 0 && current.is_whitespace();
+        if boundary {
+            if let Some(begin) = start.take() {
+                words.push(&input[begin..index]);
+            }
+            continue;
+        }
+        start.get_or_insert(index);
+        match (quote, current) {
+            (Some(open), _) if current == open => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(current),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.checked_sub(1)?,
+            (None, _) => {}
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&input[begin..]);
+    }
+    (quote.is_none() && depth == 0 && !escaped).then_some(words)
+}
+
+/// The inside of an array literal `( ... )` that spans all of `rhs`. `None`
+/// when the literal closes before the end, as in `local a=() b=()`, whose
+/// rest is a second assignment, not more elements.
+fn array_literal_inner(rhs: &str) -> Option<&str> {
+    let inner = rhs.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for current in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, current) {
+            (Some(open), _) if current == open => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(current),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.checked_sub(1)?,
+            (None, _) => {}
+        }
+    }
+    (quote.is_none() && depth == 0).then_some(inner)
+}
+
 fn array_assignment_value(
     rhs: &str,
     vars: &mut BTreeMap<String, String>,
@@ -4925,8 +5166,7 @@ fn array_assignment_value(
     path: &Path,
     line: usize,
 ) -> Result<Vec<String>, RepositoryError> {
-    let rhs = rhs.trim();
-    let Some(inner) = rhs.strip_prefix('(').and_then(|rhs| rhs.strip_suffix(')')) else {
+    let Some(inner) = array_literal_inner(rhs) else {
         return Err(metadata_error(
             path,
             line,
@@ -4954,8 +5194,7 @@ fn associative_array_assignment_value(
     path: &Path,
     line: usize,
 ) -> Result<BTreeMap<String, String>, RepositoryError> {
-    let rhs = rhs.trim();
-    let Some(inner) = rhs.strip_prefix('(').and_then(|rhs| rhs.strip_suffix(')')) else {
+    let Some(inner) = array_literal_inner(rhs) else {
         return Err(metadata_error(
             path,
             line,
@@ -6250,6 +6489,7 @@ fn expand_parameter(
             .or_else(|| indirect.strip_suffix("[*]"))
             && valid_variable_name(name)
         {
+            refuse_associative_listing(name, arrays, path, line)?;
             let indices = if let Some(array) = arrays.get(name) {
                 array.keys().map(usize::to_string).collect::<Vec<_>>()
             } else if let Some(array) = arrays.associative.get(name) {
@@ -6308,6 +6548,9 @@ fn expand_parameter(
     } else {
         parse_parameter_target(expression, vars, arrays, path, line)?
     };
+    if let ParameterTarget::All(name) = &target {
+        refuse_associative_listing(name, arrays, path, line)?;
+    }
     if let ParameterTarget::All(name) = &target
         && !rest.is_empty()
     {
