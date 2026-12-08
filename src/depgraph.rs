@@ -1880,8 +1880,8 @@ pub struct Resolver<'a> {
     visible_matches: RefCell<HashMap<(Atom, BTreeSet<String>), Rc<[String]>>>,
     /// `ebuild_visible` per available cpv.
     ebuild_visibility: RefCell<HashMap<String, bool>>,
-    /// `selected_use` per available cpv.
-    selected_uses: RefCell<HashMap<String, Option<Rc<BTreeSet<String>>>>>,
+    /// `effective_use_for` per available ebuild, keyed by cpv.
+    available_uses: RefCell<HashMap<String, Rc<BTreeSet<String>>>>,
     /// The slot of every installed package (`installed_slot_keys`).
     installed_slot_keys: std::cell::OnceCell<BTreeSet<SlotKey>>,
 }
@@ -2189,7 +2189,7 @@ impl<'a> Resolver<'a> {
             repository_masks: RefCell::new(HashMap::new()),
             visible_matches: RefCell::new(HashMap::new()),
             ebuild_visibility: RefCell::new(HashMap::new()),
-            selected_uses: RefCell::new(HashMap::new()),
+            available_uses: RefCell::new(HashMap::new()),
             installed_slot_keys: std::cell::OnceCell::new(),
         }
     }
@@ -2206,9 +2206,32 @@ impl<'a> Resolver<'a> {
     }
 
     /// `ResolveParams::effective_use_for`, with the package's USE policy
-    /// computed once per resolver.
-    fn effective_use_for(&self, cpv: &str, metadata: &PackageMetadata) -> BTreeSet<String> {
-        self.effective_use_with_overrides(cpv, metadata, self.params.use_overrides.get(cpv))
+    /// computed once per resolver, and the whole answer once per ebuild of
+    /// the available db (the resolver's params and db are fixed).
+    fn effective_use_for(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<BTreeSet<String>> {
+        let available = self
+            .available
+            .metadata(cpv)
+            .is_some_and(|stored| std::ptr::eq(stored, metadata));
+        if !available {
+            return Rc::new(self.effective_use_with_overrides(
+                cpv,
+                metadata,
+                self.params.use_overrides.get(cpv),
+            ));
+        }
+        if let Some(cached) = self.available_uses.borrow().get(cpv) {
+            return Rc::clone(cached);
+        }
+        let flags = Rc::new(self.effective_use_with_overrides(
+            cpv,
+            metadata,
+            self.params.use_overrides.get(cpv),
+        ));
+        self.available_uses
+            .borrow_mut()
+            .insert(cpv.to_string(), Rc::clone(&flags));
+        flags
     }
 
     /// `effective_use_for` with `overrides` in place of the params'
@@ -2526,22 +2549,15 @@ impl<'a> Resolver<'a> {
         self.selected_use_shared(cpv).map(|flags| (*flags).clone())
     }
 
-    /// [`Self::selected_use`], computed once per cpv.
+    /// [`Self::selected_use`], an ebuild's computed once per cpv.
     fn selected_use_shared(&self, cpv: &str) -> Option<Rc<BTreeSet<String>>> {
-        if let Some(cached) = self.selected_uses.borrow().get(cpv) {
-            return cached.clone();
-        }
-        let flags = self.available.metadata(cpv).map(|metadata| {
-            Rc::new(if is_binary_metadata(metadata) {
-                metadata.use_enabled.iter().cloned().collect()
+        self.available.metadata(cpv).map(|metadata| {
+            if is_binary_metadata(metadata) {
+                Rc::new(metadata.use_enabled.iter().cloned().collect())
             } else {
                 self.effective_use_for(cpv, metadata)
-            })
-        });
-        self.selected_uses
-            .borrow_mut()
-            .insert(cpv.to_string(), flags.clone());
-        flags
+            }
+        })
     }
 
     fn matching_available(&self, atom: &Atom) -> Vec<String> {
@@ -2802,16 +2818,23 @@ impl<'a> Resolver<'a> {
     }
 
     fn package_provided_satisfies(&self, atom: &Atom) -> bool {
-        if atom.blocker.is_some() {
+        if atom.blocker.is_some() || self.params.package_provided.is_empty() {
             return false;
         }
+        let wildcard = atom.category.contains('*') || atom.package.contains('*');
+        let cp = (atom.category.as_str(), atom.package.as_str());
+        let mut candidates = self.params.package_provided.iter().filter(|cpv| {
+            wildcard || crate::version::split_cpv_str(cpv).0.split_once('/') == Some(cp)
+        });
+        let Some(first) = candidates.next() else {
+            return false;
+        };
         let mut atom = atom.clone();
         atom.slot = None;
         atom.use_deps = None;
         atom.repo = None;
-        self.params
-            .package_provided
-            .iter()
+        std::iter::once(first)
+            .chain(candidates)
             .any(|cpv| PackageMetadata::default().matches_atom(cpv, &atom))
     }
 
@@ -3143,7 +3166,7 @@ impl<'a> Resolver<'a> {
         metadata: &PackageMetadata,
     ) -> Option<PolicyRejection> {
         let use_flags = if is_binary_metadata(metadata) {
-            metadata.use_enabled.iter().cloned().collect()
+            Rc::new(metadata.use_enabled.iter().cloned().collect())
         } else {
             self.effective_use_for(cpv, metadata)
         };
@@ -5700,8 +5723,8 @@ impl GraphBuilder<'_> {
         }
         self.edges.entry(cpv.to_string()).or_default();
 
-        let (dep_atoms, choices) = match self.resolver.available.metadata(cpv).cloned() {
-            Some(metadata) => self.dependency_parts(cpv, &metadata, is_target)?,
+        let (dep_atoms, choices) = match self.resolver.available.metadata(cpv) {
+            Some(metadata) => self.dependency_parts(cpv, metadata, is_target)?,
             None => (Vec::new(), Vec::new()),
         };
         if !choices.is_empty() {
@@ -6650,7 +6673,7 @@ impl GraphBuilder<'_> {
         include_argument_test_deps: bool,
     ) -> Result<(Vec<DependencyAtom>, Vec<Vec<Vec<DependencyAtom>>>), ResolveFailure> {
         let selected_use = if is_binary_metadata(metadata) {
-            metadata.use_enabled.iter().cloned().collect()
+            Rc::new(metadata.use_enabled.iter().cloned().collect())
         } else {
             self.resolver.effective_use_for(cpv, metadata)
         };
@@ -7285,10 +7308,12 @@ impl GraphBuilder<'_> {
         } else {
             self.resolver.available
         };
-        let argument = self
-            .argument_atoms
-            .iter()
-            .any(|atom| db.match_atom(atom).iter().any(|matched| matched == cpv));
+        let cp = crate::version::split_cpv_str(cpv).0.split_once('/');
+        let argument = self.argument_atoms.iter().any(|atom| {
+            let wildcard = atom.category.contains('*') || atom.package.contains('*');
+            (wildcard || cp == Some((atom.category.as_str(), atom.package.as_str())))
+                && db.cpv_matches_atom(cpv, atom)
+        });
         argument
             || (self.resolver.params.update
                 && self.resolver.within_depth(dependency_depth(owner, depth)))
@@ -8226,12 +8251,9 @@ impl GraphBuilder<'_> {
             let Some(metadata) = self.resolver.available.metadata(cpv) else {
                 continue;
             };
+            let use_enabled = self.resolver.effective_use_for(cpv, metadata);
             let mut metadata = metadata.clone();
-            metadata.use_enabled = self
-                .resolver
-                .effective_use_for(cpv, &metadata)
-                .into_iter()
-                .collect();
+            metadata.use_enabled = use_enabled.iter().cloned().collect();
             final_db.insert(cpv, metadata);
         }
         final_db
