@@ -84,7 +84,7 @@ fn failed_pretend_prints_the_preamble_and_reports_problems_on_stderr() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 2/20).\n\n"
         )
     );
@@ -114,7 +114,7 @@ fn a_missing_argument_does_not_backtrack() {
     assert_eq!(
         stdout,
         "\nThese are the packages that would be merged, in reverse order:\n\n\
-         Calculating dependencies  ... done!\n\
+         Calculating dependencies ... done!\n\
          Dependency resolution took ? s (backtrack: 0/20).\n\n"
     );
 }
@@ -137,7 +137,7 @@ fn a_dependency_failing_only_on_use_deps_does_not_backtrack() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 0/20).\n\n"
         )
     );
@@ -168,7 +168,7 @@ fn a_use_only_failure_keeps_the_newest_parent_instead_of_trying_an_older_one() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 0/20).\n\n"
         )
     );
@@ -341,7 +341,7 @@ fn a_root_run_failing_on_a_blocker_keeps_that_failure() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 0/20).\n\n"
         )
     );
@@ -440,7 +440,7 @@ fn a_slot_conflict_after_a_missing_dependency_reports_the_root_run() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 2/2).\n\n"
         )
     );
@@ -500,7 +500,7 @@ fn the_last_argument_s_dependencies_fail_first() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 0/20).\n\n"
         )
     );
@@ -517,7 +517,7 @@ fn the_last_argument_s_dependencies_fail_first() {
     assert_eq!(
         stdout,
         format!(
-            "{HEADER}Calculating dependencies  ... done!\n\
+            "{HEADER}Calculating dependencies ... done!\n\
              Dependency resolution took ? s (backtrack: 1/20).\n\n"
         )
     );

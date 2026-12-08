@@ -322,8 +322,6 @@ fn use_change_lines(changes: &diverge::depgraph::UseChanges) -> String {
 /// Writes `took <seconds> s` as `took ? s`, as the legacy adapter does:
 /// wall-clock timings are not behavior.
 fn mask_timings(text: &str) -> String {
-    let spun = mask_spinner(text);
-    let text = spun.as_str();
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("took ") {
@@ -340,28 +338,6 @@ fn mask_timings(text: &str) -> String {
         if valid && tail[digits..].starts_with(" s") {
             out.push('?');
             rest = &tail[digits..];
-        } else {
-            rest = tail;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The dot spinner's "Calculating dependencies  ... done!": the number of
-/// dots is how long the work took, so it is written as three (as the legacy
-/// adapter's normalize does).
-fn mask_spinner(text: &str) -> String {
-    const HEAD: &str = "Calculating dependencies  ";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(HEAD) {
-        let (head, tail) = rest.split_at(at + HEAD.len());
-        out.push_str(head);
-        let dots = tail.find(|c: char| c != '.').unwrap_or(tail.len());
-        if dots > 0 && tail[dots..].starts_with(" done!") {
-            out.push_str("...");
-            rest = &tail[dots..];
         } else {
             rest = tail;
         }

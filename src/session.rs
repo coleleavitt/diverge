@@ -7747,13 +7747,13 @@ impl Session {
         }
 
         if !quiet {
-            out.push_str("\nCalculating dependencies  ");
+            out.push_str("\nCalculating dependencies ...");
         }
         let params = self.resolve_params(request);
         let resolver = Resolver::new(&self.available, &self.installed, params);
         let graph = self.depclean_graph(request, &resolver, &arg_atoms);
         if !quiet {
-            out.push_str("\u{8}\u{8}... done!\n");
+            out.push_str(" done!\n");
         }
 
         // unresolved_deps(): missing runtime dependencies abort a global
@@ -10858,9 +10858,10 @@ fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
 }
 
 /// What emerge writes to stdout before the dependency calculation finishes:
-/// the "These are the packages that would be ..." header, then the spinner's
-/// "... done!" and the resolution timing (`_spinner_start`/`_spinner_stop` in
-/// Portage's depgraph.py, non-tty spinner).
+/// the "These are the packages that would be ..." header, then the static
+/// spinner notice and the resolution timing (depgraph.py
+/// `_start_resolution_display` and `_show_resolution_report`;
+/// stdout_spinner's STATIC mode, which a non-tty stdout gets).
 fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
     let options = &request.options;
     let mut out = String::new();
@@ -10890,7 +10891,7 @@ fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> Strin
     }
     if shows_dependency_spinner(options) {
         let max_retries = options.backtrack.unwrap_or(20);
-        out.push_str("Calculating dependencies  ... done!\n");
+        out.push_str("Calculating dependencies ... done!\n");
         out.push_str(&format!(
             "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
             stats.elapsed.as_secs_f64(),

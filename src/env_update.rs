@@ -153,23 +153,18 @@ pub fn env_update(eroot: &Path, eprefix: &str) -> io::Result<()> {
     atomic_write(&eroot.join("etc/csh.env"), &csh)
 }
 
-/// `etc/ld.so.conf` from `LDPATH`, rewritten only when its non-comment
-/// lines differ; under a prefix also the bfd linker's `usr/etc/ld.so.conf`
-/// with the prefix stripped from each path.
+/// `etc/ld.so.conf` from `LDPATH`, rewritten only when the file's
+/// `grabfile` lines differ (a missing file reads as none, so an empty
+/// LDPATH writes nothing); under a prefix also the bfd linker's
+/// `usr/etc/ld.so.conf` with the prefix stripped from each path.
 fn write_ld_so_conf(eroot: &Path, eprefix: &str, ldpath: &[String]) -> io::Result<()> {
     let path = eroot.join("etc/ld.so.conf");
-    let old: Option<Vec<String>> = match std::fs::read_to_string(&path) {
-        Ok(content) => Some(
-            content
-                .split_inclusive('\n')
-                .filter(|line| !line.starts_with('#'))
-                .map(|line| line.strip_suffix('\n').unwrap_or(line).to_string())
-                .collect(),
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+    let old = match std::fs::read_to_string(&path) {
+        Ok(content) => crate::util::grabfile(&content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error),
     };
-    if old.as_deref() == Some(ldpath) {
+    if old == ldpath {
         return Ok(());
     }
     let header = format!(
@@ -258,6 +253,24 @@ mod tests {
             "{systemd}"
         );
         assert!(read(dir.path(), "etc/csh.env").contains("setenv FOO 'bar'\n"));
+    }
+
+    // env_update.py compares grabfile(ld.so.conf) with LDPATH: a missing
+    // file reads as no lines, so an empty LDPATH writes no ld.so.conf, and
+    // a file whose grabfile lines already match is left as it is.
+    #[test]
+    fn ld_so_conf_is_written_only_when_its_grabfile_lines_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let envd = dir.path().join("etc/env.d");
+        std::fs::create_dir_all(&envd).unwrap();
+        std::fs::write(envd.join("00basic"), "PATH=\"/usr/bin\"\n").unwrap();
+        env_update(dir.path(), "").unwrap();
+        assert!(!dir.path().join("etc/ld.so.conf").exists());
+
+        std::fs::write(envd.join("00basic"), "LDPATH=\"/usr/lib\"\n").unwrap();
+        std::fs::write(dir.path().join("etc/ld.so.conf"), "  /usr/lib  # kept\n\n").unwrap();
+        env_update(dir.path(), "").unwrap();
+        assert_eq!(read(dir.path(), "etc/ld.so.conf"), "  /usr/lib  # kept\n\n");
     }
 
     #[test]
