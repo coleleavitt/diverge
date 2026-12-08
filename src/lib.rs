@@ -30,6 +30,7 @@ mod search;
 pub mod session;
 mod session_binpkg;
 mod session_binpkg_archive;
+mod session_depclean;
 mod session_depend_phase;
 mod session_display;
 mod session_fetch;
