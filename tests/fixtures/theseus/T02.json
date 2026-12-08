@@ -703,5 +703,162 @@
         "@world"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "With --with-test-deps, the port added test? deps for every top-level target, set members included, and never for an installed argument kept by --update. Portage's _add_pkg_deps adds them only when depgraph._is_argument(pkg) holds, i.e. _iter_atoms_for_pkg yields an AtomArg/PackageArg for the package: command-line atoms and their _greedy_slots atoms, matched with the package's own USE, skipped under a visible higher slot. So a kept installed argument whose test dep needs a USE change resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/b[foo] )"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "test",
+          "USE": "",
+          "DEPEND": "test? ( dev-libs/b[foo] )"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "--with-test-deps=y",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "With --with-test-deps, the port added test? deps for every top-level target, set members included, and never for an installed argument kept by --update. Portage's _add_pkg_deps adds them only when depgraph._is_argument(pkg) holds, i.e. _iter_atoms_for_pkg yields an AtomArg/PackageArg for the package: command-line atoms and their _greedy_slots atoms, matched with the package's own USE, skipped under a visible higher slot. So a kept installed argument whose test dep needs a USE change resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "test",
+          "RDEPEND": "test? ( dev-libs/b[foo] )"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "test",
+          "USE": "",
+          "RDEPEND": "test? ( dev-libs/b[foo] )"
+        }
+      },
+      "args": [
+        "--update",
+        "--deep",
+        "--with-test-deps=y",
+        "dev-libs/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "With --with-test-deps, the port added test? deps for every top-level target, set members included, and never for an installed argument kept by --update. Portage's _add_pkg_deps adds them only when depgraph._is_argument(pkg) holds, i.e. _iter_atoms_for_pkg yields an AtomArg/PackageArg for the package: command-line atoms and their _greedy_slots atoms, matched with the package's own USE, skipped under a visible higher slot. So a kept installed argument whose test dep needs a USE change resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/b[foo] )"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "app-misc/x-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo:1"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "args": [
+        "--with-test-deps=y",
+        "dev-libs/foo",
+        "app-misc/x"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "With --with-test-deps, the port added test? deps for every top-level target, set members included, and never for an installed argument kept by --update. Portage's _add_pkg_deps adds them only when depgraph._is_argument(pkg) holds, i.e. _iter_atoms_for_pkg yields an AtomArg/PackageArg for the package: command-line atoms and their _greedy_slots atoms, matched with the package's own USE, skipped under a visible higher slot. So a kept installed argument whose test dep needs a USE change resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "IUSE": "test bar",
+          "DEPEND": "test? ( dev-libs/b[foo] )"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "args": [
+        "--with-test-deps=y",
+        "dev-libs/foo[bar]"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "With --with-test-deps, the port added test? deps for every top-level target, set members included, and never for an installed argument kept by --update. Portage's _add_pkg_deps adds them only when depgraph._is_argument(pkg) holds, i.e. _iter_atoms_for_pkg yields an AtomArg/PackageArg for the package: command-line atoms and their _greedy_slots atoms, matched with the package's own USE, skipped under a visible higher slot. So a kept installed argument whose test dep needs a USE change resolved where Portage fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/b[foo] )"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [
+        "app-misc/a"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "--with-test-deps=y",
+        "@world"
+      ]
+    }
   }
 ]

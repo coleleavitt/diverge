@@ -1159,7 +1159,7 @@ impl Session {
                 };
             }
         };
-        params = params.with_argument_cps(
+        params = params.with_argument_atoms(
             targets
                 .targets
                 .iter()
@@ -1169,9 +1169,7 @@ impl Session {
                         .contains(&crate::session_targets::TargetOrigin::Argument)
                 })
                 .filter_map(|target| {
-                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
-                        .ok()
-                        .map(|atom| atom.cp())
+                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
                 }),
         );
         let resolver =

@@ -16,7 +16,7 @@
 use diverge::dbapi::PackageDb;
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
 
-use crate::resolver_fixture::{db, pkg};
+use crate::resolver_fixture::{db, pkg, pkg_slot};
 
 #[test]
 fn resolves_simple_dependency_chain() {
@@ -467,7 +467,9 @@ fn with_test_deps_adds_only_the_argument_packages_test_dependencies() {
     let resolver = Resolver::new(
         &available,
         &installed,
-        ResolveParams::default().with_test_deps(true),
+        ResolveParams::default()
+            .with_test_deps(true)
+            .with_argument_atoms([argument_atom("app-misc/target")]),
     );
 
     let outcome = resolver.resolve(&["app-misc/target"]);
@@ -482,6 +484,182 @@ fn with_test_deps_adds_only_the_argument_packages_test_dependencies() {
         !outcome
             .mergelist
             .contains(&"app-misc/transitive-test-1".to_string())
+    );
+}
+
+fn argument_atom(text: &str) -> diverge::atom::Atom {
+    diverge::atom::Atom::parse(text).expect("valid argument atom")
+}
+
+/// Portage `depgraph._add_pkg_deps` adds --with-test-deps test dependencies
+/// only when `_is_argument(pkg)`, which counts AtomArg/PackageArg and not
+/// SetArg: a package pulled in through a set (e.g. @world) gets none.
+#[test]
+fn with_test_deps_skips_set_member_packages() {
+    let mut target = pkg(&[("DEPEND", "test? ( app-misc/missing-test )")]);
+    target.iuse = vec!["test".to_string()];
+    let available = db(&[("app-misc/target-1", target)]);
+    let installed = PackageDb::new();
+    // The atom reaches the resolver as a set member: no argument atoms.
+    let set_member = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_test_deps(true),
+    )
+    .resolve(&["app-misc/target"]);
+    assert!(set_member.is_success(), "{:?}", set_member.error);
+    assert_eq!(set_member.mergelist, vec!["app-misc/target-1"]);
+
+    let argument = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_test_deps(true)
+            .with_argument_atoms([argument_atom("app-misc/target")]),
+    )
+    .resolve(&["app-misc/target"]);
+    assert_eq!(
+        unsatisfied_atom(&argument).as_deref(),
+        Some("app-misc/missing-test")
+    );
+}
+
+/// `depgraph._iter_atoms_for_pkg` (used by `_is_argument`) skips an argument
+/// atom when `_visible_pkgs` holds a higher version of the atom's cp in
+/// another slot (`higher_slot`): with argument `dev-libs/foo` selecting
+/// foo-2 (SLOT 2), foo-1 (SLOT 1, pulled by app-misc/x) is no argument and
+/// gets no test dependencies. The slot atom `dev-libs/foo:1` sees no higher
+/// slot, so there foo-1 is an argument.
+#[test]
+fn with_test_deps_skips_a_package_below_a_visible_higher_slot() {
+    let mut foo_1 = pkg_slot("1", &[("RDEPEND", "test? ( app-misc/missing-test )")]);
+    foo_1.iuse = vec!["test".to_string()];
+    let available = db(&[
+        ("dev-libs/foo-1", foo_1),
+        ("dev-libs/foo-2", pkg_slot("2", &[])),
+        ("app-misc/x-1", pkg(&[("RDEPEND", "dev-libs/foo:1")])),
+    ]);
+    let installed = PackageDb::new();
+    let resolve = |arguments: [&str; 2]| {
+        Resolver::new(
+            &available,
+            &installed,
+            ResolveParams::default()
+                .with_test_deps(true)
+                .with_argument_atoms(arguments.map(argument_atom)),
+        )
+        .resolve(&arguments)
+    };
+
+    let higher_slot = resolve(["dev-libs/foo", "app-misc/x"]);
+    assert!(higher_slot.is_success(), "{:?}", higher_slot.error);
+    assert!(
+        higher_slot
+            .mergelist
+            .contains(&"dev-libs/foo-1".to_string())
+    );
+
+    let slot_atom = resolve(["dev-libs/foo:1", "app-misc/x"]);
+    assert_eq!(
+        unsatisfied_atom(&slot_atom).as_deref(),
+        Some("app-misc/missing-test")
+    );
+}
+
+/// `_iter_atoms_for_pkg` matches through `iterAtomsForPackage`, i.e.
+/// `match_from_list(atom, [pkg])`, which checks the argument's USE deps
+/// against the package's configured USE (`pkg.use.enabled`), not an
+/// autounmask USE change: argument `dev-libs/foo[bar]` makes foo-1 an
+/// argument only when bar is configured on.
+#[test]
+fn with_test_deps_matches_argument_use_deps_against_configured_use() {
+    let mut foo = pkg(&[("RDEPEND", "test? ( app-misc/missing-test )")]);
+    foo.iuse = vec!["test".to_string(), "bar".to_string()];
+    let available = db(&[("dev-libs/foo-1", foo)]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default()
+        .with_test_deps(true)
+        .with_argument_atoms([argument_atom("dev-libs/foo[bar]")]);
+
+    let configured = Resolver::new(
+        &available,
+        &installed,
+        params.clone().with_use_tokens(["bar"]),
+    )
+    .resolve(&["dev-libs/foo[bar]"]);
+    assert_eq!(
+        unsatisfied_atom(&configured).as_deref(),
+        Some("app-misc/missing-test")
+    );
+
+    let mut change = std::collections::BTreeMap::new();
+    change.insert(
+        "dev-libs/foo-1".to_string(),
+        std::collections::BTreeMap::from([("bar".to_string(), true)]),
+    );
+    let autounmasked = Resolver::new(&available, &installed, params.with_use_overrides(&change))
+        .resolve(&["dev-libs/foo[bar]"]);
+    assert!(autounmasked.is_success(), "{:?}", autounmasked.error);
+    assert_eq!(autounmasked.mergelist, vec!["dev-libs/foo-1"]);
+}
+
+/// Under --update, select_files adds a `_greedy_slots` AtomArg
+/// (`dev-libs/foo:1`) for the installed lower slot. `_iter_atoms_for_pkg`
+/// skips `dev-libs/foo` for foo-1 (foo-2 is a visible higher slot) but yields
+/// the slot atom, so `_is_argument` holds and the kept installed foo-1 gets
+/// its test dependencies.
+#[test]
+fn with_test_deps_adds_test_deps_through_a_greedy_slot_atom() {
+    let mut foo_1 = pkg_slot("1", &[("RDEPEND", "test? ( app-misc/missing-test )")]);
+    foo_1.iuse = vec!["test".to_string()];
+    let available = db(&[
+        ("dev-libs/foo-1", foo_1.clone()),
+        ("dev-libs/foo-2", pkg_slot("2", &[])),
+    ]);
+    let installed = db(&[("dev-libs/foo-1", foo_1)]);
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_update(true)
+            .with_deep(true)
+            .with_test_deps(true)
+            .with_argument_atoms([argument_atom("dev-libs/foo")]),
+    )
+    .resolve(&["dev-libs/foo"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-misc/missing-test")
+    );
+}
+
+/// `_is_argument` also matches the installed (nomerge) package an --update
+/// argument keeps, so `_add_pkg_deps` still adds its test dependencies.
+#[test]
+fn with_test_deps_adds_the_installed_argument_packages_test_dependencies() {
+    // RDEPEND: a built package's build-time deps follow the bdeps param.
+    let mut target = pkg(&[("RDEPEND", "test? ( app-misc/missing-test )")]);
+    target.iuse = vec!["test".to_string()];
+    let available = db(&[("app-misc/target-1", target.clone())]);
+    let installed = db(&[("app-misc/target-1", target)]);
+    let params = ResolveParams::default()
+        .with_update(true)
+        .with_deep(true)
+        .with_test_deps(true);
+
+    let kept = Resolver::new(&available, &installed, params.clone()).resolve(&["app-misc/target"]);
+    assert!(kept.is_success(), "{:?}", kept.error);
+    assert!(kept.mergelist.is_empty(), "{:?}", kept.mergelist);
+
+    let argument = Resolver::new(
+        &available,
+        &installed,
+        params.with_argument_atoms([argument_atom("app-misc/target")]),
+    )
+    .resolve(&["app-misc/target"]);
+    assert_eq!(
+        unsatisfied_atom(&argument).as_deref(),
+        Some("app-misc/missing-test")
     );
 }
 

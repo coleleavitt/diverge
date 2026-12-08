@@ -430,10 +430,12 @@ pub struct ResolveParams {
     /// `--onlydeps`: the argument packages are not merged, so their blockers
     /// do not apply.
     pub onlydeps: bool,
-    /// Packages named by command-line arguments (not set members). Outside
-    /// selective mode Portage reinstalls such an argument, so it never falls
-    /// back to an installed package without a visible ebuild.
-    pub argument_cps: BTreeSet<String>,
+    /// The command-line argument atoms (Portage's AtomArg/PackageArg, not
+    /// set members). Outside selective mode Portage reinstalls such an
+    /// argument, so it never falls back to an installed package without a
+    /// visible ebuild; `--with-test-deps` adds only their packages' test
+    /// dependencies (`depgraph._is_argument`).
+    pub argument_atoms: Vec<Atom>,
     /// Portage's `depgraph.need_config_change`: once a run has needed an
     /// autounmask change, backtracking stops unless --autounmask-backtrack=y.
     /// Set on the reruns that apply the needed USE changes.
@@ -507,7 +509,7 @@ impl Default for ResolveParams {
             ],
             protected_atoms: Vec::new(),
             onlydeps: false,
-            argument_cps: BTreeSet::new(),
+            argument_atoms: Vec::new(),
             autounmask_halts_backtrack: false,
             autounmask_backtrack: false,
             autounmask_use_changes: true,
@@ -774,13 +776,12 @@ impl ResolveParams {
         self
     }
 
-    /// Records the packages named by command-line arguments.
-    pub fn with_argument_cps<I, S>(mut self, cps: I) -> Self
+    /// Records the command-line argument atoms (not set members).
+    pub fn with_argument_atoms<I>(mut self, atoms: I) -> Self
     where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
+        I: IntoIterator<Item = Atom>,
     {
-        self.argument_cps = cps.into_iter().map(Into::into).collect();
+        self.argument_atoms = atoms.into_iter().collect();
         self
     }
 
@@ -2292,6 +2293,9 @@ struct GraphBuilder<'a> {
     expansion_path: Vec<(String, Atom, String)>,
     /// The argument atom being expanded, if any.
     current_target: Option<Atom>,
+    /// The slot atoms `_greedy_slots` added for --update arguments: select_files
+    /// wraps each in its own AtomArg, so `_is_argument` matches them too.
+    greedy_argument_atoms: Vec<Atom>,
     /// Installed slots intentionally replaced by a selected package in a
     /// different slot (for example llvm:0 -> llvm:4).
     slot_replacements: BTreeSet<SlotKey>,
@@ -3821,7 +3825,13 @@ impl<'a> Resolver<'a> {
     /// Both the argument selection in `resolve_core` and
     /// `GraphBuilder::expand_atom` decide with this one rule.
     fn installed_may_satisfy_argument(&self, atom: &Atom) -> bool {
-        self.selective_target() || !self.params.argument_cps.contains(&atom.cp())
+        let cp = atom.cp();
+        self.selective_target()
+            || !self
+                .params
+                .argument_atoms
+                .iter()
+                .any(|argument| argument.cp() == cp)
     }
 
     fn within_depth(&self, depth: usize) -> bool {
@@ -4954,6 +4964,7 @@ impl<'a> Resolver<'a> {
             disjunctions: Vec::new(),
             expansion_path: Vec::new(),
             current_target: None,
+            greedy_argument_atoms: Vec::new(),
             trace: SearchTrace::default(),
         };
 
@@ -5028,7 +5039,11 @@ impl<'a> Resolver<'a> {
                         })
                     })
                     .collect();
+                let command_line = self.params.argument_atoms.contains(atom);
                 for slot_atom in greedy_atoms {
+                    if command_line {
+                        builder.greedy_argument_atoms.push(slot_atom.clone());
+                    }
                     if let Err(failure) =
                         builder.expand_atom(&slot_atom, &BTreeSet::new(), true, None, 0)
                     {
@@ -6196,7 +6211,10 @@ impl GraphBuilder<'_> {
         self.edges.entry(cpv.to_string()).or_default();
 
         let (dep_atoms, choices) = match self.resolver.available.metadata(cpv) {
-            Some(metadata) => self.dependency_parts(cpv, metadata, false, is_target)?,
+            Some(metadata) => {
+                let argument_package = self.is_argument_package(cpv, false);
+                self.dependency_parts(cpv, metadata, false, argument_package)?
+            }
             None => (Vec::new(), Vec::new()),
         };
         if !choices.is_empty() {
@@ -6558,6 +6576,112 @@ impl GraphBuilder<'_> {
             || self.resolver.use_change_candidate(atom).is_some()
     }
 
+    /// Portage `depgraph._is_argument(pkg)`: true when `_iter_atoms_for_pkg`
+    /// yields an AtomArg or PackageArg for the package (`cpv`, from the
+    /// installed db when `installed`), i.e. a command-line atom or one of the
+    /// `_greedy_slots` atoms select_files adds for it; set members (SetArg,
+    /// e.g. @world) never count. The port has no PackageArg targets (file
+    /// arguments), so `_iter_atoms_for_pkg`'s
+    /// `isinstance(arg, PackageArg) and arg.package != pkg` filter has nothing
+    /// to drop.
+    fn is_argument_package(&self, cpv: &str, installed: bool) -> bool {
+        self.resolver
+            .params
+            .argument_atoms
+            .iter()
+            .chain(&self.greedy_argument_atoms)
+            .any(|atom| self.atom_yielded_for_package(atom, cpv, installed))
+    }
+
+    /// One argument atom of `depgraph._iter_atoms_for_pkg(pkg)`:
+    /// - `depgraph_sets.atoms.iterAtomsForPackage(pkg)` matches with
+    ///   `match_from_list(atom, [pkg])`, which checks the atom's USE deps
+    ///   against `pkg.use.enabled`: the configured USE of an ebuild (not an
+    ///   autounmask change, which lives in `_needed_use_config_changes`), the
+    ///   built USE of an installed or binary package.
+    /// - the atom is skipped when `_visible_pkgs[root].match_pkgs(atom)`,
+    ///   walked in descending order, holds a package of the atom's cp in
+    ///   another slot above `pkg` (`higher_slot`); the walk stops at the first
+    ///   package `pkg >= visible_pkg`.
+    fn atom_yielded_for_package(&self, atom: &Atom, cpv: &str, installed: bool) -> bool {
+        if !self.package_matches_with_own_use(atom, cpv, installed) {
+            return false;
+        }
+        let db = if installed {
+            self.resolver.installed
+        } else {
+            self.resolver.available
+        };
+        let slot = package_slot_key(db, cpv);
+        let mut visible = self.visible_packages(atom);
+        visible.sort_by(|(left, _), (right, _)| crate::version::cpv_cmp(right, left));
+        for (visible_cpv, visible_installed) in visible {
+            if crate::version::split_cpv(&visible_cpv).0 != atom.cp() {
+                continue;
+            }
+            if crate::version::cpv_cmp(cpv, &visible_cpv) != std::cmp::Ordering::Less {
+                break;
+            }
+            let visible_db = if visible_installed {
+                self.resolver.installed
+            } else {
+                self.resolver.available
+            };
+            if package_slot_key(visible_db, &visible_cpv) != slot {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `match_from_list(atom, [pkg])` with the package's own USE (see
+    /// `atom_yielded_for_package`).
+    fn package_matches_with_own_use(&self, atom: &Atom, cpv: &str, installed: bool) -> bool {
+        if installed {
+            return self.resolver.installed.cpv_matches_atom(cpv, atom);
+        }
+        let Some(metadata) = self.resolver.available.metadata(cpv) else {
+            return false;
+        };
+        let use_enabled = if is_binary_metadata(metadata) {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            self.resolver
+                .effective_use_with_overrides(cpv, metadata, None)
+        };
+        self.resolver.matches_with_use(cpv, atom, &use_enabled)
+    }
+
+    /// `depgraph._dynamic_config._visible_pkgs[root].match_pkgs(atom)`:
+    /// `_select_pkg_highest_available` injects every visible package it
+    /// returns. depgraph._resolve selects each argument before any
+    /// dependency, so the argument atom's own selection is always there,
+    /// next to the packages already selected (merges) or kept (installed).
+    /// Each entry is `(cpv, installed)`.
+    fn visible_packages(&self, atom: &Atom) -> Vec<(String, bool)> {
+        let mut visible: BTreeSet<(String, bool)> = BTreeSet::new();
+        let argument_selection = self.resolver.select_available_search_for(
+            atom,
+            &BTreeSet::new(),
+            &self.pins,
+            &self.rejected_versions,
+        );
+        for cpv in self.selected.iter().cloned().chain(argument_selection) {
+            if self.package_matches_with_own_use(atom, &cpv, false) {
+                visible.insert((cpv, false));
+            }
+        }
+        let kept_roots = self.roots.iter().filter(|cpv| {
+            !self.selected.contains(*cpv) && self.resolver.installed.metadata(cpv).is_some()
+        });
+        for cpv in self.expanded_installed.keys().chain(kept_roots) {
+            if self.package_matches_with_own_use(atom, cpv, true) {
+                visible.insert((cpv.clone(), true));
+            }
+        }
+        visible.into_iter().collect()
+    }
+
     fn installed_self_bootstrap_satisfies(
         &self,
         owner: &str,
@@ -6621,8 +6745,16 @@ impl GraphBuilder<'_> {
             return Ok(());
         }
         let child_depth = dependency_depth(&installed_cpv, depth);
-        let dependencies =
-            self.dependencies_from_metadata(&installed_cpv, &metadata, true, false, depth)?;
+        // _add_pkg_deps adds --with-test-deps test dependencies for any
+        // package _is_argument matches, the installed (nomerge) one included.
+        let argument_package = self.is_argument_package(&installed_cpv, true);
+        let dependencies = self.dependencies_from_metadata(
+            &installed_cpv,
+            &metadata,
+            true,
+            argument_package,
+            depth,
+        )?;
         // Portage's _add_pkg_deps sets ignore_build_time_deps for a built
         // package unless the "bdeps" param is "y" or "auto"; those deps get
         // `ignored=True` and _add_pkg_dep_string puts them in _ignored_deps
@@ -7126,11 +7258,11 @@ impl GraphBuilder<'_> {
         cpv: &str,
         metadata: &PackageMetadata,
         installed: bool,
-        include_argument_test_deps: bool,
+        argument_package: bool,
         depth: usize,
     ) -> Result<Vec<DependencyAtom>, ResolveFailure> {
         let (mut atoms, or_choices) =
-            self.dependency_parts(cpv, metadata, installed, include_argument_test_deps)?;
+            self.dependency_parts(cpv, metadata, installed, argument_package)?;
         // Resolve the package's || ( ... ) choices together so overlapping
         // alternatives like "|| ( A B ) || ( B C )" share a provider (B).
         self.resolve_or_choices(cpv, &or_choices, &mut atoms, depth);
@@ -7150,13 +7282,12 @@ impl GraphBuilder<'_> {
         cpv: &str,
         metadata: &PackageMetadata,
         installed: bool,
-        include_argument_test_deps: bool,
+        argument_package: bool,
     ) -> DependencyPartsResult {
-        let key = (cpv.to_string(), installed, include_argument_test_deps);
+        let key = (cpv.to_string(), installed, argument_package);
         let cached = self.resolver.dependency_parts.borrow().get(&key).cloned();
         let parts = cached.unwrap_or_else(|| {
-            let parts =
-                Rc::new(self.compute_dependency_parts(cpv, metadata, include_argument_test_deps));
+            let parts = Rc::new(self.compute_dependency_parts(cpv, metadata, argument_package));
             self.resolver
                 .dependency_parts
                 .borrow_mut()
@@ -7170,7 +7301,7 @@ impl GraphBuilder<'_> {
         &self,
         cpv: &str,
         metadata: &PackageMetadata,
-        include_argument_test_deps: bool,
+        argument_package: bool,
     ) -> DependencyPartsResult {
         let selected_use = if is_binary_metadata(metadata) {
             Rc::new(metadata.use_enabled.iter().cloned().collect())
@@ -7182,7 +7313,9 @@ impl GraphBuilder<'_> {
             uselist: &use_list,
             ..UseReduceOptions::default()
         };
-        let include_test_deps = include_argument_test_deps
+        // _add_pkg_deps: with_test_deps, "test" not enabled, a valid test
+        // flag and _is_argument(pkg) (see `GraphBuilder::is_argument_package`).
+        let include_test_deps = argument_package
             && self.resolver.params.with_test_deps
             && !selected_use.contains("test")
             && metadata.iuse.iter().any(|flag| flag == "test");
