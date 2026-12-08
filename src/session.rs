@@ -5110,11 +5110,7 @@ impl Session {
             // run_action's set check for prune comes before action_depclean.
             return (String::new(), problem, Some(1));
         }
-        if (request.action == EmergeAction::Depclean || prune)
-            && (request.options.pretend
-                || (request.action == EmergeAction::Depclean && !request.options.ask.is_yes()))
-            && request.options.sync_submodule.is_empty()
-        {
+        if request.action.depclean_checks_arguments(&request.options) {
             // action_uninstall checks the arguments (ignore_missing_eq is
             // False for depclean and prune) and passes valid_atoms on to
             // action_depclean.

@@ -111,16 +111,26 @@ impl EmergeAction {
     /// report invalid ones in action_uninstall's words; the other uninstall actions keep this
     /// check, which prints the same text for an invalid atom.
     fn validates_own_targets(self, options: &EmergeOptions) -> bool {
-        let pretend_depclean = options.pretend && options.sync_submodule.is_empty();
         match self {
             Self::Unmerge => true,
             Self::Deselect => options.sync_submodule.is_empty(),
-            Self::Depclean => pretend_depclean,
-            // --prune --nodeps is an unmerge in action_uninstall, which the
-            // session does not route through its own argument check.
-            Self::Prune => pretend_depclean && !options.nodeps,
+            Self::Depclean | Self::Prune => self.depclean_checks_arguments(options),
             _ => false,
         }
+    }
+
+    /// Whether the session sends this --depclean/--prune through
+    /// action_uninstall's argument check and action_depclean: run_action
+    /// sends --prune there unless --nodeps (then action_uninstall unmerges),
+    /// and the session takes this path for --pretend, and for a real
+    /// --depclean without --ask.
+    pub(crate) fn depclean_checks_arguments(self, options: &EmergeOptions) -> bool {
+        let routed = match self {
+            Self::Depclean => options.pretend || !options.ask.is_yes(),
+            Self::Prune => options.pretend && !options.nodeps,
+            _ => false,
+        };
+        routed && options.sync_submodule.is_empty()
     }
 
     /// True when this action operates on a package list (and therefore

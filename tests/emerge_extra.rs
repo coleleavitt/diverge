@@ -795,7 +795,6 @@ fn invalid_atom_arguments_use_portage_text() {
         &["-p", "dev-libs/A-1"],
         &["-pv", "foo bar"],
         &["-pv", "cat/"],
-        &["-c", "=x/y"],
         &["--info", "=x/y"],
         &["-p", "dev-libs/A", "=x/y", "z/w-1"],
     ] {

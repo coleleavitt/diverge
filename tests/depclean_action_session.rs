@@ -288,6 +288,31 @@ fn depclean_pretend_rejects_versions_without_operator() {
     );
 }
 
+// run_action sends a real --depclean to action_uninstall too
+// (actions.py:4418-4427, `elif emerge_config.action in ("clean",
+// "depclean", "deselect", "prune", "unmerge", "rage-clean"):`), whose
+// argument check (:2875-2878) aborts with the same text before anything is
+// removed.
+#[test]
+fn real_depclean_rejects_versions_without_operator() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = Session::load(root, root).expect("session");
+
+    let request = EmergeRequest::parse(["--depclean", "dev-libs/orphan-1"]).expect("request");
+    assert_eq!(
+        session.dispatch_streams_status(&request),
+        (
+            String::new(),
+            "!!! 'dev-libs/orphan-1' is not a valid package atom.\n\
+             !!! Please check ebuild(5) for full details.\n"
+                .to_string(),
+            Some(1)
+        )
+    );
+    assert!(root.join("usr/lib/liborphan.so").exists());
+}
+
 // action_deselect also gets action_uninstall's valid_atoms: a wildcard stands
 // for the installed cps it matches, and a short name is dep_expanded against
 // the vardb before the world file is searched.
