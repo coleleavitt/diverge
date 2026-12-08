@@ -2749,16 +2749,15 @@ impl Session {
                 if self.target_is_explicitly_excluded(&target.atom, &request.options.exclude) {
                     continue;
                 }
-                let has_visible =
-                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
-                        .is_ok_and(|atom| !resolver.visible_matches(&atom).is_empty());
+                let atom =
+                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok();
+                let has_visible = atom
+                    .as_ref()
+                    .is_some_and(|atom| !resolver.visible_matches(atom).is_empty());
                 if !has_visible {
                     let world_file_entry = self.is_world_file_target(request, &target);
                     resolution.push_missing(&target, world_file_entry);
-                    let has_ebuild = available
-                        .match_str(&target.atom)
-                        .is_ok_and(|matches| !matches.is_empty());
-                    if !has_ebuild {
+                    if !atom.is_some_and(|atom| !available.match_atom(&atom).is_empty()) {
                         continue;
                     }
                 }
