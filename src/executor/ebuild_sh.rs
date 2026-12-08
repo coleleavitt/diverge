@@ -2282,7 +2282,7 @@ fn build_log_location(env: &BTreeMap<String, String>, create: bool) -> Option<Pa
             eprintln!("!!! {}: {error}", logdir.display());
         }
     }
-    if !crate::session::writable_by_this_process(&logdir) {
+    if !crate::util::writable_by_this_process(&logdir) {
         return Some(tmpdir_log_path);
     }
     let logid_path = Path::new(env.get("PORTAGE_BUILDDIR")?).join(".logid");
@@ -2310,7 +2310,7 @@ fn build_log_location(env: &BTreeMap<String, String>, create: bool) -> Option<Pa
         if create && std::fs::create_dir_all(&log_subdir).is_err() {
             return Some(tmpdir_log_path);
         }
-        if !crate::session::writable_by_this_process(&log_subdir) {
+        if !crate::util::writable_by_this_process(&log_subdir) {
             return Some(tmpdir_log_path);
         }
     }

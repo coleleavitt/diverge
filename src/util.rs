@@ -701,3 +701,21 @@ fn replace_lafile_assignment(contents: &[u8], name: &[u8], value: &[u8]) -> Vec<
     result.extend_from_slice(&contents[value_end..]);
     result
 }
+
+/// `os.access(path, W_OK)`: the access(2) call itself, which also sees
+/// read-only mounts, ACLs and capabilities that the mode bits do not.
+pub(crate) fn writable_by_this_process(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+
+    const W_OK: c_int = 2;
+    unsafe extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
+    unsafe { access(path.as_ptr(), W_OK) == 0 }
+}
