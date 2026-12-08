@@ -226,10 +226,12 @@ fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Repositor
         OsString::from(request.portdir_root.to_string()),
     ]);
 
-    let output = SpawnCommand::new(bwrap)
-        .args(args)
-        .env_clear()
-        .communicate(&[], StderrMode::Separate, WALL_TIMEOUT)
+    let output =
+        crate::runtime::block_on(SpawnCommand::new(bwrap).args(args).env_clear().communicate(
+            &[],
+            StderrMode::Separate,
+            WALL_TIMEOUT,
+        ))
         .map_err(|error| {
             let message = if error.kind() == io::ErrorKind::TimedOut {
                 format!(

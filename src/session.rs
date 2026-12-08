@@ -156,11 +156,12 @@ impl PostTransactionCommandRunner for ProcessPostTransactionCommandRunner {
         if !command.program.is_file() {
             return Ok(());
         }
-        let output = std::process::Command::new(&command.program)
+        let mut process = std::process::Command::new(&command.program);
+        process
             .args(&command.args)
             .env_clear()
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
-            .output()
+            .envs(command.env.iter().map(|(key, value)| (key, value)));
+        let output = crate::runtime::block_on(crate::executor::spawn::output(process))
             .map_err(|error| format!("{}: {error}", command.program.display()))?;
         if output.status.success() {
             Ok(())
@@ -3326,12 +3327,13 @@ impl Session {
             .map(|path| root.join(path.trim_start_matches('/')))
             .collect();
         for paths in physical.chunks(256) {
-            let output = std::process::Command::new(scanelf)
+            let mut command = std::process::Command::new(scanelf);
+            command
                 .arg("-BF")
                 .arg("%a;%F;%S;%r;%n")
                 .args(paths)
-                .env_clear()
-                .output()
+                .env_clear();
+            let output = crate::runtime::block_on(crate::executor::spawn::output(command))
                 .map_err(|error| SessionError::Io(format!("{}: {error}", scanelf.display())))?;
             if !output.status.success() {
                 return Err(SessionError::Io(format!(
@@ -10207,13 +10209,13 @@ fn available_space_bytes(path: &Path) -> Option<u128> {
     while !existing.exists() {
         existing = existing.parent()?;
     }
-    let output = std::process::Command::new("df")
+    let mut command = std::process::Command::new("df");
+    command
         .arg("-Pk")
         .arg(existing)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .ok()?;
+        .env("PATH", "/usr/bin:/bin");
+    let output = crate::runtime::block_on(crate::executor::spawn::output(command)).ok()?;
     if !output.status.success() {
         return None;
     }
