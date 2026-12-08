@@ -1099,13 +1099,8 @@ impl Session {
         let (available, installed) = &*dbs;
         let mut targets = match self.resolution_targets(
             request,
-            &Resolver::with_cache(
-                &available,
-                &installed,
-                params.clone(),
-                cache.resolver.clone(),
-            ),
-            &available,
+            &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
+            available,
         ) {
             Ok(targets) => targets,
             Err(error) => {
@@ -1146,12 +1141,8 @@ impl Session {
                         .map(|atom| atom.cp())
                 }),
         );
-        let resolver = Resolver::with_cache(
-            &available,
-            &installed,
-            params.clone(),
-            cache.resolver.clone(),
-        );
+        let resolver =
+            Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
         let mut resolved = loop {
             let target_refs: Vec<&str> = targets
                 .targets
@@ -1177,8 +1168,8 @@ impl Session {
             && !params.complete_graph
             && self.conditional_complete_graph_required(
                 request,
-                &available,
-                &installed,
+                available,
+                installed,
                 &params,
                 &resolved.plan,
             )
@@ -1189,13 +1180,9 @@ impl Session {
                 .iter()
                 .map(|target| target.atom.as_str())
                 .collect();
-            resolved = Resolver::with_cache(
-                &available,
-                &installed,
-                params.clone(),
-                cache.resolver.clone(),
-            )
-            .resolve_plan(&target_refs);
+            resolved =
+                Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);
         // The parent traversed as an installed package was never selected
@@ -1245,7 +1232,7 @@ impl Session {
             .filter(|mergelist| !mergelist.is_empty());
         outcome.mergelist = resolver_plan_merges(&plan);
         if outcome.error.is_none() {
-            self.apply_idepend_dependencies(&available, &installed, &params, &mut outcome);
+            self.apply_idepend_dependencies(available, installed, &params, &mut outcome);
         }
         if outcome.error.is_none()
             && self.missing_world_node_blocks_plan(&targets.missing, &outcome, &params)
@@ -1253,7 +1240,7 @@ impl Session {
             outcome.mergelist.clear();
         }
         if outcome.error.is_none() && !request.options.onlydeps {
-            self.apply_rebuild_controls(request, &available, &params, &mut outcome);
+            self.apply_rebuild_controls(request, available, &params, &mut outcome);
         }
         let has_mergelist =
             outcome.error.is_none() || !outcome.mergelist.is_empty() || failed_mergelist.is_some();
@@ -1263,7 +1250,7 @@ impl Session {
             crate::session_targets::remove_requested_targets(
                 request,
                 &set_atoms,
-                &available,
+                available,
                 &params,
                 &mut outcome,
             );
@@ -1278,7 +1265,7 @@ impl Session {
                 crate::session_targets::remove_requested_targets(
                     request,
                     &set_atoms,
-                    &available,
+                    available,
                     &params,
                     &mut outcome,
                 );
@@ -1507,7 +1494,7 @@ impl Session {
         params.dep_keys.clear();
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
-        Resolver::with_cache(&available, &installed, params, cache.resolver.clone())
+        Resolver::with_cache(available, installed, params, cache.resolver.clone())
             .resolve(&[without_use.as_str()])
             .error
             .is_none()
@@ -1531,7 +1518,7 @@ impl Session {
         params.dep_keys.clear();
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
-        let outcome = Resolver::with_cache(&available, &installed, params, cache.resolver.clone())
+        let outcome = Resolver::with_cache(available, installed, params, cache.resolver.clone())
             .resolve(&[atom.as_str()]);
         if outcome.error.is_some() {
             return None;
@@ -7988,12 +7975,12 @@ impl Session {
                 out.push_str(&graph.show_parents(cpv));
             }
         }
-        if !cleanlist.is_empty() && options.depclean_lib_check != crate::cli::YesNo::No {
-            if let Ok(providers) = self.depclean_required_lib_providers(&cleanlist)
-                && !providers.is_empty()
-            {
-                cleanlist.retain(|cpv| !providers.contains(cpv));
-            }
+        if !cleanlist.is_empty()
+            && options.depclean_lib_check != crate::cli::YesNo::No
+            && let Ok(providers) = self.depclean_required_lib_providers(&cleanlist)
+            && !providers.is_empty()
+        {
+            cleanlist.retain(|cpv| !providers.contains(cpv));
         }
         if cleanlist.is_empty() {
             if !quiet {

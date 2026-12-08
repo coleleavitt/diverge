@@ -1923,14 +1923,14 @@ pub struct Resolver<'a> {
     /// `matching_visible_for` per (atom, required IUSE): the available db
     /// and the params are fixed for a resolver, so the answer is too
     /// (Portage memoizes selection the same way in `_highest_pkg_cache`).
-    visible_matches: RefCell<HashMap<(Atom, BTreeSet<String>), Rc<[String]>>>,
+    visible_matches: RefCell<HashMap<AtomKey, Rc<[String]>>>,
     /// `match_atom` of the available and installed dbs per atom.
     available_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
     installed_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
     /// `installed_slot_op_bindings` per dependency cp.
-    slot_op_bindings: RefCell<HashMap<String, Rc<[(String, String, String)]>>>,
+    slot_op_bindings: RefCell<HashMap<String, Rc<[SlotOpBinding]>>>,
     /// `installed_satisfies_for` per (atom, required IUSE).
-    installed_satisfied: RefCell<HashMap<(Atom, BTreeSet<String>), bool>>,
+    installed_satisfied: RefCell<HashMap<AtomKey, bool>>,
     /// The slot of every installed package (`installed_slot_keys`).
     installed_slot_keys: std::cell::OnceCell<BTreeSet<SlotKey>>,
 }
@@ -1945,6 +1945,10 @@ struct PreparedCandidateResolution {
 const MAX_BACKTRACK: usize = 16;
 
 type SlotKey = (String, String);
+/// An atom with the IUSE its USE deps require, as selections are keyed.
+type AtomKey = (Atom, BTreeSet<String>);
+/// An installed package's `:=` binding: (installed cpv, slot, sub-slot).
+type SlotOpBinding = (String, String, String);
 type ChoiceKey = (String, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2178,9 +2182,9 @@ struct GraphBuilder<'a> {
     /// `select_available_search_for` under this pass's pins and rejected
     /// versions, which stay fixed for the pass (Portage's
     /// `_highest_pkg_cache`).
-    selections: RefCell<HashMap<(Atom, BTreeSet<String>), Option<String>>>,
+    selections: RefCell<HashMap<AtomKey, Option<String>>>,
     /// `wants_reinstall` under the same pins and rejected versions.
-    reinstalls: RefCell<HashMap<(Atom, BTreeSet<String>), bool>>,
+    reinstalls: RefCell<HashMap<AtomKey, bool>>,
     /// Portage's BacktrackParameter.slot_operator_replace_installed: the
     /// installed parents earlier passes' probes chose to rebuild. The
     /// backtracker copies it into every later run, which rebuilds them too.
@@ -4011,12 +4015,11 @@ impl<'a> Resolver<'a> {
     /// Installed deps record the bound sub-slot literally, e.g.
     /// `app-misc/A:0/1=`. This scans the installed packages' dependency strings
     /// for such tokens.
-    fn installed_slot_op_bindings(&self, dep_cp: &str) -> Rc<[(String, String, String)]> {
+    fn installed_slot_op_bindings(&self, dep_cp: &str) -> Rc<[SlotOpBinding]> {
         if let Some(bindings) = self.slot_op_bindings.borrow().get(dep_cp) {
             return Rc::clone(bindings);
         }
-        let bindings: Rc<[(String, String, String)]> =
-            self.scan_installed_slot_op_bindings(dep_cp).into();
+        let bindings: Rc<[SlotOpBinding]> = self.scan_installed_slot_op_bindings(dep_cp).into();
         self.slot_op_bindings
             .borrow_mut()
             .insert(dep_cp.to_string(), Rc::clone(&bindings));
@@ -8843,11 +8846,11 @@ impl GraphBuilder<'_> {
                 if *bound_sub == new_sub {
                     continue; // Already built against this sub-slot.
                 }
-                let (inst_cp, _) = crate::version::split_cpv(&inst_cpv);
+                let (inst_cp, _) = crate::version::split_cpv(inst_cpv);
                 let installed_slot = self
                     .resolver
                     .installed
-                    .metadata(&inst_cpv)
+                    .metadata(inst_cpv)
                     .and_then(|metadata| metadata.slot.as_deref())
                     .unwrap_or("0");
                 let atom = Atom::parse_with_options(
@@ -8869,8 +8872,8 @@ impl GraphBuilder<'_> {
                     return Err(ResolveFailure::Unsatisfied(inst_cp));
                 };
 
-                if crate::version::cpv_cmp(&rebuild_cpv, &inst_cpv) == std::cmp::Ordering::Less
-                    && !self.resolver.is_masked(&inst_cpv)
+                if crate::version::cpv_cmp(&rebuild_cpv, inst_cpv) == std::cmp::Ordering::Less
+                    && !self.resolver.is_masked(inst_cpv)
                 {
                     return Err(ResolveFailure::Unsatisfied(inst_cp));
                 }
