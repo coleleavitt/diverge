@@ -1370,6 +1370,19 @@ impl Session {
                     Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
                 }),
         );
+        params = params.with_set_argument_atoms(
+            targets
+                .targets
+                .iter()
+                .filter(|target| {
+                    target.origins.iter().any(|origin| {
+                        matches!(origin, crate::session_targets::TargetOrigin::Set(_))
+                    })
+                })
+                .filter_map(|target| {
+                    Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()
+                }),
+        );
         let resolver =
             Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
         let mut resolved = loop {
