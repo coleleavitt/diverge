@@ -243,3 +243,56 @@ fn a_blocker_on_a_merge_does_not_read_the_blocked_packages_other_versions() {
     assert!(stdout.contains("sys-libs/beta-1"), "{stdout}{stderr}");
     assert!(session.available.is_pending("sys-libs/gamma-3"));
 }
+
+/// The first query for a package loads its pending versions concurrently,
+/// so cold metadata reads (an md5-cache entry, or the Bash sandbox) overlap.
+#[test]
+fn a_packages_pending_versions_load_concurrently() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use diverge::dbapi::{
+        DbKind,
+        LazyCandidate,
+        PackageCandidate,
+        PackageDb,
+        PackageIdentity,
+        PackageMetadata,
+        RootRole,
+    };
+
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return;
+    }
+    let identity = |cpv: &str| PackageIdentity::new(cpv, "main", RootRole::Running, DbKind::Ebuild);
+    let started = Arc::new(AtomicUsize::new(0));
+    let overlapped = Arc::new(AtomicUsize::new(0));
+    let mut db = PackageDb::new();
+    for cpv in ["x11-misc/omega-1", "x11-misc/omega-2"] {
+        let loaded = identity(cpv);
+        let (started, overlapped) = (Arc::clone(&started), Arc::clone(&overlapped));
+        db.insert_lazy(LazyCandidate::new(identity(cpv), move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            // Each load waits for the other to start: loads one after
+            // another would each time out instead.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while started.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if started.load(Ordering::SeqCst) == 2 {
+                overlapped.fetch_add(1, Ordering::SeqCst);
+            }
+            let metadata = PackageMetadata {
+                slot: Some("0".to_string()),
+                ..PackageMetadata::default()
+            };
+            Some(PackageCandidate::new(loaded.clone(), metadata, 0))
+        }));
+    }
+    assert_eq!(
+        db.match_str("x11-misc/omega").unwrap(),
+        ["x11-misc/omega-1", "x11-misc/omega-2"]
+    );
+    assert_eq!(overlapped.load(Ordering::SeqCst), 2);
+}
