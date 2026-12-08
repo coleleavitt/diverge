@@ -556,6 +556,81 @@ def gentoo_alternatives():
     return _gentoo or None
 
 
+# Real ::gentoo packages with a build system, each with the distfiles its
+# SRC_URI names: small sources that build in seconds, one per build style
+# (plain make, autotools econf, cmake, meson). The case names the distfiles;
+# both adapters copy them from this machine's DISTDIR (HOST_DISTFILES, the
+# legacy adapter's HOST_DISTDIR) into the case's DISTDIR, where egencache
+# writes the Manifest's DIST lines from them.
+REAL_BUILDS = {
+    "app-text/tree-2.2.1": ["unix-tree-2.2.1.tar.bz2"],
+    "sys-apps/which-2.23": ["which-2.23.tar.gz"],
+    "net-libs/llhttp-9.4.3": ["llhttp-release-v9.4.3.tar.gz"],
+    "dev-libs/inih-62": ["inih-62.tar.gz"],
+}
+HOST_DISTFILES = "/var/cache/distfiles"
+
+_real_builds = None
+
+
+def gentoo_ebuild(repo, cpv):
+    """(EAPI, the ebuild after its EAPI line, {eclass: text}) of a ::gentoo
+    ebuild of the host snapshot, with every eclass it inherits."""
+    cat, pf = cpv.split("/")
+    pn = re.sub(r"-[0-9][^-]*(-r[0-9]+)?$", "", pf)
+    text = open(os.path.join(repo, cat, pn, pf + ".ebuild")).read()
+    eapi = re.search(r"^EAPI=(\S+)$", text, re.M)
+    eclasses, todo = {}, re.findall(r"^inherit (.*)$", text, re.M)
+    while todo:
+        for ec in todo.pop().split():
+            if ec not in eclasses:
+                eclasses[ec] = open(os.path.join(repo, "eclass", ec + ".eclass")).read()
+                todo += re.findall(r"^\s*inherit (.*)$", eclasses[ec], re.M)
+    return eapi.group(1), text[eapi.end() + 1:], eclasses
+
+
+def gentoo_real_builds():
+    """{cpv: (EAPI, body, eclasses, distfiles)} for the REAL_BUILDS whose
+    ebuild is in the host snapshot and whose distfiles this machine has, with
+    the size the snapshot's Manifest records; or None."""
+    global _real_builds
+    if _real_builds is None:
+        repo = os.path.join(HOST_ROOT, "var", "db", "repos", "gentoo")
+        found = {}
+        for cpv, distfiles in REAL_BUILDS.items():
+            cat, pf = cpv.split("/")
+            pkg_dir = os.path.join(repo, cat, re.sub(r"-[0-9][^-]*(-r[0-9]+)?$", "", pf))
+            try:
+                sizes = {f[1]: int(f[2]) for f in (l.split() for l in open(os.path.join(pkg_dir, "Manifest")))
+                         if f and f[0] == "DIST"}
+                if not os.path.exists(os.path.join(pkg_dir, pf + ".ebuild")) or any(
+                        os.path.getsize(os.path.join(HOST_DISTFILES, d)) != sizes.get(d) for d in distfiles):
+                    continue
+            except OSError:
+                continue
+            found[cpv] = (*gentoo_ebuild(repo, cpv), distfiles)
+        _real_builds = found
+    return _real_builds or None
+
+
+def gentoo_build_case(r, builds):
+    """A real ::gentoo package fetched (from DISTDIR), unpacked, configured,
+    compiled and installed with its own build system."""
+    cpv = r.choice(sorted(builds))
+    eapi, body, eclasses, distfiles = builds[cpv]
+    cp = cpv.rsplit("-", 2)[0] if re.search(r"-r[0-9]+$", cpv) else cpv.rsplit("-", 1)[0]
+    feats = {"kind_merge": True, "gentoo_build": True, "gentoo_real_build": True}
+    user_config = {}
+    head = r.choice([["--nodeps"], ["--nodeps", "--oneshot"], ["--nodeps", "--buildpkg"]])
+    feats["cmd_" + "_".join(a.lstrip("-") for a in head)] = True
+    if "--buildpkg" in head:
+        user_config["make.conf"] = NO_SIGNING["make.conf"]
+    case = {"kind": "merge", "ebuilds": {cpv: {"EAPI": eapi, "MISC_CONTENT": body}}, "installed": {}, "world": [],
+            "eclasses": eclasses, "host_distfiles": distfiles, "user_config": user_config,
+            "args": ["--quiet-build=y", *head, cp]}
+    return case, feats
+
+
 def gentoo_case(r, ebuilds):
     """A real ::gentoo ebuild and its eclasses (copied into the case), built
     and merged: an app-alternatives/* package, whose alternative is a USE flag."""
@@ -588,6 +663,10 @@ def make_case(r):
             return host_case(r, host)
     # A real ::gentoo build, from the same copy.
     if r.random() < 0.015 * BOOST.get("merge", 1.0):
+        # A quarter of them a package with a real build system (slower).
+        builds = gentoo_real_builds()
+        if builds and r.random() < 0.25:
+            return gentoo_build_case(r, builds)
         gentoo = gentoo_alternatives()
         if gentoo:
             return gentoo_case(r, gentoo)

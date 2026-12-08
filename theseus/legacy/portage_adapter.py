@@ -33,6 +33,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -145,9 +146,33 @@ def case_root(case):
     return root
 
 
+# Where "host_distfiles" are read from: this machine's real distfiles, which
+# real ::gentoo cases build from (the host snapshot's DISTDIR only holds sparse
+# placeholders of the same sizes).
+HOST_DISTDIR = "/var/cache/distfiles"
+HOST_DISTFILE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def host_distfile(name):
+    """The bytes of one distfile of HOST_DISTDIR, named by a case: a plain
+    file name (no directory part), a regular file, of bounded size."""
+    if not name or name.startswith(".") or "/" in name or "\0" in name:
+        raise ValueError(f"bad host distfile name: {name!r}")
+    path = os.path.join(HOST_DISTDIR, name)
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > HOST_DISTFILE_MAX_BYTES:
+        raise ValueError(f"host distfile is not a regular file of at most {HOST_DISTFILE_MAX_BYTES} bytes: {path}")
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def playground(case):
-    # Source archives (distfiles) travel base64-encoded in the case.
+    # Source archives (distfiles) travel base64-encoded in the case, or by
+    # name from HOST_DISTDIR ("host_distfiles"); both land in the tree's
+    # DISTDIR before egencache writes the Manifests (their DIST lines).
     distfiles = {name: base64.b64decode(data) for name, data in case.get("distfiles", {}).items()}
+    for name in case.get("host_distfiles", []):
+        distfiles[name] = host_distfile(name)
     pg = ResolverPlayground(
         eprefix=case_root(case),
         ebuilds=case.get("ebuilds", {}),

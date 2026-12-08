@@ -68,6 +68,7 @@ fn session_wires_visibility_and_use_policy_into_resolution() {
         config_root: dir.path().to_path_buf(),
         eroot: dir.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [
             ("ARCH", "amd64"),
             ("CHOST", "x86_64-pc-linux-gnu"),
@@ -113,6 +114,7 @@ fn session_global_use_disables_override_iuse_defaults() {
         config_root: dir.path().to_path_buf(),
         eroot: dir.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("USE".to_string(), "-telemetry".to_string())]
             .into_iter()
             .collect(),
@@ -148,6 +150,7 @@ fn merge_build_receives_package_specific_use() {
         config_root: dir.path().to_path_buf(),
         eroot: dir.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: [("ARCH".to_string(), "amd64".to_string())]
             .into_iter()
             .collect(),
@@ -305,6 +308,8 @@ fn license_session(profile_accept: Option<&str>, conf_accept: Option<&str>) -> S
         config_root: dir.path().to_path_buf(),
         eroot: dir.path().to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
+        calling_environment: Default::default(),
         variables,
         available,
         installed: PackageDb::new(),

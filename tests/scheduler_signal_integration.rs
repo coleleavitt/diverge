@@ -42,6 +42,8 @@ impl PackagePlan for Plan {
             cpv: cpv.to_string(),
             eapi: "8".to_string(),
             root: PathBuf::from("/test-root"),
+            eprefix: String::new(),
+            eprefix: String::new(),
             dirs: BuildDirs::new("/build/pkg", "/repo"),
             use_flags: Vec::new(),
         }

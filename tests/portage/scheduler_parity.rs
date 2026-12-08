@@ -45,6 +45,8 @@ impl PackagePlan for FixturePlan {
             cpv: cpv.to_string(),
             eapi: "7".to_string(),
             root: PathBuf::from("/test-root"),
+            eprefix: String::new(),
+            eprefix: String::new(),
             dirs: BuildDirs::new(
                 PathBuf::from(format!("/build/{cpv}")),
                 PathBuf::from("/repo"),

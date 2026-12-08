@@ -61,6 +61,7 @@ fn ebuild_fixture(body: &str, eapi: &str, use_flags: &[&str]) -> (tempfile::Temp
         cpv: "cat/pkg-1".to_string(),
         eapi: eapi.to_string(),
         root: dir.path().join("root"),
+        eprefix: String::new(),
         dirs,
         use_flags: use_flags.iter().map(|flag| (*flag).to_string()).collect(),
     };

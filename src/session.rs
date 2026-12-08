@@ -89,6 +89,9 @@ pub struct Session {
     pub eprefix: String,
     /// Merged make.globals + make.conf + profile make.defaults variables.
     pub variables: HashMap<String, String>,
+    /// The environment emerge was started with: Portage's "env" config layer
+    /// (`backupenv`), which config.environ() passes on to ebuild phases.
+    pub calling_environment: BTreeMap<String, String>,
     /// Combined available packages across all configured repositories.
     pub available: PackageDb,
     /// Installed packages (vartree).
@@ -285,11 +288,50 @@ impl PostTransactionCommandRunner for ProcessPostTransactionCommandRunner {
     }
 }
 
+/// What a session adds to a phase's own environment: config.environ()'s
+/// configuration variables ([`crate::session_phase_env`]), the session's
+/// settings (FEATURES, DISTDIR, ...) and each package's package.env.
+#[derive(Clone)]
+struct SessionPhaseEnvironment {
+    config: BTreeMap<String, String>,
+    session: BTreeMap<String, String>,
+    packages: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+}
+
+impl SessionPhaseEnvironment {
+    fn configure(
+        &self,
+        phase: crate::executor::Phase,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        use crate::executor::Phase;
+        // config.environ (config.py:3237-3268): once ${T}/environment holds
+        // the saved ebuild environment, only environ_whitelist variables
+        // come in from the configuration, so that variables an ebuild unset
+        // stay unset (bug #189417). Not for clean, cleanrm, depend, fetch.
+        let saved_environment = !matches!(phase, Phase::Clean | Phase::Depend | Phase::Fetch)
+            && environment
+                .get("T")
+                .is_some_and(|temp| Path::new(temp).join("environment").exists());
+        let mut configured: BTreeMap<String, String> = self
+            .config
+            .iter()
+            .filter(|(name, _)| {
+                !saved_environment || crate::session_phase_env::environ_whitelisted(name)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        configured.extend(environment.clone());
+        configured.extend(self.session.clone());
+        apply_package_phase_environment(&mut configured, &self.packages)?;
+        Ok(configured)
+    }
+}
+
 #[derive(Clone)]
 struct SessionEbuildSpawner {
     inner: crate::executor::EbuildSpawner,
-    environment: BTreeMap<String, String>,
-    package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    environment: SessionPhaseEnvironment,
 }
 
 impl SessionEbuildSpawner {
@@ -308,25 +350,20 @@ impl crate::executor::PhaseSpawner for SessionEbuildSpawner {
         phase: crate::executor::Phase,
         environment: &BTreeMap<String, String>,
     ) -> crate::executor::PhaseOutcome {
-        let mut configured = environment.clone();
-        configured.extend(self.environment.clone());
-        if let Err(message) =
-            apply_package_phase_environment(&mut configured, &self.package_environments)
-        {
-            return crate::executor::PhaseOutcome {
+        match self.environment.configure(phase, environment) {
+            Ok(configured) => self.inner.run_phase(phase, &configured),
+            Err(message) => crate::executor::PhaseOutcome {
                 phase,
                 success: false,
                 message: Some(message),
-            };
+            },
         }
-        self.inner.run_phase(phase, &configured)
     }
 }
 
 struct BorrowedSessionPhaseSpawner<'a> {
     inner: &'a mut dyn crate::executor::PhaseSpawner,
-    environment: BTreeMap<String, String>,
-    package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    environment: SessionPhaseEnvironment,
 }
 
 impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
@@ -335,18 +372,14 @@ impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
         phase: crate::executor::Phase,
         environment: &BTreeMap<String, String>,
     ) -> crate::executor::PhaseOutcome {
-        let mut configured = environment.clone();
-        configured.extend(self.environment.clone());
-        if let Err(message) =
-            apply_package_phase_environment(&mut configured, &self.package_environments)
-        {
-            return crate::executor::PhaseOutcome {
+        match self.environment.configure(phase, environment) {
+            Ok(configured) => self.inner.run_phase(phase, &configured),
+            Err(message) => crate::executor::PhaseOutcome {
                 phase,
                 success: false,
                 message: Some(message),
-            };
+            },
         }
-        self.inner.run_phase(phase, &configured)
     }
 }
 
@@ -528,6 +561,17 @@ impl Session {
         self
     }
 
+    /// The session with the environment emerge was started with (see
+    /// [`Self::calling_environment`]).
+    #[must_use]
+    pub fn with_calling_environment(
+        mut self,
+        environment: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.calling_environment = environment.into_iter().collect();
+        self
+    }
+
     /// `ROOT`: `eroot` without the `EPREFIX` at its end.
     fn target_root(&self) -> PathBuf {
         let prefix = Path::new(self.eprefix.trim_start_matches('/'));
@@ -613,6 +657,7 @@ impl Session {
             eroot,
             eprefix: String::new(),
             variables,
+            calling_environment: BTreeMap::new(),
             available,
             installed,
             profile,
@@ -647,7 +692,15 @@ impl Session {
         target_root_paths_differ(&self.config_root, &self.eroot)
     }
 
-    fn configured_tokens(&self, name: &str) -> Vec<String> {
+    /// USE_EXPAND state from every configuration layer: Portage reads
+    /// IUSE_IMPLICIT and the USE_EXPAND variables through the whole config
+    /// (config._calc_iuse_effective, config.py:2328-2354), make.conf
+    /// included unless the profile lists them in PROFILE_ONLY_VARIABLES.
+    pub(crate) fn use_expand_config(&self) -> crate::profile::UseExpandConfig {
+        crate::profile::use_expand_config(|name| self.configured_tokens(name))
+    }
+
+    pub(crate) fn configured_tokens(&self, name: &str) -> Vec<String> {
         let mut tokens = self
             .profile
             .as_ref()
@@ -753,7 +806,7 @@ impl Session {
     /// every layer's tokens in order (profiles, then make.globals/make.conf),
     /// pruned at the last `*` or `-*` with negative tokens kept for the
     /// matcher, and `* -@EULA` when that leaves nothing.
-    fn accept_license(&self) -> Vec<String> {
+    pub(crate) fn accept_license(&self) -> Vec<String> {
         let layers = [
             self.profile
                 .as_ref()
@@ -935,7 +988,12 @@ impl Session {
                 .with_soname_provided(profile.soname_provided())
                 .expect("stacked profile soname.provided rows are valid")
                 .with_package_provided(profile.package_provided())
-                .with_profile_policy(profile.policy());
+                .with_profile_policy({
+                    let mut policy = profile.policy();
+                    // config._calc_iuse_effective reads the whole config.
+                    policy.use_expand.implicit = self.use_expand_config().implicit;
+                    policy
+                });
         }
         if let Some(policy) = repository_policy {
             params = params.with_repository_policy(policy);
@@ -4354,6 +4412,7 @@ impl Session {
                 cpv: cpv.to_string(),
                 eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
                 root: self.eroot.clone(),
+                eprefix: self.eprefix.clone(),
                 dirs: BuildDirs::new(build_dir, &staging_dir),
                 use_flags: metadata.use_enabled.clone(),
             },
@@ -4482,19 +4541,40 @@ impl Session {
 
     fn ebuild_spawner(&self) -> SessionEbuildSpawner {
         SessionEbuildSpawner {
-            inner: crate::executor::EbuildSpawner::new()
-                .with_eclass_locations(self.repos.iter().map(|repo| repo.location.clone())),
-            environment: self.phase_environment(),
-            package_environments: self
-                .package_phase_environments()
-                .map_err(|error| error.to_string()),
+            inner: self.phase_spawner(),
+            environment: self.session_phase_environment(self.phase_environment()),
         }
+    }
+
+    /// The executor's phase spawner, with this session's eclass locations
+    /// and package database for has_version and best_version.
+    fn phase_spawner(&self) -> crate::executor::EbuildSpawner {
+        let spawner = crate::executor::EbuildSpawner::new()
+            .with_eclass_locations(self.repos.iter().map(|repo| repo.location.clone()));
+        #[cfg(unix)]
+        let spawner = spawner.with_queries(std::sync::Arc::new(
+            crate::session_phase_env::InstalledQueries::new(self),
+        ));
+        spawner
     }
 
     fn ebuild_spawner_for_request(&self, request: &EmergeRequest) -> SessionEbuildSpawner {
         let mut spawner = self.ebuild_spawner();
-        spawner.environment = self.phase_environment_for_request(request);
+        spawner.environment = self.session_phase_environment(self.phase_environment_for_request(request));
         spawner
+    }
+
+    fn session_phase_environment(
+        &self,
+        session: BTreeMap<String, String>,
+    ) -> SessionPhaseEnvironment {
+        SessionPhaseEnvironment {
+            config: crate::session_phase_env::config_environment(self),
+            session,
+            packages: self
+                .package_phase_environments()
+                .map_err(|error| error.to_string()),
+        }
     }
 
     fn package_phase_environments(
@@ -4507,6 +4587,7 @@ impl Session {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         initial.extend(self.phase_environment());
+        let implicit_iuse = self.use_expand_config().implicit;
         let mut environments = BTreeMap::new();
         for cpv in self.available.cpv_all() {
             let Some(metadata) = self.available.metadata(&cpv) else {
@@ -4539,6 +4620,27 @@ impl Session {
             }
             if let Some(repo) = &metadata.repo {
                 settings.insert("PORTAGE_REPO_NAME".to_string(), repo.clone());
+            }
+            // config.setcpv (config.py:2190-2199): from EAPI 5 on,
+            // IUSE_EFFECTIVE is the explicit IUSE plus _calc_iuse_effective's
+            // implicit flags, sorted; use() dies on any other flag.
+            if crate::depgraph::eapi_supports_iuse_effective(
+                metadata.eapi.as_deref().unwrap_or("0"),
+            ) {
+                let mut iuse_effective: BTreeSet<&str> = implicit_iuse
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                iuse_effective.extend(
+                    metadata
+                        .iuse
+                        .iter()
+                        .map(|flag| flag.trim_start_matches(['+', '-'])),
+                );
+                settings.insert(
+                    "IUSE_EFFECTIVE".to_string(),
+                    iuse_effective.into_iter().collect::<Vec<_>>().join(" "),
+                );
             }
             environments.insert(cpv, settings);
         }
@@ -5844,6 +5946,7 @@ impl Session {
             eroot: self.eroot.clone(),
             eprefix: self.eprefix.clone(),
             variables: self.variables.clone(),
+            calling_environment: self.calling_environment.clone(),
             available: self.available.clone(),
             installed,
             profile: self.profile.clone(),
@@ -7139,10 +7242,7 @@ impl Session {
         self.prepare_quickpkg_direct(request)?;
         let mut session_spawner = BorrowedSessionPhaseSpawner {
             inner: spawner,
-            environment: self.phase_environment_for_request(request),
-            package_environments: self
-                .package_phase_environments()
-                .map_err(|error| error.to_string()),
+            environment: self.session_phase_environment(self.phase_environment_for_request(request)),
         };
 
         let resolve_started = std::time::Instant::now();
@@ -7240,6 +7340,7 @@ impl Session {
             ebuilds: HashMap<String, PathBuf>,
             dependencies: HashMap<String, Vec<String>>,
             root: PathBuf,
+            eprefix: String,
             build_root: PathBuf,
         }
         impl crate::executor::scheduler::PackagePlan for Plan {
@@ -7264,6 +7365,7 @@ impl Session {
                     cpv: cpv.to_string(),
                     eapi,
                     root: self.root.clone(),
+                    eprefix: self.eprefix.clone(),
                     dirs: BuildDirs::new(build.clone(), ebuild_dir),
                     use_flags: self
                         .available
@@ -7288,6 +7390,7 @@ impl Session {
             ebuilds,
             dependencies,
             root: self.eroot.clone(),
+            eprefix: self.eprefix.clone(),
             build_root: build_root.clone(),
         };
 
@@ -8790,9 +8893,11 @@ impl Session {
         }
         let cp = crate::version::split_cpv(cpv).0;
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
+        // The image holds the files under ${D}${EPREFIX} (ED), which
+        // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
             cpv,
-            image,
+            &image.join(self.eprefix.trim_start_matches('/')),
             oneshot || !requested_cps.contains(&cp),
             noconfmem,
             Some(&context.use_flags),
@@ -8897,6 +9002,7 @@ impl Session {
                     cpv: cpv.clone(),
                     eapi: meta.eapi.clone().unwrap_or_else(|| "0".to_string()),
                     root: self.eroot.clone(),
+                    eprefix: self.eprefix.clone(),
                     dirs: BuildDirs::new(pkg_dir.clone(), pkg_dir),
                     use_flags: meta.use_enabled.clone(),
                 };

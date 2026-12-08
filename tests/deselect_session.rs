@@ -10,6 +10,8 @@ fn session(root: &std::path::Path) -> Session {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
+        calling_environment: Default::default(),
         variables: HashMap::new(),
         available: PackageDb::new(),
         installed: PackageDb::new(),
