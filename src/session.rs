@@ -741,6 +741,7 @@ impl Session {
             use_tokens.push("test".to_string());
         }
         let mut params = ResolveParams::default()
+            .with_eroot(&self.eroot)
             .with_arch(self.arch())
             .with_use_tokens(use_tokens)
             .with_update(request.options.update)
@@ -8904,7 +8905,9 @@ impl Session {
         let live_root = self.eroot == Path::new("/");
         let protected: Vec<String> = if live_root {
             cpvs.iter()
-                .filter(|cpv| crate::version::split_cpv(cpv).0 == "sys-apps/portage")
+                .filter(|cpv| {
+                    crate::version::split_cpv(cpv).0 == crate::depgraph::PORTAGE_PACKAGE_ATOM
+                })
                 .cloned()
                 .collect()
         } else {

@@ -29,5 +29,74 @@
         "app-misc/c"
       ]
     }
+  },
+  {
+    "thread": "T06",
+    "root_cause": "When weak blockers against installed packages needed uninstalls, the port anchored each [uninstall] after its last owner and listed unsolved blockers in insertion order. Portage instead serializes uninstall tasks as graph nodes (_serialize_tasks: min_parent_deps choice after the runtime-cycle search, a refused task dropped with its blocker still unsolved), lists unsolvable_blockers in Python set order of Blocker._hash_key, and refuses uninstalls of portage's runtime deps for EAPI 0/1 blockers (heuristic_overlap). So merge order, blocker order and success differed.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B dev-libs/C dev-libs/D"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/E"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/F"
+        },
+        "dev-libs/D-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/F-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/E-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/F-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--emptytree",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T06",
+    "root_cause": "When weak blockers against installed packages needed uninstalls, the port anchored each [uninstall] after its last owner and listed unsolved blockers in insertion order. Portage instead serializes uninstall tasks as graph nodes (_serialize_tasks: min_parent_deps choice after the runtime-cycle search, a refused task dropped with its blocker still unsolved), lists unsolvable_blockers in Python set order of Blocker._hash_key, and refuses uninstalls of portage's runtime deps for EAPI 0/1 blockers (heuristic_overlap). So merge order, blocker order and success differed.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "0",
+          "RDEPEND": "!dev-libs/E"
+        }
+      },
+      "installed": {
+        "dev-libs/E-1": {},
+        "sys-apps/portage-3.0": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/E"
+        }
+      },
+      "world": [],
+      "args": [
+        "dev-libs/A"
+      ]
+    }
   }
 ]
