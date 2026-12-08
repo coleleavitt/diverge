@@ -78,6 +78,12 @@ export default commandTarget({
   },
   legacy: { command: ["python3", "theseus/legacy/portage_adapter.py"] },
   port: {
+    // A private /tmp/theseus-trees (see theseus/legacy/private_trees.py), as
+    // the legacy adapter enters at startup: both sides build a case at the
+    // same path string without sharing a directory.
+    // Resolved from this file, so a worker checkout that predates the
+    // launcher still runs its build through main's.
+    command: ["python3", new URL("theseus/legacy/private_trees.py", import.meta.url).pathname, "{artifact}"],
     build: {
       command: ["cargo", "build", "--quiet", "--color", "never", "--example", "theseus_adapter"],
       sources: ["src", "examples", "Cargo.toml", "Cargo.lock", ".cargo"],

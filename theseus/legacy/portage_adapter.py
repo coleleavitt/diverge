@@ -39,6 +39,8 @@ import subprocess
 import sys
 import tempfile
 
+import private_trees
+
 
 def portage_lib():
     env = os.environ.get("DIVERGE_PORTAGE")
@@ -131,37 +133,25 @@ def run_atom(case):
     return [{"step": "atom", "pieces": pieces}]
 
 
-TREES = os.path.join(tempfile.gettempdir(), "theseus-trees")
-
-
 def case_root(case):
-    """The case's tree path: one per case content, the same for the legacy and
-    the port, and the same length for every case. Portage's set order hashes
-    EROOT (Package._hash_key, Blocker._hash_key), so both sides must see the
-    same string; a fresh mkdtemp per run gave each side a different order."""
+    """The case's tree path: one per case content, the same string for the
+    legacy and the port (each runs in its own private_trees namespace, so the
+    directories do not collide). Portage's set order hashes EROOT
+    (Package._hash_key, Blocker._hash_key), so both sides need the same path."""
+    if os.environ.get(private_trees.MARK) != "1":
+        raise RuntimeError("case trees need a private /tmp/theseus-trees: run the port adapter under theseus/legacy/private_trees.py")
     key = hashlib.sha256(json.dumps(case, sort_keys=True).encode()).hexdigest()[:16]
-    return os.path.join(TREES, key)
-
-
-@contextlib.contextmanager
-def case_tree(case):
-    """Hold the case path while its tree exists: the same case can run in two
-    processes at once (a worker's check and a production pass)."""
-    root = case_root(case)
-    os.makedirs(TREES, exist_ok=True)
-    with open(root + ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        shutil.rmtree(root, ignore_errors=True)
-        try:
-            yield root
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
+    root = os.path.join(private_trees.TREES, key)
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    return root
 
 
 def playground(case):
     # Source archives (distfiles) travel base64-encoded in the case.
     distfiles = {name: base64.b64decode(data) for name, data in case.get("distfiles", {}).items()}
     pg = ResolverPlayground(
+        eprefix=case_root(case),
         ebuilds=case.get("ebuilds", {}),
         installed=case.get("installed", {}),
         binpkgs=case.get("binpkgs", {}),
@@ -614,6 +604,10 @@ def main():
     # this process, so it needs the same fixed seed or their order is random.
     if os.environ.get("PYTHONHASHSEED") != "0":
         os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, "PYTHONHASHSEED": "0"})
+    # The port's materializer runs inside the port adapter's namespace; the
+    # legacy adapter makes its own.
+    if "--materialize" not in sys.argv[1:]:
+        private_trees.enter()
     # The harness stops an adapter with SIGTERM (a check runs one case in a fresh
     # process, then kills it); without a handler Python skips the finally below and
     # the gpg-agent outlives it.
