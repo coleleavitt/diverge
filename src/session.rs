@@ -20,13 +20,21 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::atom::{Atom, AtomParseOptions};
 use crate::cli::{EmergeAction, EmergeOptions, EmergeRequest};
 use crate::config::PortageConfig;
 use crate::dbapi::{PackageDb, PackageIdentity, RootRole};
 use crate::dep::{Dep, UseReduceOptions, use_reduce};
-use crate::depgraph::{ResolveFailure, ResolveOutcome, ResolveParams, Resolver, ResolverPlanItem};
+use crate::depgraph::{
+    ResolveFailure,
+    ResolveOutcome,
+    ResolveParams,
+    Resolver,
+    ResolverCache,
+    ResolverPlanItem,
+};
 use crate::profile::{ProfileStack, StackedProfile};
 use crate::repository::Repository;
 use crate::vardb;
@@ -89,6 +97,20 @@ pub struct Session {
     /// Per-repository configuration parsed from `repos.conf` (location +
     /// sync settings), in declaration order.
     pub repos: Vec<RepoConfig>,
+}
+
+/// What the runs of one resolution (its backtrack reruns, autounmask USE
+/// reruns and auxiliary resolves) share: the resolver caches, and the
+/// resolve params and the available and installed packages before runtime
+/// masks, which depend only on the session and the request.
+#[derive(Default)]
+struct ResolutionCache {
+    resolver: ResolverCache,
+    params: std::cell::OnceCell<(ResolveParams, Option<String>)>,
+    dbs: std::cell::OnceCell<Rc<(PackageDb, PackageDb)>>,
+    /// The last runtime masks `masked_dbs` applied, with the result: a
+    /// backtrack step asks for the same masks up to three times.
+    masked_dbs: std::cell::RefCell<Option<(Vec<RuntimeMask>, Rc<(PackageDb, PackageDb)>)>>,
 }
 
 /// One repository's configuration from `repos.conf`: its name, on-disk
@@ -646,6 +668,15 @@ impl Session {
     /// Builds the resolver parameters from this session's configuration and the
     /// request options.
     pub fn resolve_params(&self, request: &EmergeRequest) -> ResolveParams {
+        self.resolve_params_with_policy(request, self.repository_policy().ok().flatten())
+    }
+
+    /// [`Self::resolve_params`] with the repository policy already loaded.
+    fn resolve_params_with_policy(
+        &self,
+        request: &EmergeRequest,
+        repository_policy: Option<crate::profile::RepositoryPolicySet>,
+    ) -> ResolveParams {
         let masks = self
             .profile
             .as_ref()
@@ -780,7 +811,7 @@ impl Session {
                 .with_package_provided(profile.package_provided())
                 .with_profile_policy(profile.policy());
         }
-        if let Ok(Some(policy)) = self.repository_policy() {
+        if let Some(policy) = repository_policy {
             params = params.with_repository_policy(policy);
         }
         if let Some(chost) = self.configured_value("CHOST") {
@@ -927,8 +958,12 @@ impl Session {
         Vec<NeededUseChange>,
         crate::depgraph::UseChanges,
     ) {
-        let mut resolved = self.resolve_with_target_context(request);
-        let (use_changes, use_overrides) = self.autounmask_use_changes(request, &mut resolved);
+        // Every run of this resolution shares the per-package answers that
+        // do not change between runs (Portage's _frozen_depgraph_config).
+        let cache = ResolutionCache::default();
+        let mut resolved = self.resolve_with_target_context_cached(request, &cache);
+        let (use_changes, use_overrides) =
+            self.autounmask_use_changes(request, &mut resolved, &cache);
         (resolved, use_changes, use_overrides)
     }
 
@@ -939,7 +974,16 @@ impl Session {
     /// is kept). Otherwise the first run's failure stays, with the number of
     /// backtrack steps taken.
     fn resolve_with_target_context(&self, request: &EmergeRequest) -> SessionResolveOutcome {
-        let mut resolved = self.resolve_with_runtime_masks(request, &[]);
+        self.resolve_with_target_context_cached(request, &ResolutionCache::default())
+    }
+
+    /// [`Self::resolve_with_target_context`] whose resolvers share `cache`.
+    fn resolve_with_target_context_cached(
+        &self,
+        request: &EmergeRequest,
+        cache: &ResolutionCache,
+    ) -> SessionResolveOutcome {
+        let mut resolved = self.resolve_with_runtime_masks(request, &[], cache);
         // need_config_change: a run that recorded an autounmask change ends
         // _backtrack_depgraph unless --autounmask-backtrack=y, also when it
         // failed on something else. An outcome that already needs autounmask
@@ -957,6 +1001,7 @@ impl Session {
                 resolved.outcome.error.as_ref(),
                 first_parent.as_ref(),
                 &resolved.use_changes_recorded,
+                cache,
             );
             if let Some(rerun) = rerun {
                 return rerun;
@@ -1033,8 +1078,9 @@ impl Session {
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
+        cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
-        self.resolve_with_use_overrides(request, runtime_masks, &BTreeMap::new())
+        self.resolve_with_use_overrides(request, runtime_masks, &BTreeMap::new(), cache)
     }
 
     /// Resolves with autounmask USE changes applied on top of the configured
@@ -1045,19 +1091,18 @@ impl Session {
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
         use_overrides: &crate::depgraph::UseChanges,
+        cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
-        let mut params = self
-            .resolve_params(request)
-            .with_use_overrides(use_overrides);
+        let (params, policy_error) = self.cached_resolve_params(request, cache);
+        let mut params = params.with_use_overrides(use_overrides);
         // need_config_change can only see USE changes autounmask records,
         // which --autounmask=n / --autounmask-use=n turn off.
         params.autounmask_halts_backtrack = !request.options.autounmask_backtrack.is_yes()
             && request.options.autounmask != crate::cli::YesNo::No
             && request.options.autounmask_use != crate::cli::YesNo::No;
-        match self.repository_policy() {
-            Ok(Some(policy)) => params = params.with_repository_policy(policy),
-            Ok(None) => {}
-            Err(error) => {
+        match policy_error {
+            None => {}
+            Some(error) => {
                 return SessionResolveOutcome {
                     outcome: ResolveOutcome {
                         mergelist: Vec::new(),
@@ -1080,11 +1125,12 @@ impl Session {
                 };
             }
         }
-        let (available, installed) = self.masked_dbs(request, runtime_masks);
+        let dbs = self.masked_dbs(request, runtime_masks, cache);
+        let (available, installed) = &*dbs;
         let mut targets = match self.resolution_targets(
             request,
-            &Resolver::new(&available, &installed, params.clone()),
-            &available,
+            &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
+            available,
         ) {
             Ok(targets) => targets,
             Err(error) => {
@@ -1125,7 +1171,8 @@ impl Session {
                         .map(|atom| atom.cp())
                 }),
         );
-        let resolver = Resolver::new(&available, &installed, params.clone());
+        let resolver =
+            Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone());
         let mut resolved = loop {
             let target_refs: Vec<&str> = targets
                 .targets
@@ -1151,8 +1198,8 @@ impl Session {
             && !params.complete_graph
             && self.conditional_complete_graph_required(
                 request,
-                &available,
-                &installed,
+                available,
+                installed,
                 &params,
                 &resolved.plan,
             )
@@ -1164,7 +1211,8 @@ impl Session {
                 .map(|target| target.atom.as_str())
                 .collect();
             resolved =
-                Resolver::new(&available, &installed, params.clone()).resolve_plan(&target_refs);
+                Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);
         // The parent traversed as an installed package was never selected
@@ -1214,7 +1262,7 @@ impl Session {
             .filter(|mergelist| !mergelist.is_empty());
         outcome.mergelist = resolver_plan_merges(&plan);
         if outcome.error.is_none() {
-            self.apply_idepend_dependencies(&available, &installed, &params, &mut outcome);
+            self.apply_idepend_dependencies(available, installed, &params, &mut outcome);
         }
         if outcome.error.is_none()
             && self.missing_world_node_blocks_plan(&targets.missing, &outcome, &params)
@@ -1222,7 +1270,7 @@ impl Session {
             outcome.mergelist.clear();
         }
         if outcome.error.is_none() && !request.options.onlydeps {
-            self.apply_rebuild_controls(request, &available, &params, &mut outcome);
+            self.apply_rebuild_controls(request, available, &params, &mut outcome);
         }
         let has_mergelist =
             outcome.error.is_none() || !outcome.mergelist.is_empty() || failed_mergelist.is_some();
@@ -1232,7 +1280,7 @@ impl Session {
             crate::session_targets::remove_requested_targets(
                 request,
                 &set_atoms,
-                &available,
+                available,
                 &params,
                 &mut outcome,
             );
@@ -1247,7 +1295,7 @@ impl Session {
                 crate::session_targets::remove_requested_targets(
                     request,
                     &set_atoms,
-                    &available,
+                    available,
                     &params,
                     &mut outcome,
                 );
@@ -1287,6 +1335,7 @@ impl Session {
         first_failure: Option<&ResolveFailure>,
         first_missing_parent: Option<&RuntimeMask>,
         first_use_changes: &crate::depgraph::UseChanges,
+        cache: &ResolutionCache,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
             .options
@@ -1299,7 +1348,7 @@ impl Session {
         let mut runtime_masks: Vec<RuntimeMask> = Vec::new();
         let mut parent = first_missing_parent.cloned();
         if parent.is_none() {
-            parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks);
+            parent = self.unrecorded_missing_parent(request, first_failure, &runtime_masks, cache);
         }
         let mut backtracked = 0;
         let mut failure = first_failure.cloned();
@@ -1312,7 +1361,7 @@ impl Session {
             if backtracked >= max_retries || runtime_masks.contains(&mask) {
                 break;
             }
-            if self.only_use_change_needed(request, failure.as_ref(), &runtime_masks) {
+            if self.only_use_change_needed(request, failure.as_ref(), &runtime_masks, cache) {
                 break;
             }
             backtracked += 1;
@@ -1325,7 +1374,7 @@ impl Session {
             };
             mask_atoms.push((mask.clone(), atom));
             runtime_masks.push(mask);
-            let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks);
+            let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks, cache);
             crate::depgraph::merge_use_changes(
                 &mut carried_use_changes,
                 &rerun.use_changes_recorded,
@@ -1351,6 +1400,7 @@ impl Session {
                         request,
                         rerun.outcome.error.as_ref(),
                         &runtime_masks,
+                        cache,
                     )
                 });
         }
@@ -1458,6 +1508,7 @@ impl Session {
         request: &EmergeRequest,
         failure: Option<&ResolveFailure>,
         runtime_masks: &[RuntimeMask],
+        cache: &ResolutionCache,
     ) -> bool {
         let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
             return false;
@@ -1469,10 +1520,11 @@ impl Session {
             return false;
         }
         let without_use = parsed.to_string();
-        let mut params = self.resolve_params(request);
+        let mut params = self.cached_resolve_params(request, cache).0;
         params.dep_keys.clear();
-        let (available, installed) = self.masked_dbs(request, runtime_masks);
-        Resolver::new(&available, &installed, params)
+        let dbs = self.masked_dbs(request, runtime_masks, cache);
+        let (available, installed) = &*dbs;
+        Resolver::with_cache(available, installed, params, cache.resolver.clone())
             .resolve(&[without_use.as_str()])
             .error
             .is_none()
@@ -1486,15 +1538,18 @@ impl Session {
         request: &EmergeRequest,
         failure: Option<&ResolveFailure>,
         runtime_masks: &[RuntimeMask],
+        cache: &ResolutionCache,
     ) -> Option<RuntimeMask> {
         let Some(ResolveFailure::Unsatisfied(atom)) = failure else {
             return None;
         };
         let parsed = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok()?;
-        let mut params = self.resolve_params(request);
+        let mut params = self.cached_resolve_params(request, cache).0;
         params.dep_keys.clear();
-        let (available, installed) = self.masked_dbs(request, runtime_masks);
-        let outcome = Resolver::new(&available, &installed, params).resolve(&[atom.as_str()]);
+        let dbs = self.masked_dbs(request, runtime_masks, cache);
+        let (available, installed) = &*dbs;
+        let outcome = Resolver::with_cache(available, installed, params, cache.resolver.clone())
+            .resolve(&[atom.as_str()]);
         if outcome.error.is_some() {
             return None;
         }
@@ -1514,21 +1569,53 @@ impl Session {
     /// packages, a masked installed instance leaves the installed ones (as an
     /// installed package `--reinstall` names does), so the ebuild of that
     /// version stays selectable.
+    /// [`Self::resolve_params`] for `request`, built once per resolution,
+    /// with the error loading the repository policy (which
+    /// `resolve_params` leaves out of the params) if there was one.
+    fn cached_resolve_params(
+        &self,
+        request: &EmergeRequest,
+        cache: &ResolutionCache,
+    ) -> (ResolveParams, Option<String>) {
+        let (params, error) = cache.params.get_or_init(|| match self.repository_policy() {
+            Ok(policy) => (self.resolve_params_with_policy(request, policy), None),
+            Err(error) => (self.resolve_params_with_policy(request, None), Some(error)),
+        });
+        (params.clone(), error.clone())
+    }
+
     fn masked_dbs(
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
-    ) -> (PackageDb, PackageDb) {
-        let mut available = self.resolver_available(request);
-        let mut installed = self.resolver_installed(request);
-        for mask in runtime_masks {
-            if mask.installed {
-                installed.remove(&mask.cpv);
-            } else {
-                available.remove(&mask.cpv);
-            }
+        cache: &ResolutionCache,
+    ) -> Rc<(PackageDb, PackageDb)> {
+        let dbs = cache.dbs.get_or_init(|| {
+            Rc::new((
+                self.resolver_available(request),
+                self.resolver_installed(request),
+            ))
+        });
+        if runtime_masks.is_empty() {
+            return Rc::clone(dbs);
         }
-        (available, installed)
+        if let Some((masks, masked)) = &*cache.masked_dbs.borrow()
+            && masks.as_slice() == runtime_masks
+        {
+            return Rc::clone(masked);
+        }
+        let (mut available, mut installed) = (**dbs).clone();
+        let masked = |installed: bool| {
+            runtime_masks
+                .iter()
+                .filter(move |mask| mask.installed == installed)
+                .map(|mask| mask.cpv.as_str())
+        };
+        installed.remove_all(masked(true));
+        available.remove_all(masked(false));
+        let masked = Rc::new((available, installed));
+        *cache.masked_dbs.borrow_mut() = Some((runtime_masks.to_vec(), Rc::clone(&masked)));
+        masked
     }
 
     fn missing_world_node_blocks_plan(
@@ -2767,6 +2854,7 @@ impl Session {
         &self,
         request: &EmergeRequest,
         resolved: &mut SessionResolveOutcome,
+        cache: &ResolutionCache,
     ) -> (Vec<NeededUseChange>, crate::depgraph::UseChanges) {
         let mut needed: Vec<NeededUseChange> = Vec::new();
         let mut overrides = crate::depgraph::UseChanges::new();
@@ -2781,7 +2869,7 @@ impl Session {
         let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|(mask, _)| mask.clone()).collect();
         // The resolver's databases are built once, and only when a run is
         // left with an unsatisfied atom: building them walks the whole tree.
-        let mut dbs: Option<(PackageDb, PackageDb)> = None;
+        let mut dbs = None;
         for _ in 0..MAX_AUTOUNMASK_USE_ROUNDS {
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.outcome.error.as_ref() else {
                 break;
@@ -2790,9 +2878,13 @@ impl Session {
                 break;
             };
             let (available, installed) =
-                &*dbs.get_or_insert_with(|| self.masked_dbs(request, &runtime_masks));
-            let params = self.resolve_params(request).with_use_overrides(&overrides);
-            let resolver = Resolver::new(available, installed, params);
+                &**dbs.get_or_insert_with(|| self.masked_dbs(request, &runtime_masks, cache));
+            let params = self
+                .cached_resolve_params(request, cache)
+                .0
+                .with_use_overrides(&overrides);
+            let resolver =
+                Resolver::with_cache(available, installed, params, cache.resolver.clone());
             // An argument whose installed match Portage selects at every
             // autounmask level and then refuses stays unsatisfied: the USE
             // change is never applied (see refused_installed_argument_change).
@@ -2824,7 +2916,7 @@ impl Session {
                 });
             }
             let mut carried = std::mem::take(&mut resolved.use_changes_recorded);
-            *resolved = self.resolve_with_use_overrides(request, &runtime_masks, &overrides);
+            *resolved = self.resolve_with_use_overrides(request, &runtime_masks, &overrides, cache);
             self.finish_backtracked_run(request, resolved, &masks);
             crate::depgraph::merge_use_changes(&mut carried, &resolved.use_changes_recorded);
             resolved.use_changes_recorded = carried;
@@ -7921,12 +8013,12 @@ impl Session {
                 out.push_str(&graph.show_parents(cpv));
             }
         }
-        if !cleanlist.is_empty() && options.depclean_lib_check != crate::cli::YesNo::No {
-            if let Ok(providers) = self.depclean_required_lib_providers(&cleanlist)
-                && !providers.is_empty()
-            {
-                cleanlist.retain(|cpv| !providers.contains(cpv));
-            }
+        if !cleanlist.is_empty()
+            && options.depclean_lib_check != crate::cli::YesNo::No
+            && let Ok(providers) = self.depclean_required_lib_providers(&cleanlist)
+            && !providers.is_empty()
+        {
+            cleanlist.retain(|cpv| !providers.contains(cpv));
         }
         if cleanlist.is_empty() {
             if !quiet {

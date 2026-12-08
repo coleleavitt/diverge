@@ -24,7 +24,12 @@ const IMPLICIT_SUFFIX: Suffix = Suffix {
 };
 
 pub fn vercmp(left: &str, right: &str) -> Ordering {
-    Version::parse(left).cmp(&Version::parse(right))
+    // `Version::cmp` asks portage_vercmp first; only its None needs the
+    // parsed fallback, and identical strings compare equal either way.
+    if left == right {
+        return Ordering::Equal;
+    }
+    portage_vercmp(left, right).unwrap_or_else(|| Version::parse(left).cmp(&Version::parse(right)))
 }
 
 /// Portage's `vercmp` with its `None` answer: identical strings compare
@@ -509,23 +514,32 @@ pub fn is_version(input: &str) -> bool {
 /// Splits a `category/package-version` string into its `cp` and optional
 /// version, mirroring Portage's `catpkgsplit` boundary detection.
 pub fn split_cpv(cpv: &str) -> (String, Option<String>) {
+    let (cp, version) = split_cpv_str(cpv);
+    (cp.to_string(), version.map(str::to_string))
+}
+
+/// [`split_cpv`] borrowing from `cpv`.
+pub fn split_cpv_str(cpv: &str) -> (&str, Option<&str>) {
     for index in cpv.match_indices('-').map(|(index, _)| index).rev() {
         let (cp, version) = (&cpv[..index], &cpv[index + 1..]);
         if !cp.is_empty() && is_version(version) {
-            return (cp.to_string(), Some(version.to_string()));
+            return (cp, Some(version));
         }
     }
-    (cpv.to_string(), None)
+    (cpv, None)
 }
 
 /// Orders two cpv strings by `cp` then version, matching Portage's
 /// `cpv_sort_key` ordering semantics.
 pub fn cpv_cmp(left: &str, right: &str) -> Ordering {
-    let (left_cp, left_version) = split_cpv(left);
-    let (right_cp, right_version) = split_cpv(right);
+    if left == right {
+        return Ordering::Equal;
+    }
+    let (left_cp, left_version) = split_cpv_str(left);
+    let (right_cp, right_version) = split_cpv_str(right);
     left_cp
-        .cmp(&right_cp)
-        .then_with(|| match (&left_version, &right_version) {
+        .cmp(right_cp)
+        .then_with(|| match (left_version, right_version) {
             (Some(left), Some(right)) => vercmp(left, right),
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Less,
