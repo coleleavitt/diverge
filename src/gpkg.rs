@@ -357,8 +357,7 @@ impl Gpkg {
     /// Parses and verifies the outer tar structure and every Manifest member.
     pub fn decode(bytes: &[u8]) -> Result<Self, GpkgError> {
         let entries = read_tar(bytes)?;
-        let (prefix, members) = outer_members(entries)?;
-        let _ = prefix;
+        let (_, members) = outer_members(entries)?;
 
         let version = members
             .get(VERSION)
