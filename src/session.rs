@@ -34,6 +34,7 @@ use crate::depgraph::{
     Resolver,
     ResolverCache,
     ResolverPlanItem,
+    select_depclean_choice_atoms,
 };
 use crate::profile::{ProfileStack, StackedProfile};
 use crate::repository::Repository;
@@ -436,6 +437,9 @@ struct SessionResolveOutcome {
     /// Updates a successful run reached only by masking them for a missing
     /// dependency (`depgraph._get_missed_updates`).
     missed_updates: Vec<MissedUpdate>,
+    /// The masked installed packages of the final graph
+    /// (`ResolvePlanOutcome::masked_installed`).
+    masked_installed: Vec<crate::depgraph::MaskedCandidate>,
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
@@ -933,6 +937,7 @@ impl Session {
         params = params.without_separate_use_expand();
         if request.options.nodeps {
             params.dep_keys.clear();
+            params.recurse = false;
         } else {
             params.dep_keys.push("IDEPEND".to_string());
             if request.options.onlydeps {
@@ -1219,6 +1224,7 @@ impl Session {
                     backtracked: 0,
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
+                    masked_installed: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
@@ -1251,6 +1257,7 @@ impl Session {
                     backtracked: 0,
                     missing_parent_installed: false,
                     missed_updates: Vec::new(),
+                    masked_installed: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
@@ -1321,6 +1328,12 @@ impl Session {
         let missing_dep_masks = resolved.missing_dep_masks.clone();
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
+        let mut masked_installed = resolved.masked_installed.clone();
+        if resolved.error.is_none()
+            && self.portage_complete_mode(request, available, installed, &params, &resolved.plan)
+        {
+            masked_installed.extend(resolved.masked_installed_complete.iter().cloned());
+        }
         let missing_parent_installed = resolved
             .missing_parent
             .as_ref()
@@ -1408,6 +1421,7 @@ impl Session {
             missing_parent,
             missing_parent_installed,
             missed_updates: Vec::new(),
+            masked_installed,
             missing_dep_masks,
             autounmask_change_recorded,
             runtime_masks: Vec::new(),
@@ -2167,6 +2181,81 @@ impl Session {
         let check_use = request.options.complete_graph_if_new_use.is_yes();
         let check_version = request.options.complete_graph_if_new_ver.is_yes();
         let check_slot = request.options.rebuild_if_new_slot.is_yes();
+        self.installed_change_in_plan(
+            available,
+            installed,
+            params,
+            plan,
+            check_use,
+            check_version,
+            check_slot,
+        )
+    }
+
+    /// Whether Portage's depgraph runs `_complete_graph` in complete mode
+    /// for this successful plan, its checks in source order:
+    /// 1. `if "--buildpkgonly" in self._frozen_config.myopts or "recurse"
+    ///    not in self._dynamic_config.myparams: return 1` (no complete
+    ///    mode under --buildpkgonly or --nodeps).
+    /// 2. `complete_if_new_use = myparams.get("complete_if_new_use", "y")
+    ///    == "y"`, the same for `complete_if_new_ver`, and
+    ///    `rebuild_if_new_slot = myparams.get("rebuild_if_new_slot", "y")
+    ///    == "y"`; `complete_if_new_slot = rebuild_if_new_slot`. So each
+    ///    trigger is on unless its option is an explicit =n.
+    /// 3. `if "complete" not in myparams and (complete_if_new_use or
+    ///    complete_if_new_ver or complete_if_new_slot)`: "Enable complete
+    ///    mode if an installed package will change somehow" (see
+    ///    `installed_change_in_plan`).
+    /// 4. `if "complete" not in myparams: return 1`.
+    fn portage_complete_mode(
+        &self,
+        request: &EmergeRequest,
+        available: &PackageDb,
+        installed: &PackageDb,
+        params: &ResolveParams,
+        plan: &[ResolverPlanItem],
+    ) -> bool {
+        if request.options.buildpkgonly || !params.recurse {
+            return false;
+        }
+        let not_no = |value: crate::cli::YesNo| value != crate::cli::YesNo::No;
+        params.complete_graph
+            || self.installed_change_in_plan(
+                available,
+                installed,
+                params,
+                plan,
+                not_no(request.options.complete_graph_if_new_use),
+                not_no(request.options.complete_graph_if_new_ver),
+                not_no(request.options.rebuild_if_new_slot),
+            )
+    }
+
+    /// `_complete_graph`'s loop over the merge nodes ("Enable complete mode
+    /// if an installed package will change somehow"), true at the first
+    /// node that:
+    /// - with `check_use` or `check_version`, has an installed package in
+    ///   its slot (`inst_pkg = vardb.match_pkgs(node.slot_atom)`, the first
+    ///   one) and, with `check_version`, differs from it in version
+    ///   (`inst_pkg < node or node < inst_pkg`) or in slot/sub-slot ("slot/
+    ///   sub-slot change without revbump gets similar treatment to a
+    ///   version change"), or, with `check_use`, in IUSE or in enabled USE
+    ///   intersected with IUSE;
+    /// - with `check_slot` (`complete_if_new_slot`), has installed
+    ///   packages of its cp none of which is in its slot (`cp_list =
+    ///   vardb.match_pkgs(Atom(node.cp))`, `not any(node.slot == pkg.slot
+    ///   for pkg in cp_list)`).
+    #[allow(clippy::too_many_arguments)]
+    fn installed_change_in_plan(
+        &self,
+        available: &PackageDb,
+        installed: &PackageDb,
+        params: &ResolveParams,
+        plan: &[ResolverPlanItem],
+        check_use: bool,
+        check_version: bool,
+        check_slot: bool,
+    ) -> bool {
         if !check_use && !check_version && !check_slot {
             return false;
         }
@@ -2176,19 +2265,33 @@ impl Session {
             let Some(selected) = available.metadata(selected_cpv) else {
                 return false;
             };
-            installed.iter().any(|(installed_cpv, current)| {
-                if crate::version::split_cpv(installed_cpv).0 != cp {
-                    return false;
+            let slot_of = |metadata: &crate::dbapi::PackageMetadata| {
+                metadata.slot.clone().unwrap_or_else(|| "0".to_string())
+            };
+            let node_slot = slot_of(selected);
+            let mut cp_list: Vec<(&str, &crate::dbapi::PackageMetadata)> = installed
+                .iter()
+                .filter(|(installed_cpv, _)| crate::version::split_cpv(installed_cpv).0 == cp)
+                .collect();
+            // vardb.match_pkgs returns its matches in ascending order.
+            cp_list.sort_by(|left, right| crate::version::cpv_cmp(left.0, right.0));
+            if (check_use || check_version)
+                && let Some((installed_cpv, current)) = cp_list
+                    .iter()
+                    .find(|(_, current)| slot_of(current) == node_slot)
+            {
+                if check_version
+                    && (crate::version::cpv_cmp(selected_cpv, installed_cpv).is_ne()
+                        || selected.sub_slot != current.sub_slot)
+                {
+                    return true;
                 }
-                let slot_changed =
-                    selected.slot != current.slot || selected.sub_slot != current.sub_slot;
-                let version_changed = selected_cpv != installed_cpv || slot_changed;
-                let use_changed = if check_use {
+                if check_use {
                     let selected_iuse: BTreeSet<&str> =
                         selected.iuse.iter().map(String::as_str).collect();
                     let current_iuse: BTreeSet<&str> =
                         current.iuse.iter().map(String::as_str).collect();
-                    selected_iuse != current_iuse
+                    let use_changed = selected_iuse != current_iuse
                         || params
                             .effective_use_for(selected_cpv, selected)
                             .iter()
@@ -2200,12 +2303,17 @@ impl Session {
                                 .iter()
                                 .map(String::as_str)
                                 .filter(|flag| current_iuse.contains(flag))
-                                .collect::<BTreeSet<_>>()
-                } else {
-                    false
-                };
-                (check_version && version_changed) || (check_slot && slot_changed) || use_changed
-            })
+                                .collect::<BTreeSet<_>>();
+                    if use_changed {
+                        return true;
+                    }
+                }
+            }
+            check_slot
+                && !cp_list.is_empty()
+                && !cp_list
+                    .iter()
+                    .any(|(_, current)| slot_of(current) == node_slot)
         })
     }
 
@@ -2984,6 +3092,7 @@ impl Session {
                 &resolved.missed_updates,
             );
             render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
+            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
             return (resolution_preamble(request, stats), stderr, false, runs);
         }
         let (mut stdout, mut stderr) = render_plan_streams(
@@ -3010,6 +3119,8 @@ impl Session {
                 &resolved.missed_updates,
             );
             stderr.insert_str(0, &missed);
+            // Then the masked installed packages (_masked_installed).
+            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some(), runs)
@@ -12080,51 +12191,6 @@ impl DepcleanGraph {
     }
 }
 
-/// The atoms an installed package's reduced dependency tree contributes in
-/// remove mode: every plain atom, and for each `|| ( )` group the choice
-/// `dep_zapdeps` picks against the vardb: the first whose atoms are all
-/// satisfied by packages in the graph, else the first whose atoms are all
-/// installed, else the first. `satisfied(token, in_graph)` tests one atom.
-fn select_depclean_choice_atoms(
-    nodes: &[Dep],
-    out: &mut Vec<String>,
-    satisfied: &dyn Fn(&str, bool) -> bool,
-) {
-    fn all_satisfied(choice: &Dep, in_graph: bool, satisfied: &dyn Fn(&str, bool) -> bool) -> bool {
-        let mut tokens = Vec::new();
-        select_depclean_choice_atoms(std::slice::from_ref(choice), &mut tokens, satisfied);
-        tokens.iter().all(|token| satisfied(token, in_graph))
-    }
-    let mut index = 0;
-    while index < nodes.len() {
-        match (&nodes[index], nodes.get(index + 1)) {
-            (Dep::Token(token), Some(Dep::Group(choices))) if token == "||" => {
-                let chosen = choices
-                    .iter()
-                    .find(|choice| all_satisfied(choice, true, satisfied))
-                    .or_else(|| {
-                        choices
-                            .iter()
-                            .find(|choice| all_satisfied(choice, false, satisfied))
-                    })
-                    .or_else(|| choices.first());
-                if let Some(choice) = chosen {
-                    select_depclean_choice_atoms(std::slice::from_ref(choice), out, satisfied);
-                }
-                index += 2;
-            }
-            (Dep::Token(token), _) => {
-                out.push(token.clone());
-                index += 1;
-            }
-            (Dep::Group(inner), _) => {
-                select_depclean_choice_atoms(inner, out, satisfied);
-                index += 1;
-            }
-        }
-    }
-}
-
 /// Whether emerge shows the "Calculating dependencies" spinner and its
 /// timing line (depgraph.py `_spinner_start`: not with --quiet or
 /// --nodeps).
@@ -12482,6 +12548,7 @@ fn render_use_change_streams(
                 Some(params),
             );
             problems.push_str(&missing);
+            render_masked_installed(&mut problems, session, &resolved.masked_installed);
             (stdout, problems)
         }
         Some(err) => {
@@ -13400,6 +13467,54 @@ fn wrap_words(text: &str, width: usize) -> String {
     lines.join("\n")
 }
 
+/// `depgraph.display_problems`' report of `_masked_installed`, after the
+/// missing set atoms: "The following installed packages are masked:", the
+/// packages (`show_masked_packages`), `show_mask_docs`, then a blank line.
+/// It iterates the set of Package instances, so the packages come in the
+/// order of `masked_installed_order`.
+fn render_masked_installed(
+    out: &mut String,
+    session: &Session,
+    masked: &[crate::depgraph::MaskedCandidate],
+) {
+    if masked.is_empty() {
+        return;
+    }
+    out.push_str("\n!!! The following installed packages are masked:\n");
+    render_masked_packages(out, session, &masked_installed_order(session, masked));
+    out.push_str(MASK_DOCS);
+    out.push('\n');
+}
+
+/// The order Python iterates `_masked_installed`, a set of installed
+/// Package instances: `Package.__hash__` is `hash(self._hash_key)`, and
+/// `Package._gen_hash_key` gives an installed package the key
+/// `(type_name, root_config.root, cpv, operation, repo_key)` =
+/// `("installed", EROOT, cpv, "nomerge", "installed")` (the repo is
+/// replaced by type_name for a non-ebuild package).
+fn masked_installed_order(
+    session: &Session,
+    masked: &[crate::depgraph::MaskedCandidate],
+) -> Vec<crate::depgraph::MaskedCandidate> {
+    use crate::pyset::{PySet, str_hash, tuple_hash};
+    let eroot = format!(
+        "{}/",
+        session.eroot.display().to_string().trim_end_matches('/')
+    );
+    let mut set = PySet::new();
+    for (index, candidate) in masked.iter().enumerate() {
+        let hash = tuple_hash(&[
+            str_hash("installed"),
+            str_hash(&eroot),
+            str_hash(&candidate.cpv),
+            str_hash("nomerge"),
+            str_hash("installed"),
+        ]);
+        set.add(hash, index);
+    }
+    set.iter().map(|index| masked[*index].clone()).collect()
+}
+
 /// Portage `show_mask_docs` (`_emerge/depgraph.py`).
 const MASK_DOCS: &str = "For more information, see the MASKED PACKAGES section in the emerge\n\
                          man page or refer to the Gentoo Handbook.\n";
@@ -13430,7 +13545,7 @@ fn render_masked_packages(
         if let Some((comment, location)) = candidate
             .mask_atom
             .as_deref()
-            .and_then(|atom| package_mask_comment(session, atom))
+            .and_then(|atom| package_mask_comment(session, atom, &candidate.repo))
             && !comment.is_empty()
             && shown_comments.insert(comment.clone())
         {
@@ -13439,28 +13554,56 @@ fn render_masked_packages(
     }
 }
 
-/// Portage `getmaskingreason(..., return_location=True)` over the user
-/// package.mask: the `#` lines directly above `mask_atom` (a comment stays
-/// attached across consecutive mask lines until a blank line), and the file.
-fn package_mask_comment(session: &Session, mask_atom: &str) -> Option<(String, String)> {
-    let base = session.config_root.join("etc/portage/package.mask");
+/// Portage `getmaskingreason(..., return_location=True)`: the `#` lines
+/// directly above `mask_atom` (a comment stays attached across consecutive
+/// mask lines until a blank line), and the file. It reads the package.mask
+/// of each location in reverse order of `locations`: the `profiles`
+/// directories of the package's repository's masters and of the repository
+/// itself, then `settings.profiles`, then the user config
+/// (`locations.reverse()`), and returns the first file holding the atom.
+fn package_mask_comment(
+    session: &Session,
+    mask_atom: &str,
+    repo: &str,
+) -> Option<(String, String)> {
+    let mut locations: Vec<PathBuf> = Vec::new();
+    if let Some(config) = session.repos.iter().find(|config| config.name == repo) {
+        for master in &config.masters {
+            if let Some(master) = session.repos.iter().find(|other| &other.name == master) {
+                locations.push(master.location.join("profiles"));
+            }
+        }
+        locations.push(config.location.join("profiles"));
+    }
+    locations.extend(profile_paths(&session.config_root).unwrap_or_default());
+    let custom_profile = session.config_root.join("etc/portage/profile");
+    if custom_profile.is_dir() {
+        locations.push(custom_profile);
+    }
+    locations.push(session.config_root.join("etc/portage"));
+    locations.reverse();
     let mut files = Vec::new();
-    if base.is_dir() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
-            .ok()?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.is_file()
-                    && !path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with('.') || name.ends_with('~'))
-            })
-            .collect();
-        entries.sort();
-        files.extend(entries);
-    } else {
-        files.push(base);
+    for location in locations {
+        let base = location.join("package.mask");
+        if base.is_dir() {
+            let Ok(read) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = read
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.is_file()
+                        && !path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with('.') || name.ends_with('~'))
+                })
+                .collect();
+            entries.sort();
+            files.extend(entries);
+        } else {
+            files.push(base);
+        }
     }
     for path in files {
         let Ok(text) = std::fs::read_to_string(&path) else {

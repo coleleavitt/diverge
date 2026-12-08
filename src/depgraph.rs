@@ -397,6 +397,10 @@ pub struct ResolveParams {
     pub package_provided: BTreeSet<String>,
     /// Validate retained installed packages against the final selected plan.
     pub complete_graph: bool,
+    /// Portage's "recurse" depgraph param: set by default, and
+    /// `create_depgraph_params` pops it under --nodeps
+    /// (`myparams.pop("recurse", None)`).
+    pub recurse: bool,
     /// Maximum failed resolution passes that may be retried.
     pub backtrack_limit: usize,
     /// Resolver-local binary candidates and selection controls.
@@ -498,6 +502,7 @@ impl Default for ResolveParams {
             soname_provided: BTreeSet::new(),
             package_provided: BTreeSet::new(),
             complete_graph: false,
+            recurse: true,
             backtrack_limit: MAX_BACKTRACK,
             binary: BinarySelectionPolicy::default(),
             rebuilt_binaries: false,
@@ -1499,6 +1504,17 @@ pub struct ResolvePlanOutcome {
     /// `_backtrack_depgraph` stops after it unless --autounmask-backtrack=y
     /// and returns this run as it is, without `Backtracker.get_best_run`.
     pub autounmask_change_recorded: bool,
+    /// For a success: the installed packages of the final graph that are
+    /// not visible, in the order they joined it. `depgraph._add_pkg` adds
+    /// such a package to `_dynamic_config._masked_installed` ("Warn if an
+    /// installed package is masked and it is pulled into the graph") and
+    /// `display_problems` lists them under "The following installed
+    /// packages are masked".
+    pub masked_installed: Vec<MaskedCandidate>,
+    /// The masked installed packages only `_complete_graph`'s complete mode
+    /// pulls into the graph; they join `masked_installed` when that mode
+    /// runs, which the caller decides from the plan.
+    pub masked_installed_complete: Vec<MaskedCandidate>,
 }
 
 /// The path from an argument to an unsatisfied dependency, as Portage's
@@ -1570,6 +1586,52 @@ impl std::ops::Deref for ResolvePlanOutcome {
     }
 }
 
+/// The atoms an installed package's reduced dependency tree contributes
+/// when `_complete_graph` traverses it (remove mode for depclean, the
+/// complete mode of an update): every plain atom, and for each `|| ( )`
+/// group the choice `dep_zapdeps` picks: the first whose atoms are all
+/// satisfied by packages in the graph, else the first whose atoms are all
+/// installed, else the first. `satisfied(token, in_graph)` tests one atom.
+pub(crate) fn select_depclean_choice_atoms(
+    nodes: &[Dep],
+    out: &mut Vec<String>,
+    satisfied: &dyn Fn(&str, bool) -> bool,
+) {
+    fn all_satisfied(choice: &Dep, in_graph: bool, satisfied: &dyn Fn(&str, bool) -> bool) -> bool {
+        let mut tokens = Vec::new();
+        select_depclean_choice_atoms(std::slice::from_ref(choice), &mut tokens, satisfied);
+        tokens.iter().all(|token| satisfied(token, in_graph))
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        match (&nodes[index], nodes.get(index + 1)) {
+            (Dep::Token(token), Some(Dep::Group(choices))) if token == "||" => {
+                let chosen = choices
+                    .iter()
+                    .find(|choice| all_satisfied(choice, true, satisfied))
+                    .or_else(|| {
+                        choices
+                            .iter()
+                            .find(|choice| all_satisfied(choice, false, satisfied))
+                    })
+                    .or_else(|| choices.first());
+                if let Some(choice) = chosen {
+                    select_depclean_choice_atoms(std::slice::from_ref(choice), out, satisfied);
+                }
+                index += 2;
+            }
+            (Dep::Token(token), _) => {
+                out.push(token.clone());
+                index += 1;
+            }
+            (Dep::Group(inner), _) => {
+                select_depclean_choice_atoms(inner, out, satisfied);
+                index += 1;
+            }
+        }
+    }
+}
+
 /// The string merge list of a typed plan.
 fn plan_mergelist(plan: &[ResolverPlanItem]) -> Vec<String> {
     let mut mergelist = Vec::new();
@@ -1603,6 +1665,8 @@ impl ResolvePlanOutcome {
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
             autounmask_change_recorded: false,
+            masked_installed: Vec::new(),
+            masked_installed_complete: Vec::new(),
         }
     }
 
@@ -1622,6 +1686,8 @@ impl ResolvePlanOutcome {
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
             autounmask_change_recorded: false,
+            masked_installed: Vec::new(),
+            masked_installed_complete: Vec::new(),
         }
     }
 
@@ -2363,6 +2429,13 @@ struct GraphBuilder<'a> {
     trace: SearchTrace,
 }
 
+/// The installed (nomerge) packages of a resolved pass's graph: those of
+/// the main graph, and those `_complete_graph` adds when complete mode runs.
+struct GraphInstalled {
+    main: Vec<String>,
+    complete: Vec<String>,
+}
+
 /// A package whose dependencies wait on Portage's `_dep_stack`: `_add_pkg`
 /// pushes a package it newly adds to the graph, and `_create_graph` pops it
 /// (last in, first out) and calls `_add_pkg_deps` on it.
@@ -2380,7 +2453,9 @@ enum DeferredExpansion {
 /// The result of one resolution pass: either a finished merge list or a slot
 /// conflict that backtracking may be able to resolve by pinning a version.
 enum PassResult {
-    Resolved(Vec<ResolverPlanItem>),
+    /// The plan, and the installed (nomerge) packages of the final graph
+    /// (`GraphBuilder::graph_installed_packages`).
+    Resolved(Vec<ResolverPlanItem>, GraphInstalled),
     /// A cp+slot had conflicting selections and needs a narrower pin.
     Conflict {
         slot_key: SlotKey,
@@ -3485,6 +3560,30 @@ impl<'a> Resolver<'a> {
             return first(&policy.package_mask);
         }
         first(&self.params.masks)
+    }
+
+    /// The packages of `graph_installed` (installed nodes of a final graph)
+    /// that `depgraph._add_pkg` puts in `_masked_installed`: an installed
+    /// package `Package.visible` rejects, which for an installed package
+    /// means `package.mask` (its KEYWORDS are not checked). Each carries the
+    /// `get_masking_status` reasons `display_problems` prints for it.
+    fn masked_installed(&self, graph_installed: &[String]) -> Vec<MaskedCandidate> {
+        graph_installed
+            .iter()
+            .filter_map(|cpv| {
+                let metadata = self.installed.metadata(cpv)?;
+                if !self.package_mask_matches(cpv, metadata) {
+                    return None;
+                }
+                Some(MaskedCandidate {
+                    cpv: cpv.clone(),
+                    repo: metadata.repo.clone().unwrap_or_default(),
+                    reasons: vec!["package.mask".to_string()],
+                    mask_atom: self.mask_atom_for(cpv, metadata),
+                    eapi_masked: false,
+                })
+            })
+            .collect()
     }
 
     /// True when `cpv` matches any configured `package.mask` atom.
@@ -4663,7 +4762,7 @@ impl<'a> Resolver<'a> {
             // When it records no keyword change it resolves exactly like this
             // resolver, so the backtracking below goes on as Portage's.
             if attempt == 0
-                && !matches!(result, PassResult::Resolved(_))
+                && !matches!(result, PassResult::Resolved(..))
                 && self.params.autounmask
                 && let Some(outcome) = self.try_autounmask(&parsed)
             {
@@ -4677,8 +4776,11 @@ impl<'a> Resolver<'a> {
                 merge_use_changes(&mut carried_use_changes, &recorded);
             }
             match result {
-                PassResult::Resolved(plan) => {
+                PassResult::Resolved(plan, graph_installed) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
+                    outcome.masked_installed = self.masked_installed(&graph_installed.main);
+                    outcome.masked_installed_complete =
+                        self.masked_installed(&graph_installed.complete);
                     outcome.missing_dep_masks = missing_dep_masks;
                     outcome.use_changes_recorded = carried_use_changes;
                     return outcome;
@@ -5343,8 +5445,9 @@ impl<'a> Resolver<'a> {
         }
 
         let mut trace = builder.trace.clone();
+        let graph_installed = builder.graph_installed_packages();
         match builder.finish() {
-            Ok(mergelist) => PassResult::Resolved(mergelist),
+            Ok(mergelist) => PassResult::Resolved(mergelist, graph_installed),
             Err((failure, blocked_mergelist)) => {
                 trace.blocked_mergelist = blocked_mergelist;
                 PassResult::Failed { failure, trace }
@@ -8776,6 +8879,131 @@ impl GraphBuilder<'_> {
             popped.entry(cpv.clone()).or_insert(next);
         }
         (order, popped)
+    }
+
+    /// The installed (nomerge) packages Portage's digraph holds once this
+    /// pass resolves, in the order they joined it, as two lists:
+    /// - those `_add_pkg` added to the main graph: the installed packages an
+    ///   argument or a dependency selected (the roots and recorded children
+    ///   no selected package replaces in their slot) and the ones whose own
+    ///   dependencies were traversed (`expanded_installed`);
+    /// - the ones complete mode (`_complete_graph`) adds: every installed
+    ///   package the required set "world" pulls in. `_complete_graph`
+    ///   pushes its atoms on `_dep_stack`, sets `myparams["deep"] = True`
+    ///   and `_traverse_ignored_deps`, so the dependencies of every
+    ///   installed node are followed, and selects with
+    ///   `_select_pkg_from_graph`: the highest graph package matching the
+    ///   atom, else `_select_pkg_from_installed`'s installed one, which
+    ///   joins the graph. Whether complete mode runs is decided after the
+    ///   pass (see `GraphInstalled`), so this list is always built, unless
+    ///   no installed package is masked: only `_masked_installed` reads it.
+    fn graph_installed_packages(&self) -> GraphInstalled {
+        let selected_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let installed_node = |cpv: &String| {
+            !self.selected.contains(cpv)
+                && self.resolver.installed.metadata(cpv).is_some()
+                && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+        };
+        let mut inserted: Vec<(String, usize)> =
+            self.digraph_insertion_order().into_iter().collect();
+        inserted.sort_by_key(|(_, index)| *index);
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut nodes: Vec<String> = Vec::new();
+        for cpv in inserted
+            .into_iter()
+            .map(|(cpv, _)| cpv)
+            .chain(self.expanded_installed.keys().cloned())
+        {
+            if installed_node(&cpv) && seen.insert(cpv.clone()) {
+                nodes.push(cpv);
+            }
+        }
+        let any_masked = self
+            .resolver
+            .installed
+            .iter()
+            .any(|(cpv, metadata)| self.resolver.package_mask_matches(cpv, metadata));
+        if !any_masked {
+            return GraphInstalled {
+                main: nodes,
+                complete: Vec::new(),
+            };
+        }
+        let main_len = nodes.len();
+        let final_db = self.final_package_db();
+        let best = |atom: &Atom| {
+            final_db
+                .match_atom(atom)
+                .into_iter()
+                .max_by(|left, right| crate::version::cpv_cmp(left, right))
+        };
+        let mut stack: Vec<String> = nodes.clone();
+        for text in &self.resolver.params.protected_atoms {
+            if let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS)
+                && let Some(cpv) = best(&atom)
+                && installed_node(&cpv)
+                && seen.insert(cpv.clone())
+            {
+                nodes.push(cpv.clone());
+                stack.push(cpv);
+            }
+        }
+        while let Some(cpv) = stack.pop() {
+            let Some(metadata) = self.resolver.installed_dependency_metadata_shared(&cpv) else {
+                continue;
+            };
+            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            let options = UseReduceOptions {
+                uselist: &use_list,
+                ..UseReduceOptions::default()
+            };
+            for key in &self.resolver.params.dep_keys {
+                // _add_pkg_deps ignores a built package's build-time deps
+                // unless the "bdeps" param is "y" or "auto".
+                if matches!(key.as_str(), "DEPEND" | "BDEPEND")
+                    && !self.resolver.params.built_build_deps
+                {
+                    continue;
+                }
+                let Some(Ok(reduced)) = metadata.raw(key).map(|value| use_reduce(value, &options))
+                else {
+                    continue;
+                };
+                let mut tokens = Vec::new();
+                select_depclean_choice_atoms(&reduced, &mut tokens, &|token, in_graph| {
+                    match Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS) {
+                        Ok(atom) if atom.blocker.is_none() => best(&atom).is_some_and(|child| {
+                            !in_graph || self.selected.contains(&child) || seen.contains(&child)
+                        }),
+                        _ => true,
+                    }
+                });
+                for token in tokens {
+                    let Ok(atom) = Atom::parse_with_options(&token, DEPENDENCY_ATOM_OPTIONS) else {
+                        continue;
+                    };
+                    if atom.blocker.is_some() {
+                        continue;
+                    }
+                    if let Some(child) = best(&atom)
+                        && installed_node(&child)
+                        && seen.insert(child.clone())
+                    {
+                        nodes.push(child.clone());
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        let complete = nodes.split_off(main_len);
+        GraphInstalled {
+            main: nodes,
+            complete,
+        }
     }
 
     /// The installed (nomerge) packages Portage's digraph keeps for merge
