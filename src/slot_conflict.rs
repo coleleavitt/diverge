@@ -436,6 +436,17 @@ fn matches(atom: &Atom, package: &ConflictPackage) -> bool {
     candidate_matches(atom, &package.candidate)
 }
 
+/// [`matches`] for an atom whose unevaluated form is `unevaluated`:
+/// `match_from_list` also skips a package missing a flag of
+/// `atom.unevaluated_atom.use.required` from its IUSE.
+fn matches_evaluated(atom: &Atom, unevaluated: &Atom, package: &ConflictPackage) -> bool {
+    let required = unevaluated
+        .use_dep()
+        .map(|use_dep| use_dep.required)
+        .unwrap_or_default();
+    required.iter().all(|flag| package.is_valid_flag(flag)) && matches(atom, package)
+}
+
 /// `package` with `use_enabled` in place of its USE.
 fn with_use(package: &ConflictPackage, use_enabled: &BTreeSet<String>) -> ConflictPackage {
     let mut package = package.clone();
@@ -620,7 +631,7 @@ fn package_parents(
                 );
                 add_reason(&mut collision_reasons, key, hash, entry);
                 num_all_specific_atoms += 1;
-            } else if !matches(atom, other_info) {
+            } else if !matches_evaluated(atom, unevaluated, other_info) {
                 let required = unevaluated
                     .use_dep()
                     .map(|use_dep| use_dep.required)
@@ -1111,7 +1122,7 @@ fn check_configuration(
                 // part of the current config.
                 continue;
             }
-            if matches(atom, package_info) {
+            if matches_evaluated(atom, unevaluated, package_info) {
                 continue;
             }
             if !matches(&atom.without_use(), package_info) {
@@ -1455,7 +1466,7 @@ fn check_solution(
                 }
                 None => unevaluated.clone(),
             };
-            if !matches(&new_atom, &package_info) {
+            if !matches_evaluated(&new_atom, unevaluated, &package_info) {
                 // We managed to create a new problem with our changes.
                 return None;
             }
