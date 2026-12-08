@@ -6266,9 +6266,13 @@ impl Session {
     fn apply_global_updates(&self) -> Result<usize, SessionError> {
         use crate::update::UpdateCommand;
 
-        let (commands, timestamps) = self.global_update_commands()?;
+        // _global_updates reads prev_mtimes from the one mtimedb emerge
+        // loaded at startup and commits it after the updates.
+        let mut mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot)
+            .map_err(|error| SessionError::Io(error.to_string()))?;
+        let (commands, timestamps) = self.global_update_commands(&mtimedb)?;
         if commands.is_empty() {
-            self.record_global_update_mtimes(timestamps)?;
+            self.record_global_update_mtimes(&mut mtimedb, timestamps)?;
             return Ok(0);
         }
         if !self.mutation_allowed() {
@@ -6318,7 +6322,7 @@ impl Session {
         let installed =
             crate::vardb::load(&vdb).map_err(|error| SessionError::Vardb(error.to_string()))?;
         self.apply_global_world_updates(&commands, &installed)?;
-        self.record_global_update_mtimes(timestamps)?;
+        self.record_global_update_mtimes(&mut mtimedb, timestamps)?;
         Ok(commands.len())
     }
 
@@ -6326,13 +6330,12 @@ impl Session {
     /// the next run applies only files that changed since.
     fn record_global_update_mtimes(
         &self,
+        mtimedb: &mut crate::executor::mtimedb::MtimeDb,
         timestamps: Vec<(String, i64)>,
     ) -> Result<(), SessionError> {
         if timestamps.is_empty() || !self.mutation_allowed() {
             return Ok(());
         }
-        let mut mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot)
-            .map_err(|error| SessionError::Io(error.to_string()))?;
         mtimedb.record_update_mtimes(timestamps);
         mtimedb
             .commit()
@@ -6340,11 +6343,16 @@ impl Session {
         Ok(())
     }
 
-    /// `grab_updates(updpath, prev_mtimes)`: the update commands of the
-    /// profiles/updates files whose mtime differs from the one recorded in
-    /// mtimedb["updates"], with the mtimes to record once they are applied.
-    fn global_update_commands(&self) -> Result<PendingGlobalUpdates, SessionError> {
-        let mtimedb = crate::executor::mtimedb::MtimeDb::load(&self.eroot).ok();
+    /// `grab_updates(updpath, prev_mtimes)` (portage/update.py:130-162): the
+    /// update commands of the profiles/updates files, dot files skipped,
+    /// whose mtime differs from the one recorded in mtimedb["updates"], each
+    /// file judged on its own, with the mtimes to record once they are
+    /// applied. grab_updates reads in `os.scandir` order; the names are
+    /// sorted here so the order does not depend on the filesystem.
+    fn global_update_commands(
+        &self,
+        mtimedb: &crate::executor::mtimedb::MtimeDb,
+    ) -> Result<PendingGlobalUpdates, SessionError> {
         let mut timestamps = Vec::new();
         let mut commands = Vec::new();
         for repo in &self.repos {
@@ -6360,6 +6368,9 @@ impl Session {
             for entry in entries {
                 let entry = entry
                     .map_err(|error| SessionError::Io(format!("{}: {error}", updates.display())))?;
+                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
                 if entry
                     .file_type()
                     .map_err(|error| {
@@ -6378,15 +6389,16 @@ impl Session {
                     .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?
                     .mtime();
                 if mtimedb
-                    .as_ref()
-                    .and_then(|db| db.update_mtime(&key))
+                    .update_mtime(&key)
                     .is_some_and(|recorded| recorded == mtime)
                 {
                     continue;
                 }
                 timestamps.push((key, mtime));
-                let text = std::fs::read_to_string(&path)
+                // open(..., errors="replace")
+                let bytes = std::fs::read(&path)
                     .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))?;
+                let text = String::from_utf8_lossy(&bytes);
                 let parsed = crate::update::parse_updates(&text).map_err(|error| {
                     SessionError::Config(format!("{}: {error}", path.display()))
                 })?;
