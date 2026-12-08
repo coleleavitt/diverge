@@ -30,6 +30,7 @@ fn phase_ctx(ebuild: PathBuf, image: PathBuf) -> PhaseContext {
         cpv: "dev-libs/A-1".to_string(),
         eapi: "7".to_string(),
         root: PathBuf::from("/test-root"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(build, PathBuf::from("/repo/dev-libs/A")),
         use_flags: vec!["foo".to_string()],
     }

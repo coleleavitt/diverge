@@ -32,6 +32,7 @@ fn run_merge_phases_runs_preinst_postinst() {
         cpv: "c/p-1".into(),
         eapi: "7".into(),
         root: PathBuf::from("/r"),
+        eprefix: String::new(),
         dirs: BuildDirs::new(PathBuf::from("/b"), PathBuf::from("/r")),
         use_flags: vec![],
     };

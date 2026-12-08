@@ -1335,8 +1335,8 @@ impl ResolveParams {
         }
         PackageUsePolicy {
             flag_tokens,
-            force,
-            masked,
+            force: Rc::new(force),
+            masked: Rc::new(masked),
         }
     }
 
@@ -1940,8 +1940,30 @@ impl std::fmt::Display for ResolveFailure {
 #[derive(Debug)]
 struct PackageUsePolicy {
     flag_tokens: Vec<String>,
-    force: BTreeSet<String>,
-    masked: BTreeSet<String>,
+    /// Most packages share their forced and masked flags (the profile's
+    /// use.force and use.mask, hundreds of flags): the cached policies hold
+    /// one copy of each distinct set (see [`UsePolicies`]).
+    force: Rc<BTreeSet<String>>,
+    masked: Rc<BTreeSet<String>>,
+}
+
+/// The cached [`PackageUsePolicy`] of each package, and the distinct
+/// forced and masked flag sets they share.
+#[derive(Debug, Default)]
+struct UsePolicies {
+    by_package: HashMap<UsePolicyKey, Rc<PackageUsePolicy>>,
+    flag_sets: std::collections::HashSet<Rc<BTreeSet<String>>>,
+}
+
+impl UsePolicies {
+    /// The shared copy of `flags`.
+    fn intern(&mut self, flags: Rc<BTreeSet<String>>) -> Rc<BTreeSet<String>> {
+        if let Some(shared) = self.flag_sets.get(&flags) {
+            return Rc::clone(shared);
+        }
+        self.flag_sets.insert(Rc::clone(&flags));
+        flags
+    }
 }
 
 impl PackageUsePolicy {
@@ -2079,7 +2101,7 @@ struct PackageCaches {
 pub struct ResolverCache {
     /// `ResolveParams::package_use_policy` per package: the profile layers
     /// are scanned once per package instead of on every USE query.
-    use_policies: Rc<RefCell<HashMap<UsePolicyKey, Rc<PackageUsePolicy>>>>,
+    use_policies: Rc<RefCell<UsePolicies>>,
     /// Effective USE and policy rejections, which do not depend on the
     /// accepted keywords.
     packages: Rc<PackageCaches>,
@@ -2664,14 +2686,17 @@ impl<'a> Resolver<'a> {
 
     fn package_use_policy(&self, cpv: &str, metadata: &PackageMetadata) -> Rc<PackageUsePolicy> {
         let key = UsePolicyKey::new(cpv, metadata);
-        if let Some(policy) = self.cache.use_policies.borrow().get(&key) {
+        if let Some(policy) = self.cache.use_policies.borrow().by_package.get(&key) {
             return Rc::clone(policy);
         }
-        let policy = Rc::new(self.params.package_use_policy(&key.cpv, &key.view()));
-        self.cache
-            .use_policies
-            .borrow_mut()
-            .insert(key, Rc::clone(&policy));
+        let policy = self.params.package_use_policy(&key.cpv, &key.view());
+        let mut policies = self.cache.use_policies.borrow_mut();
+        let policy = Rc::new(PackageUsePolicy {
+            force: policies.intern(policy.force),
+            masked: policies.intern(policy.masked),
+            flag_tokens: policy.flag_tokens,
+        });
+        policies.by_package.insert(key, Rc::clone(&policy));
         policy
     }
 
@@ -6084,7 +6109,7 @@ fn eapi_has_required_use(eapi: &str) -> bool {
     !matches!(eapi, "0" | "1" | "2" | "3" | "3_pre1" | "3_pre2")
 }
 
-fn eapi_supports_iuse_effective(eapi: &str) -> bool {
+pub(crate) fn eapi_supports_iuse_effective(eapi: &str) -> bool {
     matches!(
         eapi,
         "5" | "6" | "7" | "8" | "9" | "9-pre1" | "5_pre1" | "5_pre2" | "6_pre1" | "7_pre1"
@@ -9999,7 +10024,20 @@ impl GraphBuilder<'_> {
             if cpv == installed {
                 continue;
             }
-            let Some(metadata) = final_db.metadata(&cpv) else {
+            // _complete_graph traverses installed packages through the
+            // FakeVartree, whose _apply_dynamic_deps gives them the deps of
+            // their repository ebuild (dynamic deps are on unless
+            // --dynamic-deps=n), so an installed package not replaced by a
+            // merge contributes installed_dependency_metadata, not its vdb
+            // deps.
+            let dynamic;
+            let metadata = if self.selected.contains(&cpv) {
+                final_db.metadata(&cpv)
+            } else {
+                dynamic = self.resolver.installed_dependency_metadata_shared(&cpv);
+                dynamic.as_deref().or_else(|| final_db.metadata(&cpv))
+            };
+            let Some(metadata) = metadata else {
                 continue;
             };
             let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
@@ -10061,10 +10099,10 @@ impl GraphBuilder<'_> {
         let mut final_db = PackageDb::new();
         // Keep the installed entries' identity: they are built packages,
         // which match USE deps on their recorded USE (valid_iuse).
-        for candidate in self.resolver.installed.candidates() {
+        for candidate in self.resolver.installed.shared_candidates() {
             let cpv = candidate.identity.cpv.as_str();
             if !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv)) {
-                final_db.insert_candidate(candidate.clone());
+                final_db.insert_shared(std::sync::Arc::clone(candidate));
             }
         }
         for cpv in &self.selected {
@@ -10579,7 +10617,14 @@ impl GraphBuilder<'_> {
 
         let final_db = self.final_package_db();
 
-        for (dependent, metadata) in retained {
+        for (dependent, vdb_metadata) in retained {
+            // _complete_graph reads installed packages through the
+            // FakeVartree (_apply_dynamic_deps): their repository ebuild's
+            // deps, unless --dynamic-deps=n.
+            let metadata = self
+                .resolver
+                .installed_dependency_metadata(&dependent)
+                .unwrap_or(vdb_metadata);
             let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,

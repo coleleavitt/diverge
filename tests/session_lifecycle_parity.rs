@@ -370,6 +370,7 @@ fn merge_orders_preinst_filesystem_postinst_then_hooks() {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: BTreeMap::from([("ARCH".to_string(), "amd64".to_string())])
             .into_iter()
             .collect(),
@@ -436,6 +437,7 @@ fn install_generates_soname_metadata_and_reload_preserves_it() {
         config_root: root.to_path_buf(),
         eroot: root.to_path_buf(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: Default::default(),
         available,
         installed: PackageDb::new(),

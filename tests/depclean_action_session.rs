@@ -150,6 +150,7 @@ fn depclean_refuses_host_root() {
         config_root: dir.path().to_path_buf(),
         eroot: "/".into(),
         eprefix: String::new(),
+        calling_environment: Default::default(),
         variables: Default::default(),
         available: Default::default(),
         installed: Default::default(),

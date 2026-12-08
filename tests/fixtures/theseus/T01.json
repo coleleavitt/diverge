@@ -632,5 +632,76 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a blocker's uninstall or --complete-graph depended on an installed package's deps, the port read the vdb deps, while Portage's complete-mode traversal reads installed packages through the FakeVartree's _apply_dynamic_deps (their repository ebuild's deps), so a world package whose vdb RDEPEND still named the blocked package made the port fail where emerge schedules [uninstall].",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "dev-libs/C"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a blocker's uninstall or --complete-graph depended on an installed package's deps, the port read the vdb deps, while Portage's complete-mode traversal reads installed packages through the FakeVartree's _apply_dynamic_deps (their repository ebuild's deps), so a world package whose vdb RDEPEND still named the blocked package made the port fail where emerge schedules [uninstall].",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/B-2"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--complete-graph",
+        "--update",
+        "dev-libs/B"
+      ]
+    }
   }
 ]
