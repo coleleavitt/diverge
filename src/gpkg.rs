@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
 use crate::manifest::checksum_str;
 
 const VERSION: &str = "gpkg-1";
@@ -595,29 +597,58 @@ fn copy_filter_stream(
     let Some((program, arguments)) = compression_command(compression, decompress) else {
         return io::copy(&mut input, &mut output).map_err(|err| GpkgError::Io(err.to_string()));
     };
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let (output_result, input_result, status) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || io::copy(&mut input, &mut stdin));
-        let output_result = io::copy(&mut stdout, &mut output);
-        if output_result.is_err() {
-            let _ = child.kill();
+        .stderr(Stdio::null());
+    let (output_result, input_result, status) = crate::runtime::block_on(async {
+        let mut child = {
+            let _runtime = crate::runtime::handle().enter();
+            tokio::process::Command::from(command).spawn()
         }
-        let input_result = writer.join();
-        let status = child.wait();
-        (output_result, input_result, status)
-    });
-    let output_size = output_result.map_err(|err| GpkgError::Io(err.to_string()))?;
-    input_result
-        .map_err(|_| GpkgError::ExternalTool(format!("{program} input worker panicked")))?
         .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        // The local input and output are read and written in place; only
+        // the child's pipes are awaited.
+        let feed = async move {
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut copied = 0_u64;
+            loop {
+                let read = input.read(&mut buffer)?;
+                if read == 0 {
+                    return Ok::<_, io::Error>(copied);
+                }
+                stdin.write_all(&buffer[..read]).await?;
+                copied += read as u64;
+            }
+        };
+        let drain = async {
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut copied = 0_u64;
+            let result = loop {
+                let read = match stdout.read(&mut buffer).await {
+                    Ok(0) => break Ok(copied),
+                    Ok(read) => read,
+                    Err(error) => break Err(error),
+                };
+                if let Err(error) = output.write_all(&buffer[..read]) {
+                    break Err(error);
+                }
+                copied += read as u64;
+            };
+            if result.is_err() {
+                let _ = child.start_kill();
+            }
+            result
+        };
+        let (input_result, output_result) = crate::runtime::join(feed, drain).await;
+        Ok::<_, GpkgError>((output_result, input_result, child.wait().await))
+    })?;
+    let output_size = output_result.map_err(|err| GpkgError::Io(err.to_string()))?;
+    input_result.map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
     let status = status.map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
     if !status.success() {
         return Err(GpkgError::ExternalTool(format!(
@@ -1312,39 +1343,33 @@ fn run_filter(
     limit: u64,
     label: &str,
 ) -> Result<Vec<u8>, GpkgError> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let result = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
-        let mut output = Vec::new();
-        let read_result = (&mut stdout).take(limit + 1).read_to_end(&mut output);
-        if output.len() as u64 > limit {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        let write_result = writer.join().unwrap();
-        (output, read_result, write_result, status)
-    });
-    let (output, read_result, write_result, status) = result;
-    if output.len() as u64 > limit {
+        .stderr(Stdio::null());
+    let piped =
+        crate::runtime::block_on(crate::executor::spawn::pipe_through(command, input, limit))
+            .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
+    if piped.over_limit {
         return Err(GpkgError::DecompressedTooLarge(label.to_string()));
     }
-    read_result.map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
-    write_result.map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
-    let status = status.map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
+    piped
+        .read
+        .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
+    piped
+        .write
+        .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
+    let status = piped
+        .status
+        .map_err(|err| GpkgError::ExternalTool(format!("{program}: {err}")))?;
     if !status.success() {
         return Err(GpkgError::ExternalTool(format!(
             "{program} exited with {status}"
         )));
     }
-    Ok(output)
+    Ok(piped.stdout)
 }
 
 fn cleartext_payload(data: &[u8]) -> Result<Vec<u8>, GpkgError> {
@@ -1439,32 +1464,27 @@ fn run_gpg_sign(
         ));
     }
 
-    let mut child = Command::new(&command[0])
-        .args(arguments)
+    let mut gpg = Command::new(&command[0]);
+    gpg.args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let piped = crate::runtime::block_on(crate::executor::spawn::pipe_through(gpg, data, u64::MAX))
         .map_err(|err| GpkgError::Signing(format!("{}: {err}", command[0])))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let result = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(data));
-        let output = child.wait_with_output();
-        (output, writer.join().unwrap())
-    });
-    result
-        .1
+    piped
+        .write
         .map_err(|err| GpkgError::Signing(err.to_string()))?;
-    let output = result
-        .0
+    let status = piped
+        .read
+        .and(piped.status)
         .map_err(|err| GpkgError::Signing(err.to_string()))?;
-    if !output.status.success() || output.stdout.is_empty() {
+    if !status.success() || piped.stdout.is_empty() {
         return Err(GpkgError::Signing(format!(
-            "{} exited with {}",
-            command[0], output.status
+            "{} exited with {status}",
+            command[0]
         )));
     }
-    Ok(output.stdout)
+    Ok(piped.stdout)
 }
 
 fn run_gpg(
@@ -1516,27 +1536,21 @@ fn run_gpg(
     let data = match input {
         GpgInput::ClearSigned(data) | GpgInput::Detached { data, .. } => data,
     };
-    let mut child = Command::new(&command[0])
-        .args(arguments)
+    let mut gpg = Command::new(&command[0]);
+    gpg.args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let piped = crate::runtime::block_on(crate::executor::spawn::pipe_through(gpg, data, u64::MAX))
         .map_err(|err| GpkgError::InvalidSignature(err.to_string()))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(data));
-        let output = child.wait_with_output();
-        let write_result = writer.join().unwrap();
-        (output, write_result)
-    });
-    output
-        .1
+    piped
+        .write
         .map_err(|err| GpkgError::InvalidSignature(err.to_string()))?;
-    let output = output
-        .0
+    let exit = piped
+        .read
+        .and(piped.status)
         .map_err(|err| GpkgError::InvalidSignature(err.to_string()))?;
-    let status = String::from_utf8_lossy(&output.stderr);
+    let status = String::from_utf8_lossy(&piped.stderr);
     let good = status
         .lines()
         .any(|line| line.starts_with("[GNUPG:] GOODSIG "));
@@ -1546,7 +1560,7 @@ fn run_gpg(
             || line.starts_with("[GNUPG:] TRUST_FULLY ")
             || line.starts_with("[GNUPG:] TRUST_ULTIMATE ")
     });
-    if !output.status.success() || !good || !trusted {
+    if !exit.success() || !good || !trusted {
         return Err(GpkgError::InvalidSignature(
             status
                 .lines()
@@ -1555,7 +1569,7 @@ fn run_gpg(
                 .to_string(),
         ));
     }
-    Ok(output.stdout)
+    Ok(piped.stdout)
 }
 
 struct TemporaryFile {

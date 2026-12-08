@@ -647,12 +647,53 @@ impl Entry {
         matches!(self, Self::Lazy(lazy) if !lazy.is_loaded())
     }
 
+    fn pending(&self) -> Option<Arc<LazyCandidate>> {
+        match self {
+            Self::Lazy(lazy) if !lazy.is_loaded() => Some(Arc::clone(lazy)),
+            _ => None,
+        }
+    }
+
     fn corrupt(&self) -> Option<&CorruptMetadata> {
         match self {
             Self::Ready(_) => None,
             Self::Lazy(lazy) => lazy.loaded().err().map(Arc::as_ref),
         }
     }
+}
+
+/// Loads lazy candidates as blocking tasks on the runtime, at most one per
+/// CPU at a time: a cold load reads an md5-cache entry or evaluates the
+/// ebuild (possibly in the Bash sandbox), so the loads of one package's
+/// versions overlap instead of running one after another. A single entry
+/// loads on the caller's thread.
+fn load_concurrently(pending: Vec<Arc<LazyCandidate>>) {
+    if pending.len() < 2 {
+        for lazy in pending {
+            lazy.get();
+        }
+        return;
+    }
+    let limit = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    crate::runtime::block_on(async move {
+        let permits = Arc::new(tokio::sync::Semaphore::new(limit));
+        let mut loads = tokio::task::JoinSet::new();
+        for lazy in pending {
+            let permit = Arc::clone(&permits)
+                .acquire_owned()
+                .await
+                .expect("the load semaphore is never closed");
+            loads.spawn_blocking(move || {
+                let _permit = permit;
+                lazy.get();
+            });
+        }
+        while let Some(loaded) = loads.join_next().await {
+            if let Err(error) = loaded {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
+    });
 }
 
 /// An in-memory package database with a CPV-only compatibility projection.
@@ -1031,9 +1072,9 @@ impl PackageDb {
                 .map(|candidate| candidate.identity.cpv.clone())
                 .collect::<Vec<_>>()
         } else {
-            self.by_cp
-                .get(&atom.cp())
-                .into_iter()
+            let cpvs = self.by_cp.get(&atom.cp());
+            self.preload(cpvs.into_iter().flatten().map(String::as_str));
+            cpvs.into_iter()
                 .flatten()
                 .filter_map(|cpv| self.selected_candidate(cpv))
                 .filter(|candidate| candidate_matches(atom, candidate.as_candidate()))
@@ -1121,23 +1162,19 @@ impl PackageDb {
             .find_map(|entry| entry.corrupt().map(|corrupt| (entry.identity(), corrupt)))
     }
 
-    /// Loads the pending lazy entries of `cpvs`, spreading the work over the
-    /// CPUs. Queries answer exactly as without it; a caller about to read the
-    /// metadata of many packages one by one uses it to load them in parallel.
+    /// Loads the pending lazy entries of `cpvs` concurrently (see
+    /// [`load_concurrently`]). Queries answer exactly as without it; a caller
+    /// about to read the metadata of many packages one by one uses it to load
+    /// them in parallel, and a package's versions are loaded this way the
+    /// first time a query needs them.
     pub fn preload<'a>(&self, cpvs: impl IntoIterator<Item = &'a str>) {
-        let pending = cpvs
-            .into_iter()
-            .filter_map(|cpv| self.by_cpv.get(cpv))
-            .flatten()
-            .map(|index| &self.entries[*index])
-            .filter(|entry| entry.is_pending())
-            .collect::<Vec<_>>();
-        if pending.len() < 2 {
-            return;
-        }
-        crate::parallel::parallel_map(&pending, |entry| {
-            entry.get();
-        });
+        load_concurrently(
+            cpvs.into_iter()
+                .filter_map(|cpv| self.by_cpv.get(cpv))
+                .flatten()
+                .filter_map(|index| self.entries[*index].pending())
+                .collect(),
+        );
     }
 
     /// Returns every exact package candidate matching `atom`, ordered by CPV,
@@ -1147,9 +1184,9 @@ impl PackageDb {
         let mut matched = if atom.category.contains('*') || atom.package.contains('*') {
             self.candidates().filter(matches).collect::<Vec<_>>()
         } else {
-            self.by_cp
-                .get(&atom.cp())
-                .into_iter()
+            let cpvs = self.by_cp.get(&atom.cp());
+            self.preload(cpvs.into_iter().flatten().map(String::as_str));
+            cpvs.into_iter()
                 .flatten()
                 .flat_map(|cpv| self.by_cpv.get(cpv).into_iter().flatten())
                 .filter_map(|index| self.entries[*index].get())
@@ -1257,19 +1294,9 @@ impl PackageDb {
             .map(|(_, candidate)| candidate)
     }
 
-    /// Loads every pending lazy entry, spreading the work over the CPUs.
+    /// Loads every pending lazy entry concurrently.
     fn load_all(&self) {
-        let pending = self
-            .entries
-            .iter()
-            .filter(|entry| entry.is_pending())
-            .collect::<Vec<_>>();
-        if pending.is_empty() {
-            return;
-        }
-        crate::parallel::parallel_map(&pending, |entry| {
-            entry.get();
-        });
+        load_concurrently(self.entries.iter().filter_map(Entry::pending).collect());
     }
 
     fn rebuild_indexes(&mut self) {

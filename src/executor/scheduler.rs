@@ -12,8 +12,10 @@
 //! - `research/portage/lib/_emerge/MergeListItem.py`
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use tokio::task::JoinSet;
 
 use super::cancellation::{CancellationReason, CancellationToken, ScopedSignalHandlers};
 use super::jobserver::Jobserver;
@@ -290,7 +292,7 @@ impl<'a> Scheduler<'a> {
                 signal_handlers.as_ref(),
             );
         }
-        self.run_parallel(mergelist, plan, signal_handlers.as_ref())
+        crate::runtime::block_on(self.run_parallel(mergelist, plan, signal_handlers.as_ref()))
     }
 
     fn run_sequential(
@@ -359,7 +361,10 @@ impl<'a> Scheduler<'a> {
         }
     }
 
-    fn run_parallel(
+    /// Runs each package job as a blocking task (phase spawners are
+    /// synchronous adapters) while this loop waits on the runtime for job
+    /// completions, the control wakeup and the shutdown deadlines.
+    async fn run_parallel(
         &mut self,
         mergelist: &[String],
         plan: &dyn PackagePlan,
@@ -372,7 +377,7 @@ impl<'a> Scheduler<'a> {
         let control_wakeup = wakeup_interval.min(CANCELLATION_WAKEUP_INTERVAL);
         let shutdown_timeout = self.shutdown_timeout;
         let cancellation = self.cancellation.clone();
-        let (sender, receiver) = mpsc::channel();
+        let mut jobs = JoinSet::new();
         let mut records = Vec::new();
         let positions: HashMap<&str, usize> = mergelist
             .iter()
@@ -474,9 +479,8 @@ impl<'a> Scheduler<'a> {
                     force_cancel,
                 } = task;
                 cancellation_actions.insert(index, (cancel, force_cancel));
-                let sender = sender.clone();
                 let worker_cancellation = cancellation.clone();
-                std::thread::spawn(move || {
+                jobs.spawn_blocking(move || {
                     let outcome = run_one(
                         mode,
                         &cpv,
@@ -486,7 +490,7 @@ impl<'a> Scheduler<'a> {
                         None,
                     );
                     drop(job_token);
-                    let _ = sender.send((index, outcome));
+                    (index, outcome)
                 });
                 states[index] = TaskState::Running;
                 running += 1;
@@ -497,7 +501,7 @@ impl<'a> Scheduler<'a> {
             }
             if running == 0 {
                 if waiting_for_wakeup && !stopped {
-                    std::thread::sleep(control_wakeup);
+                    tokio::time::sleep(control_wakeup).await;
                     continue;
                 }
                 break;
@@ -516,10 +520,11 @@ impl<'a> Scheduler<'a> {
                 .or(graceful_deadline)
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or(control_wakeup);
-            let completion = match receiver.recv_timeout(timeout) {
-                Ok(completion) => Some(completion),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            let completion = match tokio::time::timeout(timeout, jobs.join_next()).await {
+                Ok(Some(Ok(completion))) => Some(completion),
+                Ok(Some(Err(error))) => std::panic::resume_unwind(error.into_panic()),
+                Ok(None) => break,
+                Err(_elapsed) => None,
             };
             let Some((index, outcome)) = completion else {
                 continue;
