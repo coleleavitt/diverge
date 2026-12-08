@@ -263,6 +263,132 @@ impl SetRegistry {
     }
 }
 
+/// The set classes the sets.conf Portage ships (cnf/sets/portage.conf)
+/// names, one variant per `class = portage.sets.<module>.<Class>` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetClass {
+    DummyPackageSet,
+    ProfilePackageSet,
+    WorldSelectedSet,
+    WorldSelectedPackagesSet,
+    WorldSelectedSetsSet,
+    PackagesSystemSet,
+    NewAffectedSet,
+    EverythingSet,
+    PreservedLibraryConsumerSet,
+    VariableSet,
+    OwnerSet,
+    RebuiltBinaries,
+    SubslotChangedSet,
+    DowngradeSet,
+    UnavailableSet,
+    ChangedDepsSet,
+}
+
+impl SetClass {
+    /// `PackageSet.supportsOperation("unmerge")` (_sets/base.py:45-46,
+    /// `return op in self._operations`), from each class's `_operations`:
+    /// `["merge"]` for PackageSet (base.py:16) and the classes that inherit
+    /// it unchanged (DummyPackageSet, EditablePackageSet's WorldSelected*
+    /// sets), PackagesSystemSet (profiles.py:16), ProfilePackageSet
+    /// (ProfilePackageSet.py:12), SecuritySet (security.py:13), EverythingSet
+    /// (dbapi.py:29) and RebuiltBinaries (dbapi.py:577); every other class
+    /// lists "unmerge".
+    pub(crate) fn supports_unmerge(self) -> bool {
+        !matches!(
+            self,
+            Self::DummyPackageSet
+                | Self::ProfilePackageSet
+                | Self::WorldSelectedSet
+                | Self::WorldSelectedPackagesSet
+                | Self::WorldSelectedSetsSet
+                | Self::PackagesSystemSet
+                | Self::NewAffectedSet
+                | Self::EverythingSet
+                | Self::RebuiltBinaries
+        )
+    }
+
+    /// `getMetadata("DESCRIPTION")` of a set of this class; `None` for the
+    /// profile sets, whose description names the profile
+    /// (`PackagesSystemSet` / `ProfilePackageSet`).
+    pub(crate) fn description(self) -> Option<&'static str> {
+        const VARIABLE_SET: &str = "Package set which contains all packages that match specified values of a specified variable.";
+        match self {
+            Self::ProfilePackageSet | Self::PackagesSystemSet => None,
+            Self::DummyPackageSet | Self::PreservedLibraryConsumerSet => {
+                Some("generic package set")
+            }
+            Self::WorldSelectedSet => {
+                Some("Set of packages and subsets that were directly installed by the user")
+            }
+            Self::WorldSelectedPackagesSet => {
+                Some("Set of packages that were directly installed by the user")
+            }
+            Self::WorldSelectedSetsSet => {
+                Some("Set of sets that were directly installed by the user")
+            }
+            Self::NewAffectedSet => {
+                Some("Package set that includes all packages affected by an unapplied GLSA")
+            }
+            Self::EverythingSet | Self::RebuiltBinaries => {
+                Some("Package set which contains SLOT atoms to match all installed packages")
+            }
+            Self::VariableSet => Some(VARIABLE_SET),
+            Self::OwnerSet => {
+                Some("Package set which contains all packages that own one or more files.")
+            }
+            Self::SubslotChangedSet => Some(
+                "Package set which contains all packages for which the subslot of the highest visible ebuild is different than the currently installed version.",
+            ),
+            Self::DowngradeSet => Some(
+                "Package set which contains all packages for which the highest visible ebuild version is lower than the currently installed version.",
+            ),
+            Self::UnavailableSet => Some(
+                "Package set which contains all installed packages for which there are no visible ebuilds corresponding to the same $CATEGORY/$PN:$SLOT.",
+            ),
+            Self::ChangedDepsSet => Some(
+                "Package set which contains all installed packages for which the vdb *DEPEND entries are outdated compared to corresponding portdb entries.",
+            ),
+        }
+    }
+}
+
+/// The sets `setconfig.getSets()` yields with the sets.conf Portage ships
+/// (cnf/sets/portage.conf), in its section order, with each set's class.
+/// The `usersets` multiset (StaticFileSet over etc/portage/sets) is not
+/// listed: its sets are named by the files it finds.
+pub(crate) const DEFAULT_SETS: &[(&str, SetClass)] = &[
+    ("world", SetClass::DummyPackageSet),
+    ("profile", SetClass::ProfilePackageSet),
+    ("selected", SetClass::WorldSelectedSet),
+    ("selected-packages", SetClass::WorldSelectedPackagesSet),
+    ("selected-sets", SetClass::WorldSelectedSetsSet),
+    ("system", SetClass::PackagesSystemSet),
+    ("security", SetClass::NewAffectedSet),
+    ("installed", SetClass::EverythingSet),
+    ("preserved-rebuild", SetClass::PreservedLibraryConsumerSet),
+    ("live-rebuild", SetClass::VariableSet),
+    ("deprecated-live-rebuild", SetClass::VariableSet),
+    ("module-rebuild", SetClass::OwnerSet),
+    ("x11-module-rebuild", SetClass::OwnerSet),
+    ("rebuilt-binaries", SetClass::RebuiltBinaries),
+    ("changed-subslot", SetClass::SubslotChangedSet),
+    ("downgrade", SetClass::DowngradeSet),
+    ("unavailable", SetClass::UnavailableSet),
+    ("changed-deps", SetClass::ChangedDepsSet),
+    ("golang-rebuild", SetClass::VariableSet),
+    ("rust-rebuild", SetClass::VariableSet),
+];
+
+/// The class of a set named in [`DEFAULT_SETS`].
+pub(crate) fn default_set_class(name: &str) -> Option<SetClass> {
+    DEFAULT_SETS
+        .iter()
+        .find(|(set, _)| *set == name)
+        .map(|(_, class)| *class)
+}
+
 /// A set that accepts explicit wildcard atoms and implicitly expands bare
 /// package names such as `portage` to `*/portage`.
 ///

@@ -5307,7 +5307,10 @@ impl Session {
                 files.push(argument);
                 continue;
             };
-            if !SETS_WITHOUT_UNMERGE.contains(&set) {
+            // expand_set_arguments refuses a set whose class does not
+            // support "unmerge"; the classes come from the default sets.conf
+            // (no sets.conf reader yet), and other sets keep the general path.
+            if !crate::sets::default_set_class(set).is_some_and(|class| !class.supports_unmerge()) {
                 return None;
             }
             if set == "installed" {
@@ -14071,30 +14074,6 @@ fn python_textwrap(text: &str, width: usize) -> Vec<String> {
     }
     lines
 }
-
-/// The default sets whose `PackageSet.supportsOperation("unmerge")` is
-/// false, so `expand_set_arguments` refuses them for the unmerge actions.
-/// `supportsOperation` reads the class's `_operations` (the base
-/// `PackageSet._operations` is `["merge"]`; only some classes add
-/// "unmerge"). The class of each set comes from the `class = ...` entries
-/// of the sets.conf Portage ships (cnf/sets/portage.conf, read by
-/// SetConfig from the installed Portage, not from the configured root), and
-/// diverge has no sets.conf reader and no set classes (src/sets.rs models
-/// only @selected, @system, @world and static sets), so the configured
-/// class can't be read here. The list is the result of `supportsOperation`
-/// for each default set, checked against the legacy with `-pC @set`; sets
-/// not listed fall back to the general path.
-const SETS_WITHOUT_UNMERGE: &[&str] = &[
-    "installed",
-    "profile",
-    "rebuilt-binaries",
-    "security",
-    "selected",
-    "selected-packages",
-    "selected-sets",
-    "system",
-    "world",
-];
 
 /// What `Session::uninstall_arguments` (action_uninstall's argument
 /// check) left: the valid atoms, an abort with its stderr text (status 1),

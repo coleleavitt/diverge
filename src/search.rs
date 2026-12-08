@@ -16,75 +16,6 @@ use crate::pyregex::{PyRegex, PyRegexError};
 use crate::session::Session;
 use crate::version::{cpv_cmp, split_cpv};
 
-/// The sets `setconfig.getSets()` yields with Portage's default sets.conf,
-/// in its order, and each set's `getMetadata("DESCRIPTION")`. `None` marks
-/// the profile sets, whose description names the profile
-/// (`PackagesSystemSet` / `ProfilePackageSet`).
-const DEFAULT_SETS: &[(&str, Option<&str>)] = &[
-    ("world", Some("generic package set")),
-    ("profile", None),
-    (
-        "selected",
-        Some("Set of packages and subsets that were directly installed by the user"),
-    ),
-    (
-        "selected-packages",
-        Some("Set of packages that were directly installed by the user"),
-    ),
-    (
-        "selected-sets",
-        Some("Set of sets that were directly installed by the user"),
-    ),
-    ("system", None),
-    (
-        "security",
-        Some("Package set that includes all packages affected by an unapplied GLSA"),
-    ),
-    (
-        "installed",
-        Some("Package set which contains SLOT atoms to match all installed packages"),
-    ),
-    ("preserved-rebuild", Some("generic package set")),
-    ("live-rebuild", Some(VARIABLE_SET)),
-    ("deprecated-live-rebuild", Some(VARIABLE_SET)),
-    ("module-rebuild", Some(OWNER_SET)),
-    ("x11-module-rebuild", Some(OWNER_SET)),
-    (
-        "rebuilt-binaries",
-        Some("Package set which contains SLOT atoms to match all installed packages"),
-    ),
-    (
-        "changed-subslot",
-        Some(
-            "Package set which contains all packages for which the subslot of the highest visible ebuild is different than the currently installed version.",
-        ),
-    ),
-    (
-        "downgrade",
-        Some(
-            "Package set which contains all packages for which the highest visible ebuild version is lower than the currently installed version.",
-        ),
-    ),
-    (
-        "unavailable",
-        Some(
-            "Package set which contains all installed packages for which there are no visible ebuilds corresponding to the same $CATEGORY/$PN:$SLOT.",
-        ),
-    ),
-    (
-        "changed-deps",
-        Some(
-            "Package set which contains all installed packages for which the vdb *DEPEND entries are outdated compared to corresponding portdb entries.",
-        ),
-    ),
-    ("golang-rebuild", Some(VARIABLE_SET)),
-    ("rust-rebuild", Some(VARIABLE_SET)),
-];
-
-const VARIABLE_SET: &str =
-    "Package set which contains all packages that match specified values of a specified variable.";
-const OWNER_SET: &str = "Package set which contains all packages that own one or more files.";
-
 /// `search._iter_search`'s regex for `--regex-search-auto`: a key with one
 /// of these characters (or `.+`) is tried as a regular expression.
 fn looks_like_regex(key: &str) -> bool {
@@ -559,11 +490,11 @@ impl Session {
         let profile = self
             .profile_location()
             .map_or_else(|| "None".to_string(), |path| path.display().to_string());
-        let sets = DEFAULT_SETS
+        let sets = crate::sets::DEFAULT_SETS
             .iter()
-            .map(|(name, description)| {
-                let description = match (description, *name) {
-                    (Some(description), _) => (*description).to_string(),
+            .map(|(name, class)| {
+                let description = match (class.description(), *name) {
+                    (Some(description), _) => description.to_string(),
                     (None, "system") => format!("System packages for profile {profile}"),
                     (None, _) => format!("Profile packages for profile {profile}"),
                 };
