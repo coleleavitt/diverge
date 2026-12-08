@@ -7481,6 +7481,8 @@ impl GraphBuilder<'_> {
         // through the same _add_pkg_dep_string / _minimize_children path as
         // an ebuild's, in the same RDEPEND, PDEPEND, DEPEND, BDEPEND order,
         // so which atom fails the parent (and which USE changes come before
+        // it) is decided in that order, and the selected children are pushed
+        // on _dep_stack in it.
         let mut kinds = dependency_kinds(&dependencies);
         kinds.sort_by_key(|kind| kind.portage_add_order());
         let (dependencies, probed) = self.minimize_children(&dependencies, kinds);
