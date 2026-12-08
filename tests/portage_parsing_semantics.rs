@@ -38,12 +38,12 @@ fn build_id_atoms_split_after_the_shortest_package_name() {
     assert_eq!(revision.portage_version(), Some("3_rc2-r5"));
     assert_eq!(revision.build_id.as_deref(), Some("7"));
 
-    // Three trailing version-like parts: the name must grow to "top-3",
-    // whose cpv catpkgsplit refuses (pn_inval), so Atom.version is None.
+    // Three trailing version-like parts: the name must grow to "top-3", and
+    // Atom.version is what follows "cp-" in the cpv (Portage 3.0.83).
     let nested = parse("=app-misc/top-3-4-5").expect("valid");
     assert_eq!(nested.cp(), "app-misc/top-3");
     assert_eq!(nested.cpv(), "app-misc/top-3-4");
-    assert_eq!(nested.portage_version(), None);
+    assert_eq!(nested.portage_version(), Some("4"));
 
     // Without a second version the plain split still holds.
     let plain = parse(">=app-misc/top-3.1-r2").expect("valid");

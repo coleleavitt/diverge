@@ -28,6 +28,8 @@ fn error_class(error: &CliError) -> ErrorClass {
         CliError::InvalidOptionValue { .. } => ErrorClass::InvalidOptionValue,
         // parse_opts rejecting an empty stored value ("Invalid --jobs parameter: ''").
         CliError::EmptyParameter(_) => ErrorClass::InvalidOptionValue,
+        // argparse rejecting an empty value for an option with choices.
+        CliError::EmptyChoice(_) => ErrorClass::InvalidOptionValue,
         CliError::MultipleActions { .. } => ErrorClass::MultipleActions,
         CliError::UnsupportedPkgFormat(_) => ErrorClass::UnsupportedPkgFormat,
         CliError::InvalidDefaultOptions(_) => unreachable!("tested through the defaults API"),

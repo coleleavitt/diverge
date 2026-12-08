@@ -606,10 +606,10 @@ fn argparse_usage_lists_every_option() {
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines[0].starts_with("usage: "), "{text}");
     assert!(
-        lines[0].ends_with(" [--config] [--list-sets] [--regen] [--moo] [--depclean]"),
+        lines[0].ends_with(" [--config] [--status] [--list-sets] [--regen] [--moo]"),
         "{text}"
     );
-    assert_eq!(lines[0].len(), 69);
+    assert_eq!(lines[0].len(), 67);
     assert_eq!(
         lines[lines.len() - 2],
         "              [positional_args ...]"
@@ -620,7 +620,7 @@ fn argparse_usage_lists_every_option() {
     );
     assert!(lines.iter().all(|line| line.len() <= 78), "{text}");
     assert!(text.contains(" [--deep DEEP]\n"), "{text}");
-    assert_eq!(text.len(), 4638);
+    assert_eq!(text.len(), 4840);
 
     let text = diverge::run(["-p", "--color=x", "dev-libs/foo"])
         .expect_err("invalid choice")

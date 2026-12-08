@@ -113,6 +113,7 @@ fn action_name(action: EmergeAction) -> &'static str {
         EmergeAction::Version => "version",
         EmergeAction::Help => "help",
         EmergeAction::Moo => "moo",
+        EmergeAction::Status => "status",
     }
 }
 

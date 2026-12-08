@@ -10053,6 +10053,14 @@ fn unsupported_real_merge_options(
     if options.ask.is_yes() {
         unsupported.push("--ask");
     }
+    // Scheduler merge-wait scopes (`_find_deep_system_runtime_deps`) are not
+    // ported; the scheduler merges in merge-list order, one at a time.
+    if options
+        .merge_wait_scope
+        .is_some_and(|scope| scope != crate::cli::MergeWaitScope::Deep)
+    {
+        unsupported.push("--merge-wait-scope");
+    }
     unsupported.extend(session_option_unwired(options));
     unsupported
 }
@@ -10073,6 +10081,18 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             options.with_bdeps_auto != crate::cli::YesNo::Unset,
         ),
         ("--sysroot", options.sysroot.is_some()),
+        // Neither the binary package user-patch check (depgraph
+        // `_select_pkg_highest_available_imp`, bug #917047) nor the JSON
+        // circular dependency report (`_show_circular_deps_json`) is ported;
+        // `=n` and the text report select only what the port already does.
+        (
+            "--binpkg-respect-user-patches",
+            options.binpkg_respect_user_patches.is_yes(),
+        ),
+        (
+            "--circular-deps-report",
+            options.circular_deps_report == Some(crate::cli::CircularDepsReport::Json),
+        ),
     ] {
         if specified {
             unsupported.push(name);
