@@ -187,9 +187,10 @@ fn host_writes_and_loopback_network_are_contained() {
     let port = listener.local_addr().unwrap().port();
     let outside = tempfile::tempdir().unwrap();
     let outside_marker = outside.path().join("host-marker");
+    // The repository is mounted read-only at its own path.
     let ebuild = format!(
         r#"EAPI=8
-{{ printf escaped > /repos/0/repository-marker; }} 2>/dev/null || :
+{{ printf escaped > "${{EBUILD%/app-misc/*}}/repository-marker"; }} 2>/dev/null || :
 {{ printf escaped > /root-marker; }} 2>/dev/null || :
 {{ printf escaped > '{}'; }} 2>/dev/null || :
 printf private > /tmp/private-marker
@@ -298,11 +299,78 @@ fn bash_failure_does_not_fall_back_to_the_bounded_evaluator() {
         .unwrap_err()
         .to_string();
 
-    assert!(error.contains("failed sourcing ebuild"), "{error}");
+    // ebuild.sh: `source "${EBUILD}" || die "error sourcing ebuild"`.
+    assert!(error.contains("error sourcing ebuild"), "{error}");
     assert!(
         !root
             .path()
             .join("metadata/md5-cache/app-misc/demo-1")
             .exists()
+    );
+}
+
+// bash refuses to assign a readonly variable ("NAME: readonly variable")
+// and discards the rest of the command; the bounded evaluator does not model
+// that, so it hands such an ebuild to the Bash backend instead of reading the
+// assignment as if it had worked. A readonly variable left alone is fine.
+#[test]
+fn bounded_evaluator_leaves_readonly_writes_to_bash() {
+    let assigned = repository("EAPI=8\nreadonly FLAVOR=a\nFLAVOR=b\nSLOT=0\n", &[]);
+    let error = regen_md5_cache_with_backend(assigned.path(), MetadataBackend::Bounded)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("readonly variable 'FLAVOR'"), "{error}");
+
+    let kept = repository(
+        "EAPI=8\nreadonly FLAVOR=a\nDESCRIPTION=${FLAVOR}\nSLOT=0\n",
+        &[],
+    );
+    assert_eq!(
+        regen_md5_cache_with_backend(kept.path(), MetadataBackend::Bounded).unwrap(),
+        1
+    );
+    assert_eq!(
+        cache_fields(kept.path())
+            .get("DESCRIPTION")
+            .map(String::as_str),
+        Some("a")
+    );
+}
+
+// porttree.py async_aux_get: an ebuild whose metadata phase fails is kept as
+// a known cpv (aux_get raises PortageKeyError for it), so a best-effort load
+// lists it as corrupt with the depend phase's stderr, and no query sees it.
+#[test]
+fn a_failed_depend_phase_keeps_the_ebuild_as_corrupt() {
+    if !sandbox_supported() {
+        return;
+    }
+    let root = repository("EAPI=8\nSLOT=0\ndie \"no metadata here\"\n", &[]);
+    let loaded = Repository::load_best_effort(
+        root.path(),
+        diverge::dbapi::RootRole::Running,
+        0,
+        Path::new("/var/tmp"),
+    )
+    .unwrap();
+    assert!(loaded.db.metadata("app-misc/demo-1").is_none());
+    assert!(loaded.db.match_str("app-misc/demo").unwrap().is_empty());
+    let (identity, corrupt) = loaded
+        .db
+        .corrupt_ebuild("app-misc/demo-1", Some("sandbox-test"))
+        .unwrap();
+    assert_eq!(identity.cpv, "app-misc/demo-1");
+    let output = &corrupt.depend_phase_output;
+    assert!(
+        output.starts_with(
+            "\nMessages for package app-misc/demo-1::sandbox-test:\n \
+             * ERROR: app-misc/demo-1::sandbox-test failed (depend phase):\n \
+             *   no metadata here\n"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.ends_with(" * S: '/var/tmp/portage/app-misc/demo-1/work/demo-1'\n"),
+        "{output}"
     );
 }
