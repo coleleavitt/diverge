@@ -174,9 +174,11 @@ fn soname_requirements_are_rechecked_after_later_provider_replacement() {
         )
         .resolve(&targets);
 
+        // `_resolve` fails on the dev-libs/a:0 slot conflict both consumers
+        // leave (`_package_tracker.slot_conflicts()`).
         assert_eq!(
             outcome.error,
-            Some(ResolveFailure::Unsatisfied("dev-libs/a:0".to_string())),
+            Some(ResolveFailure::SlotConflict),
             "target order must not leave a broken SONAME requirement"
         );
     }
