@@ -232,15 +232,7 @@ pub(super) struct MetadataCache {
     portage_tmpdir: PathBuf,
     canonical_root: Mutex<Option<PathBuf>>,
     lookup: Mutex<Option<EclassLookup>>,
-    depcache: Option<DepCaches>,
-}
-
-/// The dependency caches of one repository: the entries Portage wrote, read
-/// only, and diverge's own (see [`MetadataCache::with_depcache`]).
-#[derive(Debug)]
-struct DepCaches {
-    portage: depcache::DepCache,
-    own: depcache::DepCache,
+    depcache: Option<depcache::DepCache>,
 }
 
 impl MetadataCache {
@@ -255,40 +247,28 @@ impl MetadataCache {
         }
     }
 
-    /// A cache that also reads Portage's dependency cache under `depcachedir`
-    /// (`PORTAGE_DEPCACHEDIR`) and keeps diverge's own regenerated metadata,
-    /// in the same format, in its `diverge` subdirectory.
-    ///
-    /// diverge does not write its results where emerge reads them: its
-    /// evaluator does not yet produce Portage's metadata for every ebuild
-    /// (EAPI 7 `ver_*` helpers, for one), and emerge would trust such an
-    /// entry. Moving the writes to Portage's own labels needs only the
-    /// directory changed once the two agree.
+    /// A cache that also reads and writes Portage's dependency cache under
+    /// `depcachedir` (`PORTAGE_DEPCACHEDIR`), so emerge and diverge reuse
+    /// each other's entries.
     pub(super) fn with_depcache(mut self, depcachedir: &Path) -> Self {
-        self.depcache = self.canonical_root().ok().and_then(|root| {
-            Some(DepCaches {
-                portage: depcache::DepCache::new(depcachedir, depcachedir, &root)?,
-                own: depcache::DepCache::new(depcachedir, &depcachedir.join("diverge"), &root)?,
-            })
-        });
+        self.depcache = self
+            .canonical_root()
+            .ok()
+            .and_then(|root| depcache::DepCache::new(depcachedir, &root));
         self
     }
 
-    /// `portdbapi._pull_valid_cache` after the pregenerated cache: the first
-    /// dependency cache entry of `<category>/<pf>`, Portage's then diverge's,
-    /// whose EAPI is supported and that `validate_entry` accepts (the
-    /// ebuild's md5 and the md5 of every eclass it inherited still match),
-    /// as metadata variables.
+    /// `portdbapi._pull_valid_cache` after the pregenerated cache: the
+    /// dependency cache entry of `<category>/<pf>`, when its EAPI is
+    /// supported and `validate_entry` accepts it (the ebuild's md5 and the
+    /// md5 of every eclass it inherited still match), as metadata variables.
     pub(super) fn depcache_vars(
         &self,
         ebuild_path: &Path,
         category: &str,
         pf: &str,
     ) -> Option<HashMap<String, String>> {
-        let caches = self.depcache.as_ref()?;
-        [&caches.portage, &caches.own]
-            .into_iter()
-            .find_map(|cache| self.valid_entry(cache, ebuild_path, category, pf))
+        self.valid_entry(self.depcache.as_ref()?, ebuild_path, category, pf)
     }
 
     fn valid_entry(
@@ -330,9 +310,9 @@ impl MetadataCache {
     }
 
     /// `portdbapi._write_cache` after `EbuildMetadataPhase`: stores freshly
-    /// evaluated metadata in diverge's dependency cache (a no-op without one).
+    /// evaluated metadata in the dependency cache (a no-op without one).
     pub(super) fn store_depcache(&self, category: &str, pf: &str, metadata: &EvaluatedMetadata) {
-        let Some(caches) = &self.depcache else {
+        let Some(depcache) = &self.depcache else {
             return;
         };
         let supported = metadata
@@ -340,7 +320,7 @@ impl MetadataCache {
             .get("EAPI")
             .is_some_and(|eapi| supported_eapi_number(eapi).is_some());
         if supported {
-            caches.own.write(
+            depcache.write(
                 category,
                 pf,
                 &depcache::entry_body(&metadata.vars, &metadata.eclasses, &metadata.ebuild_md5),

@@ -5,8 +5,8 @@
 //! `portage.cache.flat_hash.mtime_md5_database`'s format, and reads it back
 //! before any evaluation when `template.database.validate_entry` accepts it
 //! (`portdbapi._pull_valid_cache`, `research/portage/lib/portage/dbapi/porttree.py`).
-//! diverge reads those entries and keeps its own, in the same format, under
-//! `<depcachedir>/diverge/`.
+//! diverge reads those entries and writes the metadata it regenerates there
+//! the same way.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,11 +50,6 @@ fn entry_path(repo: &Path, depcache: &Path) -> PathBuf {
         .join("app-misc/foo-1.2")
 }
 
-/// The entry diverge writes.
-fn own_entry_path(repo: &Path, depcache: &Path) -> PathBuf {
-    entry_path(repo, &depcache.join("diverge"))
-}
-
 /// The body Portage writes for [`EBUILD`]: sorted non-empty auxdbkeys without
 /// INHERITED, `_eclasses_` as name/eclass dir/md5 triples, and `_md5_`.
 fn portage_body(repo: &Path, description: &str) -> String {
@@ -90,8 +85,7 @@ fn regenerated_metadata_is_written_in_portages_format() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, depcache) = fixture(dir.path());
     assert_eq!(description(&repo, &depcache), "A test");
-    assert!(!entry_path(&repo, &depcache).exists());
-    let entry = own_entry_path(&repo, &depcache);
+    let entry = entry_path(&repo, &depcache);
     assert_eq!(
         fs::read_to_string(&entry).unwrap(),
         portage_body(&repo, "A test")
@@ -115,34 +109,25 @@ fn a_valid_entry_replaces_evaluation() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, depcache) = fixture(dir.path());
     write(
-        &own_entry_path(&repo, &depcache),
-        &portage_body(&repo, "diverge's"),
-    );
-    assert_eq!(description(&repo, &depcache), "diverge's");
-    // Portage's entry comes first, as the writable auxdb follows the
-    // pregenerated cache in _pull_valid_cache.
-    write(
         &entry_path(&repo, &depcache),
-        &portage_body(&repo, "Portage's"),
+        &portage_body(&repo, "from the cache"),
     );
-    assert_eq!(description(&repo, &depcache), "Portage's");
+    assert_eq!(description(&repo, &depcache), "from the cache");
 }
 
 #[test]
 fn a_changed_ebuild_invalidates_the_entry() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, depcache) = fixture(dir.path());
-    for path in [
-        entry_path(&repo, &depcache),
-        own_entry_path(&repo, &depcache),
-    ] {
-        write(&path, &portage_body(&repo, "from the cache"));
-    }
+    write(
+        &entry_path(&repo, &depcache),
+        &portage_body(&repo, "from the cache"),
+    );
     let changed = EBUILD.replace("A  test", "changed");
     write(&repo.join("app-misc/foo/foo-1.2.ebuild"), &changed);
     assert_eq!(description(&repo, &depcache), "changed");
-    // diverge's stale entry is replaced by the regenerated one.
-    let body = fs::read_to_string(own_entry_path(&repo, &depcache)).unwrap();
+    // The stale entry is replaced by the regenerated one.
+    let body = fs::read_to_string(entry_path(&repo, &depcache)).unwrap();
     assert!(body.contains("DESCRIPTION=changed\n"), "{body}");
     assert!(
         body.ends_with(&format!("_md5_={}\n", md5(&changed))),
@@ -185,7 +170,6 @@ fn entries_portage_rejects_are_regenerated() {
         valid.replace(&format!("_md5_={}\n", md5(EBUILD)), ""),
     ] {
         write(&entry_path(&repo, &depcache), &corrupt);
-        let _ = fs::remove_dir_all(depcache.join("diverge"));
         assert_eq!(description(&repo, &depcache), "A test", "{corrupt}");
     }
 }
@@ -212,7 +196,9 @@ fn a_symlink_in_the_cache_does_not_lead_writes_outside_it() {
     let (repo, depcache) = fixture(dir.path());
     let outside = dir.path().join("outside");
     fs::create_dir(&outside).unwrap();
-    std::os::unix::fs::symlink(&outside, depcache.join("diverge")).unwrap();
+    // The first directory of the repository's label.
+    let label = repo.components().nth(1).unwrap();
+    std::os::unix::fs::symlink(&outside, depcache.join(label)).unwrap();
     assert_eq!(description(&repo, &depcache), "A test");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
@@ -297,7 +283,7 @@ fn entries_portage_writes_are_read_and_matched_byte_for_byte() {
     fs::remove_file(&entry).unwrap();
     assert_eq!(description(&repo, &depcache), "A test");
     assert_eq!(
-        fs::read_to_string(own_entry_path(&repo, &depcache)).unwrap(),
+        fs::read_to_string(entry_path(&repo, &depcache)).unwrap(),
         written_by_portage
     );
 }

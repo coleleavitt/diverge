@@ -37,7 +37,7 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) struct DepCache {
     /// The configured `PORTAGE_DEPCACHEDIR`; nothing is written outside it.
     base: PathBuf,
-    /// The label directory: `labels` joined with the repository location.
+    /// The label directory: `base` joined with the repository location.
     location: PathBuf,
     /// Cleared after a write fails for lack of permission: like Portage's
     /// volatile auxdb, the run then keeps regenerated metadata in memory only.
@@ -55,10 +55,10 @@ pub(super) struct Entry {
 
 impl DepCache {
     /// The cache for the repository at `canonical_repo` (its realpath, as
-    /// `RepoConfig` stores it) under `labels`, a directory inside `base`, or
-    /// `None` when the location cannot be a label.
-    pub(super) fn new(base: &Path, labels: &Path, canonical_repo: &Path) -> Option<Self> {
-        let mut location = labels.to_path_buf();
+    /// `RepoConfig` stores it), or `None` when the location cannot be a
+    /// label.
+    pub(super) fn new(base: &Path, canonical_repo: &Path) -> Option<Self> {
+        let mut location = base.to_path_buf();
         for component in canonical_repo.components() {
             match component {
                 Component::RootDir => {}
