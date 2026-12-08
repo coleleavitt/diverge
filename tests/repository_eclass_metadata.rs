@@ -2025,3 +2025,62 @@ outer_src_prepare() { :; }
     .collect::<BTreeMap<_, _>>();
     assert_eq!(actual, upstream);
 }
+
+/// RepoConfigLoader resolves `masters` names through the configured
+/// repositories (portage/repository/config.py:1244-1261), wherever they live,
+/// and drops a name that is not configured. An overlay under /var/db/repos
+/// whose master is configured elsewhere inherits the master's eclasses.
+#[test]
+fn configured_masters_resolve_outside_the_overlays_parent_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let master = root.join("var/repositories/main");
+    write(&master.join("profiles/repo_name"), "main\n");
+    write(
+        &master.join("eclass/lib.eclass"),
+        "DEPEND=\"dev-libs/from-eclass\"\n",
+    );
+    let overlay = root.join("var/db/repos/overlay");
+    write(&overlay.join("profiles/repo_name"), "overlay\n");
+    write(
+        &overlay.join("metadata/layout.conf"),
+        "masters = main gone\n",
+    );
+    write(
+        &overlay.join("app-misc/demo/demo-1.ebuild"),
+        "EAPI=8\ninherit lib\nSLOT=0\nKEYWORDS=\"x86\"\n",
+    );
+    let configured = BTreeMap::from([
+        ("main".to_string(), master.clone()),
+        ("overlay".to_string(), overlay.clone()),
+    ]);
+
+    let loaded = Repository::load_best_effort(
+        &overlay,
+        diverge::dbapi::RootRole::Running,
+        0,
+        &root.join("var/tmp"),
+        None,
+        Some(configured),
+    )
+    .expect("load");
+
+    let metadata = loaded
+        .db
+        .metadata("app-misc/demo-1")
+        .expect("demo-1 metadata");
+    assert_eq!(metadata.raw("DEPEND"), Some("dev-libs/from-eclass"));
+
+    // Without the configuration the masters are looked up among the
+    // overlay's siblings, where there is none.
+    let standalone = Repository::load_best_effort(
+        &overlay,
+        diverge::dbapi::RootRole::Running,
+        0,
+        &root.join("var/tmp"),
+        None,
+        None,
+    )
+    .expect("load");
+    assert!(standalone.db.metadata("app-misc/demo-1").is_none());
+}

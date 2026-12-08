@@ -4035,10 +4035,62 @@ else
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
 	[[ -n ${A+set} ]] || __diverge_compute_A
 fi
+# phase-functions.sh __has_phase_defined_up_to (:428-436): whether
+# DEFINED_PHASES names a src phase up to and including $1.
+__diverge_has_phase_defined_up_to() {
+	local phase
+	for phase in unpack prepare configure compile test install; do
+		[[ " ${DEFINED_PHASES:-} " == *" ${phase} "* ]] && return 0
+		[[ ${phase} == "$1" ]] && return 1
+	done
+	return 1
+}
+# EbuildExecuter._can_skip_source_phases (EbuildExecuter.py:32-65): with
+# nothing to unpack, no ebuild-defined unpack..test phase, no PATCHES and
+# neither FEATURES=noauto nor PROPERTIES=live, unpack and src_prepare..
+# src_test are not run at all (_setup_exit goes straight to install).
+# DEFINED_PHASES comes from the package metadata (config.setcpv); without it
+# every phase runs.
+__diverge_can_skip_source_phases() {
+	[[ -n ${DEFINED_PHASES+set} ]] || return 1
+	[[ " ${FEATURES:-} " == *" noauto "* ]] && return 1
+	[[ " ${PROPERTIES:-} " == *" live "* ]] && return 1
+	[[ -n ${A//[[:space:]]/} ]] && return 1
+	local phase
+	for phase in unpack prepare configure compile test; do
+		[[ " ${DEFINED_PHASES} " == *" ${phase} "* ]] && return 1
+	done
+	[[ -e ${PORTAGE_BUILDDIR}/.src_patches ]] && return 1
+	return 0
+}
 case "$1" in
-	src_unpack) cd "$WORKDIR" || die "could not enter WORKDIR" ;;
-	src_*) if [[ -d $S ]]; then cd "$S"; else cd "$WORKDIR"; fi \
-		|| die "could not enter source directory" ;;
+	src_unpack|src_prepare|src_configure|src_compile|src_test)
+		if __diverge_can_skip_source_phases; then
+			__diverge_record_exit
+			exit 0
+		fi ;;
+esac
+case "$1" in
+	src_unpack)
+		# __ebuild_main enters PORTAGE_BUILDDIR before every src phase
+		# (phase-functions.sh:1118-1119), then __dyn_unpack enters WORKDIR.
+		[[ -d ${PORTAGE_BUILDDIR} ]] && cd "${PORTAGE_BUILDDIR}"
+		cd "$WORKDIR" || die "could not enter WORKDIR" ;;
+	# __dyn_prepare/configure/compile/test/install (phase-functions.sh:446-454,
+	# 482-490, 514-522, 548-556, 640-648): ${S}, else ${WORKDIR} for EAPI 0-3
+	# (___eapi_has_S_WORKDIR_fallback) or when nothing is unpacked and no src
+	# phase up to this one is defined; otherwise die.
+	src_*)
+		[[ -d ${PORTAGE_BUILDDIR} ]] && cd "${PORTAGE_BUILDDIR}"
+		if [[ -d $S ]]; then
+			cd "$S"
+		elif [[ ${EAPI:-0} == [0-3] ]]; then
+			cd "$WORKDIR"
+		elif [[ -z ${A} ]] && ! __diverge_has_phase_defined_up_to "${1#src_}"; then
+			cd "$WORKDIR"
+		else
+			die "The source directory '${S}' doesn't exist"
+		fi || die "could not enter source directory" ;;
 esac
 if [[ $1 == src_test ]] && ! __diverge_should_run_test; then
 	__diverge_record_exit
@@ -4057,6 +4109,11 @@ set -e
 if (( ___diverge_phase_status != 0 )); then
 	__diverge_record_exit
 	exit "${___diverge_phase_status}"
+fi
+# __ebuild_main (phase-functions.sh:1185-1190): pkg_setup records that
+# PATCHES is set, so the source phases are not skipped.
+if [[ $1 == pkg_setup && -n ${PATCHES} ]]; then
+	: > "${PORTAGE_BUILDDIR}/.src_patches"
 fi
 if [[ $1 == src_prepare ]] && (( EAPI >= 6 )) \
 	&& [[ ! -f ${T}/.portage_user_patches_applied ]]; then

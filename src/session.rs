@@ -290,6 +290,7 @@ struct SessionEbuildSpawner {
     inner: crate::executor::EbuildSpawner,
     environment: BTreeMap<String, String>,
     package_environments: Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    repo_revisions: crate::session_repo_revisions::RepoRevisions,
 }
 
 impl SessionEbuildSpawner {
@@ -319,6 +320,7 @@ impl crate::executor::PhaseSpawner for SessionEbuildSpawner {
                 message: Some(message),
             };
         }
+        self.repo_revisions.apply(&mut configured);
         self.inner.run_phase(phase, &configured)
     }
 }
@@ -4501,6 +4503,7 @@ impl Session {
             package_environments: self
                 .package_phase_environments()
                 .map_err(|error| error.to_string()),
+            repo_revisions: self.repo_revisions(),
         }
     }
 
@@ -4540,9 +4543,9 @@ impl Session {
                     .settings(files, &initial)
                     .map_err(|error| SessionError::Config(error.to_string()))?
             };
-            // config.setcpv puts the ebuild's metadata (SLOT) and its
-            // repository (PORTAGE_REPO_NAME) into the phase environment; the
-            // setup header and die's report name them.
+            // config.setcpv puts the ebuild's metadata (SLOT, DEFINED_PHASES)
+            // and its repository (PORTAGE_REPO_NAME) into the phase
+            // environment; the setup header and die's report name them.
             if let Some(slot) = &metadata.slot {
                 let slot = match &metadata.sub_slot {
                     Some(sub_slot) => format!("{slot}/{sub_slot}"),
@@ -4553,9 +4556,33 @@ impl Session {
             if let Some(repo) = &metadata.repo {
                 settings.insert("PORTAGE_REPO_NAME".to_string(), repo.clone());
             }
+            // DEFINED_PHASES is one of config._setcpv_aux_keys
+            // (package/ebuild/config.py:168-186); __has_phase_defined_up_to
+            // reads it.
+            if let Some(defined) = metadata.raw("DEFINED_PHASES") {
+                settings.insert("DEFINED_PHASES".to_string(), defined.to_string());
+            }
             environments.insert(cpv, settings);
         }
         Ok(environments)
+    }
+
+    /// What `_setup_repo_revisions` reads: the configured repositories and
+    /// each repository ebuild's INHERITED.
+    fn repo_revisions(&self) -> crate::session_repo_revisions::RepoRevisions {
+        let Ok(config) = self.typed_config() else {
+            return crate::session_repo_revisions::RepoRevisions::default();
+        };
+        let inherited = self
+            .available
+            .cpv_all()
+            .into_iter()
+            .filter_map(|cpv| {
+                let inherited = self.available.metadata(&cpv)?.raw("INHERITED")?.to_string();
+                Some((cpv, inherited))
+            })
+            .collect();
+        crate::session_repo_revisions::RepoRevisions::new(&config, inherited)
     }
 
     fn typed_config(&self) -> Result<PortageConfig, SessionError> {
@@ -4747,10 +4774,11 @@ impl Session {
         // for serial execution and allocate per task when builds are parallel.
         let serial_control = (jobs == 1).then(crate::executor::spawn::ProcessGroupControl::default);
         let merge_control = serial_control.clone().unwrap_or_default();
-        let mut merge_spawner = self
-            .ebuild_spawner_for_request(request)
-            .with_process_control(merge_control);
+        // The build tasks and the merge share one spawner state, as the
+        // package's phases share its config (PORTAGE_REPO_REVISIONS is set
+        // once per package).
         let template = self.ebuild_spawner_for_request(request);
+        let mut merge_spawner = template.clone().with_process_control(merge_control);
         let mut factory = move |_cpv: &str, _cancellation| {
             let control = serial_control.clone().unwrap_or_default();
             crate::executor::ScheduledTask::new(Box::new(
@@ -12010,6 +12038,16 @@ fn load_repositories(
     depcachedir: &Path,
 ) -> Result<PackageDb, SessionError> {
     let indexed = repos.iter().enumerate().collect::<Vec<_>>();
+    // RepoConfigLoader's prepos: each configured repository by name and
+    // alias, for the masters lookup (portage/repository/config.py:1244-1261).
+    let configured = repos
+        .iter()
+        .flat_map(|repo| {
+            std::iter::once(&repo.name)
+                .chain(&repo.aliases)
+                .map(|name| (name.clone(), repo.location.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
     let loaded = crate::parallel::parallel_map(&indexed, |(index, repo)| {
         repo.location
             .is_dir()
@@ -12020,6 +12058,7 @@ fn load_repositories(
                     i32::try_from(*index).unwrap_or(i32::MAX),
                     portage_tmpdir,
                     Some(depcachedir),
+                    Some(configured.clone()),
                 )
                 .ok()
                 .map(|repository| repository.db)

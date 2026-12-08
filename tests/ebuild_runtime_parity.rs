@@ -2438,3 +2438,100 @@ fn builtin_qa_rejects_world_writable_setid_files() {
     let log = std::fs::read_to_string(context.dirs.temp_dir.join("src_install.log")).unwrap();
     assert!(log.contains("setid and world writable"), "{log}");
 }
+
+/// __dyn_install (phase-functions.sh:640-648): without ${S}, EAPI 4+ enters
+/// ${WORKDIR} only when nothing is unpacked and no src phase up to install is
+/// defined (DEFINED_PHASES, __has_phase_defined_up_to :428-436); an ebuild
+/// that defines src_install dies, and EAPI 0-3 always falls back
+/// (___eapi_has_S_WORKDIR_fallback). __ebuild_main enters PORTAGE_BUILDDIR
+/// first (:1118-1119), which die reports as the working directory.
+#[test]
+fn missing_source_directory_follows_the_s_workdir_rules() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    for (eapi, defined, succeeds) in [
+        ("8", "install", false),
+        ("8", "-", true),
+        ("3", "install", true),
+    ] {
+        let (_dir, context) =
+            ebuild_fixture("src_install() { pwd > \"${T}/install-dir\"; }\n", eapi, &[]);
+        let mut env = context.environment(Phase::SrcInstall);
+        env.insert("DEFINED_PHASES".to_string(), defined.to_string());
+
+        let outcome = EbuildSpawner::new().run_phase(Phase::SrcInstall, &env);
+
+        assert_eq!(
+            outcome.success, succeeds,
+            "EAPI {eapi} {defined}: {:?}",
+            outcome.message
+        );
+        let log =
+            std::fs::read_to_string(context.dirs.temp_dir.join("build.log")).unwrap_or_default();
+        if succeeds {
+            assert_eq!(
+                std::fs::read_to_string(context.dirs.temp_dir.join("install-dir"))
+                    .unwrap()
+                    .trim(),
+                context.dirs.work_dir.display().to_string()
+            );
+        } else {
+            assert!(log.contains("doesn't exist"), "{log}");
+            assert!(
+                log.contains(&format!(
+                    "Working directory: '{}'",
+                    context.dirs.build_dir.display()
+                )),
+                "{log}"
+            );
+        }
+    }
+}
+
+/// EbuildExecuter._can_skip_source_phases (EbuildExecuter.py:32-65): with no
+/// A, no defined unpack..test phase, no PATCHES (.src_patches, written by
+/// __ebuild_main after pkg_setup, phase-functions.sh:1185-1190) and neither
+/// FEATURES=noauto nor PROPERTIES=live, the source phases do not run; any of
+/// those runs them.
+#[test]
+fn source_phases_are_skipped_only_without_anything_to_do() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let marker = ": > \"${T}/prepared\"";
+    for (body, defined, features, patches, runs) in [
+        ("", "-", "", false, false),
+        (
+            "SRC_URI=\"https://example.org/a.tar\"\n",
+            "-",
+            "",
+            false,
+            true,
+        ),
+        ("PROPERTIES=\"live\"\n", "-", "", false, true),
+        ("", "-", "noauto", false, true),
+        ("", "-", "", true, true),
+        ("", "compile", "", false, true),
+    ] {
+        let (_dir, context) = ebuild_fixture(
+            &format!("{body}eapply() {{ :; }}\npre_src_prepare() {{ {marker}; }}\n"),
+            "8",
+            &[],
+        );
+        if patches {
+            std::fs::write(context.dirs.build_dir.join(".src_patches"), "").unwrap();
+        }
+        std::fs::create_dir_all(context.dirs.work_dir.join("pkg-1")).unwrap();
+        let mut env = context.environment(Phase::SrcPrepare);
+        env.insert("DEFINED_PHASES".to_string(), defined.to_string());
+        env.insert("FEATURES".to_string(), features.to_string());
+
+        let outcome = EbuildSpawner::new().run_phase(Phase::SrcPrepare, &env);
+
+        assert!(outcome.success, "{body:?}: {:?}", outcome.message);
+        assert_eq!(
+            context.dirs.temp_dir.join("prepared").exists(),
+            runs,
+            "{body:?} defined={defined} features={features} patches={patches}"
+        );
+    }
+}

@@ -32,6 +32,7 @@ mod session_binpkg;
 mod session_binpkg_archive;
 mod session_depend_phase;
 mod session_fetch;
+mod session_repo_revisions;
 mod session_targets;
 pub mod sets;
 pub mod socks5;

@@ -233,6 +233,10 @@ pub(super) struct MetadataCache {
     canonical_root: Mutex<Option<PathBuf>>,
     lookup: Mutex<Option<EclassLookup>>,
     depcache: Option<depcache::DepCache>,
+    /// The configured repositories by name, when the repository is loaded
+    /// as one of them: its masters and eclass-overrides resolve through
+    /// these instead of its sibling directories.
+    configured: Option<BTreeMap<String, PathBuf>>,
 }
 
 impl MetadataCache {
@@ -244,7 +248,18 @@ impl MetadataCache {
             canonical_root: Mutex::new(None),
             lookup: Mutex::new(None),
             depcache: None,
+            configured: None,
         }
+    }
+
+    /// Resolve masters and eclass-overrides through the configured
+    /// repositories (`RepoConfigLoader`'s prepos/treemap).
+    pub(super) fn with_configured_repositories(
+        mut self,
+        configured: BTreeMap<String, PathBuf>,
+    ) -> Self {
+        self.configured = Some(configured);
+        self
     }
 
     /// A cache that also reads and writes Portage's dependency cache under
@@ -353,7 +368,7 @@ impl MetadataCache {
         if let Some(lookup) = cached.as_ref() {
             return Ok(lookup.clone());
         }
-        let lookup = EclassLookup::discover(canonical_root)?;
+        let lookup = EclassLookup::discover(canonical_root, self.configured.as_ref())?;
         *cached = Some(lookup.clone());
         Ok(lookup)
     }
@@ -746,8 +761,11 @@ struct LayoutEclassContext {
 }
 
 impl EclassLookup {
-    fn discover(repo_root: PathBuf) -> Result<Self, RepositoryError> {
-        let context = layout_eclass_context(&repo_root)?;
+    fn discover(
+        repo_root: PathBuf,
+        configured: Option<&BTreeMap<String, PathBuf>>,
+    ) -> Result<Self, RepositoryError> {
+        let mut context = layout_eclass_context(&repo_root)?;
         let current_name = repository_name_if_present(&repo_root)?.ok_or_else(|| {
             RepositoryError::MissingRepoName(repo_root.join("profiles/repo_name"))
         })?;
@@ -764,7 +782,21 @@ impl EclassLookup {
             .chain(&context.overrides)
             .collect::<BTreeSet<_>>();
         let mut found = BTreeMap::from([(current_name.clone(), repo_root.clone())]);
-        if !wanted.is_empty() {
+        if let Some(configured) = configured {
+            // RepoConfigLoader (portage/repository/config.py:1244-1261,
+            // 1279-1295): a masters or eclass-overrides name that is not a
+            // configured repository is dropped (with an "Unavailable
+            // repository" error), the rest resolve to their locations.
+            for name in wanted {
+                if let Some(location) = configured.get(name)
+                    && let Ok(location) = location.canonicalize()
+                {
+                    found.entry(name.clone()).or_insert(location);
+                }
+            }
+            context.masters.retain(|name| found.contains_key(name));
+            context.overrides.retain(|name| found.contains_key(name));
+        } else if !wanted.is_empty() {
             let parent = repo_root.parent().unwrap_or(&repo_root);
             let entries = std::fs::read_dir(parent)
                 .map_err(|error| RepositoryError::Io(format!("{}: {error}", parent.display())))?;

@@ -1643,22 +1643,9 @@ pub fn update_git_revision_history(eroot: &Path, name: &str, location: &Path, vo
     let revision = if volatile {
         None
     } else {
-        let Some(git) = find_binary("git") else {
-            // retrieve_head returns quietly without git.
-            return;
-        };
-        add_safe_directory(&git, location);
-        let output = Command::new(&git)
-            .args(["rev-list", "--max-count=1", "HEAD"])
-            .current_dir(location)
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output();
-        match output {
-            Ok(output) if output.status.success() => {
-                Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-            }
-            _ => return,
+        match retrieve_head("git", location) {
+            RetrievedHead::Revision(revision) => Some(revision.trim().to_string()),
+            RetrievedHead::Failed | RetrievedHead::NotImplemented => return,
         }
     };
     let file = eroot.join("var/lib/portage/repo_revisions");
@@ -1740,6 +1727,91 @@ pub fn update_git_revision_history(eroot: &Path, name: &str, location: &Path, vo
         let _ = std::fs::rename(&temporary, &file);
     }
     let _ = std::fs::remove_file(&temporary);
+}
+
+/// What a sync module's `retrieve_head` returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetrievedHead {
+    /// `(os.EX_OK, revision)`, unstripped.
+    Revision(String),
+    /// A non-OK status.
+    Failed,
+    /// `SyncBase.retrieve_head` raises NotImplementedError (svn, cvs,
+    /// webrsync), or no module has that name.
+    NotImplemented,
+}
+
+/// The `retrieve_head` of the sync module named `sync_type` for a repository
+/// at `location`:
+/// - git (git.py:596-617): `add_safe_directory`, then `git rev-list
+///   --max-count=1 HEAD`; without git, `(1, False)`.
+/// - mercurial (mercurial.py:153-167): `hg id --id --rev tip`.
+/// - rsync (rsync.py:558-570): the first word of the first line of
+///   metadata/timestamp.commit.
+/// - zipfile (zipfile.py:29-36): `.info`'s etag.
+pub fn retrieve_head(sync_type: &str, location: &Path) -> RetrievedHead {
+    let command_output = |program: &str, args: &[&str]| {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(location)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                RetrievedHead::Revision(String::from_utf8_lossy(&output.stdout).into_owned())
+            }
+            _ => RetrievedHead::Failed,
+        }
+    };
+    match sync_type {
+        "git" => {
+            let Some(git) = find_binary("git") else {
+                return RetrievedHead::Failed;
+            };
+            add_safe_directory(&git, location);
+            command_output(&git, &["rev-list", "--max-count=1", "HEAD"])
+        }
+        "mercurial" => match find_binary("hg") {
+            Some(hg) => command_output(&hg, &["id", "--id", "--rev", "tip"]),
+            None => RetrievedHead::Failed,
+        },
+        "rsync" => {
+            let text = std::fs::read_to_string(location.join("metadata/timestamp.commit"))
+                .unwrap_or_default();
+            // grabfile's first line; last_sync[0].split()[0]
+            text.lines()
+                .map(grab_words)
+                .find(|words| !words.is_empty())
+                .map_or(RetrievedHead::Failed, |words| {
+                    RetrievedHead::Revision(words[0].to_string())
+                })
+        }
+        "zipfile" => {
+            let text = std::fs::read_to_string(location.join(".info")).unwrap_or_default();
+            // grabdict (incremental): info["etag"][0] is the first value of
+            // the first line keyed etag with at least one value.
+            text.lines()
+                .map(grab_words)
+                .find(|words| words.len() >= 2 && words[0] == "etag")
+                .map_or(RetrievedHead::Failed, |words| {
+                    RetrievedHead::Revision(words[1].to_string())
+                })
+        }
+        _ => RetrievedHead::NotImplemented,
+    }
+}
+
+/// The words `portage.util.grabfile`/`grabdict` keep from one line
+/// (util/__init__.py:178-195, 424-436): none for a line starting with '#',
+/// otherwise the whitespace-split words up to the first one starting with '#'.
+fn grab_words(line: &str) -> Vec<&str> {
+    if line.starts_with('#') {
+        return Vec::new();
+    }
+    line.split_whitespace()
+        .take_while(|word| !word.starts_with('#'))
+        .collect()
 }
 
 /// `os.access(first_existing(path), os.W_OK)`.
