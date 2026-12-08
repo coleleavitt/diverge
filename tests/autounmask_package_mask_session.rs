@@ -59,6 +59,30 @@ fn add_ebuild(root: &Path, cat_pkg_ver: &str, keywords: &str, rdepend: &str) {
     );
 }
 
+fn add_slotted_ebuild(root: &Path, cat_pkg_ver: &str, slot: &str, rdepend: &str) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!("EAPI=\"7\"\nSLOT=\"{slot}\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"{rdepend}\"\n"),
+    );
+}
+
+fn add_installed(root: &Path, cat_pkg_ver: &str) {
+    add_installed_in_slot(root, cat_pkg_ver, "0");
+}
+
+fn add_installed_in_slot(root: &Path, cat_pkg_ver: &str, slot: &str) {
+    let pkg = root.join("var/db/pkg").join(cat_pkg_ver);
+    write(&pkg.join("SLOT"), &format!("{slot}\n"));
+    write(&pkg.join("EAPI"), "7\n");
+    write(&pkg.join("KEYWORDS"), "amd64\n");
+    write(&pkg.join("repository"), "gentoo\n");
+}
+
 fn resolve(root: &Path, args: &[&str]) -> diverge::depgraph::ResolveOutcome {
     let session = Session::load(root, root).unwrap();
     session.resolve(&EmergeRequest::parse(args.iter().copied()).unwrap())
@@ -133,6 +157,85 @@ fn keyword_changes_come_before_package_mask_changes() {
     assert!(outcome.unstable_keywords.is_empty(), "{outcome:?}");
     assert_eq!(outcome.p_mask_changes, ["app-misc/lib-1"]);
     assert_eq!(outcome.mergelist, ["app-misc/lib-1", "app-misc/top-1"]);
+}
+
+/// A `@world` member is an argument too: `depgraph._iter_atoms_for_pkg`
+/// yields its SetArg, so outside selective mode `_want_installed_pkg`
+/// refuses the installed package and an autounmask level selects the
+/// masked ebuild (recording the change). Without the mask levels the atom
+/// goes to `_missing_args` and the run succeeds with nothing to merge;
+/// under --update ("selective") the installed package is kept.
+#[test]
+fn a_world_member_reinstalls_its_masked_ebuild_through_autounmask() {
+    for (package_mask, keywords, unstable) in
+        [("app-misc/lib\n", "amd64", false), ("", "~amd64", true)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        base(dir.path(), package_mask);
+        add_ebuild(dir.path(), "app-misc/lib-1", keywords, "");
+        add_installed(dir.path(), "app-misc/lib-1");
+        write(&dir.path().join("var/lib/portage/world"), "app-misc/lib\n");
+
+        let outcome = resolve(dir.path(), &["--autounmask=y", "@world"]);
+        assert!(outcome.error.is_some(), "{outcome:?}");
+        assert_eq!(outcome.mergelist, ["app-misc/lib-1"]);
+        if unstable {
+            assert_eq!(outcome.unstable_keywords, ["app-misc/lib-1"]);
+            assert!(outcome.p_mask_changes.is_empty(), "{outcome:?}");
+        } else {
+            assert_eq!(outcome.p_mask_changes, ["app-misc/lib-1"]);
+            assert!(outcome.unstable_keywords.is_empty(), "{outcome:?}");
+        }
+
+        for args in [
+            &["@world"][..],
+            &["--autounmask=y", "--update", "@world"][..],
+        ] {
+            let outcome = resolve(dir.path(), args);
+            assert!(outcome.error.is_none(), "{args:?}: {outcome:?}");
+            assert!(outcome.mergelist.is_empty(), "{args:?}: {outcome:?}");
+            assert!(outcome.p_mask_changes.is_empty(), "{args:?}");
+            assert!(outcome.unstable_keywords.is_empty(), "{args:?}");
+        }
+    }
+}
+
+/// `_want_installed_pkg` asks whether the installed *package* matches an
+/// argument atom (`_iter_atoms_for_pkg`: `iterAtomsForPackage(pkg)`), not
+/// whether a world atom shares its cp. A world atom for another slot
+/// (`app-misc/lib:1`) or a version range that excludes the installed
+/// package (`<app-misc/lib-2`) yields nothing for the installed lib-2, so it
+/// is kept for app-misc/top's `app-misc/lib:2` and its package.mask'ed
+/// ebuild is not unmasked.
+#[test]
+fn a_world_atom_that_does_not_match_the_installed_package_keeps_it() {
+    for world_lib in ["app-misc/lib:1", "<app-misc/lib-2"] {
+        let dir = tempfile::tempdir().unwrap();
+        base(dir.path(), "=app-misc/lib-2\n");
+        add_slotted_ebuild(dir.path(), "app-misc/lib-1", "1", "");
+        add_slotted_ebuild(dir.path(), "app-misc/lib-2", "2", "");
+        add_slotted_ebuild(dir.path(), "app-misc/top-1", "0", "app-misc/lib:2");
+        add_installed_in_slot(dir.path(), "app-misc/lib-2", "2");
+        write(
+            &dir.path().join("var/lib/portage/world"),
+            &format!("{world_lib}\napp-misc/top\n"),
+        );
+
+        let outcome = resolve(dir.path(), &["--autounmask=y", "@world"]);
+        assert!(outcome.error.is_none(), "{world_lib}: {outcome:?}");
+        assert!(
+            outcome.p_mask_changes.is_empty(),
+            "{world_lib}: {outcome:?}"
+        );
+        assert!(
+            !outcome.mergelist.iter().any(|cpv| cpv == "app-misc/lib-2"),
+            "{world_lib}: {outcome:?}"
+        );
+        assert!(
+            outcome.mergelist.iter().any(|cpv| cpv == "app-misc/lib-1"),
+            "{world_lib}: {outcome:?}"
+        );
+    }
 }
 
 /// A masked ~arch-only ebuild needs both changes (level 5): it is listed in

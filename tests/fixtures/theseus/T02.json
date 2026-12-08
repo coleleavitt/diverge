@@ -860,5 +860,35 @@
         "@world"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Outside selective mode, a @world/@selected member whose installed package matches the set atom is an argument (SetArg) for depgraph._want_installed_pkg, so Portage refuses the installed package and autounmask selects the masked ebuild (recording a p_mask/keyword change, resolution fails), while the port only treated command-line atoms as arguments and kept the installed package (success).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/lib-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "app-misc/lib-1": {
+          "EAPI": "7",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/lib"
+      ],
+      "user_config": {
+        "package.mask": [
+          "app-misc/lib"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "@world"
+      ]
+    }
   }
 ]
