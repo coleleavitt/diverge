@@ -484,3 +484,47 @@ fn an_installed_dependency_records_no_keyword_change() {
     assert!(outcome.unstable_keywords.is_empty());
     assert_eq!(outcome.mergelist, ["sys-apps/foo-2"]);
 }
+
+/// `_select_pkg_from_installed` (depgraph.py:8561-8603) narrows several
+/// installed matches to those without masks (`not pkg.masks`). The packages
+/// are FakeVartree's: with dynamic deps the KEYWORDS of an installed package
+/// whose ebuild is still in the repository are the ebuild's
+/// (FakeVartree._apply_dynamic_deps, `_portdb_keys = Package._dep_keys +
+/// ("EAPI", "KEYWORDS")`). Both installed packages were built with
+/// `~amd64`; baz-1's ebuild is stable, so it is the unmasked one the
+/// @selected atom keeps in complete mode, and the blocked baz-2 is
+/// uninstalled.
+#[test]
+fn installed_selection_reads_keywords_through_the_fake_vartree() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "app-misc/baz-1", "KEYWORDS=\"amd64\"\n");
+    ebuild(
+        dir.path(),
+        "app-misc/ncurses-2",
+        "KEYWORDS=\"amd64\"\nRDEPEND=\"!>=app-misc/baz-1.5\"\n",
+    );
+    add_installed(dir.path(), "app-misc/baz-1", "1", "");
+    add_installed(dir.path(), "app-misc/baz-2", "0", "");
+    for cpv in ["baz-1", "baz-2"] {
+        write(
+            &dir.path()
+                .join("var/db/pkg/app-misc")
+                .join(cpv)
+                .join("KEYWORDS"),
+            "~amd64\n",
+        );
+    }
+    write(&dir.path().join("var/lib/portage/world"), "app-misc/baz\n");
+
+    let outcome = resolve(dir.path(), &["app-misc/ncurses"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "app-misc/ncurses-2",
+            "[uninstall]app-misc/baz-2",
+            "!>=app-misc/baz-1.5"
+        ]
+    );
+}

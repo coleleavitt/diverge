@@ -12097,15 +12097,20 @@ impl GraphBuilder<'_> {
     /// package.mask, LICENSE and other masks `Package._eval_masks` records
     /// even for an installed package), then to those whose ebuild is
     /// visible (`_equiv_ebuild_visible`), each step only when it keeps some.
+    ///
+    /// The packages are the FakeVartree's: with dynamic deps their EAPI and
+    /// KEYWORDS come from the repository ebuild
+    /// (FakeVartree._apply_dynamic_deps, `_portdb_keys =
+    /// Package._dep_keys + ("EAPI", "KEYWORDS")`), so `pkg.masks` reads
+    /// those.
     fn select_pkg_from_installed(&self, atom: &Atom) -> Option<String> {
-        let installed = self.resolver.installed;
-        let mut matches = installed.match_atom(atom);
+        let installed = |cpv: &str| self.resolver.installed_dependency_metadata_shared(cpv);
+        let mut matches = self.resolver.installed.match_atom(atom);
         matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
         if matches.len() > 1 {
             let visible = |cpv: &String| {
-                installed
-                    .metadata(cpv)
-                    .is_some_and(|metadata| self.resolver.installed_visible(cpv, metadata))
+                installed(cpv)
+                    .is_some_and(|metadata| self.resolver.installed_visible(cpv, &metadata))
             };
             let unmasked: Vec<String> =
                 matches.iter().filter(|cpv| visible(cpv)).cloned().collect();
@@ -12116,8 +12121,8 @@ impl GraphBuilder<'_> {
                     .iter()
                     .filter(|cpv| {
                         visible(cpv)
-                            && installed.metadata(cpv).is_some_and(|metadata| {
-                                self.resolver.ebuild_copy_visible(cpv, metadata)
+                            && installed(cpv).is_some_and(|metadata| {
+                                self.resolver.ebuild_copy_visible(cpv, &metadata)
                             })
                     })
                     .cloned()
