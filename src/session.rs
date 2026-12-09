@@ -1055,6 +1055,13 @@ impl Session {
             .with_arch(self.arch())
             .with_use_tokens(use_tokens)
             .with_update(request.options.update)
+            .with_excluded_installed(
+                self.installed
+                    .cpv_all()
+                    .into_iter()
+                    .filter(|cpv| self.package_matches_option_atoms(cpv, &request.options.exclude))
+                    .collect(),
+            )
             .with_update_if_installed(request.options.update_if_installed)
             // Portage create_depgraph_params: --newrepo, --reinstall,
             // --noreplace, --changed-deps and --changed-slot imply selective
