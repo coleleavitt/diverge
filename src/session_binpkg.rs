@@ -923,7 +923,7 @@ mod tests {
             panic!("the package was not extracted");
         };
         assert_eq!(
-            std::fs::read(extracted.join("usr/bin/hello")).unwrap(),
+            std::fs::read(extracted.image.join("usr/bin/hello")).unwrap(),
             b"hello\n"
         );
     }
@@ -989,7 +989,7 @@ mod tests {
             panic!("the package was not extracted");
         };
         assert_eq!(
-            std::fs::read(extracted.join("usr/bin/hello")).unwrap(),
+            std::fs::read(extracted.image.join("usr/bin/hello")).unwrap(),
             b"hello\n"
         );
 
@@ -1010,7 +1010,9 @@ mod tests {
     fn unusable_error(extracted: Result<Option<ExtractedBinary>, SessionError>) -> String {
         match extracted {
             Ok(Some(ExtractedBinary::Unusable(unusable))) => unusable.error,
-            Ok(Some(ExtractedBinary::Image(image))) => panic!("extracted {}", image.display()),
+            Ok(Some(ExtractedBinary::Image(binary))) => {
+                panic!("extracted {}", binary.image.display())
+            }
             Ok(None) => panic!("no package"),
             Err(error) => panic!("{error}"),
         }
@@ -1117,7 +1119,7 @@ mod tests {
             ExtractedBinary::Image(image) => image,
             ExtractedBinary::Unusable(unusable) => return Err(SessionError::Io(unusable.error)),
         };
-        std::fs::read(image.join("usr/bin/hello"))
+        std::fs::read(image.image.join("usr/bin/hello"))
             .map_err(|error| SessionError::Io(error.to_string()))
     }
 
