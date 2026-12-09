@@ -13950,6 +13950,10 @@ fn render_plan_streams(
         let mut problems = String::new();
         match err {
             ResolveFailure::Unsatisfied(target) => {
+                // display_problems writes `_missing_args` (depgraph.py:11306-11346)
+                // before it shows `_unsatisfied_deps_for_display`
+                // (depgraph.py:11435-11436).
+                render_missing_set_targets(&mut problems, request, missing_targets);
                 let params = session.resolve_params(request);
                 render_unsatisfied_target(
                     &mut problems,
@@ -13959,6 +13963,7 @@ fn render_plan_streams(
                     target,
                     unsatisfied,
                 );
+                return (resolution_preamble(request, stats), problems);
             }
             ResolveFailure::RequiredUseUnsatisfied { cpv, .. } => {
                 let params = session.resolve_params(request);
@@ -14217,14 +14222,21 @@ fn render_use_change_streams(
                 );
             }
             match err {
-                ResolveFailure::Unsatisfied(target) => render_unsatisfied_target(
-                    &mut problems,
-                    request,
-                    session,
-                    params,
-                    target,
-                    resolved.unsatisfied_chain.as_ref(),
-                ),
+                ResolveFailure::Unsatisfied(target) => {
+                    // display_problems: _display_autounmask (depgraph.py:11296),
+                    // then `_missing_args` (:11306-11346), then
+                    // `_unsatisfied_deps_for_display` (:11435-11436).
+                    render_missing_set_targets(&mut problems, request, &resolved.missing_targets);
+                    render_unsatisfied_target(
+                        &mut problems,
+                        request,
+                        session,
+                        params,
+                        target,
+                        resolved.unsatisfied_chain.as_ref(),
+                    );
+                    return (resolution_preamble(request, stats), problems);
+                }
                 ResolveFailure::RequiredUseUnsatisfied { cpv, .. } => {
                     render_required_use_unsatisfied(
                         &mut problems,

@@ -136,6 +136,79 @@ fn installed_world_atoms_without_a_visible_ebuild_are_missing() {
     }
 }
 
+/// depgraph.display_problems writes `_missing_args` (depgraph.py:11306-11346)
+/// before the `_unsatisfied_deps_for_display` entries (:11435-11436), so on a
+/// failed @world run the world-file note and the missing atoms come before
+/// the unsatisfied dependency (legacy `-puD @world` output).
+#[test]
+fn missing_set_atoms_come_before_the_unsatisfied_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(dir.path());
+    let repo = dir.path().join("var/db/repos/gentoo");
+    write(
+        &repo.join("app-misc/top/top-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"app-misc/lib:1[foo]\"\n",
+    );
+    write(
+        &repo.join("app-misc/lib/lib-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"1\"\nKEYWORDS=\"amd64\"\nIUSE=\"bar\"\n",
+    );
+
+    let (_, stderr, status) = streams(dir.path(), &["-puD", "@world"]);
+    assert_eq!(
+        stderr,
+        format!(
+            "{WORLD_PROBLEMS}{MISSING}\
+             \nemerge: there are no ebuilds built with USE flags to satisfy \"app-misc/lib:1[foo]\".\n\
+             !!! One of the following packages is required to complete your request:\n\
+             - app-misc/lib-1::gentoo (Missing IUSE: foo)\n\
+             (dependency required by \"app-misc/top-1::gentoo\" [ebuild])\n\
+             (dependency required by \"@selected\" [set])\n\
+             (dependency required by \"@world\" [argument])\n"
+        )
+    );
+    assert_eq!(status, Some(1));
+}
+
+/// With an autounmask USE change on a failed run, display_problems runs
+/// _display_autounmask (depgraph.py:11296: the USE changes and the
+/// "backtracking has terminated early" note, :11249-11258) before
+/// `_missing_args` (:11306-11346) and the unsatisfied dependency
+/// (:11435-11436).
+#[test]
+fn missing_set_atoms_follow_use_changes_and_precede_the_unsatisfied_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(dir.path());
+    let repo = dir.path().join("var/db/repos/gentoo");
+    write(
+        &repo.join("app-misc/top/top-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"app-misc/lib[foo]\"\nDEPEND=\"app-misc/absent\"\n",
+    );
+    write(
+        &repo.join("app-misc/lib/lib-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nIUSE=\"foo\"\n",
+    );
+
+    let (_, stderr, status) = streams(dir.path(), &["-p", "@world"]);
+    let use_changes = stderr
+        .find("The following USE changes are necessary")
+        .expect(&stderr);
+    let note = stderr
+        .find("backtracking has terminated early")
+        .expect(&stderr);
+    let world = stderr.find(WORLD_PROBLEMS).expect(&stderr);
+    let unsatisfied = stderr
+        .find("\nemerge: there are no ebuilds to satisfy \"app-misc/absent\".\n")
+        .expect(&stderr);
+    assert!(use_changes < note && note < world, "{stderr}");
+    assert!(
+        stderr[world..].starts_with(&format!("{WORLD_PROBLEMS}{MISSING}")),
+        "{stderr}"
+    );
+    assert!(world < unsatisfied, "{stderr}");
+    assert_eq!(status, Some(1));
+}
+
 #[test]
 fn a_failed_pretend_resolution_still_exits_one() {
     let dir = tempfile::tempdir().unwrap();
