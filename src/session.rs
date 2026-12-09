@@ -5171,10 +5171,18 @@ impl Session {
         Ok(added)
     }
 
+    /// `WorldSelectedPackagesSet.cleanPackage(vardb, cpv)`
+    /// (portage/_sets/files.py:336-361), which unmerge.py:676-685 calls
+    /// after each removal: a world atom of the removed package's cp is
+    /// dropped only when `vardb.match(x, use_cache=0)` finds nothing left
+    /// (or only that cpv); other atoms are kept. The session's vardb
+    /// snapshot predates the removals, so an installed match counts as left
+    /// only while its vdb entry is still on disk.
     fn remove_from_world(&self, removed_cpvs: &[String]) -> Result<(), SessionError> {
         if removed_cpvs.is_empty() {
             return Ok(());
         }
+        let vdb = crate::vardb::vdb_path(&self.eroot);
         let path = self.world_path();
         let mut world =
             crate::sets::WorldFile::parse(&std::fs::read_to_string(&path).unwrap_or_default());
@@ -5189,12 +5197,20 @@ impl Session {
             ) else {
                 continue;
             };
-            if self
+            let cp = atom.cp();
+            if !removed_cpvs
+                .iter()
+                .any(|cpv| crate::version::split_cpv_str(cpv).0 == cp)
+            {
+                continue;
+            }
+            let left = self
                 .installed
                 .match_atom(&atom)
-                .iter()
-                .any(|cpv| removed_cpvs.contains(cpv))
-            {
+                .into_iter()
+                .filter(|cpv| vdb.join(cpv).is_dir())
+                .collect::<Vec<_>>();
+            if left.is_empty() || (left.len() == 1 && removed_cpvs.contains(&left[0])) {
                 changed |= world.remove(&selected);
             }
         }
@@ -6611,7 +6627,10 @@ impl Session {
             }
         }
         // A real unmerge under --ask keeps the confirmation path below.
-        if request.action == EmergeAction::Unmerge
+        // action_uninstall unmerges for "unmerge" and for "prune" with
+        // --nodeps (actions.py:2956-2969).
+        if (request.action == EmergeAction::Unmerge
+            || (request.action == EmergeAction::Prune && request.options.nodeps))
             && request.options.sync_submodule.is_empty()
             && (request.options.pretend || !request.options.ask.is_yes())
             && let Some((stdout, stderr, failed)) = self.unmerge_pretend_streams(request)
