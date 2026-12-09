@@ -11750,6 +11750,29 @@ impl GraphBuilder<'_> {
     ///   pass (see `GraphInstalled`), so this list is always built, unless
     ///   no installed package is masked: only `_masked_installed` reads it.
     fn graph_installed_packages(&self) -> GraphInstalled {
+        let nodes = self.main_graph_installed();
+        let any_masked = self
+            .resolver
+            .installed
+            .iter()
+            .any(|(cpv, metadata)| self.resolver.package_mask_matches(cpv, metadata));
+        if !any_masked {
+            return GraphInstalled {
+                main: nodes,
+                complete: Vec::new(),
+            };
+        }
+        let complete = self.complete_mode_walk(&nodes).nodes;
+        GraphInstalled {
+            main: nodes,
+            complete,
+        }
+    }
+
+    /// The installed packages `_add_pkg` added to the main graph, in the
+    /// order they joined it (the first list of
+    /// [`Self::graph_installed_packages`]).
+    fn main_graph_installed(&self) -> Vec<String> {
         let selected_slots: BTreeSet<SlotKey> = self
             .selected
             .iter()
@@ -11774,22 +11797,82 @@ impl GraphBuilder<'_> {
                 nodes.push(cpv);
             }
         }
-        let any_masked = self
-            .resolver
-            .installed
-            .iter()
-            .any(|(cpv, metadata)| self.resolver.package_mask_matches(cpv, metadata));
-        if !any_masked {
-            return GraphInstalled {
-                main: nodes,
-                complete: Vec::new(),
+        nodes
+    }
+
+    /// `depgraph._select_pkg_from_graph` (depgraph.py:8538-8559), the
+    /// package selection `_complete_graph` switches to (:8709): of the final
+    /// db's matches (`graph_db.match_pkgs(atom)`; none means no package),
+    /// the highest one already in the digraph (`for pkg in
+    /// reversed(matches): if pkg in self._dynamic_config.digraph: return
+    /// pkg, pkg`), else [`Self::select_pkg_from_installed`]. So a dependency
+    /// that a package merged in one slot satisfies keeps that package even
+    /// when an installed package of a higher slot matches it too.
+    fn select_pkg_from_graph(
+        &self,
+        final_db: &PackageDb,
+        atom: &Atom,
+        in_digraph: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let mut matches = final_db.match_atom(atom);
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+        if let Some(pkg) = matches.iter().rev().find(|cpv| in_digraph(cpv)) {
+            return Some(pkg.clone());
+        }
+        self.select_pkg_from_installed(atom)
+    }
+
+    /// `depgraph._select_pkg_from_installed` (depgraph.py:8561-8603): the
+    /// highest installed match, after narrowing several matches to the
+    /// visible ones (`_pkg_visibility_check`) when more than one is
+    /// visible, then to those without masks (`not pkg.masks`: the KEYWORDS,
+    /// package.mask, LICENSE and other masks `Package._eval_masks` records
+    /// even for an installed package), then to those whose ebuild is
+    /// visible (`_equiv_ebuild_visible`), each step only when it keeps some.
+    fn select_pkg_from_installed(&self, atom: &Atom) -> Option<String> {
+        let installed = self.resolver.installed;
+        let mut matches = installed.match_atom(atom);
+        matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+        if matches.len() > 1 {
+            let visible = |cpv: &String| {
+                installed
+                    .metadata(cpv)
+                    .is_some_and(|metadata| self.resolver.installed_visible(cpv, metadata))
             };
+            let unmasked: Vec<String> =
+                matches.iter().filter(|cpv| visible(cpv)).cloned().collect();
+            if unmasked.len() == 1 {
+                matches = unmasked;
+            } else if !unmasked.is_empty() {
+                let unmasked: Vec<String> = matches
+                    .iter()
+                    .filter(|cpv| {
+                        visible(cpv)
+                            && installed.metadata(cpv).is_some_and(|metadata| {
+                                self.resolver.ebuild_copy_visible(cpv, metadata)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                if !unmasked.is_empty() {
+                    matches = unmasked;
+                    if matches.len() > 1 {
+                        let unmasked: Vec<String> = matches
+                            .iter()
+                            .filter(|cpv| self.resolver.equiv_ebuild_visible(cpv))
+                            .cloned()
+                            .collect();
+                        if !unmasked.is_empty() {
+                            matches = unmasked;
+                        }
+                    }
+                }
+            }
         }
-        let complete = self.complete_mode_walk(&nodes).nodes;
-        GraphInstalled {
-            main: nodes,
-            complete,
-        }
+        matches.pop()
     }
 
     /// Whether `_complete_graph` runs in complete mode for this pass
@@ -11850,18 +11933,20 @@ impl GraphBuilder<'_> {
                 && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
         };
         let final_db = self.final_package_db();
-        let best = |atom: &Atom| {
-            final_db
-                .match_atom(atom)
-                .into_iter()
-                .max_by(|left, right| crate::version::cpv_cmp(left, right))
+        // _select_pkg_from_graph: the highest match in the digraph (the
+        // merges and the installed nodes already added), else the installed
+        // one.
+        let best = |atom: &Atom, seen: &BTreeSet<String>| {
+            self.select_pkg_from_graph(&final_db, atom, |cpv| {
+                self.selected.contains(cpv) || seen.contains(cpv)
+            })
         };
         let mut seen: BTreeSet<String> = main.iter().cloned().collect();
         let mut walk = CompleteWalk::default();
         let mut stack: Vec<String> = Vec::new();
         for text in &self.resolver.params.protected_atoms {
             if let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS)
-                && let Some(cpv) = best(&atom)
+                && let Some(cpv) = best(&atom, &seen)
                 && installed_node(&cpv)
                 && seen.insert(cpv.clone())
             {
@@ -11927,9 +12012,11 @@ impl GraphBuilder<'_> {
                     &reduced,
                     &mut tokens,
                     &|token, in_graph| match parse(token) {
-                        Some(atom) if atom.blocker.is_none() => best(&atom).is_some_and(|child| {
-                            !in_graph || self.selected.contains(&child) || seen.contains(&child)
-                        }),
+                        Some(atom) if atom.blocker.is_none() => {
+                            best(&atom, &seen).is_some_and(|child| {
+                                !in_graph || self.selected.contains(&child) || seen.contains(&child)
+                            })
+                        }
                         _ => true,
                     },
                 );
@@ -11940,7 +12027,7 @@ impl GraphBuilder<'_> {
                     if atom.blocker.is_some() {
                         continue;
                     }
-                    let Some(child) = best(&atom) else {
+                    let Some(child) = best(&atom, &seen) else {
                         continue;
                     };
                     if !self.selected.contains(&child) && !installed_node(&child) {
@@ -12961,18 +13048,6 @@ impl GraphBuilder<'_> {
         Ok(needed)
     }
 
-    /// The package an argument or set atom puts in the graph: the one
-    /// selected for merge, or, when it is satisfied without a merge, the best
-    /// installed match left in the final db.
-    fn graph_pick(&self, final_db: &PackageDb, atom: &Atom) -> Option<String> {
-        let matches = final_db.match_atom(atom);
-        matches
-            .iter()
-            .find(|cpv| self.selected.contains(*cpv))
-            .or_else(|| matches.iter().max_by(|l, r| crate::version::cpv_cmp(l, r)))
-            .cloned()
-    }
-
     /// _serialize_tasks: "For packages in the system set, don't take any
     /// chances. If the conflict can't be resolved by a normal replacement
     /// operation then abort." Any @system atom matching the installed
@@ -13021,10 +13096,20 @@ impl GraphBuilder<'_> {
         // (`for pkg in graph_db.match_pkgs(atom): if pkg == inst_pkg:
         // continue; satisfied = True`), retrying with myparams["complete"]
         // (_serialize_tasks_retry), where only digraph parents keep it.
-        let picks = protected
+        // Complete mode selects every package with _select_pkg_from_graph:
+        // the highest match already in the digraph (the merges, the
+        // installed packages the main graph holds, and those this walk has
+        // added), else the installed one.
+        let main_installed: BTreeSet<String> = self.main_graph_installed().into_iter().collect();
+        let atoms: Vec<Atom> = protected
             .chain(self.argument_atoms.iter().cloned())
-            .filter_map(|atom| self.graph_pick(&final_db, &atom));
-        for cpv in picks {
+            .collect();
+        for atom in atoms {
+            let Some(cpv) = self.select_pkg_from_graph(&final_db, &atom, |cpv| {
+                seen.contains(cpv) || main_installed.contains(cpv)
+            }) else {
+                continue;
+            };
             if cpv == installed {
                 return Ok(true);
             }
@@ -13076,18 +13161,16 @@ impl GraphBuilder<'_> {
                     let Some(atom) = evaluate_use_conditionals(&atom, &parent_use) else {
                         continue;
                     };
-                    let Some(best) = final_db
-                        .match_atom(&atom)
-                        .into_iter()
-                        .max_by(|left, right| crate::version::cpv_cmp(left, right))
-                    else {
+                    let Some(child) = self.select_pkg_from_graph(&final_db, &atom, |cpv| {
+                        seen.contains(cpv) || main_installed.contains(cpv)
+                    }) else {
                         continue;
                     };
-                    if best == installed {
+                    if child == installed {
                         return Ok(true);
                     }
-                    if seen.insert(best.clone()) {
-                        frontier.push(best);
+                    if seen.insert(child.clone()) {
+                        frontier.push(child);
                     }
                 }
             }
