@@ -1597,7 +1597,8 @@ impl Session {
         let unmasked = self.masked_dbs(request, &[], cache);
         let mut targets = match self.resolution_targets(
             request,
-            &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
+            &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                .with_vardb(&unmasked.1),
             &unmasked.0,
         ) {
             Ok(targets) => targets,
@@ -1657,6 +1658,7 @@ impl Session {
                 .collect();
             let resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .with_vardb(&unmasked.1)
                     .resolve_plan(&target_refs);
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
                 break resolved;
@@ -1722,6 +1724,7 @@ impl Session {
                 .collect();
             resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .with_vardb(&unmasked.1)
                     .resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);

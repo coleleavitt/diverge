@@ -434,3 +434,116 @@ fn use_only_failure_does_not_retry_an_any_of_choice() {
         "{stderr}"
     );
 }
+
+#[test]
+fn runtime_masked_installed_package_still_breaks_a_deep_dependency() {
+    // The first run's slot conflict masks ncurses-1, ebuild and installed
+    // (_feedback_slot_conflict). runtime_pkg_mask only skips packages in
+    // _select_pkg_highest_available_imp (depgraph.py:7910-7912): the
+    // FakeVartree still holds the installed ncurses-1, so ncurses-3 is still a
+    // version change for _complete_graph (:8676-8691) and zlib-1's broken
+    // `<ncurses-2` adds the installed ncurses-1 through
+    // _select_pkg_from_installed (:8561-8603, :8803-8837): a slot conflict
+    // again. Its backtrack node equals the one already added (Backtracker._add),
+    // so only the ncurses-3 mask is left, which fails: 3 steps, then
+    // get_best_run's root run.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "media-libs/ncurses-1", &[("EAPI", "6")]);
+    ebuild(dir.path(), "media-libs/ncurses-3", &[("EAPI", "7")]);
+    ebuild(
+        dir.path(),
+        "media-libs/zlib-1",
+        &[("EAPI", "8"), ("RDEPEND", "<media-libs/ncurses-2")],
+    );
+    installed(
+        dir.path(),
+        "media-libs/ncurses-1",
+        &[("EAPI", "6"), ("COUNTER", "3")],
+    );
+    installed(
+        dir.path(),
+        "media-libs/ncurses-3",
+        &[("EAPI", "7"), ("COUNTER", "2")],
+    );
+    installed(
+        dir.path(),
+        "media-libs/zlib-1",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", "<media-libs/ncurses-2"),
+            ("COUNTER", "1"),
+        ],
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "media-libs/ncurses\nmedia-libs/zlib\n",
+    );
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let request = EmergeRequest::parse(["-p", ">=media-libs/ncurses-2"]).unwrap();
+    assert!(session.resolve(&request).error.is_some());
+    let (stdout, _) = streams(dir.path(), &["-p", ">=media-libs/ncurses-2"]);
+    assert_eq!(backtracks(&stdout), "3", "{stdout}");
+}
+
+/// foo-2 needs util (RDEPEND, when `util_in_rdepend`) and, in PDEPEND,
+/// `util[ssl(+)]` (util-1.5 has ssl off) and the missing `>=util-3`.
+fn use_change_tree(root: &Path, util_in_rdepend: bool) {
+    base(root);
+    ebuild(root, "dev-libs/foo-1", &[("EAPI", "8")]);
+    let rdepend = if util_in_rdepend { "dev-libs/util" } else { "" };
+    ebuild(
+        root,
+        "dev-libs/foo-2",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", rdepend),
+            ("PDEPEND", "dev-libs/util[ssl(+)] >=dev-libs/util-3"),
+        ],
+    );
+    ebuild(root, "dev-libs/util-1.5", &[("EAPI", "6"), ("IUSE", "ssl")]);
+    installed(root, "dev-libs/foo-1", &[("EAPI", "8"), ("COUNTER", "1")]);
+    write(&root.join("var/lib/portage/world"), "dev-libs/foo\n");
+}
+
+#[test]
+fn use_change_of_a_graph_package_stops_backtracking() {
+    // RDEPEND adds util-1.5 to the graph; PDEPEND's `util[ssl(+)]` records
+    // its ssl change before `>=util-3` fails. _have_autounmask_changes
+    // (depgraph.py:11887-11904) counts the change because util-1.5 is in
+    // `digraph.nodes`, so need_config_change ends _backtrack_depgraph.
+    let dir = tempfile::tempdir().unwrap();
+    use_change_tree(dir.path(), true);
+
+    let args = ["-p", "--update", "--selective", "dev-libs/foo"];
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    assert!(
+        session
+            .resolve(&EmergeRequest::parse(args).unwrap())
+            .error
+            .is_some()
+    );
+    let (stdout, _) = streams(dir.path(), &args);
+    assert_eq!(backtracks(&stdout), "0", "{stdout}");
+}
+
+#[test]
+fn use_change_of_a_sibling_never_added_does_not_stop_backtracking() {
+    // Without the RDEPEND, util-1.5 is only `_minimize_children`'s sibling
+    // ahead of the missing atom, never added to the graph, so its change is
+    // not counted: foo-2 is masked and the installed foo-1 is kept.
+    let dir = tempfile::tempdir().unwrap();
+    use_change_tree(dir.path(), false);
+
+    let args = ["-p", "--update", "--selective", "dev-libs/foo"];
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    assert!(
+        session
+            .resolve(&EmergeRequest::parse(args).unwrap())
+            .error
+            .is_none()
+    );
+    let (stdout, _) = streams(dir.path(), &args);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+}

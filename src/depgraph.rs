@@ -2447,6 +2447,11 @@ impl ResolverCache {
 pub struct Resolver<'a> {
     available: &'a PackageDb,
     installed: &'a PackageDb,
+    /// The installed packages without the backtracker's runtime_pkg_mask:
+    /// `runtime_pkg_mask` only skips a package in
+    /// `_select_pkg_highest_available_imp` (depgraph.py:7910-7912), while
+    /// `_select_pkg_from_installed` (:8561-8603) matches the whole vardb.
+    vardb: &'a PackageDb,
     params: ResolveParams,
     /// Per-package answers shared with the other resolvers of the same
     /// resolution (see [`ResolverCache`]).
@@ -3061,6 +3066,7 @@ impl<'a> Resolver<'a> {
         Self {
             available,
             installed,
+            vardb: installed,
             params_masks: PreparedMasks::new(&params.masks, &params.unmasks),
             params,
             cache,
@@ -3088,6 +3094,13 @@ impl<'a> Resolver<'a> {
     }
 
     /// `self.installed.match_atom(atom)`, once per atom.
+    /// This resolver with `vardb` as the installed packages before any
+    /// runtime_pkg_mask (see the field).
+    pub fn with_vardb(mut self, vardb: &'a PackageDb) -> Self {
+        self.vardb = vardb;
+        self
+    }
+
     fn installed_matches(&self, atom: &Atom) -> Rc<[String]> {
         cached_matches(&self.installed_atom_matches, self.installed, atom)
     }
@@ -4819,8 +4832,10 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         installed: bool,
     ) -> bool {
+        // An installed graph package is a vardb (FakeVartree) package, which
+        // runtime_pkg_mask does not remove (`vardb`).
         let db = if installed {
-            self.installed
+            self.vardb
         } else {
             self.available
         };
@@ -5016,7 +5031,7 @@ impl<'a> Resolver<'a> {
         installed: bool,
     ) -> bool {
         if installed {
-            return self.installed.cpv_matches_atom(cpv, atom);
+            return self.vardb.cpv_matches_atom(cpv, atom);
         }
         let Some(metadata) = self.available.metadata(cpv) else {
             return false;
@@ -5793,8 +5808,19 @@ impl<'a> Resolver<'a> {
         // try_autounmask runs, a pass recorded a keyword change
         // (_needed_unstable_keywords) when it selected a package only the
         // added ~arch makes visible.
+        // `_have_autounmask_changes` (depgraph.py:11887-11904) counts a
+        // `_needed_use_config_changes` entry only `in digraph_nodes`: a
+        // package selected with the change for its atom is added
+        // (`_add_dep`); a sibling `_minimize_children` selected ahead of a
+        // missing atom is never added, unless another atom added the same
+        // package.
         let recorded_use_change = |trace: &SearchTrace| {
-            self.params.autounmask_halts_backtrack && !trace.use_changes_recorded.is_empty()
+            self.params.autounmask_halts_backtrack
+                && (!trace.use_changes_recorded.is_empty()
+                    || trace
+                        .sibling_use_changes
+                        .keys()
+                        .any(|cpv| trace.in_graph.contains(cpv)))
         };
         let recorded_autounmask_change = |trace: &SearchTrace| {
             recorded_use_change(trace)
@@ -8389,7 +8415,7 @@ impl GraphBuilder<'_> {
         before_change: bool,
     ) {
         let db = if package.installed {
-            self.resolver.installed
+            self.resolver.vardb
         } else {
             self.resolver.available
         };
@@ -11329,10 +11355,12 @@ impl GraphBuilder<'_> {
             return false;
         }
         let merges: Vec<String> = self.selected.iter().cloned().collect();
+        // `vardb.match_pkgs(Atom(node.cp))` (depgraph.py:8676-8679) reads
+        // the FakeVartree, which runtime_pkg_mask does not change.
         params.complete_graph
             || installed_change_for_merges(
                 self.resolver.available,
-                self.resolver.installed,
+                self.resolver.vardb,
                 params,
                 &merges,
                 params.complete_if_new,
@@ -11362,7 +11390,14 @@ impl GraphBuilder<'_> {
         let main = self.graph_installed_packages().main;
         let walk = self.complete_mode_walk(&main);
         for (parent, unevaluated, atom) in walk.unsatisfied.into_iter().rev() {
-            let Some(pkg) = self.resolver.installed_matches(&atom).last().cloned() else {
+            // `_select_pkg_from_installed`: the highest vardb match.
+            let Some(pkg) = self
+                .resolver
+                .vardb
+                .match_atom(&atom)
+                .into_iter()
+                .max_by(|left, right| crate::version::cpv_cmp(left, right))
+            else {
                 continue;
             };
             let slot_operator_built =
@@ -11384,7 +11419,7 @@ impl GraphBuilder<'_> {
             // collision `_add_pkg` would report has no other side here; the
             // pass keeps its earlier handling of that dependency.
             let (cp, _) = crate::version::split_cpv(&pkg);
-            let slot = package_slot_key(self.resolver.installed, &pkg).1;
+            let slot = package_slot_key(self.resolver.vardb, &pkg).1;
             if !self
                 .trace
                 .tracker
@@ -12637,22 +12672,18 @@ impl GraphBuilder<'_> {
             if stale_owner_replaced || !final_db.match_atom(&constraint.atom).is_empty() {
                 continue;
             }
-            let Some(kept) = self
-                .resolver
-                .installed_matches(&constraint.atom)
-                .last()
-                .cloned()
-            else {
-                continue;
-            };
-            let slot_key = package_slot_key(self.resolver.installed, &kept);
-            let kept = PackageInstance {
-                cpv: kept,
-                installed: true,
-            };
-            let slot_atom = format!("{}:{}", slot_key.0, slot_key.1);
-            if let Some(conflict) = conflicts.iter().find(|conflict| {
-                conflict.slot_atom == slot_atom && conflict.packages.contains(&kept)
+            // The installed package kept for the atom: `keep_installed`'s
+            // match, or the vardb package `add_broken_complete_graph_deps`
+            // added past runtime_pkg_mask.
+            let candidates = self.resolver.vardb.match_atom(&constraint.atom);
+            if let Some((slot_key, conflict)) = conflicts.iter().find_map(|conflict| {
+                let kept = conflict
+                    .packages
+                    .iter()
+                    .find(|package| package.installed && candidates.contains(&package.cpv))?;
+                let slot_key = package_slot_key(self.resolver.vardb, &kept.cpv);
+                (conflict.slot_atom == format!("{}:{}", slot_key.0, slot_key.1))
+                    .then_some((slot_key, conflict))
             }) {
                 return Some((slot_key, conflict.packages.clone(), constraint.atom.clone()));
             }
