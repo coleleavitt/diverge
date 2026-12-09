@@ -1,0 +1,24 @@
+[
+  {
+    "thread": "T913",
+    "root_cause": "When a merge changed an installed package's version, USE or slot, Portage's _complete_graph adds the world set's installed graph (deps evaluated with each parent's USE, IDEPEND included) to the digraph that _serialize_tasks orders, but the port ordered only its main graph, so on a real host emerge -p listed merges in a different order (same length, differs mid-list).",
+    "case": {
+      "kind": "host",
+      "args": [
+        "-p",
+        "app-editors/emacs"
+      ]
+    }
+  },
+  {
+    "thread": "T913",
+    "root_cause": "When a merge changed an installed package's version, USE or slot, Portage's _complete_graph adds the world set's installed graph (deps evaluated with each parent's USE, IDEPEND included) to the digraph that _serialize_tasks orders, but the port ordered only its main graph, so on a real host emerge -p listed merges in a different order (same length, differs mid-list).",
+    "case": {
+      "kind": "host",
+      "args": [
+        "-pt",
+        "app-editors/emacs"
+      ]
+    }
+  }
+]

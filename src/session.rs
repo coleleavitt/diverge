@@ -1100,6 +1100,11 @@ impl Session {
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
             .with_complete_graph(complete_graph_param(&request.options))
+            .with_complete_if_new(
+                request.options.complete_graph_if_new_use != crate::cli::YesNo::No,
+                request.options.complete_graph_if_new_ver != crate::cli::YesNo::No,
+                request.options.rebuild_if_new_slot != crate::cli::YesNo::No,
+            )
             .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
             .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
             .with_autounmask_keep_masks(autounmask_keep_masks(&request.options))
@@ -1137,10 +1142,23 @@ impl Session {
         } else {
             params.with_deep(request.options.deep)
         };
-        let mut protected_atoms = self.world_atoms();
+        // The required set "world" nests @profile, @selected and @system
+        // (`packages = @profile @selected @system`). `_expand_set_args`
+        // pushes the nested sets `for token in sorted(arg.pset.getNonAtoms())`
+        // and pops them last in, first out (depgraph.py:3311-3357), and
+        // `_complete_graph` adds each one's atoms `sorted(...,  key=str)`
+        // (:8779): @system, then @selected, then @profile.
+        let sorted = |mut atoms: Vec<String>| {
+            atoms.sort();
+            atoms
+        };
+        let mut protected_atoms = Vec::new();
         if let Some(profile) = &self.profile {
-            protected_atoms.extend(profile.system_set.clone());
-            protected_atoms.extend(profile.profile_set.clone());
+            protected_atoms.extend(sorted(profile.system_set.clone()));
+        }
+        protected_atoms.extend(sorted(self.world_atoms()));
+        if let Some(profile) = &self.profile {
+            protected_atoms.extend(sorted(profile.profile_set.clone()));
         }
         params = params.with_protected_atoms(protected_atoms);
         if let Some(profile) = &self.profile {
@@ -2773,33 +2791,18 @@ impl Session {
         if !complete_mode_allowed(request, params) {
             return false;
         }
-        let not_no = |value: crate::cli::YesNo| value != crate::cli::YesNo::No;
         params.complete_graph
-            || self.installed_change_in_plan(
+            || crate::depgraph::installed_change_for_merges(
                 available,
                 installed,
                 params,
-                plan,
-                not_no(request.options.complete_graph_if_new_use),
-                not_no(request.options.complete_graph_if_new_ver),
-                not_no(request.options.rebuild_if_new_slot),
+                &resolver_plan_merges(plan),
+                params.complete_if_new,
             )
     }
 
-    /// `_complete_graph`'s loop over the merge nodes ("Enable complete mode
-    /// if an installed package will change somehow"), true at the first
-    /// node that:
-    /// - with `check_use` or `check_version`, has an installed package in
-    ///   its slot (`inst_pkg = vardb.match_pkgs(node.slot_atom)`, the first
-    ///   one) and, with `check_version`, differs from it in version
-    ///   (`inst_pkg < node or node < inst_pkg`) or in slot/sub-slot ("slot/
-    ///   sub-slot change without revbump gets similar treatment to a
-    ///   version change"), or, with `check_use`, in IUSE or in enabled USE
-    ///   intersected with IUSE;
-    /// - with `check_slot` (`complete_if_new_slot`), has installed
-    ///   packages of its cp none of which is in its slot (`cp_list =
-    ///   vardb.match_pkgs(Atom(node.cp))`, `not any(node.slot == pkg.slot
-    ///   for pkg in cp_list)`).
+    /// `_complete_graph`'s loop over the merge nodes, for this plan's merges
+    /// (see `crate::depgraph::installed_change_for_merges`).
     #[allow(clippy::too_many_arguments)]
     fn installed_change_in_plan(
         &self,
@@ -2811,65 +2814,17 @@ impl Session {
         check_version: bool,
         check_slot: bool,
     ) -> bool {
-        if !check_use && !check_version && !check_slot {
-            return false;
-        }
-
-        resolver_plan_merges(plan).iter().any(|selected_cpv| {
-            let cp = crate::version::split_cpv(selected_cpv).0;
-            let Some(selected) = available.metadata(selected_cpv) else {
-                return false;
-            };
-            let slot_of = |metadata: &crate::dbapi::PackageMetadata| {
-                metadata.slot.clone().unwrap_or_else(|| "0".to_string())
-            };
-            let node_slot = slot_of(selected);
-            let mut cp_list: Vec<(&str, &crate::dbapi::PackageMetadata)> = installed
-                .iter()
-                .filter(|(installed_cpv, _)| crate::version::split_cpv(installed_cpv).0 == cp)
-                .collect();
-            // vardb.match_pkgs returns its matches in ascending order.
-            cp_list.sort_by(|left, right| crate::version::cpv_cmp(left.0, right.0));
-            if (check_use || check_version)
-                && let Some((installed_cpv, current)) = cp_list
-                    .iter()
-                    .find(|(_, current)| slot_of(current) == node_slot)
-            {
-                if check_version
-                    && (crate::version::cpv_cmp(selected_cpv, installed_cpv).is_ne()
-                        || selected.sub_slot != current.sub_slot)
-                {
-                    return true;
-                }
-                if check_use {
-                    let selected_iuse: BTreeSet<&str> =
-                        selected.iuse.iter().map(String::as_str).collect();
-                    let current_iuse: BTreeSet<&str> =
-                        current.iuse.iter().map(String::as_str).collect();
-                    let use_changed = selected_iuse != current_iuse
-                        || params
-                            .effective_use_for(selected_cpv, selected)
-                            .iter()
-                            .map(String::as_str)
-                            .filter(|flag| selected_iuse.contains(flag))
-                            .collect::<BTreeSet<_>>()
-                            != current
-                                .use_enabled
-                                .iter()
-                                .map(String::as_str)
-                                .filter(|flag| current_iuse.contains(flag))
-                                .collect::<BTreeSet<_>>();
-                    if use_changed {
-                        return true;
-                    }
-                }
-            }
-            check_slot
-                && !cp_list.is_empty()
-                && !cp_list
-                    .iter()
-                    .any(|(_, current)| slot_of(current) == node_slot)
-        })
+        crate::depgraph::installed_change_for_merges(
+            available,
+            installed,
+            params,
+            &resolver_plan_merges(plan),
+            crate::depgraph::CompleteIfNew {
+                use_change: check_use,
+                version: check_version,
+                slot: check_slot,
+            },
+        )
     }
 
     fn installed_for_root(&self, root: RootRole) -> PackageDb {

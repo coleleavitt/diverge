@@ -290,6 +290,105 @@ pub(crate) enum PolicyRejection {
     Other(String),
 }
 
+/// `_complete_graph`'s "Enable complete mode if an installed package will
+/// change somehow" triggers (depgraph.py:8624-8633).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompleteIfNew {
+    /// `complete_if_new_use`: a merge changes an installed package's IUSE
+    /// or enabled USE.
+    pub use_change: bool,
+    /// `complete_if_new_ver`: a merge changes an installed package's
+    /// version or slot/sub-slot.
+    pub version: bool,
+    /// `complete_if_new_slot` (`rebuild_if_new_slot`): a merge adds a new
+    /// slot of an installed cp.
+    pub slot: bool,
+}
+
+/// `_complete_graph`'s loop over the merge nodes ("Enable complete mode if
+/// an installed package will change somehow", depgraph.py:8635-8691), true
+/// at the first merge that:
+/// - with `use_change` or `version`, has an installed package in its slot
+///   (`inst_pkg = vardb.match_pkgs(node.slot_atom)`, the first one) and,
+///   with `version`, differs from it in version (`inst_pkg < node or node <
+///   inst_pkg`) or in slot/sub-slot ("slot/sub-slot change without revbump
+///   gets similar treatment to a version change"), or, with `use_change`,
+///   in IUSE or in enabled USE intersected with IUSE;
+/// - with `slot` (`complete_if_new_slot`), has installed packages of its cp
+///   none of which has its slot and sub-slot (`cp_list =
+///   vardb.match_pkgs(Atom(node.cp))`, `not any(node.slot == pkg.slot and
+///   node.sub_slot == pkg.sub_slot for pkg in cp_list)`).
+pub(crate) fn installed_change_for_merges(
+    available: &PackageDb,
+    installed: &PackageDb,
+    params: &ResolveParams,
+    merges: &[String],
+    triggers: CompleteIfNew,
+) -> bool {
+    let CompleteIfNew {
+        use_change: check_use,
+        version: check_version,
+        slot: check_slot,
+    } = triggers;
+    if !check_use && !check_version && !check_slot {
+        return false;
+    }
+    merges.iter().any(|selected_cpv| {
+        let cp = crate::version::split_cpv(selected_cpv).0;
+        let Some(selected) = available.metadata(selected_cpv) else {
+            return false;
+        };
+        let slot_of =
+            |metadata: &PackageMetadata| metadata.slot.clone().unwrap_or_else(|| "0".to_string());
+        let node_slot = slot_of(selected);
+        let mut cp_list: Vec<(&str, &PackageMetadata)> = installed
+            .iter()
+            .filter(|(installed_cpv, _)| crate::version::split_cpv(installed_cpv).0 == cp)
+            .collect();
+        // vardb.match_pkgs returns its matches in ascending order.
+        cp_list.sort_by(|left, right| crate::version::cpv_cmp(left.0, right.0));
+        if (check_use || check_version)
+            && let Some((installed_cpv, current)) = cp_list
+                .iter()
+                .find(|(_, current)| slot_of(current) == node_slot)
+        {
+            if check_version
+                && (crate::version::cpv_cmp(selected_cpv, installed_cpv).is_ne()
+                    || selected.sub_slot != current.sub_slot)
+            {
+                return true;
+            }
+            if check_use {
+                let selected_iuse: BTreeSet<&str> =
+                    selected.iuse.iter().map(String::as_str).collect();
+                let current_iuse: BTreeSet<&str> =
+                    current.iuse.iter().map(String::as_str).collect();
+                let use_changed = selected_iuse != current_iuse
+                    || params
+                        .effective_use_for(selected_cpv, selected)
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|flag| selected_iuse.contains(flag))
+                        .collect::<BTreeSet<_>>()
+                        != current
+                            .use_enabled
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|flag| current_iuse.contains(flag))
+                            .collect::<BTreeSet<_>>();
+                if use_changed {
+                    return true;
+                }
+            }
+        }
+        check_slot
+            && !cp_list.is_empty()
+            && !cp_list.iter().any(|(_, current)| {
+                slot_of(current) == node_slot && current.sub_slot == selected.sub_slot
+            })
+    })
+}
+
 /// Parameters controlling a resolution, derived from CLI options.
 #[derive(Debug, Clone)]
 pub struct ResolveParams {
@@ -404,6 +503,9 @@ pub struct ResolveParams {
     pub package_provided: BTreeSet<String>,
     /// Validate retained installed packages against the final selected plan.
     pub complete_graph: bool,
+    /// The conditions under which `_complete_graph` turns complete mode on
+    /// by itself (see `with_complete_if_new`).
+    pub complete_if_new: CompleteIfNew,
     /// Portage's "recurse" depgraph param: set by default, and
     /// `create_depgraph_params` pops it under --nodeps
     /// (`myparams.pop("recurse", None)`).
@@ -443,7 +545,9 @@ pub struct ResolveParams {
     pub dep_keys: Vec<String>,
     /// Atoms of the required sets (`@world`: `@selected`, `@system` and
     /// `@profile`). The package each one puts in the graph, and everything
-    /// it needs, cannot be uninstalled to resolve a blocker.
+    /// it needs, cannot be uninstalled to resolve a blocker. In the order
+    /// `_complete_graph` adds them: @system, @selected, @profile, each
+    /// sorted.
     pub protected_atoms: Vec<String>,
     /// Atoms of `@system` (`root_config.sets["system"]`): an installed
     /// package any of them matches is never uninstalled to resolve a blocker.
@@ -559,6 +663,11 @@ impl Default for ResolveParams {
             soname_provided: BTreeSet::new(),
             package_provided: BTreeSet::new(),
             complete_graph: false,
+            complete_if_new: CompleteIfNew {
+                use_change: true,
+                version: true,
+                slot: true,
+            },
             recurse: true,
             backtrack_limit: MAX_BACKTRACK,
             binary: BinarySelectionPolicy::default(),
@@ -925,6 +1034,19 @@ impl ResolveParams {
 
     pub fn with_complete_graph(mut self, enabled: bool) -> Self {
         self.complete_graph = enabled;
+        self
+    }
+
+    /// `_complete_graph`'s triggers (depgraph.py:8624-8633):
+    /// `complete_if_new_use`, `complete_if_new_ver` and
+    /// `complete_if_new_slot = rebuild_if_new_slot`, each on unless its
+    /// option is an explicit `n`.
+    pub fn with_complete_if_new(mut self, use_change: bool, version: bool, slot: bool) -> Self {
+        self.complete_if_new = CompleteIfNew {
+            use_change,
+            version,
+            slot,
+        };
         self
     }
 
@@ -2778,6 +2900,37 @@ struct GraphBuilder<'a> {
 struct GraphInstalled {
     main: Vec<String>,
     complete: Vec<String>,
+}
+
+/// What `GraphBuilder::complete_mode_walk` finds `_complete_graph` adding.
+#[derive(Default)]
+struct CompleteWalk {
+    /// The installed packages it adds to the digraph, in insertion order.
+    nodes: Vec<String>,
+    /// Each (parent, child, kind, satisfied) dependency edge it records
+    /// from a traversed installed package.
+    edges: Vec<(String, String, DependencyKind, bool)>,
+}
+
+/// The graph `_serialize_tasks` orders (`GraphBuilder::ordering_graph`).
+struct OrderingGraph {
+    /// The installed (nomerge) package nodes.
+    nomerge: BTreeSet<String>,
+    edges: DependencyEdges,
+    /// The nomerge nodes complete mode added, in the order they joined the
+    /// digraph (after every node of the main graph).
+    complete: Vec<String>,
+}
+
+/// `_add_pkg_deps`' dependency order (depgraph.py:4268-4306): RDEPEND,
+/// PDEPEND, DEPEND, BDEPEND.
+fn dependency_kind_rank(kind: DependencyKind) -> u8 {
+    match kind {
+        DependencyKind::Rdepend => 0,
+        DependencyKind::Pdepend => 1,
+        DependencyKind::Depend => 2,
+        DependencyKind::Bdepend => 3,
+    }
 }
 
 /// `GraphBuilder::dep_stack_walk`'s replay of `_create_graph`.
@@ -10603,8 +10756,12 @@ impl GraphBuilder<'_> {
         deferred: &BTreeSet<String>,
         tasks: &[UninstallTask],
     ) -> Result<Serialized, ResolveFailure> {
-        let (nomerge, edges) = self.ordering_graph();
-        let insertion = self.serialization_order(&nomerge, &edges);
+        let OrderingGraph {
+            nomerge,
+            edges,
+            complete,
+        } = self.ordering_graph();
+        let insertion = self.serialization_order(&nomerge, &edges, &complete);
         let mut nodes = self.selected.clone();
         nodes.extend(nomerge.iter().cloned());
         let built: BTreeSet<String> = nomerge
@@ -10761,14 +10918,7 @@ impl GraphBuilder<'_> {
     /// insertion order, the pop order and the dependency edges in the order
     /// they join the digraph.
     fn dep_stack_walk(&self) -> DepStackWalk {
-        fn kind_rank(kind: DependencyKind) -> u8 {
-            match kind {
-                DependencyKind::Rdepend => 0,
-                DependencyKind::Pdepend => 1,
-                DependencyKind::Depend => 2,
-                DependencyKind::Bdepend => 3,
-            }
-        }
+        let kind_rank = dependency_kind_rank;
         let mut order: BTreeMap<String, usize> = BTreeMap::new();
         let mut stack: Vec<String> = Vec::new();
         for root in &self.roots {
@@ -10900,7 +11050,70 @@ impl GraphBuilder<'_> {
                 complete: Vec::new(),
             };
         }
-        let main_len = nodes.len();
+        let complete = self.complete_mode_walk(&nodes).nodes;
+        GraphInstalled {
+            main: nodes,
+            complete,
+        }
+    }
+
+    /// Whether `_complete_graph` runs in complete mode for this pass
+    /// (depgraph.py:8621-8694): `if "recurse" not in myparams: return 1`;
+    /// then complete mode is on when "complete" is already in myparams
+    /// (create_depgraph_params: --complete-graph and the --rebuild-if-*
+    /// options) or when a merge changes an installed package
+    /// (`installed_change_for_merges`).
+    ///
+    /// `_resolve_conflicts` also sets "complete" for an unsolved slot
+    /// conflict (depgraph.py:9474-9480), but a pass with a slot conflict
+    /// ends in `PassResult::Conflict` instead of serializing here.
+    fn complete_mode(&self) -> bool {
+        let params = &self.resolver.params;
+        if !params.recurse {
+            return false;
+        }
+        let merges: Vec<String> = self.selected.iter().cloned().collect();
+        params.complete_graph
+            || installed_change_for_merges(
+                self.resolver.available,
+                self.resolver.installed,
+                params,
+                &merges,
+                params.complete_if_new,
+            )
+    }
+
+    /// The installed packages `_complete_graph` adds to the digraph
+    /// (depgraph.py:8696-8797), with the dependency edges it records from
+    /// every installed package it traverses. `main` holds the installed
+    /// packages already in the graph, in insertion order.
+    ///
+    /// `_complete_graph` sets `myparams["deep"] = True` and
+    /// `_traverse_ignored_deps`, and selects with `_select_pkg_from_graph`:
+    /// the highest graph package matching the atom, else the installed one
+    /// (`best` over the final package db). It first `_add_dep`s the atoms of
+    /// the required set "world", whose nested sets `_expand_set_args` pops
+    /// last in, first out (`for token in sorted(arg.pset.getNonAtoms())`,
+    /// :3335), each `for atom in sorted(arg.pset.getAtoms(), key=str)`
+    /// (:8779), so the packages they add join the digraph in
+    /// `protected_atoms` order and are pushed on `_dep_stack`. Then it
+    /// extends `_dep_stack` with `_ignored_deps`, the dependencies of the
+    /// installed packages already in the graph (:8792-8796), and
+    /// `_create_graph` pops the stack last in, first out; `_add_pkg_deps`
+    /// adds a package's RDEPEND, PDEPEND, DEPEND, BDEPEND (:4268-4306), the
+    /// build-time ones of a built package only when the "bdeps" param is
+    /// "y" or "auto" (:4209-4262).
+    fn complete_mode_walk(&self, main: &[String]) -> CompleteWalk {
+        let selected_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let installed_node = |cpv: &String| {
+            !self.selected.contains(cpv)
+                && self.resolver.installed.metadata(cpv).is_some()
+                && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+        };
         let final_db = self.final_package_db();
         let best = |atom: &Atom| {
             final_db
@@ -10908,17 +11121,42 @@ impl GraphBuilder<'_> {
                 .into_iter()
                 .max_by(|left, right| crate::version::cpv_cmp(left, right))
         };
-        let mut stack: Vec<String> = nodes.clone();
+        let mut seen: BTreeSet<String> = main.iter().cloned().collect();
+        let mut walk = CompleteWalk::default();
+        let mut stack: Vec<String> = Vec::new();
         for text in &self.resolver.params.protected_atoms {
             if let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS)
                 && let Some(cpv) = best(&atom)
                 && installed_node(&cpv)
                 && seen.insert(cpv.clone())
             {
-                nodes.push(cpv.clone());
+                walk.nodes.push(cpv.clone());
                 stack.push(cpv);
             }
         }
+        stack.extend(main.iter().cloned());
+        // _add_pkg_deps' `deps` tuple (depgraph.py:4268-4306): RDEPEND,
+        // IDEPEND, PDEPEND, DEPEND, BDEPEND. IDEPEND's priority is
+        // `installtime=True, runtime=True`; no ignore_priority filter of
+        // DepPriorityNormalRange or DepPrioritySatisfiedRange reads
+        // installtime, so it orders like a runtime dependency.
+        const ADD_PKG_DEPS_ORDER: [(&str, DependencyKind); 5] = [
+            ("RDEPEND", DependencyKind::Rdepend),
+            ("IDEPEND", DependencyKind::Rdepend),
+            ("PDEPEND", DependencyKind::Pdepend),
+            ("DEPEND", DependencyKind::Depend),
+            ("BDEPEND", DependencyKind::Bdepend),
+        ];
+        let keys: Vec<(&str, DependencyKind)> = ADD_PKG_DEPS_ORDER
+            .into_iter()
+            .filter(|(key, _)| {
+                self.resolver
+                    .params
+                    .dep_keys
+                    .iter()
+                    .any(|dep_key| dep_key == key)
+            })
+            .collect();
         while let Some(cpv) = stack.pop() {
             let Some(metadata) = self.resolver.installed_dependency_metadata_shared(&cpv) else {
                 continue;
@@ -10928,10 +11166,19 @@ impl GraphBuilder<'_> {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
-            for key in &self.resolver.params.dep_keys {
+            let parent_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+            // dep_check's use_reduce(..., uselist=myuse, token_class=Atom)
+            // evaluates each atom's conditional USE deps with the parent's
+            // USE (`_pkg_use_enabled(pkg)`, depgraph.py:4508-4515).
+            let parse = |token: &str| {
+                Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
+                    .ok()
+                    .and_then(|atom| evaluate_use_conditionals(&atom, &parent_use))
+            };
+            for (key, kind) in &keys {
                 // _add_pkg_deps ignores a built package's build-time deps
                 // unless the "bdeps" param is "y" or "auto".
-                if matches!(key.as_str(), "DEPEND" | "BDEPEND")
+                if matches!(kind, DependencyKind::Depend | DependencyKind::Bdepend)
                     && !self.resolver.params.built_build_deps
                 {
                     continue;
@@ -10941,36 +11188,42 @@ impl GraphBuilder<'_> {
                     continue;
                 };
                 let mut tokens = Vec::new();
-                select_depclean_choice_atoms(&reduced, &mut tokens, &|token, in_graph| {
-                    match Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS) {
-                        Ok(atom) if atom.blocker.is_none() => best(&atom).is_some_and(|child| {
+                select_depclean_choice_atoms(
+                    &reduced,
+                    &mut tokens,
+                    &|token, in_graph| match parse(token) {
+                        Some(atom) if atom.blocker.is_none() => best(&atom).is_some_and(|child| {
                             !in_graph || self.selected.contains(&child) || seen.contains(&child)
                         }),
                         _ => true,
-                    }
-                });
+                    },
+                );
                 for token in tokens {
-                    let Ok(atom) = Atom::parse_with_options(&token, DEPENDENCY_ATOM_OPTIONS) else {
+                    let Some(atom) = parse(&token) else {
                         continue;
                     };
                     if atom.blocker.is_some() {
                         continue;
                     }
-                    if let Some(child) = best(&atom)
-                        && installed_node(&child)
-                        && seen.insert(child.clone())
-                    {
-                        nodes.push(child.clone());
+                    let Some(child) = best(&atom) else {
+                        continue;
+                    };
+                    if !self.selected.contains(&child) && !installed_node(&child) {
+                        continue;
+                    }
+                    // _add_pkg_dep_string: `mypriority.satisfied` is set
+                    // when the vardb has a match for the atom.
+                    let satisfied = !self.resolver.installed.match_atom(&atom).is_empty();
+                    walk.edges
+                        .push((cpv.clone(), child.clone(), *kind, satisfied));
+                    if installed_node(&child) && seen.insert(child.clone()) {
+                        walk.nodes.push(child.clone());
                         stack.push(child);
                     }
                 }
             }
         }
-        let complete = nodes.split_off(main_len);
-        GraphInstalled {
-            main: nodes,
-            complete,
-        }
+        walk
     }
 
     /// The installed (nomerge) packages Portage's digraph keeps for merge
@@ -10982,7 +11235,7 @@ impl GraphBuilder<'_> {
     /// with a parent stay and order that parent after their own
     /// dependencies. The edges to and from them are added here (as
     /// satisfied, so cycle breaking may drop them).
-    fn ordering_graph(&self) -> (BTreeSet<String>, DependencyEdges) {
+    fn ordering_graph(&self) -> OrderingGraph {
         // An installed package a selected package replaces in its slot, or
         // that a selected package blocks, is not kept as a nomerge node.
         let selected_slots: BTreeSet<SlotKey> = self
@@ -11054,7 +11307,105 @@ impl GraphBuilder<'_> {
                     });
             }
         }
-        (nomerge, edges)
+        let complete = if self.complete_mode() {
+            self.add_complete_mode_nodes(&mut nomerge, &mut edges, &keeps)
+        } else {
+            Vec::new()
+        };
+        OrderingGraph {
+            nomerge,
+            edges,
+            complete,
+        }
+    }
+
+    /// Adds what `_complete_graph` adds to the digraph in complete mode (see
+    /// `complete_mode_walk`) to the ordering graph: the installed packages
+    /// it pulls in as nomerge nodes and the edges from every installed
+    /// package it traverses. Then `_serialize_tasks` "Prune[s] "nomerge"
+    /// root nodes if nothing depends on them" (depgraph.py:9535-9548):
+    /// `for node in mygraph.root_nodes(): if ... node.installed ...:
+    /// removed_nodes.add(node)`, repeated until no root is installed, so an
+    /// installed package stays only while a merge or a remaining installed
+    /// package (e.g. one in a cycle) depends on it. Returns the remaining
+    /// added packages in the order they joined the digraph.
+    fn add_complete_mode_nodes(
+        &self,
+        nomerge: &mut BTreeSet<String>,
+        edges: &mut DependencyEdges,
+        keeps: &dyn Fn(&String) -> bool,
+    ) -> Vec<String> {
+        let insertion = self.digraph_insertion_order();
+        let mut main: Vec<String> = nomerge.iter().cloned().collect();
+        main.sort_by_key(|cpv| insertion.get(cpv).copied().unwrap_or(usize::MAX));
+        let walk = self.complete_mode_walk(&main);
+        let mut added: Vec<String> = Vec::new();
+        for cpv in walk.nodes {
+            if keeps(&cpv) && nomerge.insert(cpv.clone()) {
+                added.push(cpv);
+            }
+        }
+        for (owner, child, kind, satisfied) in walk.edges {
+            let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
+            if owner == child || !nomerge.contains(&owner) || !in_graph(&child) {
+                continue;
+            }
+            edges
+                .entry(owner)
+                .or_default()
+                .entry(child)
+                .or_default()
+                .insert(DependencyPriority {
+                    kind,
+                    satisfied,
+                    slot_operator: false,
+                });
+        }
+        // Prune the installed root nodes, repeatedly.
+        let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
+        let mut parents: BTreeMap<String, usize> = BTreeMap::new();
+        for owner in self.selected.iter().chain(nomerge.iter()) {
+            for child in edges
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .map(|(child, _)| child)
+            {
+                if child != owner && in_graph(child) {
+                    *parents.entry(child.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut roots: Vec<String> = nomerge
+            .iter()
+            .filter(|cpv| !parents.contains_key(*cpv))
+            .cloned()
+            .collect();
+        let mut removed: BTreeSet<String> = BTreeSet::new();
+        while let Some(root) = roots.pop() {
+            if !removed.insert(root.clone()) {
+                continue;
+            }
+            for child in edges
+                .get(&root)
+                .into_iter()
+                .flatten()
+                .map(|(child, _)| child)
+            {
+                if *child == root || !nomerge.contains(child) || removed.contains(child) {
+                    continue;
+                }
+                if let Some(count) = parents.get_mut(child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        roots.push(child.clone());
+                    }
+                }
+            }
+        }
+        nomerge.retain(|cpv| !removed.contains(cpv));
+        added.retain(|cpv| nomerge.contains(cpv));
+        added
     }
 
     /// `_find_deep_system_runtime_deps(mygraph)` with the default "deep"
@@ -11119,11 +11470,12 @@ impl GraphBuilder<'_> {
     /// see `digraph_insertion_order`) stably with
     /// `cmp_sort_key(cmp_merge_preference)`, whose final rule puts the node
     /// with more `parent_nodes` first; `leaf_nodes` then yields leaves in
-    /// that order.
+    /// that order. `complete` holds the nodes complete mode added.
     fn serialization_order(
         &self,
         nomerge: &BTreeSet<String>,
         edges: &DependencyEdges,
+        complete: &[String],
     ) -> BTreeMap<String, usize> {
         let insertion = self.digraph_insertion_order();
         // Parents in the graph: the selected packages that depend on it and
@@ -11140,18 +11492,36 @@ impl GraphBuilder<'_> {
                 }
             }
         }
-        for (owner, children) in &self.children {
-            if !nomerge.contains(owner) {
-                continue;
-            }
+        // The installed parents: their traversed dependencies, and the
+        // edges complete mode records from them (`ordering_graph`).
+        for owner in nomerge {
+            let children = self
+                .children
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .map(|(_, child)| child)
+                .chain(
+                    edges
+                        .get(owner)
+                        .into_iter()
+                        .flat_map(|children| children.keys()),
+                );
             let mut counted: BTreeSet<&str> = BTreeSet::new();
-            for (_, child) in children {
+            for child in children {
                 if child != owner && counted.insert(child.as_str()) {
                     *parents.entry(child.as_str()).or_default() += 1;
                 }
             }
         }
         let deep_system = self.deep_system_runtime_deps(nomerge, edges);
+        // The packages complete mode adds join the digraph after every node
+        // of the main graph, in the order `complete_mode_walk` meets them.
+        let mut insertion = insertion;
+        let next = insertion.values().max().map_or(0, |last| last + 1);
+        for (offset, cpv) in complete.iter().enumerate() {
+            insertion.insert(cpv.clone(), next + offset);
+        }
         let mut nodes: Vec<(&String, usize)> =
             insertion.iter().map(|(cpv, index)| (cpv, *index)).collect();
         // cmp_merge_preference (depgraph.py:9330-9348): deep system runtime
@@ -11815,6 +12185,7 @@ impl GraphBuilder<'_> {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
+            let parent_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             for key in &self.resolver.params.dep_keys {
                 let Some(expression) = metadata.raw(key) else {
                     continue;
@@ -11827,6 +12198,11 @@ impl GraphBuilder<'_> {
                 let mut atoms = Vec::new();
                 collect_chosen_atoms(&reduced, &final_db, &mut atoms)?;
                 for atom in atoms {
+                    // dep_check evaluates conditional USE deps with the
+                    // parent's USE (see `evaluate_use_conditionals`).
+                    let Some(atom) = evaluate_use_conditionals(&atom, &parent_use) else {
+                        continue;
+                    };
                     let Some(best) = final_db
                         .match_atom(&atom)
                         .into_iter()
@@ -12991,14 +13367,27 @@ pub(crate) fn bind_parent_use_deps(
     parent_use: &BTreeSet<String>,
 ) -> Result<(), ResolveFailure> {
     for (atom, _) in atoms {
-        let Some(raw) = atom.use_deps.as_deref() else {
+        let Some(raw) = atom.use_deps.clone() else {
             continue;
         };
-        let use_dep =
-            UseDep::parse(raw).ok_or_else(|| ResolveFailure::InvalidDependency(raw.to_string()))?;
-        *atom = atom.with_use_dep(&use_dep.evaluate_conditionals(parent_use));
+        *atom = evaluate_use_conditionals(atom, parent_use)
+            .ok_or(ResolveFailure::InvalidDependency(raw))?;
     }
     Ok(())
+}
+
+/// `Atom.evaluate_conditionals(use)` (dep/__init__.py:2304-2323), which
+/// `use_reduce(..., token_class=Atom)` applies to every atom it keeps
+/// (`if not matchall and hasattr(token, "evaluate_conditionals"): token =
+/// token.evaluate_conditionals(uselist)`, :984-985): the parent's USE turns
+/// each conditional USE dep (`flag?`, `!flag?`, `flag=`, `!flag=`) into a
+/// plain one or drops it. None when the USE dep does not parse.
+fn evaluate_use_conditionals(atom: &Atom, parent_use: &BTreeSet<String>) -> Option<Atom> {
+    let Some(raw) = atom.use_deps.as_deref() else {
+        return Some(atom.clone());
+    };
+    let use_dep = UseDep::parse(raw)?;
+    Some(atom.with_use_dep(&use_dep.evaluate_conditionals(parent_use)))
 }
 
 fn metadata_number(metadata: &PackageMetadata, key: &str) -> Option<u64> {

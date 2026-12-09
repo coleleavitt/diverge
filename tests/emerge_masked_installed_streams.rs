@@ -163,6 +163,118 @@ fn a_version_change_reports_masked_installed_world_packages() {
     );
 }
 
+fn add_installed_with(root: &Path, cat_pkg_ver: &str, files: &[(&str, &str)]) {
+    add_installed(root, cat_pkg_ver, "");
+    let pkg = root.join("var/db/pkg").join(cat_pkg_ver);
+    for (name, value) in files {
+        write(&pkg.join(name), &format!("{value}\n"));
+    }
+}
+
+/// `_complete_graph` walks the world set with `_add_pkg_deps`, which reduces
+/// an installed package's deps with `use_reduce(..., uselist=use_enabled,
+/// token_class=Atom)` (dep/__init__.py:984-985), so a conditional USE dep
+/// `[foo?]` is evaluated with the parent's USE (Atom.evaluate_conditionals,
+/// dep/__init__.py:2304-2323): with foo off the atom is plain `dev-util/low`
+/// and selects the installed dev-util/low-1 whatever its USE, so its mask is
+/// reported; with foo on it is `dev-util/low[foo]`, which the installed
+/// package (foo off) does not satisfy, so nothing joins the graph.
+#[test]
+fn complete_mode_evaluates_conditional_use_deps_with_the_parent_use() {
+    for (parent_use, reported) in [("", true), ("foo", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        base(dir.path());
+        add_ebuild(dir.path(), "media-libs/top-1", "");
+        add_ebuild(dir.path(), "media-libs/top-2", "");
+        add_installed(dir.path(), "media-libs/top-1", "");
+        add_installed_with(
+            dir.path(),
+            "dev-util/mid-1",
+            &[
+                ("IUSE", "foo"),
+                ("USE", parent_use),
+                ("RDEPEND", "dev-util/low[foo?]"),
+            ],
+        );
+        add_installed_with(
+            dir.path(),
+            "dev-util/low-1",
+            &[("IUSE", "foo"), ("USE", "")],
+        );
+        write(
+            &dir.path().join("var/lib/portage/world"),
+            "media-libs/top\ndev-util/mid\n",
+        );
+        let mask = dir.path().join("etc/portage/package.mask");
+        write(&mask, "# held back\ndev-util/low\n");
+
+        let expected = if reported {
+            report(&mask, "# held back\n", "dev-util/low-1")
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            stderr(dir.path(), &["-pu", "media-libs/top"]),
+            expected,
+            "USE={parent_use:?}"
+        );
+    }
+}
+
+/// `_add_pkg_deps` (depgraph.py:4268-4306) walks IDEPEND as well
+/// ("installtime" with the runtime priority), so complete mode reaches an
+/// installed package that a world member only IDEPENDs on.
+#[test]
+fn complete_mode_walks_idepend() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "media-libs/top-1", "");
+    add_ebuild(dir.path(), "media-libs/top-2", "");
+    add_installed(dir.path(), "media-libs/top-1", "");
+    add_installed_with(
+        dir.path(),
+        "dev-util/mid-1",
+        &[("EAPI", "8"), ("IDEPEND", "dev-util/low")],
+    );
+    add_installed(dir.path(), "dev-util/low-1", "");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "media-libs/top\ndev-util/mid\n",
+    );
+    let mask = dir.path().join("etc/portage/package.mask");
+    write(&mask, "# held back\ndev-util/low\n");
+
+    assert_eq!(
+        stderr(dir.path(), &["-pu", "media-libs/top"]),
+        report(&mask, "# held back\n", "dev-util/low-1")
+    );
+}
+
+/// `_complete_graph` (depgraph.py:8677-8688): `complete_if_new_slot` asks
+/// `not any(node.slot == pkg.slot and node.sub_slot == pkg.sub_slot for pkg
+/// in cp_list)`, so rebuilding the same version with a new sub-slot enables
+/// complete mode.
+#[test]
+fn a_new_sub_slot_reports_masked_installed_world_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_slotted_ebuild(dir.path(), "media-libs/top-1", "0/2", "");
+    add_slotted_installed(dir.path(), "media-libs/top-1", "0/1", "");
+    add_ebuild(dir.path(), "dev-util/low-1", "");
+    add_installed(dir.path(), "dev-util/low-1", "");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "media-libs/top\ndev-util/low\n",
+    );
+    let mask = dir.path().join("etc/portage/package.mask");
+    write(&mask, "# held back\ndev-util/low\n");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "media-libs/top"]),
+        report(&mask, "# held back\n", "dev-util/low-1")
+    );
+}
+
 /// `_complete_graph`: `complete_if_new_slot = rebuild_if_new_slot` (default
 /// "y") enables complete mode when a merged node's cp is installed only in
 /// other slots (`not any(node.slot == pkg.slot for pkg in cp_list)`), so the
