@@ -606,6 +606,35 @@ pub struct ResolveParams {
     /// The `use_overrides` entries recorded while their package was already
     /// in the graph (see [`LateUseChange`]), per cpv.
     late_use_changes: BTreeMap<String, LateUseChange>,
+    /// The backtrack node's `BacktrackParameter.circular_dependency`, which
+    /// `depgraph.__init__` makes `_dynamic_config._circular_dependency`
+    /// (depgraph.py:705): what this resolution's first run starts from.
+    circular_dependency: CircularDependency,
+}
+
+/// A `_serialize_tasks` graph node as a key of `circular_dependency`:
+/// Portage keys it by Package, so the ebuild selected for merge and the
+/// installed (nomerge) instance of one cpv are different nodes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CircularNode {
+    pub cpv: String,
+    pub installed: bool,
+}
+
+/// `circular_dependency` (backtracking.py:23, depgraph.py:10299-10317): for
+/// each node of a cycle `_serialize_tasks` could not break, the cycle members
+/// recorded as its `circular_child`.
+pub type CircularDependency = BTreeMap<CircularNode, BTreeSet<CircularNode>>;
+
+/// `Backtracker._feedback_config`'s `circular_dependency` change
+/// (backtracking.py:218-222): `para.circular_dependency.setdefault(pkg,
+/// set()).update(circular_children)`.
+pub fn merge_circular_dependency(into: &mut CircularDependency, recorded: &CircularDependency) {
+    for (node, children) in recorded {
+        into.entry(node.clone())
+            .or_default()
+            .extend(children.iter().cloned());
+    }
 }
 
 /// An autounmask USE change `_pkg_use_enabled` recorded for a package that
@@ -718,6 +747,7 @@ impl Default for ResolveParams {
             autounmask_use_changes: true,
             use_overrides: BTreeMap::new(),
             late_use_changes: BTreeMap::new(),
+            circular_dependency: CircularDependency::new(),
         }
     }
 }
@@ -733,6 +763,13 @@ impl ResolveParams {
                     .map(|(flag, enabled)| (flag.clone(), *enabled)),
             );
         }
+        self
+    }
+
+    /// Starts the resolution from a backtrack node's `circular_dependency`
+    /// parameter (depgraph.py:705).
+    pub fn with_circular_dependency(mut self, circular: &CircularDependency) -> Self {
+        self.circular_dependency.clone_from(circular);
         self
     }
 
@@ -1854,9 +1891,30 @@ pub struct ResolvePlanOutcome {
     /// reports, which `display_problems` explains
     /// (`_show_slot_collision_notice`). None without a conflict.
     pub conflict_graph: Option<crate::slot_conflict::ConflictGraph>,
-    /// The `_slot_operator_trigger_reinstalls` backtracks this resolution
-    /// took (counted in `_backtrack_depgraph`'s `backtracked`).
-    pub trigger_reinstall_steps: usize,
+    /// The `_feedback_config` backtracks this resolution took, each counted
+    /// in `_backtrack_depgraph`'s `backtracked` (`elif
+    /// mydepgraph.need_restart(): backtracked += 1`, depgraph.py:12414-12416):
+    /// the `_slot_operator_trigger_reinstalls` reruns and the
+    /// circular_dependency restarts (depgraph.py:10319-10322).
+    pub config_steps: usize,
+    /// The `circular_dependency` this resolution ended with: the parameter
+    /// it started from (ResolveParams) plus every cycle a run fed back
+    /// (`Backtracker._feedback_config`, backtracking.py:218-222). The
+    /// backtrack nodes created from this outcome's run copy it.
+    pub circular_dependency: CircularDependency,
+    /// The run this outcome reports failed in `_serialize_tasks` on a cycle
+    /// it could not break, so it set `_circular_deps_for_display`
+    /// (depgraph.py:10293-10294): `need_display_problems` holds and
+    /// `_backtrack_depgraph` shows this run instead of get_best_run's
+    /// (depgraph.py:12420, 11827-11836).
+    pub circular_deps_for_display: bool,
+    /// For a run shown as it is because of `circular_deps_for_display`: the
+    /// mask steps (_feedback_missing_dep, _feedback_slot_conflict) this
+    /// resolution took on the way to it that `missing_dep_masks` does not
+    /// list, each counted in `backtracked`.
+    /// Zero otherwise: a failure the session backtracks from is the best
+    /// run's, and the session's Backtracker takes and counts the masks.
+    pub mask_steps: usize,
     /// For a failure: the ebuilds the failed run's graph held, with their
     /// (parent, atom) pairs and whether their dependencies were added. A USE
     /// change the session records for one of them is a [`LateUseChange`].
@@ -2094,7 +2152,10 @@ impl ResolvePlanOutcome {
             display_graph: DisplayGraph::default(),
             slot_conflict: Vec::new(),
             conflict_graph: None,
-            trigger_reinstall_steps: 0,
+            config_steps: 0,
+            circular_dependency: CircularDependency::new(),
+            circular_deps_for_display: false,
+            mask_steps: 0,
             graph_packages: Vec::new(),
             use_change_chains: BTreeMap::new(),
             blocked: None,
@@ -2122,7 +2183,10 @@ impl ResolvePlanOutcome {
             display_graph: DisplayGraph::default(),
             slot_conflict: Vec::new(),
             conflict_graph: None,
-            trigger_reinstall_steps: 0,
+            config_steps: 0,
+            circular_dependency: CircularDependency::new(),
+            circular_deps_for_display: false,
+            mask_steps: 0,
             graph_packages: Vec::new(),
             use_change_chains: BTreeMap::new(),
             blocked: None,
@@ -2964,6 +3028,10 @@ struct SearchTrace {
     /// The ebuilds whose dependencies `_add_pkg_deps` added in this pass
     /// (see [`LateUseChange::deps_added`]).
     deps_added: BTreeSet<String>,
+    /// When `_serialize_tasks` found no node to select: the
+    /// `backtrack_infos["config"]["circular_dependency"]` it records
+    /// (depgraph.py:10296-10317, see [`circular_dependency_feedback`]).
+    circular_dependency: Option<CircularDependency>,
 }
 
 impl SearchTrace {
@@ -3099,6 +3167,10 @@ struct GraphBuilder<'a> {
     /// `_resolve` serializes then holds both packages of the slot, so the
     /// installed constraints are not checked.
     skip_installed_constraints: bool,
+    /// `_dynamic_config._circular_dependency` (depgraph.py:705), which
+    /// `_select_atoms_highest_available` hands to dep_check as
+    /// `mytrees["circular_dependency"]` (:6085-6087).
+    circular_dependency: CircularDependency,
     trace: SearchTrace,
 }
 
@@ -6130,18 +6202,33 @@ impl<'a> Resolver<'a> {
 
     fn resolve_core(&self, targets: &[&str]) -> ResolvePlanOutcome {
         let mut first_conflict = Vec::new();
-        let mut outcome = self.resolve_runs(targets, &mut first_conflict);
+        let mut config = ConfigFeedback {
+            steps: 0,
+            circular_dependency: self.params.circular_dependency.clone(),
+        };
+        let mut outcome = self.resolve_runs(targets, &mut first_conflict, &mut config);
         outcome.slot_conflict = first_conflict;
+        // An outcome of a nested resolve_core (the argument pre-check, the
+        // relaxed autounmask resolver) already holds its own steps; those
+        // returns come before this one took any.
+        outcome.config_steps += config.steps;
+        merge_circular_dependency(
+            &mut outcome.circular_dependency,
+            &config.circular_dependency,
+        );
         outcome
     }
 
     /// [`Self::resolve_core`]'s passes. `first_conflict` receives the first
     /// pass's slot-conflict backtrack info (`slot_conflict_masks`) when that
-    /// pass ended on a slot conflict it could not settle.
+    /// pass ended on a slot conflict it could not settle; `config` the
+    /// `_feedback_config` steps taken and the circular_dependency the passes
+    /// ended with.
     fn resolve_runs(
         &self,
         targets: &[&str],
         first_conflict: &mut Vec<SlotConflictChoice>,
+        config: &mut ConfigFeedback,
     ) -> ResolvePlanOutcome {
         if let Err(reason) = self.validate_policy() {
             return ResolvePlanOutcome::failure(ResolveFailure::InvalidPolicy(reason));
@@ -6206,24 +6293,30 @@ impl<'a> Resolver<'a> {
         // masks is the one whose dependency failed first, before this
         // resolver's own version retries.
         let mut missing_parent: Option<FailedParent> = None;
-        // The first run's failure when it was a missing dependency of a
-        // selected package: Portage backtracks by masking that parent, and
-        // when the later runs fail too it reruns with the backtracker's best
-        // parameters, which display the first run's problems.
-        let mut first_missing_failure: Option<ResolvePlanOutcome> = None;
-        // Backtracker.get_best_run reruns the deepest terminal node, or the
-        // root run when there is none ("as many config changes as possible
-        // but no masks"). Both mask feedbacks create non-terminal nodes:
-        // _feedback_missing_dep (runtime_pkg_mask "missing dependency") and
-        // _feedback_slot_conflict (runtime_pkg_mask "slot conflict"), so every
-        // retry this loop takes, for an unsatisfied atom (PassResult::Failed:
-        // the parent-version and || ( ) retries) or for a slot conflict
-        // (PassResult::Conflict: the slot pin, the || ( ) and parent-version
-        // retries, mask_slot_operator_conflict_child), is a mask step and
-        // never a node get_best_run picks. Only _feedback_config nodes
-        // (config changes with no mask) stay terminal; this loop takes none,
-        // so when backtracking runs out the root run's problems are shown
-        // (first_missing_failure), on every exhaustion path below.
+        // The failure of get_best_run's node's run when it was a missing
+        // dependency of a selected package: Portage backtracks by masking
+        // that parent, and when the later runs fail too it reruns with the
+        // backtracker's best parameters, which display that run's problems.
+        let mut best_run_failure: Option<ResolvePlanOutcome> = None;
+        // Backtracker.get_best_run (backtracking.py:287-298) reruns the
+        // deepest terminal node, or the root run when there is none ("as
+        // many config changes as possible but no masks"). Both mask feedbacks
+        // create non-terminal nodes: _feedback_missing_dep (runtime_pkg_mask
+        // "missing dependency", :197-207) and _feedback_slot_conflict
+        // (runtime_pkg_mask "slot conflict", :185-195), so every retry this
+        // loop takes for an unsatisfied atom (PassResult::Failed: the
+        // parent-version and || ( ) retries) or for a slot conflict
+        // (PassResult::Conflict: the || ( ) and parent-version retries,
+        // mask_slot_operator_conflict_child) is a mask step and never a node
+        // get_best_run picks. The shared-version pins stand for Portage's
+        // in-run conflict solving and are no step. _feedback_config
+        // (:209-260) deep-copies the current node, `terminal` included, so a
+        // config step (a circular_dependency or a
+        // _slot_operator_trigger_reinstalls restart) taken before any mask
+        // step adds a deeper terminal node: its run, at `best_run_attempt`,
+        // is the one get_best_run picks. A config step after a mask step is
+        // non-terminal and changes nothing here.
+        let mut best_run_attempt = 0;
         // The parent versions retried for a missing dependency, with the atom.
         let mut missing_dep_masks: Vec<(String, String)> = Vec::new();
         // Portage's `_backtrack_depgraph` checks `need_config_change()` after
@@ -6255,14 +6348,18 @@ impl<'a> Resolver<'a> {
         // use_changes_recorded): each later run starts from them
         // (Backtracker._feedback_config copies them into the next node).
         let mut carried_use_changes = UseChanges::new();
-        // The root run's own changes: the root node's parameters are empty,
-        // so get_best_run's rerun of it holds only what attempt 0 records.
-        let mut root_use_changes = UseChanges::new();
+        // The changes get_best_run's node holds: the root node's parameters
+        // are empty, so its rerun holds only what attempt 0 records; a
+        // terminal config node holds what the runs before it fed back.
+        let mut best_run_use_changes = UseChanges::new();
         // The passes that only added a shared-version pin (see the Conflict
-        // arm); every other retry is a mask step.
+        // arm); every other retry is a mask step, except the config steps.
         let mut pin_steps = 0;
-        // The `_slot_operator_trigger_reinstalls` reruns taken.
-        let mut trigger_reinstall_steps = 0;
+        // Whether the node the next pass runs is still terminal: no mask step
+        // was taken on the way to it.
+        let terminal = |attempt: usize, config: &ConfigFeedback, pin_steps: usize| {
+            attempt == pin_steps + config.steps
+        };
         for attempt in 0..=self.params.backtrack_limit {
             let result = self.resolve_pass(
                 &parsed,
@@ -6270,6 +6367,7 @@ impl<'a> Resolver<'a> {
                 &rejected_choices,
                 &rejected_versions,
                 &replace_installed,
+                &config.circular_dependency,
             );
             // Portage's first run already has the autounmask levels
             // (_select_pkg_highest_available_imp tries allow_unstable_keywords
@@ -6289,11 +6387,10 @@ impl<'a> Resolver<'a> {
                 return outcome;
             }
             if let PassResult::Failed { trace, .. } | PassResult::Conflict { trace, .. } = &result {
-                let recorded = trace.all_use_changes();
-                if attempt == 0 {
-                    root_use_changes.clone_from(&recorded);
+                merge_use_changes(&mut carried_use_changes, &trace.all_use_changes());
+                if attempt == best_run_attempt {
+                    best_run_use_changes.clone_from(&carried_use_changes);
                 }
-                merge_use_changes(&mut carried_use_changes, &recorded);
             }
             match result {
                 PassResult::Resolved(_, _, _, trigger_reinstalls, _)
@@ -6305,7 +6402,11 @@ impl<'a> Resolver<'a> {
                     // parents in slot_operator_replace_installed (a config
                     // feedback, one counted backtrack).
                     replace_installed.extend(trigger_reinstalls);
-                    trigger_reinstall_steps += 1;
+                    if terminal(attempt, config, pin_steps) {
+                        best_run_attempt = attempt + 1;
+                        best_run_failure = None;
+                    }
+                    config.steps += 1;
                 }
                 PassResult::Resolved(
                     plan,
@@ -6317,7 +6418,6 @@ impl<'a> Resolver<'a> {
                     let mut outcome = ResolvePlanOutcome::success(plan);
                     outcome.display_graph = display_graph;
                     outcome.use_change_chains = use_change_chains;
-                    outcome.trigger_reinstall_steps = trigger_reinstall_steps;
                     outcome.masked_installed = self.masked_installed(&graph_installed.main);
                     outcome.masked_installed_complete =
                         self.masked_installed(&graph_installed.complete);
@@ -6336,13 +6436,58 @@ impl<'a> Resolver<'a> {
                     if missing_parent.is_none() {
                         missing_parent.clone_from(&trace.missing_parent);
                     }
-                    if attempt == 0
+                    // _serialize_tasks found no node to select
+                    // (depgraph.py:10293-10324): it sets
+                    // _circular_deps_for_display and, with
+                    // _allow_backtracking, records for every node of every
+                    // cycle `mygraph.get_cycles(ignore_priority=
+                    // DepPrioritySatisfiedRange.ignore_medium_soft)` returns
+                    // its circular_child in backtrack_infos["config"]
+                    // (trace.circular_dependency). A cycle node this run's
+                    // parameter already holds is an unsolved_cycle, which
+                    // sets _skip_restart; otherwise _need_restart, and
+                    // _backtrack_depgraph (:12407-12416) counts the restart
+                    // and feeds it to Backtracker._feedback_config: a config
+                    // step, not a mask, that masks no parent and retries no
+                    // || ( ) choice. dep_zapdeps then bins the choices
+                    // matching a recorded child in `other`
+                    // (GraphBuilder::circular_choice). A run that does not
+                    // restart is displayed as it is: need_display_problems
+                    // holds (:11834), so get_best_run is not consulted.
+                    if let Some(recorded) = &trace.circular_dependency {
+                        let unsolved_cycle = recorded
+                            .keys()
+                            .any(|node| config.circular_dependency.contains_key(node));
+                        if !unsolved_cycle && may_backtrack(attempt, &trace) {
+                            if terminal(attempt, config, pin_steps) {
+                                best_run_attempt = attempt + 1;
+                                best_run_failure = None;
+                            }
+                            merge_circular_dependency(&mut config.circular_dependency, recorded);
+                            config.steps += 1;
+                            continue;
+                        }
+                        let mut outcome = ResolvePlanOutcome::failure(failure);
+                        outcome.circular_deps_for_display = true;
+                        // Every attempt before this one was a pin, a config
+                        // step (counted in config.steps) or a mask step: a
+                        // parent version (missing_dep_masks) or another one.
+                        outcome.mask_steps =
+                            attempt - pin_steps - config.steps - missing_dep_masks.len();
+                        outcome.missing_dep_masks.clone_from(&missing_dep_masks);
+                        outcome.use_changes_recorded = carried_use_changes;
+                        if recorded_autounmask_change(&trace) {
+                            return outcome.halted_on_config_change(&missing_dep_masks);
+                        }
+                        return outcome;
+                    }
+                    if attempt == best_run_attempt
                         && trace.missing_parent.is_some()
                         && matches!(&failure, ResolveFailure::Unsatisfied(_))
                     {
                         let chain = trace.chain_for(&failure);
                         let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
-                        first_missing_failure = Some(
+                        best_run_failure = Some(
                             ResolvePlanOutcome::failure(failure.clone())
                                 .with_missing_parent(trace.missing_parent.clone())
                                 .with_missing_chain(chain)
@@ -6361,6 +6506,8 @@ impl<'a> Resolver<'a> {
                             )
                             .is_some()
                     {
+                        // _feedback_missing_dep for the forced rebuild's
+                        // missing dependency: a non-terminal mask step.
                         continue;
                     }
                     if trace.forced_rebuild_required_use
@@ -6385,10 +6532,10 @@ impl<'a> Resolver<'a> {
                     // version (or the installed one) to avoid it.
                     if matches!(&failure, ResolveFailure::Blocked { .. }) {
                         // A blocker met only after backtracking on a missing
-                        // dependency: the first run's problems are shown.
-                        if let Some(first) = root_run_outcome(
+                        // dependency: get_best_run's run's problems are shown.
+                        if let Some(first) = best_run_outcome(
                             recorded_autounmask_change(&trace),
-                            &mut first_missing_failure,
+                            &mut best_run_failure,
                         ) {
                             return first;
                         }
@@ -6408,6 +6555,28 @@ impl<'a> Resolver<'a> {
                         outcome.use_changes_recorded = carried_use_changes;
                         return outcome;
                     }
+                    // _feedback_missing_dep (a non-terminal mask step): the
+                    // parent whose dependency is missing is masked, and the
+                    // rerun selects another version of it when one is
+                    // visible.
+                    if self.records_missing_dep_mask(&failure)
+                        && may_backtrack(attempt, &trace)
+                        && let Some(masked) = self.mask_missing_parent(
+                            &trace,
+                            &mut pins,
+                            &mut rejected_versions,
+                            &mut rejected_choices,
+                        )
+                    {
+                        if let ResolveFailure::Unsatisfied(atom) = &failure {
+                            missing_dep_masks.push((masked, atom.clone()));
+                        }
+                        continue;
+                    }
+                    // _feedback_missing_dep with no other version of the
+                    // parent: the masked parent leaves its || ( ) choice
+                    // without a package, so dep_zapdeps takes another one (a
+                    // non-terminal mask step).
                     if may_backtrack(attempt, &trace)
                         && retry_or_choice(&trace, &mut rejected_choices)
                     {
@@ -6438,20 +6607,22 @@ impl<'a> Resolver<'a> {
                             true,
                         )
                     {
+                        // _feedback_missing_dep, the mask walking up the
+                        // failure path: a non-terminal mask step.
                         if let ResolveFailure::Unsatisfied(atom) = &failure {
                             missing_dep_masks.push((masked, atom.clone()));
                         }
                         continue;
                     }
-                    // Every attempt failed: with only missing-dependency
-                    // steps behind it, get_best_run picks the root run, so
-                    // its failure is the one displayed. A run that stopped
-                    // because need_config_change() holds is returned by
-                    // _backtrack_depgraph as it is, without get_best_run.
-                    if let Some(first) = root_run_outcome(
-                        recorded_autounmask_change(&trace),
-                        &mut first_missing_failure,
-                    ) {
+                    // Every attempt failed: get_best_run picks the deepest
+                    // terminal node (the root run when only mask steps were
+                    // taken), so its run's failure is the one displayed. A
+                    // run that stopped because need_config_change() holds is
+                    // returned by _backtrack_depgraph as it is, without
+                    // get_best_run.
+                    if let Some(first) =
+                        best_run_outcome(recorded_autounmask_change(&trace), &mut best_run_failure)
+                    {
                         return first;
                     }
                     let chain = trace.chain_for(&failure);
@@ -6488,7 +6659,7 @@ impl<'a> Resolver<'a> {
                     // the session's Backtracker replays them from the root
                     // run's failure and explores the conflict from there.
                     if shared.is_none() {
-                        let mask_steps = attempt - pin_steps;
+                        let mask_steps = attempt - pin_steps - config.steps;
                         if !self.params.allow_backtracking {
                             // get_best_run's rerun: the unsolved conflict
                             // stays and `_resolve` fails on it.
@@ -6502,7 +6673,7 @@ impl<'a> Resolver<'a> {
                         } else if mask_steps == missing_dep_masks.len()
                             && !recorded_autounmask_change(&trace)
                             && instances.len() > 1
-                            && let Some(first) = first_missing_failure
+                            && let Some(first) = best_run_failure
                         {
                             return first;
                         }
@@ -6552,11 +6723,11 @@ impl<'a> Resolver<'a> {
                                 continue;
                             }
                             // Backtracking ran out on a slot conflict:
-                            // get_best_run reruns the root run, whose
+                            // get_best_run reruns its node's run, whose
                             // missing dependency is what gets displayed.
-                            if let Some(first) = root_run_outcome(
+                            if let Some(first) = best_run_outcome(
                                 recorded_autounmask_change(&trace),
-                                &mut first_missing_failure,
+                                &mut best_run_failure,
                             ) {
                                 return first;
                             }
@@ -6568,28 +6739,27 @@ impl<'a> Resolver<'a> {
                             // _backtrack_depgraph through need_config_change
                             // and is returned as it is, holding the changes
                             // carried into it. Otherwise backtracking ran out
-                            // and get_best_run reruns the root node (slot
-                            // conflict masks are non-terminal), whose
-                            // parameters are empty: only the root run's own
-                            // changes.
+                            // and get_best_run reruns its node (slot conflict
+                            // masks are non-terminal), which holds only the
+                            // changes fed back before it.
                             if recorded_autounmask_change(&trace) {
                                 outcome.use_changes_recorded = carried_use_changes;
                                 return outcome.halted_on_config_change(&missing_dep_masks);
                             }
-                            outcome.use_changes_recorded = root_use_changes;
+                            outcome.use_changes_recorded = best_run_use_changes;
                             return outcome;
                         }
                     }
                 }
             }
         }
-        // Every attempt allowed was a mask step: get_best_run's root run
-        // (the root node rerun holds only its own USE changes).
-        root_run_outcome(false, &mut first_missing_failure).unwrap_or_else(|| {
+        // Every attempt allowed was taken: get_best_run's run (its node holds
+        // only the USE changes fed back before it).
+        best_run_outcome(false, &mut best_run_failure).unwrap_or_else(|| {
             let mut outcome = ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
                 "backtrack limit exceeded".to_string(),
             ));
-            outcome.use_changes_recorded = root_use_changes;
+            outcome.use_changes_recorded = best_run_use_changes;
             outcome
         })
     }
@@ -6814,8 +6984,10 @@ impl<'a> Resolver<'a> {
         rejected_choices: &BTreeMap<ChoiceKey, BTreeSet<usize>>,
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
         replace_installed: &BTreeSet<String>,
+        circular_dependency: &CircularDependency,
     ) -> PassResult {
         let mut builder = GraphBuilder {
+            circular_dependency: circular_dependency.clone(),
             resolver: self,
             argument_atoms: targets.to_vec(),
             argument_packages: None,
@@ -7091,7 +7263,8 @@ impl<'a> Resolver<'a> {
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
-                Err((_, blocked)) => blocked
+                Err(failure) => failure
+                    .blocked
                     .map(|blocked| blocked.mergelist())
                     .unwrap_or_default(),
             });
@@ -7122,7 +7295,8 @@ impl<'a> Resolver<'a> {
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
-                Err((_, blocked)) => blocked
+                Err(failure) => failure
+                    .blocked
                     .map(|blocked| blocked.mergelist())
                     .unwrap_or_default(),
             });
@@ -7152,11 +7326,16 @@ impl<'a> Resolver<'a> {
                 trace.trigger_reinstalls,
                 trace.use_change_chains,
             ),
-            Err((failure, mut blocked)) => {
+            Err(SerializeFailure {
+                failure,
+                mut blocked,
+                circular_dependency,
+            }) => {
                 if let Some(blocked) = &mut blocked {
                     blocked.display_graph = display_graph;
                 }
                 trace.blocked_serialization = blocked.map(|blocked| *blocked);
+                trace.circular_dependency = circular_dependency;
                 PassResult::Failed { failure, trace }
             }
         }
@@ -7265,8 +7444,8 @@ impl<'a> Resolver<'a> {
     /// a parent to mask (runtime_pkg_mask "missing dependency"); every failure
     /// kind is decided here, so a new one has to choose. Two failures never
     /// do. An unbreakable cycle is found by _serialize_tasks, which records
-    /// only the circular_dependency config feedback (the || ( ) choice that
-    /// closed the cycle; retry_or_choice). An unmet REQUIRED_USE of a selected
+    /// only the circular_dependency config feedback (resolve_runs takes it
+    /// before this is asked). An unmet REQUIRED_USE of a selected
     /// ebuild is kept in _dynamic_config._unsatisfied_deps_for_display,
     /// reported by _show_unsatisfied_dep ("has unmet requirements") and
     /// records no backtrack_infos. And a dependency that fails only on its
@@ -7620,30 +7799,70 @@ impl<'a> Resolver<'a> {
             {
                 continue;
             }
-            let rejected = rejected_versions
-                .get(&choice.slot_key)
-                .cloned()
-                .unwrap_or_default();
-            let has_alternative = self
-                .matching_visible_for(&choice.atom, &choice.required_iuse)
-                .into_iter()
-                .any(|cpv| {
-                    package_slot_key(self.available, &cpv) == choice.slot_key
-                        && cpv != choice.selected
-                        && !rejected.contains(&cpv)
-                });
-            if !has_alternative {
-                continue;
+            if self.reject_version_choice(choice, pins, rejected_versions, rejected_choices) {
+                return Some(choice.selected.clone());
             }
-            rejected_versions
-                .entry(choice.slot_key.clone())
-                .or_default()
-                .insert(choice.selected.clone());
-            pins.remove(&choice.slot_key);
-            rejected_choices.clear();
-            return Some(choice.selected.clone());
         }
         None
+    }
+
+    /// Backtracker._feedback_missing_dep masks `dep.parent` itself
+    /// (`runtime_pkg_mask.setdefault(dep.parent, {})["missing dependency"]`,
+    /// backtracking.py:197-207): when another visible version matches the
+    /// atom that selected the parent ebuild, the rerun selects it. Returns
+    /// the masked cpv; None when the parent is installed or no other version
+    /// is left.
+    fn mask_missing_parent(
+        &self,
+        trace: &SearchTrace,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    ) -> Option<String> {
+        let parent = trace
+            .missing_parent
+            .as_ref()
+            .filter(|parent| !parent.installed)?;
+        let choice = trace
+            .versions
+            .iter()
+            .rev()
+            .find(|choice| choice.selected == parent.cpv)?;
+        self.reject_version_choice(choice, pins, rejected_versions, rejected_choices)
+            .then(|| choice.selected.clone())
+    }
+
+    /// Rejects `choice`'s selected version when another visible version in
+    /// its slot matches its atom, so the next pass selects that one.
+    fn reject_version_choice(
+        &self,
+        choice: &VersionChoice,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    ) -> bool {
+        let rejected = rejected_versions
+            .get(&choice.slot_key)
+            .cloned()
+            .unwrap_or_default();
+        let has_alternative = self
+            .matching_visible_for(&choice.atom, &choice.required_iuse)
+            .into_iter()
+            .any(|cpv| {
+                package_slot_key(self.available, &cpv) == choice.slot_key
+                    && cpv != choice.selected
+                    && !rejected.contains(&cpv)
+            });
+        if !has_alternative {
+            return false;
+        }
+        rejected_versions
+            .entry(choice.slot_key.clone())
+            .or_default()
+            .insert(choice.selected.clone());
+        pins.remove(&choice.slot_key);
+        rejected_choices.clear();
+        true
     }
 
     /// The "slot conflict" backtrack info of a pass that ended on a conflict
@@ -9789,6 +10008,7 @@ impl GraphBuilder<'_> {
             if !pending.choices.is_empty() {
                 self.resolve_or_choices(
                     &pending.owner,
+                    pending.installed,
                     &pending.choices,
                     pending.first_choice,
                     &mut atoms,
@@ -11193,6 +11413,7 @@ impl GraphBuilder<'_> {
     fn resolve_or_choices(
         &mut self,
         owner: &str,
+        owner_installed: bool,
         or_choices: &[Vec<Vec<DependencyAtom>>],
         first_index: usize,
         out: &mut Vec<DependencyAtom>,
@@ -11242,9 +11463,13 @@ impl GraphBuilder<'_> {
             // rejected choice keeps its key from one pass to the next.
             let key = (owner.to_string(), first_index + index);
             let viable = self.viable_branch_indices(branches);
+            let parent = CircularNode {
+                cpv: owner.to_string(),
+                installed: owner_installed,
+            };
             let (selected, chosen) = self.pick_branch(
                 &key,
-                owner,
+                &parent,
                 depth,
                 branches,
                 &viable,
@@ -11273,13 +11498,18 @@ impl GraphBuilder<'_> {
     fn pick_branch<'b>(
         &self,
         key: &ChoiceKey,
-        owner: &str,
+        parent: &CircularNode,
         depth: usize,
         branches: &'b [Vec<DependencyAtom>],
         viable: &BTreeSet<usize>,
         committed: &Committed<'_>,
         minimize_slots: bool,
     ) -> (usize, Vec<DependencyAtom>) {
+        let owner = parent.cpv.as_str();
+        // dep_zapdeps bins an all_available choice with a circular_atom in
+        // `other` (dep_check.py:691-692), ahead of every use_satisfied and
+        // unsat_use bin it would otherwise join (:693-712).
+        let circular = |branch: &[DependencyAtom]| self.circular_choice(parent, branch);
         let candidates = || {
             branches
                 .iter()
@@ -11318,6 +11548,7 @@ impl GraphBuilder<'_> {
             .filter(|(_, b)| {
                 (self.choice_in_graph(b, committed) || self.choice_all_installed(b))
                     && !self.branch_downgrades_unmasked(owner, b)
+                    && !circular(b)
             })
             .collect();
         if let Some((selected, branch)) = self
@@ -11335,9 +11566,10 @@ impl GraphBuilder<'_> {
         // runs the same promotion loop over every bin (:745-810): a choice
         // moves in front of an earlier one when it upgrades a package they
         // share (e.g. `|| ( B:1 B:2 )`), or by the all_installed_slots /
-        // all_in_graph rules.
-        let (non_installed, downgrades): (Vec<_>, Vec<_>) =
-            candidates().partition(|(_, b)| !self.branch_downgrades_unmasked(owner, b));
+        // all_in_graph rules. A choice with a circular_atom goes to `other`
+        // too (:691-692).
+        let (non_installed, downgrades): (Vec<_>, Vec<_>) = candidates()
+            .partition(|(_, b)| !self.branch_downgrades_unmasked(owner, b) && !circular(b));
         if let Some((selected, branch)) = self
             .promote_preferred(minimize(non_installed), committed, owner, depth)
             .first()
@@ -11354,8 +11586,16 @@ impl GraphBuilder<'_> {
             .enumerate()
             .filter(|(branch, _)| !viable.contains(branch) && !self.is_rejected(key, *branch))
             .filter_map(|(index, atoms)| {
-                self.unsat_use_choice_bin(atoms, committed)
-                    .map(|bin| (index, atoms, bin))
+                self.unsat_use_choice_bin(atoms, committed).map(|bin| {
+                    // An unsat_use choice is all_available (USE deps are
+                    // ignored there, :467-478), so a circular_atom bins it
+                    // in `other` as well.
+                    if bin < ChoiceBin::OtherAvailable && circular(atoms) {
+                        (index, atoms, ChoiceBin::OtherAvailable)
+                    } else {
+                        (index, atoms, bin)
+                    }
+                })
             })
             .collect();
         if let Some((selected, branch, _)) = unsat_use
@@ -11367,7 +11607,8 @@ impl GraphBuilder<'_> {
         }
         // 4. The all_available choices of `other`, which the first pass
         // returns before any choice that is not all_available: the
-        // installed_downgrade choices and the unsat-USE choices whose change
+        // installed_downgrade choices, the circular_atom choices and the
+        // unsat-USE choices whose change
         // use.mask/use.force forbid (`if not all_use_unmasked:
         // other.append(this_choice)`, :705-706), in ebuild order, then
         // promoted (:765-810).
@@ -11504,6 +11745,35 @@ impl GraphBuilder<'_> {
             });
         }
         matches
+    }
+
+    /// dep_zapdeps' circular_atom test (dep_check.py:673-689): a non-blocker
+    /// atom of the choice that no installed package satisfies
+    /// (`vardb.match(atom)`) and that matches (`atom.match(circular_child)`,
+    /// with the child's own USE) a child `circular_dependency` recorded for
+    /// `parent`. dep_zapdeps also reads the entry of `virt_parent`, the
+    /// new-style virtual whose dependencies it is expanding
+    /// (_expand_new_virtuals); this port does not expand virtuals into their
+    /// dependencies, so the parent is always the package itself.
+    fn circular_choice(&self, parent: &CircularNode, branch: &[DependencyAtom]) -> bool {
+        let Some(children) = self.circular_dependency.get(parent) else {
+            return false;
+        };
+        children.iter().any(|child| {
+            branch.iter().any(|dependency| {
+                dependency.blocker.is_none()
+                    && self
+                        .resolver
+                        .installed
+                        .match_atom(&dependency.atom)
+                        .is_empty()
+                    && self.resolver.package_matches_with_own_use(
+                        &dependency.atom,
+                        &child.cpv,
+                        child.installed,
+                    )
+            })
+        })
     }
 
     /// dep_zapdeps' `all_in_graph`: every atom of the choice has a match
@@ -11901,9 +12171,7 @@ impl GraphBuilder<'_> {
     /// A pass failing on blockers also returns the merge list Portage's
     /// `_serialize_tasks` still produces: the merges, then the unsolvable
     /// blockers.
-    fn finish(
-        mut self,
-    ) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Box<BlockedSerialization>>)> {
+    fn finish(mut self) -> Result<Vec<ResolverPlanItem>, SerializeFailure> {
         self.collect_installed_blockers();
         // Portage's _validate_blockers only records a blocker between two
         // merges (_unsolvable_blockers) and still plans the [uninstall] of
@@ -11912,29 +12180,21 @@ impl GraphBuilder<'_> {
         // (altlist -> _serialize_tasks), which lists the merges, the
         // uninstalls with their solved blockers, and last the unsolvable
         // blockers (_serialized_tasks_cache). A circular dependency found
-        // there raises _serialize_tasks_retry / records
-        // _circular_dependency for the backtracker before any blocker is
-        // displayed, so an ordering failure wins over the blocker and the
-        // || ( ) choice that closed the cycle is retried. Both outcomes go
-        // through blocker_uninstalls, the one place that decides which
-        // blockers stay unsolved.
+        // there records circular_dependency for the backtracker
+        // (depgraph.py:10293-10324) before any blocker is displayed, so an
+        // ordering failure wins over the blocker. Both outcomes go through
+        // blocker_uninstalls, the one place that decides which blockers stay
+        // unsolved.
         let merge_blocked = self.check_blockers().err();
         if merge_blocked.is_none() {
-            self.check_required_use()
-                .map_err(|failure| (failure, None))?;
+            self.check_required_use()?;
             if !self.skip_installed_constraints {
-                self.check_installed_constraints()
-                    .map_err(|failure| (failure, None))?;
+                self.check_installed_constraints()?;
             }
-            self.check_complete_graph()
-                .map_err(|failure| (failure, None))?;
+            self.check_complete_graph()?;
         }
-        let order = self
-            .merge_order(&BTreeSet::new())
-            .map_err(|failure| (failure, None))?;
-        let mut resolution = self
-            .blocker_uninstalls(&order)
-            .map_err(|failure| (failure, None))?;
+        let order = self.merge_order(&BTreeSet::new())?;
+        let mut resolution = self.blocker_uninstalls(&order)?;
         // _validate_blockers adds each uninstall task to the digraph as a
         // child of the packages it waits for, and _serialize_tasks schedules
         // it only when no other node is selectable (see topological_order).
@@ -11943,16 +12203,10 @@ impl GraphBuilder<'_> {
         let mut serialized = None;
         if !resolution.tasks.is_empty() || !resolution.before.is_empty() {
             let order = self
-                .merge_steps(&resolution.deferred(&self), &resolution.tasks)
-                .map_err(|failure| (failure, None))?
+                .merge_steps(&resolution.deferred(&self), &resolution.tasks)?
                 .packages();
-            resolution = self
-                .blocker_uninstalls(&order)
-                .map_err(|failure| (failure, None))?;
-            serialized = Some(
-                self.merge_steps(&resolution.deferred(&self), &resolution.tasks)
-                    .map_err(|failure| (failure, None))?,
-            );
+            resolution = self.blocker_uninstalls(&order)?;
+            serialized = Some(self.merge_steps(&resolution.deferred(&self), &resolution.tasks)?);
         }
         let Serialized { steps, dropped } = serialized.unwrap_or_else(|| Serialized {
             steps: order.into_iter().map(OrderStep::Package).collect(),
@@ -12056,21 +12310,22 @@ impl GraphBuilder<'_> {
                     parent_atoms.insert(package.clone(), entries);
                 }
             }
-            return Err((
+            return Err(SerializeFailure {
                 failure,
-                Some(Box::new(BlockedSerialization {
+                blocked: Some(Box::new(BlockedSerialization {
                     plan,
                     blockers,
                     blocked_world,
                     parent_atoms,
                     display_graph: DisplayGraph::default(),
                 })),
-            ));
+                circular_dependency: None,
+            });
         }
         Ok(plan)
     }
 
-    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, ResolveFailure> {
+    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, SerializeFailure> {
         Ok(self.merge_steps(deferred, &[])?.packages())
     }
 
@@ -12080,7 +12335,7 @@ impl GraphBuilder<'_> {
         &self,
         deferred: &BTreeSet<String>,
         tasks: &[UninstallTask],
-    ) -> Result<Serialized, ResolveFailure> {
+    ) -> Result<Serialized, SerializeFailure> {
         let OrderingGraph {
             nomerge,
             edges,
@@ -12127,12 +12382,18 @@ impl GraphBuilder<'_> {
             serialized
         });
         match ordered {
-            Err(ResolveFailure::CircularDependency(cycle))
-                if !self.slot_operator_conflicts.is_empty() =>
-            {
+            Err(SerializeFailure {
+                failure: ResolveFailure::CircularDependency(cycle),
+                blocked,
+                circular_dependency,
+            }) if !self.slot_operator_conflicts.is_empty() => {
                 let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
                 conflicts.extend(self.slot_operator_conflicts.iter().cloned());
-                Err(ResolveFailure::Unsolved { conflicts })
+                Err(SerializeFailure {
+                    failure: ResolveFailure::Unsolved { conflicts },
+                    blocked,
+                    circular_dependency,
+                })
             }
             result => result,
         }
@@ -15517,20 +15778,29 @@ pub(crate) fn overlap_dnf<T: Clone>(
 
 /// What `_backtrack_depgraph` shows when backtracking runs out: unless the
 /// last run stopped on need_config_change (`config_change`, returned as it
-/// is), Backtracker.get_best_run reruns the root node, because every step
-/// this port takes is a mask feedback (_feedback_missing_dep and
-/// _feedback_slot_conflict create nodes with terminal=False), and the root
-/// run's problems are the first run's missing dependency
-/// (`first_missing_failure`). `None` when that rule does not decide.
-fn root_run_outcome(
+/// is), Backtracker.get_best_run reruns the deepest terminal node: the root
+/// node when every step was a mask feedback (_feedback_missing_dep and
+/// _feedback_slot_conflict create nodes with terminal=False), else the last
+/// _feedback_config node taken before any mask. That run's problems are its
+/// missing dependency (`best_run_failure`). `None` when that rule does not
+/// decide.
+fn best_run_outcome(
     config_change: bool,
-    first_missing_failure: &mut Option<ResolvePlanOutcome>,
+    best_run_failure: &mut Option<ResolvePlanOutcome>,
 ) -> Option<ResolvePlanOutcome> {
     if config_change {
         None
     } else {
-        first_missing_failure.take()
+        best_run_failure.take()
     }
+}
+
+/// The `_feedback_config` side of [`Resolver::resolve_runs`]: the config
+/// steps taken and the circular_dependency parameter of the node the next
+/// pass runs.
+struct ConfigFeedback {
+    steps: usize,
+    circular_dependency: CircularDependency,
 }
 
 /// What dep_zapdeps' promotion loop knows about one choice of its first bin.
@@ -15896,6 +16166,27 @@ enum OrderStep {
     Uninstall(usize),
 }
 
+/// Why a pass's graph could not be serialized (`GraphBuilder::finish`).
+struct SerializeFailure {
+    failure: ResolveFailure,
+    /// For unsolvable blockers: what `_serialize_tasks` still produces (the
+    /// merges, then the blockers).
+    blocked: Option<Box<BlockedSerialization>>,
+    /// For a cycle no priority level breaks: the circular_dependency
+    /// `_serialize_tasks` records (see [`circular_dependency_feedback`]).
+    circular_dependency: Option<CircularDependency>,
+}
+
+impl From<ResolveFailure> for SerializeFailure {
+    fn from(failure: ResolveFailure) -> Self {
+        Self {
+            failure,
+            blocked: None,
+            circular_dependency: None,
+        }
+    }
+}
+
 /// The serialized merge list and the uninstall tasks `_serialize_tasks`
 /// dropped on the way (`ignored_uninstall_tasks`, by index).
 struct Serialized {
@@ -16125,7 +16416,7 @@ fn topological_order(
     deferred: &BTreeSet<String>,
     uninstalls: &[UninstallTask],
     inputs: &SerializeInputs<'_>,
-) -> Result<Serialized, ResolveFailure> {
+) -> Result<Serialized, SerializeFailure> {
     let rank = |cpv: &String| inputs.insertion.get(cpv).copied().unwrap_or(usize::MAX);
     let sort_by_rank = |nodes: &mut Vec<String>| {
         nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
@@ -16159,7 +16450,7 @@ fn topological_order(
         leaves
     };
     if let Some(cycle) = virtual_runtime_cycle(nodes, edges) {
-        return Err(ResolveFailure::CircularDependency(cycle));
+        return Err(ResolveFailure::CircularDependency(cycle).into());
     }
     let satisfied_medium_soft =
         PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
@@ -16374,7 +16665,11 @@ fn topological_order(
             }
             let cycle = shortest_cycle(&graph.remaining, edges)
                 .expect("a finite dependency graph without leaves contains a cycle");
-            return Err(ResolveFailure::CircularDependency(cycle));
+            return Err(SerializeFailure {
+                failure: ResolveFailure::CircularDependency(cycle),
+                blocked: None,
+                circular_dependency: Some(circular_dependency_feedback(&graph, inputs, &rank)),
+            });
         }
 
         prefer_asap = true;
@@ -16389,6 +16684,109 @@ fn topological_order(
         steps: emitted,
         dropped,
     })
+}
+
+/// The circular_dependency `_serialize_tasks` records when it finds no node
+/// to select (depgraph.py:10304-10317): for every cycle of
+/// `mygraph.get_cycles(ignore_priority=DepPrioritySatisfiedRange.
+/// ignore_medium_soft)` over the nodes still to pop, and every node of it,
+/// `circular_child = cycle[-1] if index == 0 else cycle[index - 1]` (the
+/// cycle member whose edge leads to the node) is added to the node's set.
+///
+/// `digraph.get_cycles` (util/digraph.py:444-467): for each node, in digraph
+/// order, and each child, `shortest_path(child, node)`; it keeps every path
+/// that is not longer than the shortest one found so far, then the ones of
+/// the final shortest length. Which path `shortest_path` returns when two
+/// tie is `bfs`'s order ([`bfs_shortest_path`]).
+fn circular_dependency_feedback(
+    graph: &OrderGraph,
+    inputs: &SerializeInputs<'_>,
+    rank: &dyn Fn(&String) -> usize,
+) -> CircularDependency {
+    let ignore = PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
+    // `child_nodes` in the order the edges joined the digraph, which follows
+    // the order the nodes joined it.
+    let children_of = |cpv: &String| {
+        let mut children = graph.children(cpv, ignore, &graph.remaining);
+        children.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+        children
+    };
+    let node_of = |cpv: &String| CircularNode {
+        cpv: cpv.clone(),
+        installed: inputs.nomerge.contains(cpv),
+    };
+    let mut nodes: Vec<&String> = graph.remaining.iter().collect();
+    nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+    let mut recorded = CircularDependency::new();
+    for node in nodes {
+        let mut shortest: Option<usize> = None;
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        for child in children_of(node) {
+            let Some(path) = bfs_shortest_path(&child, node, &children_of, inputs.hashes) else {
+                continue;
+            };
+            // `if not shortest_path or len(shortest_path) >= len(path)`
+            if shortest.is_none_or(|length| length >= path.len()) {
+                shortest = Some(path.len());
+                candidates.push(path);
+            }
+        }
+        let Some(length) = shortest else {
+            continue;
+        };
+        for cycle in candidates.iter().filter(|path| path.len() == length) {
+            for (index, member) in cycle.iter().enumerate() {
+                let circular_child = if index == 0 {
+                    &cycle[cycle.len() - 1]
+                } else {
+                    &cycle[index - 1]
+                };
+                recorded
+                    .entry(node_of(member))
+                    .or_default()
+                    .insert(node_of(circular_child));
+            }
+        }
+    }
+    recorded
+}
+
+/// `digraph.shortest_path(start, end, ignore_priority)` (util/digraph.py:
+/// 374-385) over `digraph.bfs` (:362-372): the first path that reaches
+/// `end`. `bfs` enqueues `new = set(self.child_nodes_iter(n,
+/// ignore_priority)) - enqueued` in that set's iteration order, which
+/// [`crate::pyset::PySet`] replays from each Package's `hash(_hash_key)`
+/// (`hashes`, see `GraphBuilder::package_hashes`).
+fn bfs_shortest_path(
+    start: &str,
+    end: &str,
+    children_of: &dyn Fn(&String) -> Vec<String>,
+    hashes: &BTreeMap<String, i64>,
+) -> Option<Vec<String>> {
+    let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+    let mut queue: std::collections::VecDeque<(Option<String>, String)> =
+        std::collections::VecDeque::from([(None, start.to_string())]);
+    let mut enqueued: HashSet<String> = HashSet::from([start.to_string()]);
+    while let Some((parent, node)) = queue.pop_front() {
+        // `paths[child] = paths[parent] + [child]`
+        let mut path = parent
+            .and_then(|parent| paths.get(&parent).cloned())
+            .unwrap_or_default();
+        path.push(node.clone());
+        if node == end {
+            return Some(path);
+        }
+        paths.insert(node.clone(), path);
+        let mut children = crate::pyset::PySet::new();
+        for child in children_of(&node) {
+            let hash = hashes.get(&child).copied().unwrap_or_default();
+            children.add(hash, child);
+        }
+        let new = children.difference_order(enqueued.len(), |child| enqueued.contains(child));
+        enqueued.extend(new.iter().cloned());
+        queue.extend(new.into_iter().map(|child| (Some(node.clone()), child)));
+    }
+    None
 }
 
 /// `find_smallest_cycle` (depgraph.py:9841-9909): over `sorted(nodes)` (the
@@ -17082,6 +17480,63 @@ mod conditional_use_dep_tests {
             "REQUIRED_USE",
             "?? ( foo bar )"
         ));
+    }
+}
+
+#[cfg(test)]
+mod circular_feedback_tests {
+    use super::*;
+
+    /// util/digraph.py:362-385: `bfs` enqueues `set(child_nodes) -
+    /// enqueued` in the set's iteration order, so `shortest_path` returns the
+    /// path through the child the set yields first, whatever the names or
+    /// the order the children were added in. An 8-slot table yields the
+    /// lower `hash & 7` first.
+    #[test]
+    fn shortest_path_ties_follow_python_set_order() {
+        // s -> p -> e and s -> q -> e: two shortest paths of one length.
+        let tie_children = |cpv: &String| match cpv.as_str() {
+            "x/s-1" => vec!["x/p-1".to_string(), "x/q-1".to_string()],
+            "x/p-1" | "x/q-1" => vec!["x/e-1".to_string()],
+            _ => Vec::new(),
+        };
+        let start = "x/s-1".to_string();
+        let end = "x/e-1".to_string();
+        let hashes = |p: i64, q: i64| -> BTreeMap<String, i64> {
+            [
+                ("x/s-1".to_string(), 0),
+                ("x/p-1".to_string(), p),
+                ("x/q-1".to_string(), q),
+                ("x/e-1".to_string(), 3),
+            ]
+            .into()
+        };
+        assert_eq!(
+            bfs_shortest_path(&start, &end, &tie_children, &hashes(5, 2)),
+            Some(vec![
+                "x/s-1".to_string(),
+                "x/q-1".to_string(),
+                "x/e-1".to_string()
+            ])
+        );
+        assert_eq!(
+            bfs_shortest_path(&start, &end, &tie_children, &hashes(2, 5)),
+            Some(vec![
+                "x/s-1".to_string(),
+                "x/p-1".to_string(),
+                "x/e-1".to_string()
+            ])
+        );
+        // shortest_path(n, n) is [n] (a self edge's cycle), and an
+        // unreachable end gives None.
+        assert_eq!(
+            bfs_shortest_path(&start, &start, &tie_children, &hashes(5, 2)),
+            Some(vec!["x/s-1".to_string()])
+        );
+        assert_eq!(
+            bfs_shortest_path(&end, &start, &tie_children, &hashes(5, 2)),
+            None
+        );
     }
 }
 
