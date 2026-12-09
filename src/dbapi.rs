@@ -1004,22 +1004,49 @@ impl PackageDb {
         self.remove_all([cpv]);
     }
 
-    /// [`Self::remove`] for each of `cpvs`, re-indexing once.
+    /// [`Self::remove`] for each of `cpvs`: the index loses the removed
+    /// cpvs and the kept entries' positions shift down, the index
+    /// [`Self::rebuild_indexes`] would build from the remaining entries.
     pub fn remove_all<'c>(&mut self, cpvs: impl IntoIterator<Item = &'c str>) {
         let cpvs: std::collections::HashSet<&str> = cpvs.into_iter().collect();
         if cpvs.is_empty() {
             return;
         }
+        let mut kept = 0;
+        let new_positions: Vec<Option<usize>> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                (!cpvs.contains(entry.identity().cpv.as_str())).then(|| {
+                    kept += 1;
+                    kept - 1
+                })
+            })
+            .collect();
+        if kept == self.entries.len()
+            && !self.index.cpv_order.iter().any(|cpv| cpvs.contains(&**cpv))
+        {
+            return;
+        }
         self.entries
             .retain(|entry| !cpvs.contains(entry.identity().cpv.as_str()));
-        let cpv_order = self
-            .index
-            .cpv_order
-            .iter()
-            .filter(|candidate| !cpvs.contains(&***candidate))
-            .cloned()
-            .collect();
-        self.rebuild_indexes(cpv_order);
+        let index = Arc::make_mut(&mut self.index);
+        index.cpv_order.retain(|cpv| !cpvs.contains(&**cpv));
+        for cpv in &cpvs {
+            index.by_cpv.remove(*cpv);
+            let cp = split_cpv(cpv).0;
+            if let Some(listed) = index.by_cp.get_mut(&cp) {
+                listed.retain(|listed| **listed != **cpv);
+                if listed.is_empty() {
+                    index.by_cp.remove(&cp);
+                }
+            }
+        }
+        for positions in index.by_cpv.values_mut() {
+            for position in positions {
+                *position = new_positions[*position].expect("a kept cpv's entries are kept");
+            }
+        }
     }
 
     /// The cpvs stored by more than one package identity (one per
