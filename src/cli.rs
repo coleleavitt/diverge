@@ -114,6 +114,11 @@ impl EmergeAction {
         match self {
             Self::Unmerge => true,
             Self::Deselect => options.sync_submodule.is_empty(),
+            // --prune --nodeps unmerges in action_uninstall
+            // (actions.py:2956-2969), through the session's unmerge path.
+            Self::Prune if options.nodeps => {
+                options.sync_submodule.is_empty() && (options.pretend || !options.ask.is_yes())
+            }
             Self::Depclean | Self::Prune => self.depclean_checks_arguments(options),
             _ => false,
         }

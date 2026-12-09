@@ -72,5 +72,106 @@
         "q/*"
       ]
     }
+  },
+  {
+    "thread": "T58",
+    "root_cause": "emerge -p --prune --nodeps goes through action_uninstall's unmerge branch (actions.py:2956-2969) and _unmerge_display's \"prune\" branch (unmerge.py:245-272), but diverge printed its stub 'These are the packages that would be unmerged ... Total: N package(s)' list of lower versions per slot, so stdout differed from byte 0 under -q and from byte 1 otherwise.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "dev-libs/a-1": {
+          "SLOT": "1"
+        },
+        "dev-libs/a-2": {
+          "SLOT": "2"
+        },
+        "dev-libs/a-3": {
+          "SLOT": "3"
+        },
+        "app-misc/b-1": {},
+        "app-misc/c-1": {
+          "SLOT": "1"
+        },
+        "app-misc/c-2": {
+          "SLOT": "2"
+        },
+        "sys-libs/d-1": {
+          "SLOT": "1"
+        },
+        "sys-libs/d-2": {
+          "SLOT": "2"
+        },
+        "media-libs/e-1": {
+          "SLOT": "1"
+        },
+        "media-libs/e-2": {
+          "SLOT": "2"
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pq",
+        "--prune",
+        "--nodeps"
+      ]
+    }
+  },
+  {
+    "thread": "T58",
+    "root_cause": "emerge -p --prune --nodeps goes through action_uninstall's unmerge branch (actions.py:2956-2969) and _unmerge_display's \"prune\" branch (unmerge.py:245-272), but diverge printed its stub 'These are the packages that would be unmerged ... Total: N package(s)' list of lower versions per slot, so stdout differed from byte 0 under -q and from byte 1 otherwise.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "dev-libs/a-1": {
+          "SLOT": "1"
+        },
+        "dev-libs/a-1.5": {
+          "SLOT": "1"
+        },
+        "dev-libs/a-2": {
+          "SLOT": "2"
+        },
+        "app-misc/b-1": {}
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-p",
+        "--prune",
+        "--nodeps",
+        "dev-libs/a",
+        "app-misc/b",
+        "x/y"
+      ]
+    }
+  },
+  {
+    "thread": "T58",
+    "root_cause": "emerge -p --prune --nodeps goes through action_uninstall's unmerge branch (actions.py:2956-2969) and _unmerge_display's \"prune\" branch (unmerge.py:245-272), but diverge printed its stub 'These are the packages that would be unmerged ... Total: N package(s)' list of lower versions per slot, so stdout differed from byte 0 under -q and from byte 1 otherwise.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "dev-libs/a-1": {
+          "COUNTER": "5"
+        },
+        "dev-libs/a-2": {
+          "COUNTER": "1"
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-p",
+        "--prune",
+        "--nodeps"
+      ]
+    }
   }
 ]
