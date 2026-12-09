@@ -12,6 +12,8 @@
 
 pub mod async_function;
 pub mod cancellation;
+#[cfg(unix)]
+pub mod collision;
 pub mod config_protect;
 #[cfg(unix)]
 pub mod ebuild_ipc;

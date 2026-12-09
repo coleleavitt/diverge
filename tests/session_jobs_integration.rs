@@ -477,6 +477,95 @@ fn foreground_merge_shows_the_phase_and_merge_output() {
     assert!(!stdout.contains("postinst-ran"), "{stdout}");
 }
 
+// dblink.treewalk checks the image against ROOT before pkg_preinst
+// (portage/dbapi/vartree.py:4704-4944, :4983): an unowned file the image
+// overwrites is reported with eerror/ewarn under protect-owned (the
+// owners search, "merged despite file collisions") and the merge goes on.
+// The lines reach the merge output after "Installing" outside background
+// mode, and the elog echo summary (classes warn, error).
+#[cfg(unix)]
+#[test]
+fn unowned_file_collision_is_reported_and_merged() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    write(
+        &repo.join("app-misc/ok/ok-1.ebuild"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nS=\"${WORKDIR}\"\n\
+         src_install() {\n\tdosym missing /usr/share/ok/tool\n}\n\
+         pkg_preinst() {\n\techo preinst-ran\n}\n",
+    );
+    write(
+        &repo.join("metadata/md5-cache/app-misc/ok-1"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDEFINED_PHASES=install preinst\n",
+    );
+    write(
+        &root.path().join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.path().join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\n",
+    );
+    let tool = root.path().join("usr/share/ok/tool");
+    write(&tool, "unowned\n");
+    let (head, tail) = {
+        let lines = [
+            "This package will overwrite one or more files that may belong to other".to_string(),
+            "packages (see list below). You can use a command such as `portageq".to_string(),
+        ];
+        let tail = [
+            "Detected file collision(s):".to_string(),
+            String::new(),
+            format!("\t{}", tool.display()),
+            String::new(),
+            "Searching all installed packages for file collisions...".to_string(),
+            String::new(),
+            "Press Ctrl-C to Stop".to_string(),
+            String::new(),
+            "None of the installed packages claim the file(s).".to_string(),
+            String::new(),
+            "Package 'app-misc/ok-1' merged despite file collisions. If necessary,".to_string(),
+        ];
+        let render = |lines: &[String]| {
+            lines
+                .iter()
+                .map(|line| format!(" * {line}\n"))
+                .collect::<String>()
+        };
+        (render(&lines), render(&tail))
+    };
+
+    let (stdout, status) = run_failing_build(root.path(), &["--oneshot", "app-misc/ok"]);
+    assert_eq!(status, None, "{stdout}");
+    let installing = stdout
+        .find(">>> Installing (1 of 1) app-misc/ok-1::gentoo\n")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let after = &stdout[installing..];
+    let first = after.find(&head).unwrap_or_else(|| panic!("{stdout}"));
+    let detected = after.find(&tail).unwrap_or_else(|| panic!("{stdout}"));
+    let preinst = after
+        .find("preinst-ran\n")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(first < detected && detected < preinst, "{stdout}");
+    // The elog summary repeats them.
+    let summary = stdout
+        .find(" * Messages for package app-misc/ok-1:")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(stdout[summary..].contains(&head), "{stdout}");
+    assert!(stdout[summary..].contains(&tail), "{stdout}");
+    assert!(
+        std::fs::symlink_metadata(&tool)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "merged despite the collision"
+    );
+}
+
 fn package(repo: &Path, name: &str, peer: &str) {
     let ebuild = format!(
         r#"EAPI=8
