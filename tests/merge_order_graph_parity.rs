@@ -192,3 +192,58 @@ fn an_onlydeps_argument_is_in_no_slot_conflict() {
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.mergelist, ["app-misc/core-1", "app-misc/bar-3"]);
 }
+
+/// In complete mode (core-2-r1 replaces the installed core-1.5 at a new
+/// version), `_complete_graph` walks the installed bar-2's dependencies:
+/// `<sys-apps/core-2` matches nothing in the graph but the vardb's
+/// core-1.5, so "An scheduled installation broke a deep dependency"
+/// (depgraph.py:8803-8837) adds core-1.5 next to core-2-r1, a slot conflict
+/// the backtracker solves by masking core-2-r1. Nothing is merged.
+#[test]
+fn complete_mode_adds_the_installed_package_a_merge_breaks() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "sys-apps/core-2", "");
+    installed(dir.path(), "sys-apps/core-1.5", &[]);
+    installed(
+        dir.path(),
+        "sys-apps/bar-2",
+        &[("RDEPEND", "<sys-apps/core-2")],
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "sys-apps/bar\nsys-apps/core\n",
+    );
+
+    let outcome = resolve(dir.path(), &["@world"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+}
+
+/// bar-2's dependency on `>=dev-libs/util-1` selects util-1.5 as a merge
+/// node (`_select_package(..., onlydeps=dep.onlydeps)`, False for a
+/// dependency, depgraph.py:3396-3398), although util-1.5 is also the
+/// --onlydeps argument's node, so util-1.5 is merged.
+#[test]
+fn a_dependency_on_the_onlydeps_argument_merges_it() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "dev-libs/util-1.5",
+        "RDEPEND=\"sys-apps/bar\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "sys-apps/bar-2",
+        "RDEPEND=\"sys-apps/baz >=dev-libs/util-1\"\n",
+    );
+    ebuild(dir.path(), "sys-apps/baz-3", "");
+
+    let outcome = resolve(dir.path(), &["--onlydeps", "dev-libs/util"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["sys-apps/baz-3", "sys-apps/bar-2", "dev-libs/util-1.5"]
+    );
+}

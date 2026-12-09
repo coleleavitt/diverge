@@ -1534,3 +1534,26 @@ fn replaced_blocked_package_uninstall_task_is_removed_by_its_replacement() {
         ]
     );
 }
+
+/// A Blocker is one node per (root, atom, eapi) in `_blocker_parents`: the
+/// installed baz-3 (replaced by its reinstall) and the merged baz-3 share
+/// `!sys-apps/util`. The installed parent's uninstall task is removed by the
+/// reinstall, but the merge parent leaves the blocker in
+/// `_unsolvable_blockers`, so it is not listed as solved
+/// (depgraph.py:10376-10377); it is listed once, as unsolved.
+#[test]
+fn a_blocker_unsolved_for_one_parent_is_not_also_listed_as_solved() {
+    let deps = [("RDEPEND", "!sys-apps/util sys-apps/util")];
+    let available = db(&[
+        ("sys-apps/baz-3", pkg(&deps)),
+        ("sys-apps/util-3", pkg(&[])),
+    ]);
+    let installed = db(&[("sys-apps/baz-3", pkg(&deps))]);
+    let params = ResolveParams::default().with_dynamic_deps(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["sys-apps/baz"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        ["sys-apps/util-3", "sys-apps/baz-3", "!sys-apps/util"]
+    );
+}

@@ -3101,6 +3101,11 @@ struct CompleteWalk {
     /// Each (parent, child, kind, satisfied) dependency edge it records
     /// from a traversed installed package.
     edges: Vec<(String, String, DependencyKind, bool)>,
+    /// The dependencies nothing in the graph satisfies that an installed
+    /// package matches, as (atom, that package's highest match): "An
+    /// scheduled installation broke a deep dependency" (depgraph.py:
+    /// 8803-8837), as (parent, atom, that package's highest match).
+    broken: Vec<(String, Atom, String)>,
 }
 
 /// The graph `_serialize_tasks` orders (`GraphBuilder::ordering_graph`).
@@ -6979,6 +6984,7 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        builder.add_broken_deep_dependencies();
         if let Some((slot_key, instances, installed_atom)) = builder.installed_slot_conflict() {
             // The installed package's atom constrains the slot too, so no
             // shared version settles a conflict it takes part in.
@@ -11695,11 +11701,18 @@ impl GraphBuilder<'_> {
                 })),
                 OrderStep::Uninstall(index) => plan.extend(tasks[index].item.clone()),
                 OrderStep::SolvedBlocker(index) => {
+                    // A Blocker is one node per (root, atom, eapi): when
+                    // another parent left it in `_unsolvable_blockers`, it is
+                    // not a solved blocker (depgraph.py:10376-10377).
                     if let Some(ResolverPlanItem::Uninstall {
                         blocker,
                         blocker_parent,
                         ..
                     }) = &tasks[index].item
+                        && !unsolved.iter().any(|entry| {
+                            entry.text == *blocker
+                                && entry.eapi == self.blocker_eapi(blocker_parent)
+                        })
                     {
                         plan.push(ResolverPlanItem::SolvedBlocker {
                             blocker: blocker.clone(),
@@ -12333,6 +12346,24 @@ impl GraphBuilder<'_> {
                         continue;
                     }
                     let Some(child) = best(&atom, &seen) else {
+                        // `_add_dep(..., allow_unsatisfied=True)` puts the
+                        // dependency in `_unsatisfied_deps`; when the vardb
+                        // matches it, `_complete_graph` adds the highest
+                        // installed match (:8803-8837). A built package's
+                        // build-time dependency is optional
+                        // (`optional=(pkg.built or ...)`, :4286-4305), and
+                        // `_add_dep` drops an optional one nothing satisfies
+                        // before that (:3410-3413).
+                        if !matches!(kind, DependencyKind::Depend | DependencyKind::Bdepend)
+                            && let Some(installed) = self
+                                .resolver
+                                .installed
+                                .match_atom(&atom)
+                                .into_iter()
+                                .max_by(|left, right| crate::version::cpv_cmp(left, right))
+                        {
+                            walk.broken.push((cpv.clone(), atom, installed));
+                        }
                         continue;
                     };
                     if !self.selected.contains(&child) && !installed_node(&child) {
@@ -13623,6 +13654,50 @@ impl GraphBuilder<'_> {
         final_db
     }
 
+    /// `_complete_graph`'s "An scheduled installation broke a deep
+    /// dependency" (depgraph.py:8803-8837): in complete mode, an installed
+    /// package's dependency that nothing in the graph satisfies but the
+    /// vardb does adds that installed package (`_add_pkg(pkg, dep)`) next to
+    /// the merge that replaces it in its slot, a slot conflict
+    /// (`installed_slot_conflict`) the backtracker then works on. A
+    /// `:=`/soname dependency first goes through
+    /// `_slot_operator_update_probe` when backtracking is allowed and the
+    /// package is not wanted installed (:8816-8832); the port leaves those
+    /// to its slot-operator rebuild steps.
+    fn add_broken_deep_dependencies(&mut self) {
+        if !self.complete_mode() {
+            return;
+        }
+        let main = self.main_graph_installed();
+        let broken = self.complete_mode_walk(&main).broken;
+        for (owner, atom, installed) in broken {
+            if self.resolver.params.allow_backtracking && atom.slot_operator() == Some("=") {
+                continue;
+            }
+            let parent = ConflictParent::Package(PackageInstance {
+                cpv: owner,
+                installed: true,
+            });
+            let unevaluated = atom_to_request(&atom);
+            self.track_package(
+                PackageInstance {
+                    cpv: installed,
+                    installed: true,
+                },
+                &atom,
+                DepParent {
+                    parent: &parent,
+                    unevaluated: &unevaluated,
+                    child: None,
+                },
+            );
+            self.installed_constraints.push(InstalledConstraint {
+                atom,
+                stale_owner: None,
+            });
+        }
+    }
+
     /// The slot of the first installed package this pass kept for an atom
     /// (`keep_installed`) that the package selected for merge in its slot
     /// no longer satisfies, when the package tracker holds both: Portage's
@@ -14384,10 +14459,12 @@ impl GraphBuilder<'_> {
     /// :3396-3398), a separate merge node, so a package another selected
     /// package depends on is merged as usual.
     fn onlydeps_node(&self, cpv: &str) -> bool {
+        // Any package's dependency, an installed one's too, selects the
+        // merge node (`onlydeps=dep.onlydeps`, False for a dependency).
         self.resolver.params.onlydeps
             && self.roots.iter().any(|root| root == cpv)
-            && !self.edges.iter().any(|(owner, dependencies)| {
-                owner != cpv && self.selected.contains(owner) && dependencies.contains_key(cpv)
+            && !self.children.iter().any(|(owner, children)| {
+                owner != cpv && children.iter().any(|(_, child)| child == cpv)
             })
     }
 

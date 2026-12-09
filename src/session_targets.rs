@@ -228,7 +228,11 @@ fn plan_reasons(
             }
             let parent_identity = package_identity(available, &parent, RootRole::Running);
             for (key, child) in package_dependencies(available, params, &parent, &planned) {
-                if child != root {
+                // A dependency selects the merge node even of a requested
+                // package (`_select_package(..., onlydeps=dep.onlydeps)`,
+                // False for a dependency, depgraph.py:3396-3398); only the
+                // requested package itself is no reason for its own merge.
+                if child != parent {
                     reasons
                         .entry(package_identity(available, &child, RootRole::Running))
                         .or_default()
