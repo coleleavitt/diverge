@@ -180,6 +180,10 @@ pub struct MergeReport {
     /// PORTAGE_ELOG_CLASSES keeps, in phase order, for the elog `echo`
     /// module's summary at the end of the run.
     pub elog: Vec<ElogEntry>,
+    /// The merge list's packages installed from a binary package
+    /// (Package.type_name "binary"), which MergeListItem announces as
+    /// "Emerging binary" and Scheduler._check_manifests skips.
+    pub binary: BTreeSet<String>,
     /// `--resume`: the resume list was loaded (action_build's resume
     /// branch), and the packages resume_depgraph dropped from it.
     pub resume: Option<Vec<DroppedResumeTask>>,
@@ -6065,10 +6069,17 @@ impl Session {
         total: usize,
     ) -> String {
         let repo = self.package_repo(cpv);
+        // MergeListItem._start (MergeListItem.py:60-63): `if pkg.type_name
+        // == "binary": ... action_desc += " binary"`.
+        let action = if report.binary.contains(cpv) {
+            "Emerging binary"
+        } else {
+            "Emerging"
+        };
         let mut out = status_msg(
             request,
             report,
-            &format!("Emerging ({n} of {total}) {cpv}::{repo}"),
+            &format!("{action} ({n} of {total}) {cpv}::{repo}"),
         );
         if !scheduler_background(&request.options, report)
             && let Some(console) = report.console.get(cpv)
@@ -6120,6 +6131,31 @@ impl Session {
         out
     }
 
+    /// Scheduler._check_manifests' status message (Scheduler.py:837-881):
+    /// nothing without FEATURES strict or under --fetchonly /
+    /// --fetch-all-uri (:840-845); else "Verifying ebuild manifests" once,
+    /// before the first merge list package whose type_name is "ebuild"
+    /// (:858-867), so a merge list of binary packages alone shows none.
+    fn manifest_check_msg(&self, request: &EmergeRequest, report: &MergeReport) -> String {
+        if !self
+            .configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "strict")
+            || request.options.fetchonly
+            || request.options.fetch_all_uri
+        {
+            return String::new();
+        }
+        if report
+            .merge_order
+            .iter()
+            .all(|cpv| report.binary.contains(cpv))
+        {
+            return String::new();
+        }
+        status_msg(request, report, "Verifying ebuild manifests")
+    }
+
     /// The repository of an available package, empty when unknown.
     fn package_repo(&self, cpv: &str) -> String {
         self.available
@@ -6147,7 +6183,7 @@ impl Session {
             out.push_str(status_display_newline(&request.options, report));
             return out;
         }
-        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
+        out.push_str(&self.manifest_check_msg(request, report));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
         out.push_str(&self.merged_progress_lines(request, report, total));
@@ -6211,7 +6247,7 @@ impl Session {
         report: &MergeReport,
     ) -> (String, String) {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
+        out.push_str(&self.manifest_check_msg(request, report));
         out.push_str(&self.render_pkg_pretend(request, report));
         let params = self.resolve_params(request);
         let mut remaining = report.merge_order.clone();
@@ -6381,7 +6417,7 @@ impl Session {
     /// failed package's elog messages.
     fn render_merge_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
+        out.push_str(&self.manifest_check_msg(request, report));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
         out.push_str(&self.merged_progress_lines(request, report, total));
@@ -6471,7 +6507,7 @@ impl Session {
     /// newline precedes the log.
     fn render_pretend_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
+        out.push_str(&self.manifest_check_msg(request, report));
         out.push_str(&self.render_pkg_pretend(request, report));
         let failed: Vec<&PretendResult> = report
             .pretended
@@ -8857,6 +8893,7 @@ impl Session {
         report.total = mergelist.len();
         report.scheduled = scheduled;
         report.merge_order = mergelist.clone();
+        report.binary = binary_images.keys().cloned().collect();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
         report.resolve_millis = resolve_millis;
