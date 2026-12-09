@@ -182,7 +182,6 @@ pub enum BinRepoError {
     UnsupportedUri(String),
     DownloadFailed(String),
     DownloadTooLarge { limit: u64 },
-    SignatureVerification(String),
     UnsafePath(String),
     SizeMismatch { expected: u64, actual: u64 },
     ChecksumMismatch(&'static str),
@@ -234,9 +233,6 @@ impl fmt::Display for BinRepoError {
             Self::DownloadFailed(message) => write!(f, "binary package download failed: {message}"),
             Self::DownloadTooLarge { limit } => {
                 write!(f, "binary package download exceeded {limit} bytes")
-            }
-            Self::SignatureVerification(message) => {
-                write!(f, "binary package signature verification failed: {message}")
             }
             Self::UnsafePath(path) => write!(f, "unsafe binary repository path '{path}'"),
             Self::SizeMismatch { expected, actual } => {
