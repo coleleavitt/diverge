@@ -16998,12 +16998,33 @@ impl GraphBuilder<'_> {
                 }
                 let reduced = use_reduce(expression, &options)
                     .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
-                let mut atoms = Vec::new();
-                collect_chosen_atoms(&reduced, &final_db, &mut atoms)?;
-                for atom in atoms {
-                    // dep_check evaluates conditional USE deps with the
-                    // parent's USE (see `evaluate_use_conditionals`).
-                    let Some(atom) = evaluate_use_conditionals(&atom, &parent_use) else {
+                // dep_check evaluates conditional USE deps with the parent's
+                // USE (see `evaluate_use_conditionals`); blockers are
+                // _validate_blockers' business, not a node's children.
+                let plain_atom = |token: &str| {
+                    let (atom, blocker) = parse_dep_token(token).ok()?;
+                    if blocker.is_some() {
+                        return None;
+                    }
+                    evaluate_use_conditionals(&atom, &parent_use)
+                };
+                // `_select_atoms_from_graph` (depgraph.py:6009-6016): each
+                // `|| ( )` group keeps the choice dep_zapdeps picks over the
+                // graph, the one the complete-mode walk takes too
+                // (select_depclean_choice_atoms): a choice satisfied by
+                // packages already in the digraph comes before one only the
+                // installed packages satisfy. So an `|| ( c d )` whose `d` is
+                // merged does not keep an installed `c` that a blocker hits.
+                let in_digraph = |cpv: &str| seen.contains(cpv) || main_installed.contains(cpv);
+                let mut tokens = Vec::new();
+                select_depclean_choice_atoms(&reduced, &mut tokens, &|token, in_graph| {
+                    plain_atom(token).is_none_or(|atom| {
+                        self.select_pkg_from_graph(&final_db, &atom, in_digraph)
+                            .is_some_and(|child| !in_graph || in_digraph(&child))
+                    })
+                });
+                for token in tokens {
+                    let Some(atom) = plain_atom(&token) else {
                         continue;
                     };
                     let Some(child) = self.select_pkg_from_graph(&final_db, &atom, |cpv| {
@@ -20042,42 +20063,6 @@ fn shortest_dependency_path(
         }
     }
     None
-}
-
-/// The non-blocker atoms a reduced dependency structure is satisfied through:
-/// each `|| ( ... )` contributes its first branch satisfied by `packages`
-/// (the branch Portage's dep_zapdeps keeps for an installed graph).
-fn collect_chosen_atoms(
-    nodes: &[Dep],
-    packages: &PackageDb,
-    out: &mut Vec<Atom>,
-) -> Result<(), ResolveFailure> {
-    let mut iter = nodes.iter();
-    while let Some(node) = iter.next() {
-        match node {
-            Dep::Token(token) if token == "||" => {
-                let Some(Dep::Group(choices)) = iter.next() else {
-                    return Err(ResolveFailure::InvalidDependency(
-                        "|| without a choice group".to_string(),
-                    ));
-                };
-                for choice in choices {
-                    if dependency_node_satisfied(choice, &[packages], BlockerTruth::AtomAbsent)? {
-                        collect_chosen_atoms(std::slice::from_ref(choice), packages, out)?;
-                        break;
-                    }
-                }
-            }
-            Dep::Token(token) => {
-                let (atom, blocker) = parse_dep_token(token)?;
-                if blocker.is_none() {
-                    out.push(atom);
-                }
-            }
-            Dep::Group(inner) => collect_chosen_atoms(inner, packages, out)?,
-        }
-    }
-    Ok(())
 }
 
 /// Flattens every non-blocker atom in a reduced dependency structure,

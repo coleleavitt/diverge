@@ -949,5 +949,137 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker hit an installed package that an || ( ) group could satisfy (e.g. installed c in `|| ( c d )`) while the graph satisfied that group through another choice (merged d), walk_final_graph_needs took the first branch the final db satisfies, counted c as needed and failed with Blocked. Portage's complete-mode _select_atoms_from_graph keeps the choice dep_zapdeps picks over the graph (in-digraph choices first), so c has no parent and is uninstalled.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d )",
+          "DEPEND": "dev-libs/e"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/c"
+        }
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "USE": "",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "args": [
+        "--deep",
+        "--update",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker hit an installed package that an || ( ) group could satisfy (e.g. installed c in `|| ( c d )`) while the graph satisfied that group through another choice (merged d), walk_final_graph_needs took the first branch the final db satisfies, counted c as needed and failed with Blocked. Portage's complete-mode _select_atoms_from_graph keeps the choice dep_zapdeps picks over the graph (in-digraph choices first), so c has no parent and is uninstalled.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d[ssl] )",
+          "DEPEND": "dev-libs/e"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7",
+          "IUSE": "ssl"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/c"
+        }
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "USE": "ssl",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d[ssl] )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "user_config": {
+        "make.conf": [
+          "USE=\"ssl\""
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "--deep",
+        "--update",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a weak blocker hit an installed package that an || ( ) group could satisfy (e.g. installed c in `|| ( c d )`) while the graph satisfied that group through another choice (merged d), walk_final_graph_needs took the first branch the final db satisfies, counted c as needed and failed with Blocked. Portage's complete-mode _select_atoms_from_graph keeps the choice dep_zapdeps picks over the graph (in-digraph choices first), so c has no parent and is uninstalled.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d )"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/c"
+        },
+        "dev-libs/w-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d )"
+        }
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "USE": "",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "USE": ""
+        },
+        "dev-libs/w-1": {
+          "EAPI": "7",
+          "USE": "",
+          "RDEPEND": "|| ( dev-libs/c dev-libs/d )"
+        }
+      },
+      "world": [
+        "dev-libs/w"
+      ],
+      "args": [
+        "--deep",
+        "--update",
+        "dev-libs/a",
+        "dev-libs/e"
+      ]
+    }
   }
 ]
