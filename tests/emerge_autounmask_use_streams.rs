@@ -592,6 +592,36 @@ fn an_update_skips_the_installed_match_below_a_use_rejected_ebuild_without_autou
         stderr(dir.path(), &["-pu", "--autounmask-use=n", "dev-libs/App"]),
         unsatisfied
     );
+    // create_depgraph_params.py:64-68: `--binpkg-respect-use=y` makes
+    // autounmask_use "n" (autounmask_keep_use, and with --autounmask unset
+    // autounmask stays None), even under an explicit --autounmask=y.
+    assert_eq!(
+        stderr(
+            dir.path(),
+            &["-pu", "--binpkg-respect-use=y", "dev-libs/App"]
+        ),
+        unsatisfied
+    );
+    assert_eq!(
+        stderr(
+            dir.path(),
+            &[
+                "-pu",
+                "--autounmask=y",
+                "--binpkg-respect-use=y",
+                "dev-libs/App"
+            ]
+        ),
+        unsatisfied
+    );
+    // --binpkg-respect-use=n leaves autounmask_use alone.
+    assert_eq!(
+        stderr(
+            dir.path(),
+            &["-pu", "--binpkg-respect-use=n", "dev-libs/App"]
+        ),
+        ""
+    );
     // The autounmask level keeps the installed package beyond the depth.
     assert_eq!(stderr(dir.path(), &["-pu", "dev-libs/App"]), "");
     // Without --update, avoid_update returns the installed match.

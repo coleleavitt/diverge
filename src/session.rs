@@ -1072,6 +1072,7 @@ impl Session {
         {
             use_tokens.push("test".to_string());
         }
+        let autounmask = autounmask_params(&request.options);
         let mut params = ResolveParams::default()
             .with_eroot(&self.eroot)
             .with_arch(self.arch())
@@ -1134,14 +1135,14 @@ impl Session {
                 request.options.complete_graph_if_new_ver != crate::cli::YesNo::No,
                 request.options.rebuild_if_new_slot != crate::cli::YesNo::No,
             )
-            .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
-            .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
-            .with_autounmask_keep_masks(autounmask_keep_masks(&request.options))
+            .with_autounmask(autounmask.autounmask)
+            .with_autounmask_keep_keywords(autounmask.keep_keywords)
+            .with_autounmask_keep_masks(autounmask.keep_masks)
             .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
-            .with_autounmask_use_changes(
-                request.options.autounmask != crate::cli::YesNo::No
-                    && request.options.autounmask_use != crate::cli::YesNo::No,
-            )
+            // _autounmask_levels yields the USE level only when
+            // `_autounmask is True` and `not autounmask_keep_use`
+            // (depgraph.py:7492-7507).
+            .with_autounmask_use_changes(autounmask.autounmask && !autounmask.keep_use)
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -1583,10 +1584,10 @@ impl Session {
                     && !request.options.nodeps,
             );
         // need_config_change can only see USE changes autounmask records,
-        // which --autounmask=n / --autounmask-use=n turn off.
-        params.autounmask_halts_backtrack = !request.options.autounmask_backtrack.is_yes()
-            && request.options.autounmask != crate::cli::YesNo::No
-            && request.options.autounmask_use != crate::cli::YesNo::No;
+        // which autounmask_params turns off (--autounmask=n,
+        // --autounmask-use=n, --binpkg-respect-use=y).
+        params.autounmask_halts_backtrack =
+            !request.options.autounmask_backtrack.is_yes() && params.autounmask_use_changes;
         match policy_error {
             None => {}
             Some(error) => {
@@ -3798,9 +3799,8 @@ impl Session {
         let mut needed: Vec<NeededUseChange> = Vec::new();
         let mut overrides = crate::depgraph::UseChanges::new();
         let mut late: BTreeMap<String, crate::depgraph::LateUseChange> = BTreeMap::new();
-        if request.options.autounmask == crate::cli::YesNo::No
-            || request.options.autounmask_use == crate::cli::YesNo::No
-        {
+        let autounmask = autounmask_params(&request.options);
+        if !autounmask.autounmask || autounmask.keep_use {
             return (needed, overrides);
         }
         // The USE reruns continue the run that recorded the change, so they
@@ -6038,7 +6038,7 @@ impl Session {
         &self,
         request: &mut EmergeRequest,
     ) -> Result<Option<String>, SessionError> {
-        if request.options.autounmask == crate::cli::YesNo::No
+        if !autounmask_params(&request.options).autounmask
             || (!request.options.autounmask_write.is_yes()
                 && !request.options.autounmask_continue.is_yes())
             || is_empty_resume_request(request)
@@ -11297,30 +11297,84 @@ fn complete_graph_param(options: &EmergeOptions) -> bool {
         && !options.nodeps
 }
 
-/// create_depgraph_params' `autounmask_keep_keywords`: an explicit
-/// `--autounmask-keep-keywords` decides; left unset, keyword changes are only
-/// proposed under an explicit `--autounmask=y`. The default autounmask
-/// (no `--autounmask`, including `--autounmask-write`, `-only` and
-/// `-continue` on their own) only changes USE, so depgraph._autounmask_levels
-/// never yields its `allow_unstable_keywords` level.
-fn autounmask_keep_keywords(options: &EmergeOptions) -> bool {
-    match options.autounmask_keep_keywords {
-        crate::cli::YesNo::Yes => true,
-        crate::cli::YesNo::No => false,
-        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
-    }
+/// The autounmask params of create_depgraph_params
+/// (create_depgraph_params.py:47-95), the one place that decides them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutounmaskParams {
+    /// `myparams["autounmask"]`, depgraph's `_dynamic_config._autounmask`:
+    /// `_autounmask_levels` yields nothing unless it is True
+    /// (depgraph.py:7492-7493).
+    autounmask: bool,
+    /// `myparams["autounmask_keep_use"]`: no USE level (depgraph.py:7505).
+    keep_use: bool,
+    /// `myparams["autounmask_keep_keywords"]`.
+    keep_keywords: bool,
+    /// `myparams["autounmask_keep_masks"]`.
+    keep_masks: bool,
 }
 
-/// create_depgraph_params' `autounmask_keep_masks`, decided like
-/// [`autounmask_keep_keywords`]: an explicit `--autounmask-keep-masks`
-/// decides; left unset, package.mask changes (the `allow_package_masks`
-/// levels of depgraph._autounmask_levels) are only proposed under an
-/// explicit `--autounmask=y`.
-fn autounmask_keep_masks(options: &EmergeOptions) -> bool {
-    match options.autounmask_keep_masks {
-        crate::cli::YesNo::Yes => true,
-        crate::cli::YesNo::No => false,
-        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
+/// create_depgraph_params.py:47-95, line by line:
+///
+/// ```python
+/// binpkg_respect_use = myopts.get("--binpkg-respect-use")
+/// ...
+/// autounmask = myopts.get("--autounmask")
+/// autounmask_license = myopts.get(
+///     "--autounmask-license", "y" if autounmask is True else "n")
+/// autounmask_use = ("n" if myparams.get("binpkg_respect_use") == "y"
+///                   else myopts.get("--autounmask-use"))
+/// if autounmask == "n":
+///     autounmask = False
+/// else:
+///     if autounmask is None:
+///         if autounmask_use in (None, "y"): autounmask = True
+///         if autounmask_license in ("y",): autounmask = True
+///         if autounmask_keep_keywords is None: autounmask_keep_keywords = True
+///         if autounmask_keep_masks is None: autounmask_keep_masks = True
+///     else:
+///         autounmask = True
+/// myparams["autounmask_keep_use"] = True if autounmask_use == "n" else False
+/// myparams["autounmask_keep_keywords"] = (
+///     False if autounmask_keep_keywords in (None, "n") else True)
+/// ```
+///
+/// parse_opts stores `--autounmask=y` as True (main.py:834-835), so
+/// `autounmask is True` is an explicit yes. `--binpkg-respect-use=y` thus
+/// turns autounmask's USE changes off, and, with `--autounmask` unset and no
+/// `--autounmask-license=y`, autounmask itself; the default autounmask
+/// (no `--autounmask`) never yields the keyword or package.mask levels.
+fn autounmask_params(options: &EmergeOptions) -> AutounmaskParams {
+    use crate::cli::YesNo;
+    let autounmask_license = match options.autounmask_license {
+        YesNo::Unset if options.autounmask.is_yes() => YesNo::Yes,
+        YesNo::Unset => YesNo::No,
+        value => value,
+    };
+    let autounmask_use = if options.binpkg_respect_use.is_yes() {
+        YesNo::No
+    } else {
+        options.autounmask_use
+    };
+    let mut keep_keywords = options.autounmask_keep_keywords;
+    let mut keep_masks = options.autounmask_keep_masks;
+    let autounmask = match options.autounmask {
+        YesNo::No => false,
+        YesNo::Yes => true,
+        YesNo::Unset => {
+            if keep_keywords == YesNo::Unset {
+                keep_keywords = YesNo::Yes;
+            }
+            if keep_masks == YesNo::Unset {
+                keep_masks = YesNo::Yes;
+            }
+            autounmask_use != YesNo::No || autounmask_license.is_yes()
+        }
+    };
+    AutounmaskParams {
+        autounmask,
+        keep_use: autounmask_use == YesNo::No,
+        keep_keywords: keep_keywords.is_yes(),
+        keep_masks: keep_masks.is_yes(),
     }
 }
 
