@@ -28,5 +28,10 @@
     "pattern": "\\.lines\\(\\)\\s*\\.any\\(\\|\\s*(\\w+)\\s*\\|\\s*\\1\\.starts_with\\(\"!!!\"\\)\\)",
     "paths": "src/",
     "message": "Do not decide exit status by scanning rendered output for '!!!' lines; non-failure '!!!' lines exist (e.g. news). Take the status from the structured report/Result."
+  },
+  {
+    "pattern": "[Nn]o measured input (takes|reaches|hits)",
+    "paths": "src/",
+    "message": "'No measured input takes that branch' is not a reason to skip it. Port the branch, or quote the exact Portage lines that keep it from running."
   }
 ]
