@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use crate::cli::EmergeRequest;
+use crate::dbapi::PackageDb;
 use crate::depgraph::ResolveParams;
 use crate::session::{Session, package_repr, pkg_use_display_with};
 use crate::slot_conflict::{
@@ -57,7 +58,9 @@ pub(crate) fn render_slot_collision_notice(
     graph: &ConflictGraph,
 ) -> String {
     let report = conflict_report(session, request, graph);
-    let mut out = render_conflict(session, request, params, graph, &report);
+    // The packages the depgraph chose from, binary packages included.
+    let available = session.resolver_available(request);
+    let mut out = render_conflict(session, &available, request, params, graph, &report);
     if let Some(explanation) = &report.explanation {
         out.push_str(&render_explanation(explanation));
         return out;
@@ -100,16 +103,23 @@ pub(crate) fn render_slot_collision_notice(
 /// `str(pkg)` with `pkg_use_display(pkg, myopts, modified_use=...)`.
 fn package_with_use(
     session: &Session,
+    available: &PackageDb,
     request: &EmergeRequest,
     params: &ResolveParams,
     graph: &ConflictGraph,
     package: &PackageInstance,
 ) -> String {
-    let repr = package_repr(session, &package.cpv, package.installed, !package.installed);
+    let repr = package_repr(
+        session,
+        available,
+        &package.cpv,
+        package.installed,
+        !package.installed,
+    );
     let metadata = if package.installed {
         session.installed.metadata(&package.cpv)
     } else {
-        session.available.metadata(&package.cpv)
+        available.metadata(&package.cpv)
     };
     let use_display = match (metadata, graph.packages.get(package)) {
         (Some(metadata), Some(info)) => pkg_use_display_with(
@@ -129,6 +139,7 @@ fn package_with_use(
 /// builds (`_emerge/resolver/slot_collision.py:241-726`).
 fn render_conflict(
     session: &Session,
+    available: &PackageDb,
     request: &EmergeRequest,
     params: &ResolveParams,
     graph: &ConflictGraph,
@@ -146,6 +157,7 @@ fn render_conflict(
             msg.push_str(indent);
             msg.push_str(&package_with_use(
                 session,
+                available,
                 request,
                 params,
                 graph,
@@ -160,7 +172,9 @@ fn render_conflict(
                 } => {
                     msg.push_str(" pulled in by\n");
                     for line in lines {
-                        render_parent_line(session, request, params, graph, &mut msg, line);
+                        render_parent_line(
+                            session, available, request, params, graph, &mut msg, line,
+                        );
                     }
                     if *selected == 0 {
                         msg.push_str(&format!(
@@ -190,7 +204,13 @@ fn render_conflict(
              !!! package(s) cannot be rebuilt for the reason(s) shown:\n\n",
         );
         for (package, reason) in &report.need_rebuild {
-            let repr = package_repr(session, &package.cpv, package.installed, !package.installed);
+            let repr = package_repr(
+                session,
+                available,
+                &package.cpv,
+                package.installed,
+                !package.installed,
+            );
             msg.push_str(&format!("{indent}{repr}: {reason}\n"));
         }
         msg.push('\n');
@@ -204,6 +224,7 @@ fn render_conflict(
 /// line under the parts `highlight_violations` colored.
 fn render_parent_line(
     session: &Session,
+    available: &PackageDb,
     request: &EmergeRequest,
     params: &ResolveParams,
     graph: &ConflictGraph,
@@ -216,7 +237,7 @@ fn render_parent_line(
         ParentLine::Atom { segments, parent } => {
             let parent = match parent {
                 ConflictParent::Package(package) => {
-                    package_with_use(session, request, params, graph, package)
+                    package_with_use(session, available, request, params, graph, package)
                 }
                 // `use_display = ""` for a SetArg, whose str is its `arg`.
                 ConflictParent::Argument(argument @ ArgumentParent::Set(_))

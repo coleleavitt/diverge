@@ -495,7 +495,8 @@ pub(crate) fn render_dropped_resume_tasks(
          !!! masking or unsatisfied dependencies:\n\n",
     );
     for task in dropped {
-        let package = package_repr(session, &task.cpv, false, true);
+        // The port's resume_depgraph rebuilds ebuild tasks only.
+        let package = package_repr(session, &session.available, &task.cpv, false, true);
         out.push_str(&format!("  {package} requires {}\n", task.atoms.join(", ")));
     }
     out.push('\n');
@@ -519,6 +520,7 @@ pub(crate) fn render_unsatisfied_resume(
         }
         let package = package_repr(
             session,
+            &session.available,
             &dep.parent.cpv,
             dep.parent.installed,
             !dep.parent.installed,
