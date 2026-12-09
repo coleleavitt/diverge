@@ -3,8 +3,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-use diverge::binrepo::{BinRepoError, acquire_package, load_binrepos};
-use diverge::gpkg::{Gpkg, GpkgCompression, GpkgSigningConfig};
+use diverge::binrepo::{acquire_package, load_binrepos};
+use diverge::gpkg::{Gpkg, GpkgCompression, GpkgError, GpkgSignaturePolicy, GpkgSigningConfig};
 use diverge::manifest::checksum_str;
 
 #[test]
@@ -207,17 +207,32 @@ fn configured_verification_accepts_trusted_upstream_openpgp_package() {
         ),
     ]);
     let untrusted_repos = load_binrepos(root.path(), root.path(), &untrusted_variables).unwrap();
-    let error = acquire_package(
+    // BinpkgFetcher and BinpkgVerifier check only the index's size and
+    // digests; Binpkg._unpack_metadata's gpkg._verify_binpkg checks the
+    // signature (Binpkg.py:347-349), where an untrusted key fails
+    // (_check_gpg_status, gpkg.py:590-612).
+    let fetched = acquire_package(
         &untrusted_repos,
         "app-misc/hello-1",
         &root.path().join("untrusted-pkgdir"),
     )
+    .unwrap()
+    .unwrap();
+    let error = Gpkg::verify_openpgp_with_policy(
+        &fs::read(fetched).unwrap(),
+        &untrusted_repos[0].gpg_verify_command,
+        &untrusted_home,
+        GpkgSignaturePolicy::Require,
+    )
     .unwrap_err();
-    assert!(matches!(error, BinRepoError::SignatureVerification(_)));
+    assert!(matches!(error, GpkgError::GpgRejected(_)), "{error}");
 }
 
 #[test]
-fn configured_verification_rejects_unsigned_package_before_cache_write() {
+fn configured_verification_rejects_an_unsigned_package_when_it_is_unpacked() {
+    if Command::new("gpg").arg("--version").output().is_err() {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let binhost = root.path().join("binhost");
     let relative = "app-misc/hello-1.gpkg.tar";
@@ -254,10 +269,28 @@ fn configured_verification_rejects_unsigned_package_before_cache_write() {
     let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
     let pkgdir = root.path().join("pkgdir");
 
-    let error = acquire_package(&repos, "app-misc/hello-1", &pkgdir).unwrap_err();
-
-    assert!(matches!(error, BinRepoError::SignatureVerification(_)));
-    assert!(!pkgdir.join(relative).exists());
+    // The fetch keeps the package (BinpkgFetcher, BinpkgVerifier); the
+    // unpack hands its unsigned Manifest to GnuPG, which finds no OpenPGP
+    // data (gpkg.py:1749-1761).
+    let fetched = acquire_package(&repos, "app-misc/hello-1", &pkgdir)
+        .unwrap()
+        .unwrap();
+    assert!(repos[0].verify_signature);
+    let gpg_home = root.path().join("gnupg");
+    fs::create_dir(&gpg_home).unwrap();
+    fs::set_permissions(&gpg_home, fs::Permissions::from_mode(0o700)).unwrap();
+    match Gpkg::verify_openpgp_with_policy(
+        &fs::read(fetched).unwrap(),
+        &repos[0].gpg_verify_command,
+        &gpg_home,
+        GpkgSignaturePolicy::Require,
+    ) {
+        Err(GpkgError::GpgRejected(lines)) => assert!(
+            lines.iter().any(|line| line.starts_with("[GNUPG:] NODATA")),
+            "{lines:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

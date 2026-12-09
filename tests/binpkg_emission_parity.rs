@@ -23,6 +23,7 @@ fn multi_instance_emission_generates_a_portage_packages_index() {
             ("TTL".to_string(), "600".to_string()),
             ("URI".to_string(), "https://binhost.invalid".to_string()),
         ]),
+        index_defaults: BTreeMap::new(),
     };
     let metadata = BTreeMap::from([
         ("CPV".to_string(), b"app-misc/hello-1".to_vec()),
@@ -66,10 +67,9 @@ fn multi_instance_emission_generates_a_portage_packages_index() {
     assert_eq!(index.packages.len(), 2);
     assert_eq!(index.packages[0].get("BUILD_ID"), Some("1"));
     assert_eq!(index.packages[1].get("BUILD_ID"), Some("2"));
-    assert_eq!(
-        index.packages[0].get("DESCRIPTION"),
-        Some("emitted package")
-    );
+    // bintree.inject's entry is the package's dbapi._aux_cache_keys
+    // metadata (bintree.py:95-124, 2274-2298), which has no DESCRIPTION.
+    assert_eq!(index.packages[0].get("DESCRIPTION"), None);
     assert!(pkgdir.join("Packages.gz").is_file());
 
     let script = r#"
@@ -89,7 +89,7 @@ for path, compressed in ((sys.argv[1], False), (sys.argv[2], True)):
     assert index.header["PACKAGES"] == "2"
     assert index.header["TTL"] == "600"
     assert [p["BUILD_ID"] for p in index.packages] == ["1", "2"]
-    assert index.packages[0]["DESCRIPTION"] == "emitted package"
+    assert "DESCRIPTION" not in index.packages[0]
     assert index.packages[1]["PATH"] == "app-misc/hello/hello-1-2.gpkg.tar"
 "#;
     run_portage_python(
@@ -101,9 +101,42 @@ for path, compressed in ((sys.argv[1], False), (sys.argv[2], True)):
     );
 }
 
+// bintree._update_pkgindex_header sets TTL only with a profile and
+// IUSE_IMPLICIT (bintree.py:2372-2392); without them the header keeps
+// VERSION alone.
 #[test]
 fn session_buildpkg_uses_multi_instance_emission_and_index_ttl() {
+    let without_profile = buildpkg_index(false);
+    assert_eq!(without_profile.header.get("TTL"), None);
+    assert_eq!(without_profile.packages.len(), 2);
+    let with_profile = buildpkg_index(true);
+    assert_eq!(
+        with_profile.header.get("TTL").map(String::as_str),
+        Some("900")
+    );
+    assert_eq!(
+        with_profile.header.get("PROFILE").map(String::as_str),
+        Some("default")
+    );
+    assert_eq!(with_profile.packages.len(), 2);
+}
+
+fn buildpkg_index(profile: bool) -> PackagesIndex {
     let root = tempfile::tempdir().unwrap();
+    if profile {
+        write(
+            &root
+                .path()
+                .join("var/db/repos/gentoo/profiles/default/make.defaults"),
+            b"IUSE_IMPLICIT=\"prefix\"\n",
+        );
+        fs::create_dir_all(root.path().join("etc/portage")).unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("var/db/repos/gentoo/profiles/default"),
+            root.path().join("etc/portage/make.profile"),
+        )
+        .unwrap();
+    }
     let repo = root.path().join("var/db/repos/gentoo");
     write(&repo.join("profiles/repo_name"), b"gentoo\n");
     write(
@@ -134,10 +167,7 @@ fn session_buildpkg_uses_multi_instance_emission_and_index_ttl() {
     let pkgdir = root.path().join("var/cache/binpkgs");
     assert!(pkgdir.join("app-misc/hello/hello-1-1.gpkg.tar").is_file());
     assert!(pkgdir.join("app-misc/hello/hello-1-2.gpkg.tar").is_file());
-    let index =
-        PackagesIndex::parse(&fs::read_to_string(pkgdir.join("Packages")).unwrap()).unwrap();
-    assert_eq!(index.header.get("TTL").map(String::as_str), Some("900"));
-    assert_eq!(index.packages.len(), 2);
+    PackagesIndex::parse(&fs::read_to_string(pkgdir.join("Packages")).unwrap()).unwrap()
 }
 
 #[derive(Default)]

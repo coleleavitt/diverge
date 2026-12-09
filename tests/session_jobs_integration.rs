@@ -438,7 +438,9 @@ fn foreground_merge_shows_the_phase_and_merge_output() {
     );
 
     let (stdout, status) = run_failing_build(root.path(), &["--oneshot", "app-misc/ok"]);
-    assert_eq!(status, None, "{stdout}");
+    // The merge decides the status itself: action_build returns the
+    // Scheduler's result, 0 for this merge.
+    assert_eq!(status, Some(0), "{stdout}");
     let image = root.path().join("var/tmp/portage/app-misc/ok-1/image");
     let pieces = [
         "\n\n>>> Emerging (1 of 1) app-misc/ok-1::gentoo".to_string(),
@@ -471,7 +473,9 @@ fn foreground_merge_shows_the_phase_and_merge_output() {
         root.path(),
         &["--quiet-build=y", "--oneshot", "app-misc/ok"],
     );
-    assert_eq!(status, None, "{stdout}");
+    // The merge decides the status itself: action_build returns the
+    // Scheduler's result, 0 for this merge.
+    assert_eq!(status, Some(0), "{stdout}");
     assert!(!stdout.contains("Final size"), "{stdout}");
     assert!(!stdout.contains("QA Notice"), "{stdout}");
     assert!(!stdout.contains("postinst-ran"), "{stdout}");
@@ -540,7 +544,9 @@ fn unowned_file_collision_is_reported_and_merged() {
     };
 
     let (stdout, status) = run_failing_build(root.path(), &["--oneshot", "app-misc/ok"]);
-    assert_eq!(status, None, "{stdout}");
+    // The merge decides the status itself: action_build returns the
+    // Scheduler's result, 0 for this merge.
+    assert_eq!(status, Some(0), "{stdout}");
     let installing = stdout
         .find(">>> Installing (1 of 1) app-misc/ok-1::gentoo\n")
         .unwrap_or_else(|| panic!("{stdout}"));

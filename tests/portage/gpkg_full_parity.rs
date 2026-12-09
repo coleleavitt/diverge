@@ -282,15 +282,20 @@ fn signature_policy_enforces_missing_invalid_unknown_and_untrusted_failures() {
         image_tar(),
     );
     let unsigned = package.encode();
-    assert!(matches!(
-        Gpkg::verify_openpgp_with_policy(
-            &unsigned,
-            verify_command,
-            &signing_home,
-            GpkgSignaturePolicy::Require,
+    // _verify_binpkg hands an unsigned Manifest to GnuPG when signatures are
+    // requested (gpkg.py:1749-1761), which finds no OpenPGP data in it.
+    match Gpkg::verify_openpgp_with_policy(
+        &unsigned,
+        verify_command,
+        &signing_home,
+        GpkgSignaturePolicy::Require,
+    ) {
+        Err(GpkgError::GpgRejected(lines)) => assert!(
+            lines.iter().any(|line| line.starts_with("[GNUPG:] NODATA")),
+            "{lines:?}"
         ),
-        Err(GpkgError::MissingSignature(_))
-    ));
+        other => panic!("{other:?}"),
+    }
     Gpkg::verify_openpgp_with_policy(
         &unsigned,
         verify_command,
@@ -328,20 +333,20 @@ fn signature_policy_enforces_missing_invalid_unknown_and_untrusted_failures() {
     invalid_manifest[manifest_data + 5] ^= 1;
     assert!(matches!(
         Gpkg::verify_openpgp(&invalid_manifest, verify_command, &signing_home),
-        Err(GpkgError::InvalidSignature(_))
+        Err(GpkgError::GpgRejected(_))
     ));
 
     let unknown_home = gpg_home(temp.path(), "unknown");
     assert!(matches!(
         Gpkg::verify_openpgp(&signed, verify_command, &unknown_home),
-        Err(GpkgError::InvalidSignature(_))
+        Err(GpkgError::GpgRejected(_))
     ));
 
     let untrusted_home = gpg_home(temp.path(), "untrusted");
     import_public_key(&signing_home, &untrusted_home, &fingerprint);
     assert!(matches!(
         Gpkg::verify_openpgp(&signed, verify_command, &untrusted_home),
-        Err(GpkgError::InvalidSignature(_))
+        Err(GpkgError::GpgRejected(_))
     ));
 
     let ranged = Gpkg::metadata_from_range_fetch(
@@ -350,7 +355,7 @@ fn signature_policy_enforces_missing_invalid_unknown_and_untrusted_failures() {
         &unknown_home,
         GpkgSignaturePolicy::Require,
     );
-    assert!(matches!(ranged, Err(GpkgError::InvalidSignature(_))));
+    assert!(matches!(ranged, Err(GpkgError::GpgRejected(_))));
 
     let package_path = temp.path().join("signed.gpkg.tar");
     fs::write(&package_path, &signed).unwrap();

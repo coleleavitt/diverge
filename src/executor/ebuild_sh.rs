@@ -1722,7 +1722,49 @@ __diverge_phase_with_hooks() {
 	__diverge_phase_call "post_${phase}" || return $?
 	# phase-functions.sh:673-729: __dyn_install records the sizes of
 	# WORKDIR and D after post_src_install.
-	[[ ${phase} != src_install ]] || __diverge_install_sizes
+	[[ ${phase} != src_install ]] || { __diverge_install_sizes && __diverge_install_build_info; }
+}
+# phase-functions.sh:731-784, as written: __dyn_install stores these
+# variables in build-info for the binary package and the vdb. The saved
+# environment (environment.bz2) is written by the driver from ${T}/environment.
+__diverge_install_build_info() {
+	mkdir -p -- "${PORTAGE_BUILDDIR}"/build-info || die "could not create build-info"
+	(
+		cd "${PORTAGE_BUILDDIR}"/build-info || die
+		set -f
+		local f x
+		IFS=$' \t\n\r'
+		for f in CATEGORY DEFINED_PHASES FEATURES INHERITED IUSE \
+			PF PKGUSE SLOT KEYWORDS HOMEPAGE DESCRIPTION \
+			ASFLAGS CBUILD CC CFLAGS CHOST CTARGET CXX \
+			CXXFLAGS EXTRA_ECONF EXTRA_EINSTALL EXTRA_MAKE \
+			LDFLAGS LIBCFLAGS LIBCXXFLAGS QA_CONFIGURE_OPTIONS \
+			QA_DESKTOP_FILE QA_PREBUILT PROVIDES_EXCLUDE REQUIRES_EXCLUDE \
+			PKG_INSTALL_MASK; do
+			# Collapse whitespace into single spaces.
+			printf -v x '%s ' ${!f}
+			x=${x% }
+			[[ -n ${x} ]] && echo "${x}" > ${f}
+		done
+		# whitespace preserved
+		for f in QA_AM_MAINTAINER_MODE ; do
+			[[ -n ${!f} ]] && echo "${!f}" > ${f}
+		done
+		echo "${USE}"       > USE
+		echo "${EAPI:-0}"   > EAPI
+		# ___eapi_has_prefix_variables: every EAPI but 0, 1 and 2.
+		if [[ ${EAPI:-0} != [012] && -n ${EPREFIX} ]]; then
+			echo "${EPREFIX}" > EPREFIX
+		fi
+		set +f
+		cp "${EBUILD}" "${PF}.ebuild"
+		[[ -n "${PORTAGE_REPO_NAME}" ]]  && echo "${PORTAGE_REPO_NAME}" > repository
+		[[ -n ${PORTAGE_REPO_REVISIONS} ]] && echo "${PORTAGE_REPO_REVISIONS}" > REPO_REVISIONS
+		if contains_word nostrip "${FEATURES} ${PORTAGE_RESTRICT}" || contains_word strip "${PORTAGE_RESTRICT}"; then
+			: >> DEBUGBUILD
+		fi
+		true
+	) || die "could not write build-info"
 }
 # phase-functions.sh:676-729, as written.
 __diverge_install_sizes() {

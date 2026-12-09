@@ -844,9 +844,11 @@ fn session_selects_requested_build_id_across_multiple_binhosts() {
         fs::read_to_string(root.path().join("usr/share/binhost")).unwrap(),
         "host-two\n"
     );
+    // Without PORTAGE_BINHOST the fetched package stays in the binhost's
+    // own cache location (binrepo/config.py:161-168, bintree.getname).
     assert!(
         root.path()
-            .join("var/cache/binpkgs/app-misc/binhost/binhost-1-2.gpkg.tar")
+            .join("var/cache/binhost/two/app-misc/binhost/binhost-1-2.gpkg.tar")
             .is_file()
     );
 }

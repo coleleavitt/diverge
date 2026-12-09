@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::binrepo::{
+    BinRepoError,
     BinaryRepositoryPolicy,
     BinarySelectionInput,
     BinpkgEmitOptions,
@@ -11,12 +12,12 @@ use crate::binrepo::{
     acquire_selected_package_with_refresh,
     emit_gpkg,
     emit_tbz2,
-    indexed_package_candidates,
     load_binrepos,
+    load_repository_index,
 };
 use crate::dbapi::PackageMetadata;
 use crate::depgraph::BinaryPackageCandidate;
-use crate::gpkg::{Gpkg, GpkgCompression, GpkgSignaturePolicy, GpkgSigningConfig};
+use crate::gpkg::{Gpkg, GpkgCompression, GpkgError, GpkgSignaturePolicy, GpkgSigningConfig};
 use crate::session::{Session, SessionError};
 use crate::session_binpkg_archive::{
     image_archive,
@@ -44,27 +45,38 @@ impl BinpkgFormat {
     }
 }
 
-pub fn write_binary_package(
-    session: &Session,
-    cpv: &str,
-    image: &Path,
-) -> Result<PathBuf, SessionError> {
-    write_binary_package_with_format(session, cpv, image, None)
-}
-
+/// Packs `image` into PKGDIR. The metadata is `build_info`'s files, as
+/// __dyn_package hands PORTAGE_BUILDDIR/build-info to xpak-helper.py
+/// recompose or gpkg-helper.py compress (misc-functions.sh:597-645); an
+/// image no build produced gets metadata from the package's ebuild.
 pub(crate) fn write_binary_package_with_format(
     session: &Session,
     cpv: &str,
     image: &Path,
     requested_format: Option<&str>,
+    build_info: Option<&Path>,
 ) -> Result<PathBuf, SessionError> {
-    match selected_format(session, requested_format)? {
-        BinpkgFormat::Gpkg => {
+    let format = selected_format(session, requested_format)?;
+    let built_metadata = match build_info {
+        Some(build_info) => crate::session_build_info::read_build_info(build_info)?,
+        None => None,
+    };
+    let metadata = || {
+        built_metadata.clone().unwrap_or_else(|| {
             let mut metadata = metadata_map(session, cpv);
-            metadata.insert("BINPKG_FORMAT".to_string(), b"gpkg".to_vec());
+            let name: &[u8] = match format {
+                BinpkgFormat::Gpkg => b"gpkg",
+                BinpkgFormat::Xpak => b"xpak",
+            };
+            metadata.insert("BINPKG_FORMAT".to_string(), name.to_vec());
+            metadata
+        })
+    };
+    match format {
+        BinpkgFormat::Gpkg => {
             let emitted = emit_gpkg(
                 &pkgdir_path(session),
-                Gpkg::new(metadata, image_archive(image)?),
+                Gpkg::new(metadata(), image_archive(image)?),
                 &emit_options(session, BinpkgFormat::Gpkg)?,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
@@ -76,8 +88,6 @@ pub(crate) fn write_binary_package_with_format(
                     "binpkg-signing requires BINPKG_FORMAT=gpkg".to_string(),
                 ));
             }
-            let mut metadata = metadata_map(session, cpv);
-            metadata.insert("BINPKG_FORMAT".to_string(), b"xpak".to_vec());
             let compression = Tbz2Compression::from_name(
                 session
                     .variables
@@ -87,7 +97,7 @@ pub(crate) fn write_binary_package_with_format(
             )
             .map_err(|err| SessionError::Config(err.to_string()))?;
             let package = Tbz2::new(
-                metadata,
+                metadata(),
                 xpak_image_archive(image, feature_enabled(session, "xattr"))?,
             );
             let emitted = emit_tbz2(
@@ -107,7 +117,7 @@ pub(crate) fn extract_selected_binary_package(
     input: BinarySelectionInput<'_>,
     policy: BinaryRepositoryPolicy,
     allow_remote: bool,
-) -> Result<Option<PathBuf>, SessionError> {
+) -> Result<Option<ExtractedBinary>, SessionError> {
     let local = local_package_path_selected(session, input, policy)?;
     let (path, signature_policy) = if let Some(local) = local {
         (local, policy.signature)
@@ -151,18 +161,14 @@ pub(crate) fn extract_selected_binary_package(
     };
     let bytes = std::fs::read(&path)
         .map_err(|err| SessionError::Io(format!("{}: {err}", path.display())))?;
-    let (archive, xpak) = if Tbz2::is_format(&bytes) {
+    let (archive, metadata, xpak) = if Tbz2::is_format(&bytes) {
         if signature_policy == GpkgSignaturePolicy::Require {
             return Err(SessionError::Io(
                 "signed binary packages require gpkg format".to_string(),
             ));
         }
-        (
-            Tbz2::decode(&bytes)
-                .map_err(|err| SessionError::Io(err.to_string()))?
-                .image,
-            true,
-        )
+        let package = Tbz2::decode(&bytes).map_err(|err| SessionError::Io(err.to_string()))?;
+        (package.image, package.metadata, true)
     } else {
         let command = session
             .variables
@@ -174,10 +180,25 @@ pub(crate) fn extract_selected_binary_package(
             .get("BINPKG_GPG_VERIFY_GPG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| session.config_root.join("etc/portage/gnupg"));
-        Gpkg::verify_openpgp_with_policy(&bytes, command, &home, signature_policy)
-            .map_err(|err| SessionError::Io(err.to_string()))?;
-        let gpkg = Gpkg::decode(&bytes).map_err(|err| SessionError::Io(err.to_string()))?;
-        (gpkg.image, false)
+        // Binpkg._unpack_metadata's bintree.dbapi.unpack_metadata verifies
+        // the gpkg (gpkg._verify_binpkg); an exception there makes the
+        // package unusable (Binpkg.py:458-470).
+        let verified = Gpkg::verify_openpgp_with_policy(&bytes, command, &home, signature_policy)
+            .and_then(|()| Gpkg::decode(&bytes));
+        match verified {
+            Ok(gpkg) => (gpkg.image, gpkg.metadata, false),
+            Err(error) => {
+                let stderr = match &error {
+                    GpkgError::GpgRejected(lines) => show_gpg_error(session, lines),
+                    _ => String::new(),
+                };
+                return Ok(Some(ExtractedBinary::Unusable(BinpkgUnusable {
+                    path,
+                    error: error.to_string(),
+                    stderr,
+                })));
+            }
+        }
     };
     let image = extracted_image_path(session, input.cpv)?;
     match std::fs::remove_dir_all(&image) {
@@ -204,7 +225,125 @@ pub(crate) fn extract_selected_binary_package(
         let _ = std::fs::remove_dir_all(&image);
         return Err(error);
     }
-    Ok(Some(image))
+    let build_info = image.with_file_name("build-info");
+    let metadata = unpack_metadata(&build_info, input.cpv, metadata)?;
+    Ok(Some(ExtractedBinary::Image(BinaryImage {
+        image,
+        ebuild: build_info.join(format!(
+            "{}.ebuild",
+            input.cpv.split_once('/').map_or(input.cpv, |(_, pf)| pf)
+        )),
+        metadata,
+    })))
+}
+
+/// Binpkg._unpack_metadata (Binpkg.py:327-373): the package's metadata
+/// files into its build-info directory, with CATEGORY and PF from the cpv
+/// when it lacks them; read back as the package's metadata, which the
+/// phases and the installed package's vdb entry use.
+fn unpack_metadata(
+    build_info: &Path,
+    cpv: &str,
+    metadata: BTreeMap<String, Vec<u8>>,
+) -> Result<crate::dbapi::PackageMetadata, SessionError> {
+    let io_error =
+        |path: &Path, err: std::io::Error| SessionError::Io(format!("{}: {err}", path.display()));
+    match std::fs::remove_dir_all(build_info) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_error(build_info, err)),
+    }
+    std::fs::create_dir_all(build_info).map_err(|err| io_error(build_info, err))?;
+    for (key, value) in &metadata {
+        if key.is_empty() || key.contains('/') || key == "." || key == ".." {
+            return Err(SessionError::Io(format!(
+                "unsafe binary package metadata key '{key}'"
+            )));
+        }
+        let path = build_info.join(key);
+        std::fs::write(&path, value).map_err(|err| io_error(&path, err))?;
+    }
+    let (category, pf) = cpv
+        .split_once('/')
+        .ok_or_else(|| SessionError::Config(format!("invalid cpv '{cpv}'")))?;
+    for (key, value) in [("CATEGORY", category), ("PF", pf)] {
+        let empty = metadata
+            .get(key)
+            .is_none_or(|stored| String::from_utf8_lossy(stored).trim().is_empty());
+        if empty {
+            let path = build_info.join(key);
+            std::fs::write(&path, format!("{value}\n")).map_err(|err| io_error(&path, err))?;
+        }
+    }
+    Ok(crate::vardb::read_package_dir(build_info))
+}
+
+/// A usable binary package, unpacked: its image, the ebuild its phases
+/// run (build-info/<PF>.ebuild, Binpkg.py:81-83) and its metadata.
+pub(crate) struct BinaryImage {
+    pub(crate) image: PathBuf,
+    pub(crate) ebuild: PathBuf,
+    pub(crate) metadata: crate::dbapi::PackageMetadata,
+}
+
+/// What Binpkg got from a selected binary package.
+pub(crate) enum ExtractedBinary {
+    /// Its image and metadata, unpacked.
+    Image(BinaryImage),
+    /// It failed verification.
+    Unusable(BinpkgUnusable),
+}
+
+/// A binary package Binpkg._unpack_metadata could not use: the task
+/// fails with "!!! Error extracting '<path>', <error>" in its log
+/// (Binpkg.py:458-470), after what gpkg's checksum_helper wrote to stderr.
+pub(crate) struct BinpkgUnusable {
+    pub(crate) path: PathBuf,
+    pub(crate) error: String,
+    pub(crate) stderr: String,
+}
+
+/// checksum_helper.show_gpg_error for a verification (gpkg.py:540-588):
+/// a summary when exactly one known status explains the failure, then
+/// GnuPG's raw output, each line through EOutput.eerror (" * " on stderr).
+fn show_gpg_error(session: &Session, gpg_error_lines: &[String]) -> String {
+    let trust_helper = session
+        .variables
+        .get("PORTAGE_TRUST_HELPER")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let trust_helper_msg = [
+        "\tPossible fix:".to_string(),
+        format!("\tTry running '{trust_helper}', i.e., $PORTAGE_TRUST_HELPER, as root"),
+    ];
+    // `re.match` anchors at the start of each line.
+    let matches = |prefix: &str| gpg_error_lines.iter().any(|line| line.starts_with(prefix));
+    let mut errors = 0;
+    let mut error_summaries = Vec::new();
+    if matches("[GNUPG:] NODATA") {
+        errors += 1;
+        error_summaries.push("binpkg appears unsigned (missing any signature)".to_string());
+    }
+    if matches("[GNUPG:] NO_PUBKEY") {
+        errors += 1;
+        error_summaries.push("binpkg signed with at least one unknown key.".to_string());
+        error_summaries.extend(trust_helper_msg.clone());
+    }
+    if matches("[GNUPG:] TRUST_UNDEFINED") {
+        errors += 1;
+        error_summaries.push("binpkg signed with a known key of undefined trust.".to_string());
+        error_summaries.extend(trust_helper_msg);
+    }
+    if errors != 1 {
+        error_summaries = vec!["(none available)".to_string()];
+    }
+    let mut msg = vec!["Binary package is not usable (verification failed):".to_string()];
+    msg.push(" Summary:".to_string());
+    msg.extend(error_summaries.iter().map(|line| format!("\t{line}")));
+    msg.push(String::new());
+    msg.push(" Raw GnuPG output:".to_string());
+    msg.extend(gpg_error_lines.iter().map(|line| format!("\t{line}")));
+    msg.iter().map(|line| format!(" * {line}\n")).collect()
 }
 
 fn repository_signature_policy(
@@ -285,13 +424,31 @@ pub(crate) fn local_package_path_selected(
     Ok(None)
 }
 
+/// What bintree.populate found: the binary package candidates, and the
+/// warnings it wrote while reading PKGDIR's and the binhosts' indexes.
+pub(crate) struct BinaryCandidates {
+    pub(crate) packages: Vec<BinaryPackageCandidate>,
+    pub(crate) warnings: String,
+}
+
+/// bintree.populate: PKGDIR's packages (_populate_local), then with
+/// `include_remote` each binhost's (_populate_remote_repo).
+///
+/// With FEATURES binpkg-request-signature (`signature` Require) XPAK
+/// packages are left out, locally with "Local XPAK packages are ignored
+/// ..." once (bintree.py:992-998, 1023-1033, 1065-1075); a binhost also
+/// leaves them out when its binrepos.conf sets verify-signature
+/// (gpkg_only, :1395), skipping first a remote instance whose instance key
+/// a local package has (:1832-1835), then warning once per binhost
+/// (:1837-1859).
 pub(crate) fn binary_candidates(
     session: &Session,
     include_remote: bool,
     signature: GpkgSignaturePolicy,
-) -> Result<Vec<BinaryPackageCandidate>, SessionError> {
-    let mut candidates = Vec::new();
-    let packages = match std::fs::read_to_string(pkgdir_path(session).join("Packages")) {
+) -> Result<BinaryCandidates, SessionError> {
+    let request_signature = signature == GpkgSignaturePolicy::Require;
+    let mut warnings = String::new();
+    let local = match std::fs::read_to_string(pkgdir_path(session).join("Packages")) {
         Ok(text) => {
             PackagesIndex::parse(&text)
                 .map_err(|error| SessionError::Io(error.to_string()))?
@@ -300,30 +457,81 @@ pub(crate) fn binary_candidates(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(SessionError::Io(error.to_string())),
     };
-    candidates.extend(binary_candidates_from_entries(packages, false, signature));
+    let (local, ignored): (Vec<_>, Vec<_>) = local.into_iter().partition(|entry| {
+        !request_signature
+            || entry
+                .get("PATH")
+                .is_some_and(|path| path.ends_with(".gpkg.tar"))
+    });
+    if !ignored.is_empty() {
+        warnings.push_str("Local XPAK packages are ignored due to 'binpkg-request-signature'.\n");
+    }
+    let local_keys: HashSet<_> = local.iter().map(instance_key).collect();
+    let mut packages = binary_candidates_from_entries(local, false);
     if include_remote {
         let repos = load_binrepos(&session.config_root, &session.eroot, &session.variables)
             .map_err(|error| SessionError::Config(error.to_string()))?;
-        let packages = indexed_package_candidates(&repos, IndexRefresh::IfExpired)
-            .map_err(|error| SessionError::Io(error.to_string()))?;
-        candidates.extend(binary_candidates_from_entries(packages, true, signature));
+        let mut remote = Vec::new();
+        let mut first_error = None;
+        for repo in &repos {
+            let index = match load_repository_index(repo, IndexRefresh::IfExpired) {
+                Ok(index) => index,
+                Err(BinRepoError::NotFound(_)) => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let gpkg_only = request_signature || repo.verify_signature;
+            let base_uri = index.header.get("URI").unwrap_or(&repo.sync_uri);
+            let mut warned = false;
+            for entry in index.packages {
+                if local_keys.contains(&instance_key(&entry)) {
+                    continue;
+                }
+                if gpkg_only {
+                    let path = entry.get("PATH").unwrap_or_default();
+                    // get_binpkg_format(path, remote=True) (binpkg.py:13-27).
+                    if !path.ends_with(".gpkg.tar") {
+                        if !path.ends_with(".tbz2") && !path.ends_with(".xpak") {
+                            warnings.push_str(&format!(
+                                "Unsupported binary package format from '{path}'\n"
+                            ));
+                        } else if !warned {
+                            warnings.push_str(&format!(
+                                "[{}] Remote XPAK binpkgs in '{base_uri}' ignored: signatures are missing (FEATURES=binpkg-request-signature or verify-signature in binrepos.conf).\n",
+                                repo.name
+                            ));
+                            warned = true;
+                        }
+                        continue;
+                    }
+                }
+                remote.push(entry);
+            }
+        }
+        if remote.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(SessionError::Io(error.to_string()));
+        }
+        packages.extend(binary_candidates_from_entries(remote, true));
     }
-    Ok(candidates)
+    Ok(BinaryCandidates { packages, warnings })
+}
+
+/// fakedbapi._instance_key_multi_instance (dbapi/virtual.py:53-55):
+/// (cpv, build_id, file_size, build_time, mtime).
+fn instance_key(entry: &PackageEntry) -> [Option<String>; 5] {
+    ["CPV", "BUILD_ID", "SIZE", "BUILD_TIME", "MTIME"].map(|key| entry.get(key).map(str::to_string))
 }
 
 fn binary_candidates_from_entries(
     entries: Vec<PackageEntry>,
     remote: bool,
-    signature: GpkgSignaturePolicy,
 ) -> Vec<BinaryPackageCandidate> {
     entries
         .into_iter()
-        .filter(|entry| {
-            signature != GpkgSignaturePolicy::Require
-                || entry
-                    .get("PATH")
-                    .is_some_and(|path| !path.ends_with(".tbz2") && !path.ends_with(".xpak"))
-        })
         .filter_map(|entry| {
             let cpv = entry.get("CPV")?.to_string();
             Some(BinaryPackageCandidate::new(cpv, entry_metadata(&entry)).with_remote(remote))
@@ -415,42 +623,84 @@ fn emit_options(
     } else {
         None
     };
+    // bintree._update_pkgindex_header (bintree.py:2360-2412): without a
+    // profile or IUSE_IMPLICIT the header keeps what it holds (and VERSION);
+    // else PROFILE, VERSION, URI and TTL, the settings it publishes and the
+    // USE_EXPAND_VALUES_* of USE_EXPAND_IMPLICIT, each dropped when empty
+    // (an empty value here removes the key).
     let mut index_header = BTreeMap::new();
-    for key in [
-        "ACCEPT_KEYWORDS",
-        "ACCEPT_LICENSE",
-        "ACCEPT_PROPERTIES",
-        "ACCEPT_RESTRICT",
-        "CBUILD",
-        "CHOST",
-        "CONFIG_PROTECT",
-        "CONFIG_PROTECT_MASK",
-        "FEATURES",
-        "GENTOO_MIRRORS",
-        "INSTALL_MASK",
-        "IUSE_IMPLICIT",
-        "USE",
-        "USE_EXPAND",
-        "USE_EXPAND_HIDDEN",
-        "USE_EXPAND_IMPLICIT",
-        "USE_EXPAND_UNPREFIXED",
-    ] {
-        if let Some(value) = session.variables.get(key).filter(|value| !value.is_empty()) {
-            index_header.insert(key.to_string(), value.clone());
+    let profile = ["etc/portage/make.profile", "etc/make.profile"]
+        .iter()
+        .map(|relative| session.config_root.join(relative))
+        .find(|path| path.exists());
+    if let Some(profile) = profile.filter(|_| session.variables.contains_key("IUSE_IMPLICIT")) {
+        let profile = std::fs::canonicalize(&profile).unwrap_or(profile);
+        let portdir = session
+            .variables
+            .get("PORTDIR")
+            .map(PathBuf::from)
+            .or_else(|| session.repos.first().map(|repo| repo.location.clone()));
+        let profiles_base = portdir.map(|portdir| {
+            std::fs::canonicalize(&portdir)
+                .unwrap_or(portdir)
+                .join("profiles")
+        });
+        let relative = profiles_base
+            .as_deref()
+            .and_then(|base| profile.strip_prefix(base).ok())
+            .unwrap_or(&profile);
+        index_header.insert(
+            "PROFILE".to_string(),
+            relative.to_string_lossy().into_owned(),
+        );
+        index_header.insert("VERSION".to_string(), "0".to_string());
+        let value = |key: &str| session.variables.get(key).cloned().unwrap_or_default();
+        index_header.insert("URI".to_string(), value("PORTAGE_BINHOST_HEADER_URI"));
+        index_header.insert("TTL".to_string(), value("PORTAGE_BINHOST_TTL"));
+        let use_expand_implicit = value("USE_EXPAND_IMPLICIT");
+        let use_expand_unprefixed = value("USE_EXPAND_UNPREFIXED");
+        for key in [
+            "ACCEPT_KEYWORDS",
+            "ACCEPT_LICENSE",
+            "ACCEPT_PROPERTIES",
+            "ACCEPT_RESTRICT",
+            "CBUILD",
+            "CONFIG_PROTECT",
+            "CONFIG_PROTECT_MASK",
+            "FEATURES",
+            "GENTOO_MIRRORS",
+            "INSTALL_MASK",
+            "IUSE_IMPLICIT",
+            "USE",
+            "USE_EXPAND",
+            "USE_EXPAND_HIDDEN",
+            "USE_EXPAND_IMPLICIT",
+            "USE_EXPAND_UNPREFIXED",
+        ]
+        .into_iter()
+        .chain(use_expand_implicit.split_whitespace())
+        .chain(use_expand_unprefixed.split_whitespace())
+        {
+            index_header.insert(key.to_string(), value(key));
+        }
+        for key in use_expand_implicit.split_whitespace() {
+            let key = format!("USE_EXPAND_VALUES_{key}");
+            index_header.insert(key.clone(), value(&key));
         }
     }
-    if let Some(uri) = session.variables.get("PORTAGE_BINHOST_HEADER_URI") {
-        index_header.insert("URI".to_string(), uri.clone());
-    }
-    if let Some(ttl) = session.variables.get("PORTAGE_BINHOST_TTL") {
-        index_header.insert("TTL".to_string(), ttl.clone());
-    }
+    // _pkgindex_default_header_data (bintree.py:617-620): a new index's CHOST.
+    let index_defaults = BTreeMap::from([(
+        "CHOST".to_string(),
+        session.variables.get("CHOST").cloned().unwrap_or_default(),
+    )]);
+
     Ok(BinpkgEmitOptions {
         compression,
         multi_instance: feature_enabled(session, "binpkg-multi-instance"),
         compress_index: feature_enabled(session, "compress-index"),
         signing,
         index_header,
+        index_defaults,
     })
 }
 
@@ -647,9 +897,14 @@ mod tests {
         write(&image.join("usr/bin/hello"), b"hello\n");
         let session = Session::load(root, root).unwrap();
 
-        let package =
-            write_binary_package_with_format(&session, "app-misc/hello-1", &image, Some("xpak"))
-                .unwrap();
+        let package = write_binary_package_with_format(
+            &session,
+            "app-misc/hello-1",
+            &image,
+            Some("xpak"),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             package.extension().and_then(|value| value.to_str()),
@@ -667,11 +922,13 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let extracted = extract_selected_binary_package(&session, input, policy, true)
-            .unwrap()
-            .unwrap();
+        let Some(ExtractedBinary::Image(extracted)) =
+            extract_selected_binary_package(&session, input, policy, true).unwrap()
+        else {
+            panic!("the package was not extracted");
+        };
         assert_eq!(
-            std::fs::read(extracted.join("usr/bin/hello")).unwrap(),
+            std::fs::read(extracted.image.join("usr/bin/hello")).unwrap(),
             b"hello\n"
         );
     }
@@ -711,17 +968,16 @@ mod tests {
             BinaryPackageRole::Argument,
             EbuildAvailability::Visible,
         );
-        let error = extract_selected_binary_package(
-            &session,
-            input,
-            BinaryRepositoryPolicy::default(),
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("signature missing for 'Manifest'")
+        // Any `.sig` member makes _verify_binpkg hand the Manifest to GnuPG
+        // (gpkg.py:1717-1761), and an unsigned one fails there.
+        assert_eq!(
+            unusable_error(extract_selected_binary_package(
+                &session,
+                input,
+                BinaryRepositoryPolicy::default(),
+                false,
+            )),
+            "GnuPG verification failed"
         );
 
         let extracted = extract_selected_binary_package(
@@ -733,28 +989,38 @@ mod tests {
             },
             false,
         )
-        .unwrap()
         .unwrap();
+        let Some(ExtractedBinary::Image(extracted)) = extracted else {
+            panic!("the package was not extracted");
+        };
         assert_eq!(
-            std::fs::read(extracted.join("usr/bin/hello")).unwrap(),
+            std::fs::read(extracted.image.join("usr/bin/hello")).unwrap(),
             b"hello\n"
         );
 
-        let error = extract_selected_binary_package(
-            &session,
-            input,
-            BinaryRepositoryPolicy {
-                signature: GpkgSignaturePolicy::Require,
-                ..BinaryRepositoryPolicy::default()
-            },
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("signature missing for 'Manifest'")
+        assert_eq!(
+            unusable_error(extract_selected_binary_package(
+                &session,
+                input,
+                BinaryRepositoryPolicy {
+                    signature: GpkgSignaturePolicy::Require,
+                    ..BinaryRepositoryPolicy::default()
+                },
+                false,
+            )),
+            "GnuPG verification failed"
         );
+    }
+
+    fn unusable_error(extracted: Result<Option<ExtractedBinary>, SessionError>) -> String {
+        match extracted {
+            Ok(Some(ExtractedBinary::Unusable(unusable))) => unusable.error,
+            Ok(Some(ExtractedBinary::Image(binary))) => {
+                panic!("extracted {}", binary.image.display())
+            }
+            Ok(None) => panic!("no package"),
+            Err(error) => panic!("{error}"),
+        }
     }
 
     #[test]
@@ -779,7 +1045,7 @@ mod tests {
         assert!(
             strict_default
                 .to_string()
-                .contains("signature missing for 'Manifest'")
+                .contains("GnuPG verification failed")
         );
         assert_eq!(
             extract_remote_package(&untrusted, true, GpkgSignaturePolicy::Ignore).unwrap(),
@@ -789,18 +1055,10 @@ mod tests {
         let required =
             extract_remote_package(&unsigned, true, GpkgSignaturePolicy::VerifyIfPresent)
                 .unwrap_err();
-        assert!(
-            required
-                .to_string()
-                .contains("signature missing for 'Manifest'")
-        );
+        assert!(required.to_string().contains("GnuPG verification failed"));
         let overridden =
             extract_remote_package(&unsigned, false, GpkgSignaturePolicy::Require).unwrap_err();
-        assert!(
-            overridden
-                .to_string()
-                .contains("signature missing for 'Manifest'")
-        );
+        assert!(overridden.to_string().contains("GnuPG verification failed"));
     }
 
     fn extract_remote_package(
@@ -862,7 +1120,11 @@ mod tests {
             true,
         )?
         .ok_or_else(|| SessionError::Io("remote package was not selected".to_string()))?;
-        std::fs::read(image.join("usr/bin/hello"))
+        let image = match image {
+            ExtractedBinary::Image(image) => image,
+            ExtractedBinary::Unusable(unusable) => return Err(SessionError::Io(unusable.error)),
+        };
+        std::fs::read(image.image.join("usr/bin/hello"))
             .map_err(|error| SessionError::Io(error.to_string()))
     }
 

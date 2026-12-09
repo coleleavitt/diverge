@@ -203,6 +203,10 @@ pub enum GpkgError {
     DecompressedTooLarge(String),
     MissingSignature(String),
     InvalidSignature(String),
+    /// GnuPG rejected a signature (checksum_helper.finish /
+    /// _check_gpg_status, gpkg.py:590-659): its stderr (the `--status-fd 2`
+    /// status lines included), line by line.
+    GpgRejected(Vec<String>),
     Signing(String),
     SignedPackage(String),
     Io(String),
@@ -228,6 +232,8 @@ impl fmt::Display for GpkgError {
             Self::InvalidSignature(message) => {
                 write!(f, "gpkg OpenPGP verification failed: {message}")
             }
+            // InvalidSignature("GnuPG verification failed") (gpkg.py:612, 659).
+            Self::GpgRejected(_) => write!(f, "GnuPG verification failed"),
             Self::Signing(message) => write!(f, "gpkg OpenPGP signing failed: {message}"),
             Self::SignedPackage(message) => write!(f, "signed gpkg cannot be updated: {message}"),
             Self::Io(message) => write!(f, "gpkg I/O failed: {message}"),
@@ -415,12 +421,8 @@ impl Gpkg {
         let manifest = members
             .get(MANIFEST)
             .ok_or_else(|| GpkgError::Malformed("missing Manifest".to_string()))?;
-        if !manifest
-            .data
-            .starts_with(b"-----BEGIN PGP SIGNED MESSAGE-----")
-        {
-            return Err(GpkgError::MissingSignature(MANIFEST.to_string()));
-        }
+        // _verify_binpkg hands the Manifest to GnuPG whether or not it is
+        // clear-signed (gpkg.py:1749-1761); an unsigned one fails there.
         let verified_manifest = run_gpg(
             command_template,
             gpg_home,
@@ -574,11 +576,23 @@ impl Gpkg {
             .is_some_and(|signature| verify(&self.image, signature))
     }
 
+    /// The container's top directory: __dyn_package passes
+    /// "${PF}${BUILD_ID:+-${BUILD_ID}}" to gpkg-helper.py compress
+    /// (misc-functions.sh:634-637). PF and BUILD_ID are the build-info
+    /// files of the same names; without PF the CPV's.
     fn basename(&self) -> Result<String, GpkgError> {
-        let basename = self
-            .metadata_str("CPV")
-            .and_then(|cpv| cpv.rsplit_once('/').map(|(_, value)| value.to_string()))
+        let pf = self
+            .metadata_str("PF")
+            .map(|pf| pf.trim().to_string())
+            .or_else(|| {
+                self.metadata_str("CPV")
+                    .and_then(|cpv| cpv.rsplit_once('/').map(|(_, value)| value.to_string()))
+            })
             .unwrap_or_else(|| "package".to_string());
+        let basename = match self.metadata_str("BUILD_ID") {
+            Some(build_id) if !build_id.trim().is_empty() => format!("{pf}-{}", build_id.trim()),
+            _ => pf,
+        };
         if safe_relative(Path::new(&basename)) && Path::new(&basename).components().count() == 1 {
             Ok(basename)
         } else {
@@ -1560,12 +1574,8 @@ fn run_gpg(
             || line.starts_with("[GNUPG:] TRUST_ULTIMATE ")
     });
     if !exit.success() || !good || !trusted {
-        return Err(GpkgError::InvalidSignature(
-            status
-                .lines()
-                .find(|line| line.starts_with("[GNUPG:]"))
-                .unwrap_or("GnuPG rejected the signature")
-                .to_string(),
+        return Err(GpkgError::GpgRejected(
+            status.lines().map(str::to_string).collect(),
         ));
     }
     Ok(piped.stdout)

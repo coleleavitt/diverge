@@ -103,15 +103,17 @@ pub fn load(vdb_root: impl AsRef<Path>) -> Result<PackageDb, VardbError> {
             packages.push((format!("{category}/{pf}"), pkg_dir));
         }
     }
-    let entries = crate::parallel::parallel_map(&packages, |(_, pkg_dir)| read_entry(pkg_dir));
+    let entries =
+        crate::parallel::parallel_map(&packages, |(_, pkg_dir)| read_package_dir(pkg_dir));
     for ((cpv, _), metadata) in packages.into_iter().zip(entries) {
         db.insert(cpv, metadata);
     }
     Ok(db)
 }
 
-/// Reads one installed package directory into [`PackageMetadata`].
-fn read_entry(pkg_dir: &Path) -> PackageMetadata {
+/// Reads one installed package directory into [`PackageMetadata`]; a
+/// binary package's build-info directory has the same layout.
+pub(crate) fn read_package_dir(pkg_dir: &Path) -> PackageMetadata {
     let read_raw = |key: &str| -> Option<String> {
         let path = pkg_dir.join(key);
         let metadata = std::fs::symlink_metadata(&path).ok()?;

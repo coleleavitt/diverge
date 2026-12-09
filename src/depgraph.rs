@@ -509,6 +509,12 @@ pub struct ResolveParams {
     /// `ignore_build_time_deps` for a built package, so the DEPEND/BDEPEND of
     /// an installed package go to `_ignored_deps` and are never traversed.
     pub built_build_deps: bool,
+    /// `--buildpkgonly` without the "deep" param: `_add_pkg_deps` empties
+    /// an ebuild's RDEPEND, PDEPEND and IDEPEND (depgraph.py:4191-4198).
+    pub buildpkgonly_shallow: bool,
+    /// `--buildpkgonly` without `--fetchonly`: `_resolve` fails when the
+    /// packages to merge depend on each other (depgraph.py:5731-5746).
+    pub buildpkgonly_check: bool,
     /// `--emptytree`: resolve as if no installed package satisfies dependencies.
     pub emptytree: bool,
     /// `--tree`: `_serialize_tasks` pops one ready package at a time instead
@@ -744,6 +750,8 @@ impl Default for ResolveParams {
             changed_deps: false,
             dynamic_deps: false,
             built_build_deps: true,
+            buildpkgonly_shallow: false,
+            buildpkgonly_check: false,
             emptytree: false,
             tree_mode: false,
             installed_set_members: Vec::new(),
@@ -2668,6 +2676,9 @@ pub enum ResolveFailure {
     /// settled (`_resolve` fails on `_package_tracker.slot_conflicts()`);
     /// the outcome's `conflict_graph` describes them.
     SlotConflict,
+    /// --buildpkgonly with packages to merge that depend on each other
+    /// (`_buildpkgonly_deps_unsatisfied`); the outcome keeps the merge list.
+    BuildpkgonlyDepsUnsatisfied,
 }
 
 impl std::fmt::Display for ResolveFailure {
@@ -2703,6 +2714,9 @@ impl std::fmt::Display for ResolveFailure {
                 "complete graph: {dependent} has unsatisfied dependency {dependency}"
             ),
             Self::SlotConflict => write!(f, "slot conflict"),
+            Self::BuildpkgonlyDepsUnsatisfied => {
+                write!(f, "--buildpkgonly requires all dependencies to be merged")
+            }
         }
     }
 }
@@ -3700,6 +3714,8 @@ struct ResolvedFacts {
     forced_rebuilds: Vec<ForcedRebuild>,
     /// The merges a `force_reinstall` argument matches.
     force_reinstall: BTreeSet<String>,
+    /// `_buildpkgonly_deps_unsatisfied` (depgraph.py:5731-5746).
+    buildpkgonly_deps_unsatisfied: bool,
 }
 
 /// One child of `depgraph._forced_rebuilds` (depgraph.py:931-1144): a
@@ -7460,6 +7476,12 @@ impl<'a> Resolver<'a> {
                 }
                 PassResult::Resolved(plan, graph_installed, display_graph, facts) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
+                    // `_buildpkgonly_deps_unsatisfied` sets `_skip_restart`
+                    // and `_resolve` returns False (depgraph.py:5741-5746):
+                    // the run fails as it is, its merge list serialized.
+                    if facts.buildpkgonly_deps_unsatisfied {
+                        outcome.outcome.error = Some(ResolveFailure::BuildpkgonlyDepsUnsatisfied);
+                    }
                     outcome.display_graph = display_graph;
                     outcome.use_change_chains = facts.use_change_chains;
                     outcome.masked_installed = self.masked_installed(&graph_installed.main);
@@ -8595,7 +8617,7 @@ impl<'a> Resolver<'a> {
             DisplayGraph::default()
         };
         match builder.finish() {
-            Ok(mergelist) => PassResult::Resolved(
+            Ok((mergelist, buildpkgonly_deps_unsatisfied)) => PassResult::Resolved(
                 mergelist,
                 graph_installed,
                 display_graph,
@@ -8605,6 +8627,7 @@ impl<'a> Resolver<'a> {
                     mask_built: trace.mask_built,
                     forced_rebuilds,
                     force_reinstall,
+                    buildpkgonly_deps_unsatisfied,
                 },
             ),
             Err(SerializeFailure {
@@ -8737,7 +8760,8 @@ impl<'a> Resolver<'a> {
     fn records_missing_dep_mask(&self, failure: &ResolveFailure) -> bool {
         match failure {
             ResolveFailure::CircularDependency(_)
-            | ResolveFailure::RequiredUseUnsatisfied { .. } => false,
+            | ResolveFailure::RequiredUseUnsatisfied { .. }
+            | ResolveFailure::BuildpkgonlyDepsUnsatisfied => false,
             ResolveFailure::Unsatisfied(_) => !self.fails_only_on_use_deps(failure),
             ResolveFailure::Blocked { .. }
             | ResolveFailure::InvalidDependency(_)
@@ -12803,8 +12827,12 @@ impl GraphBuilder<'_> {
                     None => self.resolver.effective_use_for(cpv, metadata),
                 }
             };
-            let parts =
-                Rc::new(self.compute_dependency_parts(metadata, argument_package, &selected_use));
+            let parts = Rc::new(self.compute_dependency_parts(
+                metadata,
+                built.is_some(),
+                argument_package,
+                &selected_use,
+            ));
             self.resolver
                 .dependency_parts
                 .borrow_mut()
@@ -12817,6 +12845,7 @@ impl GraphBuilder<'_> {
     fn compute_dependency_parts(
         &self,
         metadata: &PackageMetadata,
+        built: bool,
         argument_package: bool,
         selected_use: &BTreeSet<String>,
     ) -> DependencyPartsResult {
@@ -12848,6 +12877,15 @@ impl GraphBuilder<'_> {
                 continue;
             };
             if metadata.is_binary() && kind.is_build() {
+                continue;
+            }
+            // `if not pkg.built and "--buildpkgonly" in myopts and "deep" not
+            // in myparams`: RDEPEND, PDEPEND and IDEPEND become ""
+            // (depgraph.py:4191-4198).
+            if !built
+                && self.resolver.params.buildpkgonly_shallow
+                && matches!(key.as_str(), "RDEPEND" | "PDEPEND" | "IDEPEND")
+            {
                 continue;
             }
             let Some(dep_str) = metadata.deps.get(key) else {
@@ -13830,7 +13868,9 @@ impl GraphBuilder<'_> {
     /// A pass failing on blockers also returns the merge list Portage's
     /// `_serialize_tasks` still produces: the merges, then the unsolvable
     /// blockers.
-    fn finish(mut self) -> Result<Vec<ResolverPlanItem>, SerializeFailure> {
+    /// The serialized merge list, and whether `_resolve`'s --buildpkgonly
+    /// check fails on it ([`Self::buildpkgonly_deps_unsatisfied`]).
+    fn finish(mut self) -> Result<(Vec<ResolverPlanItem>, bool), SerializeFailure> {
         self.collect_installed_blockers();
         // Portage's _validate_blockers only records a blocker between two
         // merges (_unsolvable_blockers) and still plans the [uninstall] of
@@ -13986,7 +14026,53 @@ impl GraphBuilder<'_> {
                 circular_dependency: None,
             });
         }
-        Ok(plan)
+        let buildpkgonly_deps_unsatisfied = self.resolver.params.buildpkgonly_check
+            && self.buildpkgonly_deps_unsatisfied(&graph, &plan);
+        Ok((plan, buildpkgonly_deps_unsatisfied))
+    }
+
+    /// `_resolve`'s --buildpkgonly check (depgraph.py:5731-5746): the
+    /// digraph without its nomerge (and non-Package) nodes must have
+    /// `hasallzeros(ignore_priority=DepPrioritySatisfiedRange.ignore_medium)`,
+    /// i.e. no package to merge may have a child to merge over an edge
+    /// ignore_medium keeps. An uninstall task's edge has BlockerDepPriority
+    /// (:9280-9283), which no DepPrioritySatisfiedRange function ignores
+    /// (`if priority.__class__ is not DepPriority: return False`).
+    fn buildpkgonly_deps_unsatisfied(
+        &self,
+        graph: &SerializeGraph,
+        plan: &[ResolverPlanItem],
+    ) -> bool {
+        if plan
+            .iter()
+            .any(|item| matches!(item, ResolverPlanItem::Uninstall { .. }))
+        {
+            return true;
+        }
+        let merged = |node: &GraphNode| !node.installed && !self.onlydeps_node(&node.cpv);
+        let inputs = SerializeInputs {
+            insertion: &graph.insertion,
+            tree_mode: self.resolver.params.tree_mode,
+            cross: self.resolver.params.cross_root,
+            built: &graph.built,
+            hashes: &graph.hashes,
+        };
+        let range = PriorityRange::Satisfied;
+        graph
+            .ordering
+            .edges
+            .iter()
+            .filter(|(owner, _)| merged(owner))
+            .any(|(owner, children)| {
+                children
+                    .iter()
+                    .filter(|(child, _)| merged(child))
+                    .any(|(_, priorities)| {
+                        priorities.iter().any(|priority| {
+                            !range.ignores(range.medium(), &edge_priority(owner, priority, &inputs))
+                        })
+                    })
+            })
     }
 
     /// The merge order with the blocker uninstall `tasks` placed where
@@ -15318,8 +15404,10 @@ impl GraphBuilder<'_> {
         let mut trace = self.trace.clone();
         let force_reinstall = self.force_reinstall_merges();
         let forced_rebuilds = self.abi_rebuild_info();
+        // A slot conflict fails `_resolve` before its --buildpkgonly check
+        // (depgraph.py:5700-5705, 5731).
         let (plan, blocked) = match self.finish() {
-            Ok(plan) => (plan, None),
+            Ok((plan, _)) => (plan, None),
             Err(failure) => match failure.blocked {
                 Some(blocked) => (blocked.plan.clone(), Some(*blocked)),
                 None => (Vec::new(), None),
