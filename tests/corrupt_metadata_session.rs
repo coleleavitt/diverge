@@ -521,7 +521,7 @@ fn backtracking_does_not_repeat_the_dynamic_deps_preload() {
         stderr(&dir, &["-p", "--oneshot", "app-misc/bt"]),
         format!(
             "{}\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
-             app-misc/bt:0\n\n  \
+             app-misc/bt:0 for {{root}}/\n\n  \
              selected: (app-misc/bt-1:0/0::test_repo, ebuild scheduled for merge)\n  \
              skipped: (app-misc/bt-2:0/0::test_repo, ebuild scheduled for merge) (see unsatisfied dependency below)\n\n\
              emerge: there are no ebuilds to satisfy \"app-misc/missing\".\n\

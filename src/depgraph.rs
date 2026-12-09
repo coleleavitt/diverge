@@ -1810,6 +1810,11 @@ pub struct ResolvePlanOutcome {
     /// of Portage's backtracker (a counted backtrack, and a missed update
     /// `_show_missed_update_unsatisfied_dep` may report).
     pub missing_dep_masks: Vec<(String, String)>,
+    /// For a success: what `_solve_non_slot_operator_slot_conflicts`
+    /// recorded in `_conflict_missed_update` for the conflict packages it
+    /// removed (the shared-version pins of [`Resolver::resolve_core`] stand
+    /// for that in-run solution), in the order it recorded them.
+    pub conflict_missed_updates: Vec<crate::slot_conflict::ConflictMissedUpdate>,
     /// Whether the run this outcome comes from recorded an autounmask change
     /// (`depgraph.need_config_change` -> `_have_autounmask_changes`), so
     /// `_backtrack_depgraph` stops after it unless --autounmask-backtrack=y
@@ -2068,6 +2073,7 @@ impl ResolvePlanOutcome {
             selected_before_failure: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
+            conflict_missed_updates: Vec::new(),
             autounmask_change_recorded: false,
             masked_installed: Vec::new(),
             masked_installed_complete: Vec::new(),
@@ -2095,6 +2101,7 @@ impl ResolvePlanOutcome {
             selected_before_failure: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
+            conflict_missed_updates: Vec::new(),
             autounmask_change_recorded: false,
             masked_installed: Vec::new(),
             masked_installed_complete: Vec::new(),
@@ -6055,6 +6062,14 @@ impl<'a> Resolver<'a> {
             }
         }
         let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
+        // For each slot pinned on a conflict: the pinned package and the
+        // `_conflict_missed_update` entries of the conflict packages the pin
+        // removes, in the order the pins were taken.
+        let mut conflict_missed: Vec<(
+            SlotKey,
+            String,
+            Vec<crate::slot_conflict::ConflictMissedUpdate>,
+        )> = Vec::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
         let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
         // BacktrackParameter.slot_operator_replace_installed, accumulated
@@ -6173,6 +6188,11 @@ impl<'a> Resolver<'a> {
                     outcome.masked_installed_complete =
                         self.masked_installed(&graph_installed.complete);
                     outcome.missing_dep_masks = missing_dep_masks;
+                    outcome.conflict_missed_updates = conflict_missed
+                        .into_iter()
+                        .filter(|(slot_key, forced, _)| pins.get(slot_key) == Some(forced))
+                        .flat_map(|(_, _, missed)| missed)
+                        .collect();
                     outcome.use_changes_recorded = carried_use_changes;
                     return outcome;
                 }
@@ -6372,6 +6392,34 @@ impl<'a> Resolver<'a> {
                                 && attempt < self.params.backtrack_limit
                                 && pins.get(&slot_key) != Some(&cpv) =>
                         {
+                            // When the pin is one of the conflicting
+                            // packages, it is the one
+                            // _solve_non_slot_operator_slot_conflicts keeps
+                            // (`forced`); it removes the others and records
+                            // them as missed updates (depgraph.py:2102-2121).
+                            let missed: Vec<crate::slot_conflict::ConflictMissedUpdate> =
+                                match &trace.conflict_graph {
+                                    Some(graph)
+                                        if instances.iter().any(|package| {
+                                            !package.installed && package.cpv == cpv
+                                        }) =>
+                                    {
+                                        instances
+                                            .iter()
+                                            .filter(|package| {
+                                                package.installed || package.cpv != cpv
+                                            })
+                                            .filter_map(|package| {
+                                                crate::slot_conflict::conflict_missed_update(
+                                                    graph, package,
+                                                )
+                                            })
+                                            .collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                            conflict_missed.retain(|(other, _, _)| *other != slot_key);
+                            conflict_missed.push((slot_key.clone(), cpv.clone(), missed));
                             // _feedback_slot_conflict: mask the conflicting
                             // packages so the shared version is chosen (a
                             // non-terminal mask step).
@@ -7495,6 +7543,82 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    /// What `slot_conflict_handler` reads of `package`: its USE as
+    /// `_pkg_use_enabled` gives it (an ebuild's configured USE with the
+    /// autounmask changes, a built package's own), the flags
+    /// `iuse.is_valid_flag` accepts, and its REQUIRED_USE.
+    pub(crate) fn conflict_package(
+        &self,
+        package: &PackageInstance,
+        recorded_use: &UseChanges,
+    ) -> Option<crate::slot_conflict::ConflictPackage> {
+        let db = if package.installed {
+            self.installed
+        } else {
+            self.available
+        };
+        let metadata = db.metadata(&package.cpv)?;
+        let binary = !package.installed && metadata.is_binary();
+        let built = package.installed || binary;
+        let use_enabled: BTreeSet<String> = if built {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            // _pkg_use_enabled (depgraph.py:7707-7716) returns the USE of the
+            // package's _needed_use_config_changes entry when it has one,
+            // including the change this pass recorded when it selected the
+            // package (_select_pkg_highest_available_imp).
+            let mut overrides = self
+                .params
+                .use_overrides
+                .get(&package.cpv)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(changes) = recorded_use.get(&package.cpv) {
+                overrides.extend(changes.clone());
+            }
+            self.effective_use_with_overrides(&package.cpv, metadata, Some(&overrides))
+        };
+        let iuse: BTreeSet<String> = if built {
+            metadata
+                .valid_iuse(true)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            self.params
+                .valid_iuse_flags(metadata)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        let iuse_all: BTreeSet<String> = metadata
+            .iuse
+            .iter()
+            .map(|flag| flag.trim_start_matches(['+', '-']).to_string())
+            .collect();
+        let candidate = crate::matching::Candidate {
+            cpv: package.cpv.clone(),
+            slot: metadata.slot.clone(),
+            sub_slot: metadata.sub_slot.clone(),
+            repo: metadata.repo.clone(),
+            use_enabled,
+            iuse,
+        };
+        let equiv_ebuild_visible = !package.installed || self.equiv_ebuild_visible(&package.cpv);
+        Some(crate::slot_conflict::ConflictPackage {
+            candidate,
+            iuse_all,
+            repo: metadata.repo.clone().unwrap_or_default(),
+            binary,
+            required_use: metadata.raw("REQUIRED_USE").map(str::to_string),
+            eapi: metadata.eapi.clone(),
+            equiv_ebuild_visible,
+            // The session fills these from --exclude / --useoldpkg-atoms.
+            excluded: false,
+            useoldpkg: false,
+        })
+    }
+
     /// The "slot conflict" backtrack info of a pass that ended on a conflict
     /// in `slot_key`, as `_process_slot_conflict` and
     /// `_slot_confict_backtrack` build it (`_emerge/depgraph.py:2149-2279`)
@@ -7543,17 +7667,46 @@ impl<'a> Resolver<'a> {
         let matches = |entry: &crate::slot_conflict::ParentAtom, package: &PackageInstance| {
             self.parent_atom_matches(entry, &package.cpv, package.installed)
         };
-        let conflict_atoms_of = |package: &PackageInstance| -> Vec<(ConflictParent, String)> {
+        let unmatched = |package: &PackageInstance| -> Vec<&crate::slot_conflict::ParentAtom> {
             all_parents
                 .iter()
+                .copied()
                 .filter(|entry| !matches(entry, package))
-                .map(|entry| (entry.parent.clone(), atom_to_request(&entry.atom)))
                 .collect()
         };
+        let recorded_use = trace.all_use_changes();
+        // The mask's "slot conflict" info, and what `_get_missed_updates`
+        // shows of it.
+        let mask =
+            |package: &PackageInstance, entries: Vec<&crate::slot_conflict::ParentAtom>| {
+                let mut packages = BTreeMap::new();
+                for instance in std::iter::once(package).chain(entries.iter().filter_map(|entry| {
+                    match &entry.parent {
+                        ConflictParent::Package(parent) => Some(parent),
+                        ConflictParent::Argument(_) => None,
+                    }
+                })) {
+                    if let Some(info) = self.conflict_package(instance, &recorded_use) {
+                        packages.insert(instance.clone(), info);
+                    }
+                }
+                SlotConflictMask {
+                    package: package.clone(),
+                    conflict_atoms: entries
+                        .iter()
+                        .map(|entry| (entry.parent.clone(), atom_to_request(&entry.atom)))
+                        .collect(),
+                    missed_update: crate::slot_conflict::ConflictMissedUpdate {
+                        package: package.clone(),
+                        parent_atoms: entries.into_iter().cloned().collect(),
+                        packages,
+                    },
+                }
+            };
         let mut conflict_pkgs: Vec<PackageInstance> = conflict
             .packages
             .iter()
-            .filter(|package| !conflict_atoms_of(package).is_empty())
+            .filter(|package| !unmatched(package).is_empty())
             .cloned()
             .collect();
         if conflict_pkgs.is_empty() {
@@ -7571,7 +7724,7 @@ impl<'a> Resolver<'a> {
         let mut backtrack_data: Vec<SlotConflictChoice> = conflict_pkgs
             .iter()
             .map(|package| {
-                let conflict_atoms = conflict_atoms_of(package);
+                let conflict_atoms = unmatched(package);
                 let mut masks = Vec::new();
                 if !conflict_atoms.is_empty() {
                     for similar in self.matching_visible(&slot_atom).into_iter().rev() {
@@ -7582,27 +7735,18 @@ impl<'a> Resolver<'a> {
                         if conflict_pkgs.contains(&similar) {
                             continue;
                         }
-                        let similar_conflict_atoms: Vec<(ConflictParent, String)> = all_parents
-                            .iter()
-                            .filter(|entry| {
-                                conflict_atoms.iter().any(|(parent, atom)| {
-                                    *parent == entry.parent && *atom == atom_to_request(&entry.atom)
-                                }) && !matches(entry, &similar)
-                            })
-                            .map(|entry| (entry.parent.clone(), atom_to_request(&entry.atom)))
-                            .collect();
+                        let similar_conflict_atoms: Vec<&crate::slot_conflict::ParentAtom> =
+                            conflict_atoms
+                                .iter()
+                                .copied()
+                                .filter(|entry| !matches(entry, &similar))
+                                .collect();
                         if !similar_conflict_atoms.is_empty() {
-                            masks.push(SlotConflictMask {
-                                package: similar,
-                                conflict_atoms: similar_conflict_atoms,
-                            });
+                            masks.push(mask(&similar, similar_conflict_atoms));
                         }
                     }
                 }
-                masks.push(SlotConflictMask {
-                    package: package.clone(),
-                    conflict_atoms,
-                });
+                masks.push(mask(package, conflict_atoms));
                 SlotConflictChoice { masks }
             })
             .collect();
@@ -9054,11 +9198,12 @@ impl GraphBuilder<'_> {
                 }
             }
         }
+        let recorded_use = self.trace.all_use_changes();
         for package in involved {
             if packages.contains_key(&package) {
                 continue;
             }
-            if let Some(info) = self.conflict_package(&package) {
+            if let Some(info) = self.resolver.conflict_package(&package, &recorded_use) {
                 packages.insert(package, info);
             }
         }
@@ -9069,85 +9214,6 @@ impl GraphBuilder<'_> {
             eroot: self.resolver.params.eroot.clone(),
             allow_backtracking: self.resolver.params.allow_backtracking,
         });
-    }
-
-    /// What `slot_conflict_handler` reads of `package`: its USE as
-    /// `_pkg_use_enabled` gives it (an ebuild's configured USE with the
-    /// autounmask changes, a built package's own), the flags
-    /// `iuse.is_valid_flag` accepts, and its REQUIRED_USE.
-    fn conflict_package(
-        &self,
-        package: &PackageInstance,
-    ) -> Option<crate::slot_conflict::ConflictPackage> {
-        let db = if package.installed {
-            self.resolver.installed
-        } else {
-            self.resolver.available
-        };
-        let metadata = db.metadata(&package.cpv)?;
-        let binary = !package.installed && metadata.is_binary();
-        let built = package.installed || binary;
-        let use_enabled: BTreeSet<String> = if built {
-            metadata.use_enabled.iter().cloned().collect()
-        } else {
-            // _pkg_use_enabled (depgraph.py:7707-7716) returns the USE of the
-            // package's _needed_use_config_changes entry when it has one,
-            // including the change this pass recorded when it selected the
-            // package (_select_pkg_highest_available_imp).
-            let mut overrides = self
-                .resolver
-                .params
-                .use_overrides
-                .get(&package.cpv)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(changes) = self.trace.all_use_changes().get(&package.cpv) {
-                overrides.extend(changes.clone());
-            }
-            self.resolver
-                .effective_use_with_overrides(&package.cpv, metadata, Some(&overrides))
-        };
-        let iuse: BTreeSet<String> = if built {
-            metadata
-                .valid_iuse(true)
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        } else {
-            self.resolver
-                .params
-                .valid_iuse_flags(metadata)
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        };
-        let iuse_all: BTreeSet<String> = metadata
-            .iuse
-            .iter()
-            .map(|flag| flag.trim_start_matches(['+', '-']).to_string())
-            .collect();
-        let candidate = crate::matching::Candidate {
-            cpv: package.cpv.clone(),
-            slot: metadata.slot.clone(),
-            sub_slot: metadata.sub_slot.clone(),
-            repo: metadata.repo.clone(),
-            use_enabled,
-            iuse,
-        };
-        let equiv_ebuild_visible =
-            !package.installed || self.resolver.equiv_ebuild_visible(&package.cpv);
-        Some(crate::slot_conflict::ConflictPackage {
-            candidate,
-            iuse_all,
-            repo: metadata.repo.clone().unwrap_or_default(),
-            binary,
-            required_use: metadata.raw("REQUIRED_USE").map(str::to_string),
-            eapi: metadata.eapi.clone(),
-            equiv_ebuild_visible,
-            // The session fills these from --exclude / --useoldpkg-atoms.
-            excluded: false,
-            useoldpkg: false,
-        })
     }
 
     /// `_iter_atoms_for_pkg(pkg)` with this graph's `_greedy_slots` atoms and
