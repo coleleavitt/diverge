@@ -45,27 +45,38 @@ impl BinpkgFormat {
     }
 }
 
-pub fn write_binary_package(
-    session: &Session,
-    cpv: &str,
-    image: &Path,
-) -> Result<PathBuf, SessionError> {
-    write_binary_package_with_format(session, cpv, image, None)
-}
-
+/// Packs `image` into PKGDIR. The metadata is `build_info`'s files, as
+/// __dyn_package hands PORTAGE_BUILDDIR/build-info to xpak-helper.py
+/// recompose or gpkg-helper.py compress (misc-functions.sh:597-645); an
+/// image no build produced gets metadata from the package's ebuild.
 pub(crate) fn write_binary_package_with_format(
     session: &Session,
     cpv: &str,
     image: &Path,
     requested_format: Option<&str>,
+    build_info: Option<&Path>,
 ) -> Result<PathBuf, SessionError> {
-    match selected_format(session, requested_format)? {
-        BinpkgFormat::Gpkg => {
+    let format = selected_format(session, requested_format)?;
+    let built_metadata = match build_info {
+        Some(build_info) => crate::session_build_info::read_build_info(build_info)?,
+        None => None,
+    };
+    let metadata = || {
+        built_metadata.clone().unwrap_or_else(|| {
             let mut metadata = metadata_map(session, cpv);
-            metadata.insert("BINPKG_FORMAT".to_string(), b"gpkg".to_vec());
+            let name: &[u8] = match format {
+                BinpkgFormat::Gpkg => b"gpkg",
+                BinpkgFormat::Xpak => b"xpak",
+            };
+            metadata.insert("BINPKG_FORMAT".to_string(), name.to_vec());
+            metadata
+        })
+    };
+    match format {
+        BinpkgFormat::Gpkg => {
             let emitted = emit_gpkg(
                 &pkgdir_path(session),
-                Gpkg::new(metadata, image_archive(image)?),
+                Gpkg::new(metadata(), image_archive(image)?),
                 &emit_options(session, BinpkgFormat::Gpkg)?,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
@@ -77,8 +88,6 @@ pub(crate) fn write_binary_package_with_format(
                     "binpkg-signing requires BINPKG_FORMAT=gpkg".to_string(),
                 ));
             }
-            let mut metadata = metadata_map(session, cpv);
-            metadata.insert("BINPKG_FORMAT".to_string(), b"xpak".to_vec());
             let compression = Tbz2Compression::from_name(
                 session
                     .variables
@@ -88,7 +97,7 @@ pub(crate) fn write_binary_package_with_format(
             )
             .map_err(|err| SessionError::Config(err.to_string()))?;
             let package = Tbz2::new(
-                metadata,
+                metadata(),
                 xpak_image_archive(image, feature_enabled(session, "xattr"))?,
             );
             let emitted = emit_tbz2(
@@ -480,42 +489,84 @@ fn emit_options(
     } else {
         None
     };
+    // bintree._update_pkgindex_header (bintree.py:2360-2412): without a
+    // profile or IUSE_IMPLICIT the header keeps what it holds (and VERSION);
+    // else PROFILE, VERSION, URI and TTL, the settings it publishes and the
+    // USE_EXPAND_VALUES_* of USE_EXPAND_IMPLICIT, each dropped when empty
+    // (an empty value here removes the key).
     let mut index_header = BTreeMap::new();
-    for key in [
-        "ACCEPT_KEYWORDS",
-        "ACCEPT_LICENSE",
-        "ACCEPT_PROPERTIES",
-        "ACCEPT_RESTRICT",
-        "CBUILD",
-        "CHOST",
-        "CONFIG_PROTECT",
-        "CONFIG_PROTECT_MASK",
-        "FEATURES",
-        "GENTOO_MIRRORS",
-        "INSTALL_MASK",
-        "IUSE_IMPLICIT",
-        "USE",
-        "USE_EXPAND",
-        "USE_EXPAND_HIDDEN",
-        "USE_EXPAND_IMPLICIT",
-        "USE_EXPAND_UNPREFIXED",
-    ] {
-        if let Some(value) = session.variables.get(key).filter(|value| !value.is_empty()) {
-            index_header.insert(key.to_string(), value.clone());
+    let profile = ["etc/portage/make.profile", "etc/make.profile"]
+        .iter()
+        .map(|relative| session.config_root.join(relative))
+        .find(|path| path.exists());
+    if let Some(profile) = profile.filter(|_| session.variables.contains_key("IUSE_IMPLICIT")) {
+        let profile = std::fs::canonicalize(&profile).unwrap_or(profile);
+        let portdir = session
+            .variables
+            .get("PORTDIR")
+            .map(PathBuf::from)
+            .or_else(|| session.repos.first().map(|repo| repo.location.clone()));
+        let profiles_base = portdir.map(|portdir| {
+            std::fs::canonicalize(&portdir)
+                .unwrap_or(portdir)
+                .join("profiles")
+        });
+        let relative = profiles_base
+            .as_deref()
+            .and_then(|base| profile.strip_prefix(base).ok())
+            .unwrap_or(&profile);
+        index_header.insert(
+            "PROFILE".to_string(),
+            relative.to_string_lossy().into_owned(),
+        );
+        index_header.insert("VERSION".to_string(), "0".to_string());
+        let value = |key: &str| session.variables.get(key).cloned().unwrap_or_default();
+        index_header.insert("URI".to_string(), value("PORTAGE_BINHOST_HEADER_URI"));
+        index_header.insert("TTL".to_string(), value("PORTAGE_BINHOST_TTL"));
+        let use_expand_implicit = value("USE_EXPAND_IMPLICIT");
+        let use_expand_unprefixed = value("USE_EXPAND_UNPREFIXED");
+        for key in [
+            "ACCEPT_KEYWORDS",
+            "ACCEPT_LICENSE",
+            "ACCEPT_PROPERTIES",
+            "ACCEPT_RESTRICT",
+            "CBUILD",
+            "CONFIG_PROTECT",
+            "CONFIG_PROTECT_MASK",
+            "FEATURES",
+            "GENTOO_MIRRORS",
+            "INSTALL_MASK",
+            "IUSE_IMPLICIT",
+            "USE",
+            "USE_EXPAND",
+            "USE_EXPAND_HIDDEN",
+            "USE_EXPAND_IMPLICIT",
+            "USE_EXPAND_UNPREFIXED",
+        ]
+        .into_iter()
+        .chain(use_expand_implicit.split_whitespace())
+        .chain(use_expand_unprefixed.split_whitespace())
+        {
+            index_header.insert(key.to_string(), value(key));
+        }
+        for key in use_expand_implicit.split_whitespace() {
+            let key = format!("USE_EXPAND_VALUES_{key}");
+            index_header.insert(key.clone(), value(&key));
         }
     }
-    if let Some(uri) = session.variables.get("PORTAGE_BINHOST_HEADER_URI") {
-        index_header.insert("URI".to_string(), uri.clone());
-    }
-    if let Some(ttl) = session.variables.get("PORTAGE_BINHOST_TTL") {
-        index_header.insert("TTL".to_string(), ttl.clone());
-    }
+    // _pkgindex_default_header_data (bintree.py:617-620): a new index's CHOST.
+    let index_defaults = BTreeMap::from([(
+        "CHOST".to_string(),
+        session.variables.get("CHOST").cloned().unwrap_or_default(),
+    )]);
+
     Ok(BinpkgEmitOptions {
         compression,
         multi_instance: feature_enabled(session, "binpkg-multi-instance"),
         compress_index: feature_enabled(session, "compress-index"),
         signing,
         index_header,
+        index_defaults,
     })
 }
 
@@ -712,9 +763,14 @@ mod tests {
         write(&image.join("usr/bin/hello"), b"hello\n");
         let session = Session::load(root, root).unwrap();
 
-        let package =
-            write_binary_package_with_format(&session, "app-misc/hello-1", &image, Some("xpak"))
-                .unwrap();
+        let package = write_binary_package_with_format(
+            &session,
+            "app-misc/hello-1",
+            &image,
+            Some("xpak"),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             package.extension().and_then(|value| value.to_str()),

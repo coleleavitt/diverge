@@ -195,3 +195,76 @@ fn a_real_merge_that_fails_to_resolve_reports_like_pretend() {
     assert_eq!(merged.1, pretended.1);
     assert!(!root.join("var/db/pkg/app-misc/top-1").exists());
 }
+
+/// The gpkg --buildpkgonly made of app-misc/dep-1, decoded.
+fn built_package(root: &Path) -> diverge::gpkg::Gpkg {
+    let package = fs::read_dir(root.join("var/cache/binpkgs/app-misc"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".gpkg.tar"))
+        .unwrap();
+    diverge::gpkg::Gpkg::decode(&fs::read(package).unwrap()).unwrap()
+}
+
+// A binary package's metadata is its build-info directory
+// (misc-functions.sh:597-645): what __dyn_install wrote
+// (phase-functions.sh:731-784, FEATURES as config.features holds them,
+// sorted, with "buildpkg" for --buildpkgonly, actions.py:3047-3051,
+// 3978-3979), what _post_src_install_write_metadata adds (doebuild.py:
+// 2734-2817: IUSE even when empty, BUILD_TIME) and SIZE (:3032-3041).
+#[cfg(unix)]
+#[test]
+fn buildpkgonly_packs_the_build_info_directory() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _allow = UnsafeEbuild::enable();
+    binpkg_root(root, "strict -binpkg-signing");
+
+    let package = built_package(root);
+    let value = |key: &str| package.metadata_str(key);
+    assert_eq!(value("CATEGORY").as_deref(), Some("app-misc\n"));
+    assert_eq!(value("PF").as_deref(), Some("dep-1\n"));
+    assert_eq!(value("EAPI").as_deref(), Some("8\n"));
+    assert_eq!(value("IUSE").as_deref(), Some("\n"));
+    assert_eq!(value("USE").as_deref(), Some("\n"));
+    assert_eq!(value("repository").as_deref(), Some("gentoo\n"));
+    let features = value("FEATURES").unwrap();
+    let features: Vec<&str> = features.split_whitespace().collect();
+    let mut sorted = features.clone();
+    sorted.sort_unstable();
+    assert_eq!(features, sorted);
+    assert!(features.contains(&"buildpkg"));
+    for key in ["dep-1.ebuild", "environment.bz2", "SIZE", "BUILD_TIME"] {
+        assert!(package.metadata.contains_key(key), "{key}");
+    }
+    assert!(!package.metadata.contains_key("CPV"));
+}
+
+// gpkg's tarfile writes only the permission bits as a member's mode
+// (tarfile's _create_header: `info["mode"] & 0o7777`).
+#[cfg(unix)]
+#[test]
+fn the_image_archive_holds_permission_bits_only() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _allow = UnsafeEbuild::enable();
+    binpkg_root(root, "-binpkg-signing");
+
+    let package = built_package(root);
+    let mut archive = tar::Archive::new(package.image.as_slice());
+    for entry in archive.entries().unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(
+            entry.header().mode().unwrap() & !0o7777,
+            0,
+            "{:?}",
+            entry.path()
+        );
+    }
+}

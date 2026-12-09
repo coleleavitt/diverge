@@ -574,11 +574,23 @@ impl Gpkg {
             .is_some_and(|signature| verify(&self.image, signature))
     }
 
+    /// The container's top directory: __dyn_package passes
+    /// "${PF}${BUILD_ID:+-${BUILD_ID}}" to gpkg-helper.py compress
+    /// (misc-functions.sh:634-637). PF and BUILD_ID are the build-info
+    /// files of the same names; without PF the CPV's.
     fn basename(&self) -> Result<String, GpkgError> {
-        let basename = self
-            .metadata_str("CPV")
-            .and_then(|cpv| cpv.rsplit_once('/').map(|(_, value)| value.to_string()))
+        let pf = self
+            .metadata_str("PF")
+            .map(|pf| pf.trim().to_string())
+            .or_else(|| {
+                self.metadata_str("CPV")
+                    .and_then(|cpv| cpv.rsplit_once('/').map(|(_, value)| value.to_string()))
+            })
             .unwrap_or_else(|| "package".to_string());
+        let basename = match self.metadata_str("BUILD_ID") {
+            Some(build_id) if !build_id.trim().is_empty() => format!("{pf}-{}", build_id.trim()),
+            _ => pf,
+        };
         if safe_relative(Path::new(&basename)) && Path::new(&basename).components().count() == 1 {
             Ok(basename)
         } else {

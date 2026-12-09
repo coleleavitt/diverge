@@ -144,7 +144,12 @@ pub struct BinpkgEmitOptions {
     pub multi_instance: bool,
     pub compress_index: bool,
     pub signing: Option<GpkgSigningConfig>,
+    /// What the emit sets in the Packages header; an empty value removes
+    /// the key (bintree._update_pkgindex_header's `header.pop`).
     pub index_header: BTreeMap<String, String>,
+    /// Header values a Packages file without them starts from
+    /// (`_pkgindex_default_header_data`).
+    pub index_defaults: BTreeMap<String, String>,
 }
 
 impl Default for BinpkgEmitOptions {
@@ -155,6 +160,7 @@ impl Default for BinpkgEmitOptions {
             compress_index: false,
             signing: None,
             index_header: BTreeMap::new(),
+            index_defaults: BTreeMap::new(),
         }
     }
 }
@@ -663,9 +669,7 @@ pub fn emit_gpkg(
     mut package: Gpkg,
     options: &BinpkgEmitOptions,
 ) -> Result<EmittedBinpkg, BinRepoError> {
-    let cpv = package
-        .metadata_str("CPV")
-        .ok_or(BinRepoError::MissingField("CPV"))?;
+    let cpv = metadata_cpv(&package.metadata)?;
     validate_index_value("CPV", &cpv)?;
     let timestamp = unix_time();
     package
@@ -692,7 +696,7 @@ pub fn emit_gpkg(
     })?;
 
     write_allocated(&root, &path, reserved, &encoded)?;
-    generate_packages_index(&root, options.index_header.clone(), options.compress_index)?;
+    update_packages_index(&root, &path, options)?;
     Ok(EmittedBinpkg { path, build_id })
 }
 
@@ -708,9 +712,7 @@ pub fn emit_tbz2(
             "XPAK packages do not support signatures".to_string(),
         ));
     }
-    let cpv = metadata_field(&package.metadata, "CPV")?
-        .ok_or(BinRepoError::MissingField("CPV"))?
-        .to_string();
+    let cpv = metadata_cpv(&package.metadata)?;
     validate_index_value("CPV", &cpv)?;
     package
         .metadata
@@ -733,7 +735,7 @@ pub fn emit_tbz2(
             BinRepoError::Package(err.to_string())
         })?;
     write_allocated(&root, &path, reserved, &encoded)?;
-    generate_packages_index(&root, options.index_header.clone(), options.compress_index)?;
+    update_packages_index(&root, &path, options)?;
     Ok(EmittedBinpkg { path, build_id })
 }
 
@@ -762,7 +764,7 @@ pub fn update_xpak_metadata(
     write_atomic_below(&root, &path, &updated)?;
     std::fs::set_permissions(&path, permissions)
         .map_err(|err| BinRepoError::Io(format!("{}: {err}", path.display())))?;
-    generate_packages_index(&root, options.index_header.clone(), options.compress_index)
+    update_packages_index(&root, &path, options)
 }
 
 /// Checks a local Portage binary-package repository without modifying it.
@@ -834,6 +836,49 @@ pub fn check_packages_index(
     Ok(BinhostMaintenanceReport { issues })
 }
 
+/// bintree.inject's index update (bintree.py:2000-2011): the existing
+/// `Packages` header, its defaults where it has none, the emit's header
+/// update, then every package's entry.
+///
+/// Only the injected package's entry keeps REPO_REVISIONS: inject reads
+/// the other entries back from `Packages` through `_readpkgindex`, which
+/// keeps only `_pkgindex_allowed_pkg_keys` (getbinpkg.py:114-115,
+/// bintree.py:628-637), and REPO_REVISIONS is not one of them.
+fn update_packages_index(
+    root: &Path,
+    injected: &Path,
+    options: &BinpkgEmitOptions,
+) -> Result<PackagesIndex, BinRepoError> {
+    let mut header = read_optional_regular_file_bounded(&root.join("Packages"), MAX_INDEX_BYTES)?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| PackagesIndex::parse(&text).ok())
+        .map(|index| index.header)
+        .unwrap_or_default();
+    for generated in ["TIMESTAMP", "PACKAGES"] {
+        header.remove(generated);
+    }
+    for (key, value) in &options.index_defaults {
+        header.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    for (key, value) in &options.index_header {
+        if value.is_empty() {
+            header.remove(key);
+        } else {
+            header.insert(key.clone(), value.clone());
+        }
+    }
+    let injected = injected
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .map(str::to_string);
+    write_packages_index(root, header, options.compress_index, |entry| {
+        if entry.get("PATH") != injected.as_deref() {
+            entry.fields.remove("REPO_REVISIONS");
+        }
+    })
+}
+
 /// Rebuilds `Packages` and applies the requested compressed-index policy.
 /// Existing non-generated header fields are retained when they are readable.
 pub fn repair_packages_index(pkgdir: &Path, compress: bool) -> Result<PackagesIndex, BinRepoError> {
@@ -854,11 +899,26 @@ pub fn repair_packages_index(pkgdir: &Path, compress: bool) -> Result<PackagesIn
 /// `Packages.gz` using Portage's v0 index format.
 pub fn generate_packages_index(
     pkgdir: &Path,
-    mut header: BTreeMap<String, String>,
+    header: BTreeMap<String, String>,
     compress: bool,
 ) -> Result<PackagesIndex, BinRepoError> {
+    // _populate_local's entries never hold REPO_REVISIONS: neither those
+    // read back from Packages nor the new ones, read with
+    // dbapi._aux_cache_keys (bintree.py:1155-1160).
+    write_packages_index(pkgdir, header, compress, |entry| {
+        entry.fields.remove("REPO_REVISIONS");
+    })
+}
+
+fn write_packages_index(
+    pkgdir: &Path,
+    mut header: BTreeMap<String, String>,
+    compress: bool,
+    adjust: impl Fn(&mut PackageEntry),
+) -> Result<PackagesIndex, BinRepoError> {
     let root = ensure_directory_no_symlinks(pkgdir)?;
-    let packages = scan_package_entries(&root)?;
+    let mut packages = scan_package_entries(&root)?;
+    packages.iter_mut().for_each(adjust);
     header.insert("VERSION".to_string(), "0".to_string());
     header.insert("TIMESTAMP".to_string(), unix_time().to_string());
     header.insert("PACKAGES".to_string(), packages.len().to_string());
@@ -1021,6 +1081,12 @@ fn collect_binpkg_paths(
     Ok(())
 }
 
+/// The Packages entry bintree.inject writes for a package (`_pkgindex_entry`,
+/// bintree.py:2274-2298): its metadata read as `_read_metadata` reads it
+/// (dbapi._aux_cache_keys plus REPO_REVISIONS, whitespace collapsed, EAPI
+/// "0" when missing, :2077-2135), the USE-conditional keys reduced with its
+/// USE (`_eval_use_flags`, :2424-2443), its MD5 and SHA1 (`_pkgindex_hashes`,
+/// :532), CPV, mtime, SIZE and PATH.
 fn index_entry(root: &Path, path: &Path) -> Result<PackageEntry, BinRepoError> {
     let size = std::fs::metadata(path)
         .map_err(|err| BinRepoError::Io(format!("{}: {err}", path.display())))?
@@ -1046,7 +1112,6 @@ fn index_entry(root: &Path, path: &Path) -> Result<PackageEntry, BinRepoError> {
         "CHOST",
         "DEFINED_PHASES",
         "DEPEND",
-        "DESCRIPTION",
         "EAPI",
         "IDEPEND",
         "IUSE",
@@ -1056,28 +1121,54 @@ fn index_entry(root: &Path, path: &Path) -> Result<PackageEntry, BinRepoError> {
         "PROPERTIES",
         "PROVIDES",
         "RDEPEND",
+        "REPO_REVISIONS",
         "repository",
         "REQUIRES",
         "RESTRICT",
         "SLOT",
         "USE",
+        "USER_PATCHES",
     ] {
-        let Some(value) = metadata_field(&metadata, key)? else {
-            continue;
+        let value = match metadata_field(&metadata, key)? {
+            Some(value) => value.split_whitespace().collect::<Vec<_>>().join(" "),
+            None if key == "EAPI" => "0".to_string(),
+            None => String::new(),
         };
-        validate_index_value("metadata", value)?;
-        if !value.is_empty() {
-            fields.insert(key.to_string(), value.to_string());
-        }
+        validate_index_value("metadata", &value)?;
+        fields.insert(key.to_string(), value);
     }
-    let cpv = match metadata_field(&metadata, "CPV")? {
-        Some(cpv) => cpv.to_string(),
-        None => format!(
-            "{}/{}",
-            metadata_field(&metadata, "CATEGORY")?.ok_or(BinRepoError::MissingField("CATEGORY"))?,
-            metadata_field(&metadata, "PF")?.ok_or(BinRepoError::MissingField("PF"))?
-        ),
-    };
+    let use_flags: Vec<String> = fields["USE"]
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let use_flags: Vec<&str> = use_flags.iter().map(String::as_str).collect();
+    for key in [
+        "BDEPEND",
+        "DEPEND",
+        "IDEPEND",
+        "LICENSE",
+        "RDEPEND",
+        "PDEPEND",
+        "PROPERTIES",
+        "RESTRICT",
+    ] {
+        let reduced = crate::dep::use_reduce(
+            &fields[key],
+            &crate::dep::UseReduceOptions {
+                uselist: &use_flags,
+                ..crate::dep::UseReduceOptions::default()
+            },
+        )
+        .map_err(|err| BinRepoError::InvalidField {
+            field: "metadata",
+            value: format!("{key}: {err}"),
+        })?;
+        fields.insert(key.to_string(), crate::dep::paren_enclose(&reduced));
+    }
+    // An empty value is never written (PackageIndex.write's `if
+    // metadata[k]`), so the entry leaves it out.
+    fields.retain(|_, value| !value.is_empty());
+    let cpv = metadata_cpv(&metadata)?;
     validate_index_value("CPV", &cpv)?;
     let relative = path
         .strip_prefix(root)
@@ -1094,18 +1185,35 @@ fn index_entry(root: &Path, path: &Path) -> Result<PackageEntry, BinRepoError> {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |duration| duration.as_secs());
     fields.insert("_mtime_".to_string(), modified.to_string());
-    for algorithm in ["MD5", "SHA1", "SHA256", "SHA512", "BLAKE2B"] {
+    for algorithm in ["MD5", "SHA1"] {
         let checksum = crate::manifest::checksum_file(path, algorithm)
             .map_err(|err| BinRepoError::Io(format!("{}: {err}", path.display())))?
             .ok_or(BinRepoError::NoUsableChecksum)?;
         fields.insert(algorithm.to_string(), checksum);
     }
+    // _populate_local: a multi-instance file name carries the build id
+    // when the metadata has none (bintree.py:1206-1236).
     if !fields.contains_key("BUILD_ID")
         && let Some(build_id) = build_id_from_path(&cpv, relative)
     {
         fields.insert("BUILD_ID".to_string(), build_id.to_string());
     }
     Ok(PackageEntry { fields })
+}
+
+fn metadata_cpv(metadata: &BTreeMap<String, Vec<u8>>) -> Result<String, BinRepoError> {
+    if let Some(cpv) = metadata_field(metadata, "CPV")? {
+        return Ok(cpv.trim().to_string());
+    }
+    Ok(format!(
+        "{}/{}",
+        metadata_field(metadata, "CATEGORY")?
+            .ok_or(BinRepoError::MissingField("CATEGORY"))?
+            .trim(),
+        metadata_field(metadata, "PF")?
+            .ok_or(BinRepoError::MissingField("PF"))?
+            .trim()
+    ))
 }
 
 fn gpkg_metadata_from_file(
@@ -1323,12 +1431,20 @@ fn render_index(index: &PackagesIndex) -> Result<String, BinRepoError> {
         }
     }
     output.push('\n');
+    // PackageIndex.write (getbinpkg.py:153-177): an inherited key equal to
+    // the header's non-empty value, and a key at its _pkgindex_default_pkg_data
+    // value (bintree.py:593-613: EAPI "0", SLOT "0", every other one empty),
+    // are left out.
     for package in &index.packages {
         for (key, value) in &package.fields {
-            if ["CHOST", "repository"]
-                .iter()
-                .any(|inherited| *inherited == key && index.header.get(key) == Some(value))
-                || value.is_empty()
+            if ["CHOST", "repository"].iter().any(|inherited| {
+                *inherited == key
+                    && index
+                        .header
+                        .get(key)
+                        .is_some_and(|header| !header.is_empty() && header == value)
+            }) || value.is_empty()
+                || (matches!(key.as_str(), "EAPI" | "SLOT") && value == "0")
             {
                 continue;
             }

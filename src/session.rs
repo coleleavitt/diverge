@@ -1162,7 +1162,7 @@ impl Session {
 
     /// The value of `name` in the last configuration layer that sets it
     /// (see [`Self::configured_layers`]).
-    fn configured_value(&self, name: &str) -> Option<&str> {
+    pub(crate) fn configured_value(&self, name: &str) -> Option<&str> {
         self.configured_layers(name).last()
     }
 
@@ -5726,21 +5726,8 @@ impl Session {
             // config.setcpv (config.py:2190-2199): from EAPI 5 on,
             // IUSE_EFFECTIVE is the explicit IUSE plus _calc_iuse_effective's
             // implicit flags, sorted; use() dies on any other flag.
-            if crate::depgraph::eapi_supports_iuse_effective(
-                metadata.eapi.as_deref().unwrap_or("0"),
-            ) {
-                let mut iuse_effective: BTreeSet<&str> =
-                    implicit_iuse.iter().map(String::as_str).collect();
-                iuse_effective.extend(
-                    metadata
-                        .iuse
-                        .iter()
-                        .map(|flag| flag.trim_start_matches(['+', '-'])),
-                );
-                settings.insert(
-                    "IUSE_EFFECTIVE".to_string(),
-                    iuse_effective.into_iter().collect::<Vec<_>>().join(" "),
-                );
+            if let Some(iuse_effective) = iuse_effective(metadata, &implicit_iuse) {
+                settings.insert("IUSE_EFFECTIVE".to_string(), iuse_effective);
             }
             environments.insert(cpv, settings);
         }
@@ -5796,10 +5783,7 @@ impl Session {
     fn phase_environment(&self) -> BTreeMap<String, String> {
         let (default_uid, default_gid) = root_owner_ids(&self.eroot);
         let mut environment = BTreeMap::from([
-            (
-                "FEATURES".to_string(),
-                self.configured_tokens("FEATURES").join(" "),
-            ),
+            ("FEATURES".to_string(), self.phase_features(None)),
             (
                 "PORTAGE_BUILD_UID".to_string(),
                 self.configured_value("PORTAGE_BUILD_UID")
@@ -5839,15 +5823,37 @@ impl Session {
             environment.insert("DISTDIR".to_string(), distdir.clone());
             environment.insert("PORTAGE_ACTUAL_DISTDIR".to_string(), distdir);
         }
-        if request.options.fail_clean != crate::cli::YesNo::Unset {
-            let mut features = self.configured_tokens("FEATURES");
-            features.retain(|feature| feature != "fail-clean");
-            if request.options.fail_clean.is_yes() {
-                features.push("fail-clean".to_string());
-            }
-            environment.insert("FEATURES".to_string(), features.join(" "));
-        }
+        environment.insert(
+            "FEATURES".to_string(),
+            self.phase_features(Some(&request.options)),
+        );
         environment
+    }
+
+    /// settings["FEATURES"] as a phase sees it: config.features, which
+    /// features_set._sync_env_var writes sorted, plus "unprivileged" when
+    /// config.__init__ finds EROOT in unprivileged mode (config.py:1058-1066,
+    /// 1147-1148), and with a request emerge's own changes: --fail-clean, and
+    /// "buildpkg" for --buildpkg (adjust_config, actions.py:3047-3051), which
+    /// --buildpkgonly implies (run_action, :3978-3979).
+    fn phase_features(&self, options: Option<&crate::cli::EmergeOptions>) -> String {
+        let mut features: BTreeSet<String> =
+            self.configured_tokens("FEATURES").into_iter().collect();
+        if crate::util::unprivileged_mode(&self.eroot) {
+            features.insert("unprivileged".to_string());
+        }
+        if let Some(options) = options {
+            if options.fail_clean != crate::cli::YesNo::Unset {
+                features.remove("fail-clean");
+                if options.fail_clean.is_yes() {
+                    features.insert("fail-clean".to_string());
+                }
+            }
+            if options.buildpkg || options.buildpkgonly {
+                features.insert("buildpkg".to_string());
+            }
+        }
+        features.into_iter().collect::<Vec<_>>().join(" ")
     }
 
     fn build_identity(&self) -> Result<(u32, u32), SessionError> {
@@ -10172,17 +10178,22 @@ impl Session {
         if !image.is_dir() {
             return Ok(false);
         }
+        // An image this merge built (not a binary package's): its build-info
+        // gets what doebuild writes after src_install, and a binary package
+        // made from it takes that directory as its metadata.
+        let built = image == context.dirs.image_dir;
+        if built {
+            crate::session_build_info::write_post_install_metadata(self, cpv, context)?;
+        }
         if buildpkg {
-            if let Some(format) = pkg_format {
-                crate::session_binpkg::write_binary_package_with_format(
-                    self,
-                    cpv,
-                    image,
-                    Some(format),
-                )?;
-            } else {
-                crate::session_binpkg::write_binary_package(self, cpv, image)?;
-            }
+            let build_info = crate::session_build_info::build_info_dir(context);
+            crate::session_binpkg::write_binary_package_with_format(
+                self,
+                cpv,
+                image,
+                pkg_format,
+                built.then_some(build_info.as_path()),
+            )?;
             report.packaged.push(cpv.to_string());
         }
         if buildpkgonly {
@@ -11503,6 +11514,26 @@ fn render_removal_preview(cpvs: &[String]) -> String {
     }
     out.push_str(&format!("\nTotal: {} package(s)\n", cpvs.len()));
     out
+}
+
+/// config.setcpv (config.py:2190-2199): from EAPI 5 on, IUSE_EFFECTIVE is
+/// the explicit IUSE plus _calc_iuse_effective's implicit flags, sorted;
+/// None for an EAPI without it.
+pub(crate) fn iuse_effective(
+    metadata: &crate::dbapi::PackageMetadata,
+    implicit: &BTreeSet<String>,
+) -> Option<String> {
+    if !crate::depgraph::eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+        return None;
+    }
+    let mut flags: BTreeSet<&str> = implicit.iter().map(String::as_str).collect();
+    flags.extend(
+        metadata
+            .iuse
+            .iter()
+            .map(|flag| flag.trim_start_matches(['+', '-'])),
+    );
+    Some(flags.into_iter().collect::<Vec<_>>().join(" "))
 }
 
 fn render_merge(result: Result<MergeReport, SessionError>) -> String {

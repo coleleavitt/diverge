@@ -735,3 +735,28 @@ pub(crate) fn writable_by_this_process(path: &Path) -> bool {
     // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
     unsafe { access(path.as_ptr(), W_OK) == 0 }
 }
+
+/// portage.data._unprivileged_mode (data.py:112-115) on
+/// `first_existing(eroot)`, as config.__init__ calls it (config.py:1058-1066):
+/// not root, and the directory is writable but not world-writable.
+#[cfg(unix)]
+pub(crate) fn unprivileged_mode(eroot: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    let mut existing = eroot;
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return false,
+        }
+    }
+    let Ok(metadata) = std::fs::metadata(existing) else {
+        return false;
+    };
+    // SAFETY: getuid has no arguments and no failure mode.
+    let uid = unsafe { getuid() };
+    uid != 0 && writable_by_this_process(existing) && metadata.permissions().mode() & 0o002 == 0
+}

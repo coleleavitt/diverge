@@ -13,9 +13,7 @@ pub fn image_archive(image: &Path) -> Result<Vec<u8>, SessionError> {
         // would store a copy of its target, or fail on a link whose target
         // another package provides (dangling inside the image).
         builder.follow_symlinks(false);
-        builder
-            .append_dir("image", image)
-            .map_err(|err| io_error(image, err))?;
+        append_entry(&mut builder, image, Path::new("image"))?;
         append_dir(&mut builder, image, image, Path::new("image"))?;
         builder
             .finish()
@@ -189,9 +187,7 @@ fn append_dir(
             .strip_prefix(root)
             .map_err(|_| SessionError::Io("binary image path escaped root".to_string()))?;
         let archive_path = prefix.join(relative);
-        builder
-            .append_path_with_name(&path, &archive_path)
-            .map_err(|err| io_error(&path, err))?;
+        append_entry(builder, &path, &archive_path)?;
         if entry
             .file_type()
             .map_err(|err| io_error(&path, err))?
@@ -201,6 +197,38 @@ fn append_dir(
         }
     }
     Ok(())
+}
+
+/// One image path as gpkg's tarfile writes it: its stat in the header, with
+/// only the permission bits as the mode (tarfile's _create_header writes
+/// `info["mode"] & 0o7777`).
+fn append_entry(
+    builder: &mut tar::Builder<&mut Vec<u8>>,
+    path: &Path,
+    name: &Path,
+) -> Result<(), SessionError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|err| io_error(path, err))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
+    #[cfg(unix)]
+    header.set_mode(std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o7777);
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        let target = std::fs::read_link(path).map_err(|err| io_error(path, err))?;
+        builder
+            .append_link(&mut header, name, target)
+            .map_err(|err| io_error(path, err))
+    } else if file_type.is_file() {
+        let file = std::fs::File::open(path).map_err(|err| io_error(path, err))?;
+        builder
+            .append_data(&mut header, name, file)
+            .map_err(|err| io_error(path, err))
+    } else {
+        header.set_size(0);
+        builder
+            .append_data(&mut header, name, std::io::empty())
+            .map_err(|err| io_error(path, err))
+    }
 }
 
 fn validate_entries(entries: Vec<TarEntry>) -> Result<Vec<(PathBuf, TarEntry)>, SessionError> {
