@@ -821,6 +821,38 @@ fn invalid_atom_arguments_use_portage_text() {
     }
 }
 
+/// `is_valid_package_atom` (portage/dep/__init__.py) inserts the dummy
+/// `cat/` category into any target whose part before a `:` has no `/`
+/// (`insert_category_into_atom(x, "cat")`, before the first `[*\w]`), so a
+/// category-less atom with an operator, slot, USE or repo dep is valid,
+/// while a version without an operator, a blocker or an empty USE dep is
+/// not.
+#[test]
+fn category_less_atom_arguments_follow_is_valid_package_atom() {
+    for target in [
+        ">=foo-1",
+        "<foo-2:0",
+        "~foo-1",
+        "=foo-1*",
+        "foo:0",
+        "foo[ssl]",
+        "foo::gentoo",
+    ] {
+        EmergeRequest::parse(["-p", target])
+            .and_then(|request| request.validate_targets())
+            .unwrap_or_else(|error| panic!("{target}: {error}"));
+    }
+    for target in ["foo-1", "!foo", "foo[]", ">=foo"] {
+        let error = EmergeRequest::parse(["-p", target])
+            .and_then(|request| request.validate_targets())
+            .expect_err(target);
+        assert!(
+            matches!(&error, diverge::cli::CliError::InvalidTarget { target: t, .. } if t == target),
+            "{target}: {error:?}"
+        );
+    }
+}
+
 /// emerge never reads the arguments of --version, --list-sets, --help, --moo or
 /// --check-news, so it neither validates nor rejects them; and --search with no
 /// term prints action_search's no-search-terms message to stdout

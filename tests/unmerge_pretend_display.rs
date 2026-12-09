@@ -194,6 +194,103 @@ fn a_version_without_the_equals_prefix_is_accepted() {
     assert!(failed);
 }
 
+fn run_installed(cpvs: &[&str], args: &[&str]) -> (String, String, bool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("etc/portage")).expect("etc/portage");
+    std::fs::write(root.join("etc/portage/make.conf"), "ARCH=\"x86\"\n").expect("make.conf");
+    for cpv in cpvs {
+        record(root, cpv, "0");
+    }
+    let session = Session::load(root, root).expect("session");
+    let request = EmergeRequest::parse(args.iter().copied()).expect("request");
+    let (stdout, stderr, status) = session.dispatch_streams_status(&request);
+    (stdout, stderr, status == Some(1))
+}
+
+const AMBIGUOUS_FOO: &str = "!!! The short ebuild name \"=foo-1-2\" is ambiguous.  Please specify one of\n\
+     !!! the following fully-qualified ebuild names instead:\n    app-misc/foo\n    dev-libs/foo\n\n";
+
+#[test]
+fn a_short_name_is_parsed_as_dep_expand_parses_it() {
+    // dep_expand.py:27-46: `null/` goes before the first word character
+    // and the result is parsed as an Atom, so the package name of
+    // `=foo-1-2` (a build id) is `foo`, which two installed categories
+    // have: cpv_expand.py:72-88 raises AmbiguousPackageName.
+    let (stdout, stderr, failed) = run_installed(
+        &["app-misc/foo-1", "dev-libs/foo-1"],
+        &["--pretend", "--unmerge", "=foo-1-2"],
+    );
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, AMBIGUOUS_FOO);
+    assert!(failed);
+}
+
+#[test]
+fn a_repo_qualified_version_without_equals_never_reaches_dep_expand() {
+    // actions.py:2785-2787: `is_valid_package_atom(x, allow_repo=True) or
+    // (ignore_missing_eq and is_valid_package_atom("=" + str(x)))`; the
+    // second test keeps the default allow_repo=False
+    // (_emerge/is_valid_package_atom.py:19), so `foo-1::gentoo` is no valid
+    // atom either way, dep_expand never sees it and there is no
+    // AmbiguousPackageName.
+    let (stdout, stderr, failed) = run_installed(
+        &["app-misc/foo-1", "dev-libs/foo-1"],
+        &["--pretend", "--unmerge", "foo-1::gentoo"],
+    );
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "!!! 'foo-1::gentoo' is not a valid package atom.\n\
+         !!! Please check ebuild(5) for full details.\n"
+    );
+    assert!(failed);
+}
+
+#[test]
+fn cpv_expand_takes_the_last_non_virtual_next_to_a_virtual_name() {
+    // cpv_expand.py:72-88: with an acct-group/, acct-user/ or virtual/
+    // match among several there is no AmbiguousPackageName; the key is the
+    // last other match in sorted category order.
+    let (stdout, stderr, failed) = run_installed(
+        &["app-misc/foo-1", "dev-libs/foo-1", "virtual/foo-1"],
+        &["--pretend", "--unmerge", "foo"],
+    );
+    assert!(
+        stdout.contains("All selected packages: =dev-libs/foo-1\n"),
+        "{stdout}"
+    );
+    assert_eq!(stderr, warning());
+    assert!(!failed);
+    // Only virtual-category matches: no key, so `null/foo` matches nothing.
+    let (stdout, stderr, failed) = run_installed(
+        &["acct-user/foo-1", "virtual/foo-1"],
+        &["--pretend", "--unmerge", "foo"],
+    );
+    assert!(
+        stdout.ends_with(">>> No packages selected for removal by unmerge\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        stderr,
+        format!("{}\n--- Couldn't find 'foo' to unmerge.\n", warning())
+    );
+    assert!(failed);
+    // Two non-virtual matches without a virtual one are ambiguous, for a
+    // bare name as for an atom.
+    let (stdout, stderr, failed) = run_installed(
+        &["app-misc/foo-1", "dev-libs/foo-1"],
+        &["--pretend", "--unmerge", "foo"],
+    );
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "!!! The short ebuild name \"foo\" is ambiguous.  Please specify one of the\n\
+         !!! following fully-qualified ebuild names instead:\n    app-misc/foo\n    dev-libs/foo\n\n"
+    );
+    assert!(failed);
+}
+
 #[test]
 fn an_invalid_argument_aborts_before_the_warning() {
     // action_uninstall checks every argument before unmerge() and returns 1

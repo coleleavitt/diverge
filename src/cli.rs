@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::atom::{Atom, AtomParseOptions, DEPENDENCY_ATOM_OPTIONS};
+use crate::atom::{Atom, AtomParseOptions};
 
 /// The top-level emerge action. Exactly one action is in effect per request;
 /// the default is [`EmergeAction::Merge`].
@@ -2675,23 +2675,15 @@ fn finish(
 }
 
 fn parse_target_atom(target: &str) -> Result<Option<Atom>, CliError> {
-    let invalid = |reason: String| CliError::InvalidTarget {
-        target: target.to_string(),
-        reason,
-    };
-    // A name without a category is resolved later; check_target holds the
-    // is_valid_package_atom rule for it.
-    if is_deferred_package_name(target) {
-        return check_target(target).map(|()| None);
-    }
-
-    let atom = Atom::parse_with_options(target, DEPENDENCY_ATOM_OPTIONS)
-        .map_err(|err| invalid(err.to_string()))?;
-    // `is_valid_package_atom` calls `isvalidatom(allow_blockers=False)`.
-    if atom.blocker.is_some() {
-        return Err(invalid("blocker atoms are not package targets".to_string()));
-    }
-    Ok(Some(atom))
+    let atom =
+        crate::atom::parse_package_atom(target, true).ok_or_else(|| CliError::InvalidTarget {
+            target: target.to_string(),
+            reason: "not a valid package atom".to_string(),
+        })?;
+    // A target that names no category is valid with the dummy `cat/`
+    // is_valid_package_atom inserts; depgraph._select_files expands it
+    // later (`_dep_expand`, depgraph.py:5293-5357).
+    Ok(crate::atom::names_category(target).then_some(atom))
 }
 
 impl EmergeRequest {
@@ -2716,13 +2708,11 @@ impl EmergeRequest {
     /// `os.sep`, or that `os.lstat` finds as a path from the working
     /// directory, is skipped and never reported here; both skips are ported.
     ///
-    /// `is_valid_package_atom` checks a name without a category through
+    /// `is_valid_package_atom` (portage/dep/__init__.py) checks a target whose
+    /// part before any `:` names no category through
     /// `insert_category_into_atom(x, "cat")`, which puts `cat/` before the
-    /// first word character. Checking a deferred name as `cat/<name>` is the
-    /// same thing only because deferred names never start with an operator or
-    /// `!` (see `is_deferred_package_name`), so a bare `pkg-1` is still a
-    /// versioned atom without an operator. Every other target is checked as
-    /// typed with `isvalidatom(allow_blockers=False, allow_repo=True)`.
+    /// first word character, so `>=pkg-1`, `pkg:0` and `pkg[ssl]` are valid
+    /// targets; [`crate::atom::parse_package_atom`] holds that rule.
     pub fn validate_targets(&self) -> Result<(), CliError> {
         if !self.action.takes_targets() || self.action.validates_own_targets(&self.options) {
             return Ok(());
@@ -2743,25 +2733,5 @@ impl EmergeRequest {
 /// `portage.dep.is_valid_package_atom(target, allow_repo=True)`, as
 /// `validate_targets` documents it.
 fn check_target(target: &str) -> Result<(), CliError> {
-    if is_deferred_package_name(target) {
-        return Atom::parse_with_options(&format!("cat/{target}"), DEPENDENCY_ATOM_OPTIONS)
-            .map(|_| ())
-            .map_err(|err| CliError::InvalidTarget {
-                target: target.to_string(),
-                reason: err.to_string(),
-            });
-    }
     parse_target_atom(target).map(|_| ())
-}
-
-/// A plain package name without a category, resolved later against the
-/// databases.
-fn is_deferred_package_name(target: &str) -> bool {
-    !target.contains('/')
-        && !matches!(
-            target.as_bytes().first(),
-            Some(b'<' | b'>' | b'=' | b'~' | b'!')
-        )
-        && !target.contains('[')
-        && !target.contains(':')
 }

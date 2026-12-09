@@ -53,6 +53,17 @@ impl ExpandedTarget {
         }
     }
 
+    /// The first atom argument (`AtomArg`) naming this target, as typed:
+    /// its `arg`, which `_show_unsatisfied_dep` prints
+    /// (`xinfo = f'"{myparent}"'`, depgraph.py:6513-6514; DependencyArg.py:
+    /// 34-35) in place of the atom `_dep_expand` gave it.
+    pub fn atom_argument(&self) -> Option<&str> {
+        self.arguments
+            .iter()
+            .find(|argument| argument.parent == "args")
+            .map(|argument| argument.shown.as_str())
+    }
+
     pub fn with_roots(mut self, roots: Vec<String>) -> Self {
         self.roots = roots;
         self
@@ -79,13 +90,6 @@ impl ExpandedTarget {
     /// Whether an atom argument (`AtomArg`) named this target.
     pub fn named_by_argument(&self) -> bool {
         self.origins.contains(&TargetOrigin::Argument)
-    }
-
-    /// Whether an `@set` argument (`SetArg`) named this target.
-    pub fn named_by_any_set(&self) -> bool {
-        self.origins
-            .iter()
-            .any(|origin| matches!(origin, TargetOrigin::Set(_)))
     }
 
     /// Whether `depgraph._resolve` keeps the installed package for this
@@ -210,16 +214,15 @@ enum PlanReason {
 
 /// Drops the `--onlydeps` argument packages from the merge list. Portage's
 /// `depgraph.select_files` gives every argument the `onlydeps` flag,
-/// including the atoms of `@set` arguments (SetArg), so `set_atoms` (the
-/// expanded atoms of the set targets) count as requested too.
+/// including the atoms of `@set` arguments (SetArg), so `requested_atoms`
+/// holds the expanded atoms of both.
 pub(crate) fn remove_requested_targets(
-    request: &EmergeRequest,
-    set_atoms: &[String],
+    requested_atoms: &[String],
     available: &PackageDb,
     params: &ResolveParams,
     outcome: &mut ResolveOutcome,
 ) {
-    let reasons = plan_reasons(request, set_atoms, available, params, &outcome.mergelist);
+    let reasons = plan_reasons(requested_atoms, available, params, &outcome.mergelist);
     outcome.mergelist.retain(|cpv| {
         reasons
             .get(&package_identity(available, cpv, RootRole::Running))
@@ -234,38 +237,25 @@ pub(crate) fn remove_requested_targets(
     });
 }
 
-fn requested_cpvs(
-    request: &EmergeRequest,
-    set_atoms: &[String],
-    available: &PackageDb,
-    mergelist: &[String],
-) -> BTreeSet<String> {
+/// The packages the expanded argument atoms (AtomArg and SetArg alike)
+/// match.
+fn requested_cpvs(requested_atoms: &[String], available: &PackageDb) -> BTreeSet<String> {
     let mut cpvs = BTreeSet::new();
-    for atom in set_atoms {
+    for atom in requested_atoms {
         if let Ok(matches) = available.match_str(atom) {
             cpvs.extend(matches);
-        }
-    }
-    for target in &request.raw_targets {
-        if target.contains('/') {
-            if let Ok(matches) = available.match_str(target) {
-                cpvs.extend(matches);
-            }
-        } else {
-            cpvs.extend(unqualified_matches(target, mergelist));
         }
     }
     cpvs
 }
 
 fn plan_reasons(
-    request: &EmergeRequest,
-    set_atoms: &[String],
+    requested_atoms: &[String],
     available: &PackageDb,
     params: &ResolveParams,
     mergelist: &[String],
 ) -> BTreeMap<PackageIdentity, BTreeSet<PlanReason>> {
-    let requested = requested_cpvs(request, set_atoms, available, mergelist);
+    let requested = requested_cpvs(requested_atoms, available);
     let planned: HashSet<&str> = mergelist.iter().map(String::as_str).collect();
     let mut reasons = BTreeMap::<PackageIdentity, BTreeSet<PlanReason>>::new();
 
@@ -320,7 +310,7 @@ pub(crate) fn package_identities(
     request: &EmergeRequest,
     available: &PackageDb,
     params: &ResolveParams,
-    set_atoms: &[String],
+    requested_atoms: &[String],
     outcome: &ResolveOutcome,
 ) -> Vec<PackageIdentity> {
     if !session.has_target_root() {
@@ -332,7 +322,7 @@ pub(crate) fn package_identities(
     }
 
     let planned: HashSet<&str> = outcome.mergelist.iter().map(String::as_str).collect();
-    let requested = requested_cpvs(request, set_atoms, available, &outcome.mergelist);
+    let requested = requested_cpvs(requested_atoms, available);
     let mut roles = BTreeMap::<String, BTreeSet<RootRole>>::new();
     let mut stack = Vec::new();
     for cpv in requested {
@@ -503,26 +493,6 @@ fn package_identity(available: &PackageDb, cpv: &str, root: RootRole) -> Package
         identity.source = DbKind::Ebuild;
     }
     identity
-}
-
-fn unqualified_matches(target: &str, mergelist: &[String]) -> Vec<String> {
-    let (requested_name, requested_version) = crate::version::split_cpv(target);
-    mergelist
-        .iter()
-        .filter(|cpv| {
-            let (cp, version) = crate::version::split_cpv(cpv);
-            let package = cp.rsplit('/').next().unwrap_or(&cp);
-            if package != requested_name {
-                return false;
-            }
-            match (&requested_version, version) {
-                (Some(requested), Some(actual)) => requested == &actual,
-                (Some(_), None) => false,
-                (None, _) => true,
-            }
-        })
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]

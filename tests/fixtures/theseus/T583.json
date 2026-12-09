@@ -1,0 +1,80 @@
+[
+  {
+    "thread": "T583",
+    "root_cause": "Category-less targets were checked and expanded by hand-written splitters instead of the atom parser: cli.rs accepted only bare names (so `-p >=foo-1` was 'not a valid package atom'), and action_uninstall's dep_expand/cpv_expand port split the name with split_cpv (so `=foo-1-2`, a build-id atom, looked up `foo-1` and missed AmbiguousPackageName) and used its own ambiguity rule (only 'two matches, one virtual/'), so `-pC foo` with app-misc/foo, dev-libs/foo and virtual/foo installed aborted as ambiguous and acct-user/foo + virtual/foo selected acct-user/foo.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/foo-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        ">=foo-1"
+      ]
+    }
+  },
+  {
+    "thread": "T583",
+    "root_cause": "Category-less targets were checked and expanded by hand-written splitters instead of the atom parser: cli.rs accepted only bare names (so `-p >=foo-1` was 'not a valid package atom'), and action_uninstall's dep_expand/cpv_expand port split the name with split_cpv (so `=foo-1-2`, a build-id atom, looked up `foo-1` and missed AmbiguousPackageName) and used its own ambiguity rule (only 'two matches, one virtual/'), so `-pC foo` with app-misc/foo, dev-libs/foo and virtual/foo installed aborted as ambiguous and acct-user/foo + virtual/foo selected acct-user/foo.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "app-misc/foo-1": {},
+        "dev-libs/foo-1": {}
+      },
+      "world": [
+        "app-misc/foo"
+      ],
+      "user_config": {},
+      "args": [
+        "-pC",
+        "=foo-1-2"
+      ]
+    }
+  },
+  {
+    "thread": "T583",
+    "root_cause": "Category-less targets were checked and expanded by hand-written splitters instead of the atom parser: cli.rs accepted only bare names (so `-p >=foo-1` was 'not a valid package atom'), and action_uninstall's dep_expand/cpv_expand port split the name with split_cpv (so `=foo-1-2`, a build-id atom, looked up `foo-1` and missed AmbiguousPackageName) and used its own ambiguity rule (only 'two matches, one virtual/'), so `-pC foo` with app-misc/foo, dev-libs/foo and virtual/foo installed aborted as ambiguous and acct-user/foo + virtual/foo selected acct-user/foo.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "app-misc/foo-1": {},
+        "dev-libs/foo-1": {},
+        "virtual/foo-1": {}
+      },
+      "world": [
+        "app-misc/foo"
+      ],
+      "user_config": {},
+      "args": [
+        "-pC",
+        "foo"
+      ]
+    }
+  },
+  {
+    "thread": "T583",
+    "root_cause": "Category-less targets were checked and expanded by hand-written splitters instead of the atom parser: cli.rs accepted only bare names (so `-p >=foo-1` was 'not a valid package atom'), and action_uninstall's dep_expand/cpv_expand port split the name with split_cpv (so `=foo-1-2`, a build-id atom, looked up `foo-1` and missed AmbiguousPackageName) and used its own ambiguity rule (only 'two matches, one virtual/'), so `-pC foo` with app-misc/foo, dev-libs/foo and virtual/foo installed aborted as ambiguous and acct-user/foo + virtual/foo selected acct-user/foo.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {},
+      "installed": {
+        "acct-user/foo-1": {},
+        "virtual/foo-1": {}
+      },
+      "world": [
+        "app-misc/foo"
+      ],
+      "user_config": {},
+      "args": [
+        "-pC",
+        "foo"
+      ]
+    }
+  }
+]

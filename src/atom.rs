@@ -243,6 +243,35 @@ pub fn insert_category_into_atom(atom: &str, category: &str) -> Option<String> {
     Some(format!("{}{category}/{}", &atom[..start], &atom[start..]))
 }
 
+/// dep_expand.py:22-46 (`dep_expand(mydep, ...)`) for a string argument that
+/// names no category: a leading `*` is dropped (:24-26), `null/` goes before
+/// the first `\w` (:27-35), and the result is parsed as `Atom(mydep,
+/// allow_repo=True)`, or, when only that parses, as `Atom("=" + mydep, ...)`
+/// with `=` also put before `orig_dep` (:36-43). Returns that `orig_dep` and
+/// the `null/` atom, whose `package` is the name cpv_expand looks up
+/// (:44-46). `None` when the argument names a category (`has_cat`, :27) or
+/// neither form parses (dep_expand raises InvalidAtom).
+pub fn dep_expand_null_atom(mydep: &str) -> Option<(String, Atom)> {
+    let orig_dep = mydep.strip_prefix('*').unwrap_or(mydep);
+    if names_category(orig_dep) {
+        return None;
+    }
+    let null_dep = match orig_dep.find(|c: char| c == '_' || c.is_alphanumeric()) {
+        Some(start) => format!("{}null/{}", &orig_dep[..start], &orig_dep[start..]),
+        None => orig_dep.to_string(),
+    };
+    let options = AtomParseOptions {
+        allow_wildcard: false,
+        allow_repo: true,
+    };
+    match Atom::parse_with_options(&null_dep, options) {
+        Ok(atom) => Some((orig_dep.to_string(), atom)),
+        Err(_) => Atom::parse_with_options(&format!("={null_dep}"), options)
+            .ok()
+            .map(|atom| (format!("={orig_dep}"), atom)),
+    }
+}
+
 /// portage.dep `is_valid_package_atom(x, allow_repo)`: an argument that
 /// names no category gets the dummy one from `insert_category_into_atom(x,
 /// "cat")`, then `isvalidatom(x, allow_blockers=False, allow_repo)` (no

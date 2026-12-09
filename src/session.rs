@@ -1476,11 +1476,17 @@ impl Session {
         }
         let available = self.resolver_available(request);
         let params = self.resolve_params(request);
-        let set_atoms = set_target_atoms(&self.expand_request_targets_with_origin(request)?);
+        let requested_atoms =
+            requested_target_atoms(&self.expand_request_targets_with_origin(request)?);
         let mut outcome = resolved.outcome;
         outcome.mergelist = resolver_plan_merges(&resolved.plan);
         Ok(crate::session_targets::package_identities(
-            self, request, &available, &params, &set_atoms, &outcome,
+            self,
+            request,
+            &available,
+            &params,
+            &requested_atoms,
+            &outcome,
         ))
     }
 
@@ -1998,7 +2004,7 @@ impl Session {
                     .with_portdb(&unmasked.0)
                     .resolve_plan(&target_refs);
         }
-        let set_atoms = set_target_atoms(&targets.targets);
+        let requested_atoms = requested_target_atoms(&targets.targets);
         // The parent traversed as an installed package was never selected
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
@@ -2073,8 +2079,7 @@ impl Session {
         // resolution stops on an autounmask change and still shows its list.
         if request.options.onlydeps {
             crate::session_targets::remove_requested_targets(
-                request,
-                &set_atoms,
+                &requested_atoms,
                 available,
                 &params,
                 &mut outcome,
@@ -2096,8 +2101,7 @@ impl Session {
             // list, failed or not.
             if request.options.onlydeps {
                 crate::session_targets::remove_requested_targets(
-                    request,
-                    &set_atoms,
+                    &requested_atoms,
                     available,
                     &params,
                     &mut outcome,
@@ -2809,7 +2813,7 @@ impl Session {
         let expanded = self
             .expand_request_targets_with_origin(request)
             .map_err(|error| SessionError::Config(error.to_string()))?;
-        let set_atoms = set_target_atoms(&expanded);
+        let requested_atoms = requested_target_atoms(&expanded);
         let targets: Vec<&str> = expanded.iter().map(|target| target.atom.as_str()).collect();
         let resolver = Resolver::new(&available, &installed, params.clone());
         let mut resolved_plan = resolver.resolve_plan(&targets);
@@ -2819,8 +2823,7 @@ impl Session {
         // (as resolve_with_target_context removes them).
         if request.options.onlydeps {
             crate::session_targets::remove_requested_targets(
-                request,
-                &set_atoms,
+                &requested_atoms,
                 &available,
                 &params,
                 &mut resolved_plan.outcome,
@@ -3845,23 +3848,70 @@ impl Session {
             .collect()
     }
 
+    /// depgraph._select_files for an atom argument: one whose part before
+    /// any `:` names a category is taken as it is (depgraph.py:5293-5301);
+    /// any other (bare, or with an operator, slot, USE or repo dep) goes
+    /// through `_dep_expand` (:4943-4972): `insert_category_into_atom(x,
+    /// cat)` for every category in which a db (ebuilds, installed) has the
+    /// `null/` atom's package name. A single non-virtual next to
+    /// acct-group/acct-user/virtual expansions wins (:5316-5330), more than
+    /// one is ambiguous (:5332-5341), and none gives the `null/` atom, or
+    /// its `virtual/` form when the profiles' old-style virtuals name it
+    /// (`get_virts_p`, :5342-5357).
     fn expand_raw_target(&self, target: &str) -> Result<String, ResolveFailure> {
-        if !is_unqualified_package_target(target) {
+        if crate::atom::names_category(target) {
             return Ok(target.to_string());
         }
-
-        let matches = self.package_name_matches(target);
-        match matches.as_slice() {
-            [expanded] => Ok(expanded.clone()),
-            // depgraph._select_files (depgraph.py:5342-5357): a name no db
-            // has becomes `null/<name>` (or `virtual/<name>` when the
-            // profiles' old-style virtuals name it, `get_virts_p`), which
-            // `_resolve` then reports in argument order.
-            [] if self.profile_virtual_names().contains(target) => Ok(format!("virtual/{target}")),
-            [] => Ok(format!("null/{target}")),
+        let Some(null_atom) = crate::atom::insert_category_into_atom(target, "null") else {
+            return Ok(target.to_string());
+        };
+        let Ok(parsed) = Atom::parse_with_options(&null_atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+        else {
+            return Ok(null_atom);
+        };
+        let atom_pn = parsed.package;
+        let categories: BTreeSet<String> = self
+            .available
+            .cpv_all()
+            .into_iter()
+            .chain(self.installed.cpv_all())
+            .filter_map(|cpv| {
+                let (cp, _) = crate::version::split_cpv(&cpv);
+                let (category, package) = cp.split_once('/')?;
+                (package == atom_pn).then(|| category.to_string())
+            })
+            .collect();
+        let mut expanded: Vec<(String, String)> = categories
+            .into_iter()
+            .filter_map(|category| {
+                crate::atom::insert_category_into_atom(target, &category)
+                    .map(|atom| (category, atom))
+            })
+            .collect();
+        if expanded.len() > 1 {
+            let non_virtual: Vec<&(String, String)> = expanded
+                .iter()
+                .filter(|(category, _)| {
+                    !matches!(category.as_str(), "acct-group" | "acct-user" | "virtual")
+                })
+                .collect();
+            if let [candidate] = non_virtual.as_slice() {
+                expanded = vec![(*candidate).clone()];
+            }
+        }
+        match expanded.as_slice() {
+            [(_, atom)] => Ok(atom.clone()),
+            [] if self.profile_virtual_names().contains(&atom_pn) => {
+                Ok(null_atom.replacen("null/", "virtual/", 1))
+            }
+            [] => Ok(null_atom),
             _ => Err(ResolveFailure::Unsatisfied(format!(
                 "ambiguous package name {target}: {}",
-                matches.join(", ")
+                expanded
+                    .iter()
+                    .map(|(_, atom)| atom.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
         }
     }
@@ -3895,26 +3945,28 @@ impl Session {
     /// against the installed database, and a short name that more than one
     /// installed category provides (`cpv_expand`'s `AmbiguousPackageName`)
     /// aborts with the list of fully-qualified names on stderr.
-    fn ambiguous_installed_target(&self, targets: &[String]) -> Option<String> {
-        targets
+    /// Only the arguments action_uninstall hands to dep_expand are checked
+    /// ([`uninstall_dep_expands`]), with `ignore_missing_eq = action in
+    /// ("clean", "rage-clean", "unmerge")` (actions.py:2775).
+    fn ambiguous_installed_target(&self, request: &EmergeRequest) -> Option<String> {
+        let ignore_missing_eq = matches!(
+            request.action,
+            EmergeAction::Clean | EmergeAction::RageClean | EmergeAction::Unmerge
+        );
+        request
+            .raw_targets
             .iter()
-            .filter(|target| is_unqualified_package_target(target))
-            .find_map(|target| self.ambiguous_installed_name(target, target))
+            .filter(|target| uninstall_dep_expands(target, ignore_missing_eq))
+            .find_map(|target| self.ambiguous_installed_name(target))
     }
 
-    /// `cpv_expand`'s `AmbiguousPackageName` for `target`, whose package
-    /// name without a category is `name`: the report when more than one
-    /// installed category provides it.
-    fn ambiguous_installed_name(&self, target: &str, name: &str) -> Option<String> {
-        let matches = self.installed_cps_named(name);
-        if matches.len() < 2 {
-            return None;
-        }
-        // cpv_expand assumes the non-virtual is wanted when exactly one of
-        // two matches is a virtual.
-        if matches.len() == 2 && matches.iter().any(|cp| cp.starts_with("virtual/")) {
-            return None;
-        }
+    /// action_uninstall's report (actions.py:2790-2807) when
+    /// `dep_expand(target, mydb=vardb)` raises AmbiguousPackageName
+    /// ([`Self::installed_cpv_expand`] on the package name of
+    /// [`crate::atom::dep_expand_null_atom`]).
+    fn ambiguous_installed_name(&self, target: &str) -> Option<String> {
+        let (_, atom) = crate::atom::dep_expand_null_atom(target)?;
+        let matches = self.installed_cpv_expand(&atom.package).err()?;
         let message = format!(
             "The short ebuild name \"{target}\" is ambiguous.  Please specify one of the following fully-qualified ebuild names instead:"
         );
@@ -3927,30 +3979,6 @@ impl Session {
         }
         out.push('\n');
         Some(out)
-    }
-
-    fn package_name_matches(&self, target: &str) -> Vec<String> {
-        let (requested_name, requested_version) = crate::version::split_cpv(target);
-        let mut matches = BTreeSet::new();
-
-        for cpv in self.available.cpv_all() {
-            let (cp, version) = crate::version::split_cpv(&cpv);
-            let package = cp.rsplit('/').next().unwrap_or(&cp);
-            if package != requested_name {
-                continue;
-            }
-            match (&requested_version, version) {
-                (Some(requested), Some(actual)) if requested == &actual => {
-                    matches.insert(format!("={cpv}"));
-                }
-                (Some(_), _) => {}
-                (None, _) => {
-                    matches.insert(cp);
-                }
-            }
-        }
-
-        matches.into_iter().collect()
     }
 
     /// Renders a request as an emerge-style pretend plan (the `--pretend`/`-p`
@@ -6720,7 +6748,7 @@ impl Session {
                         Err(problem) => (String::new(), problem, Some(1)),
                     };
                 }
-            } else if let Some(problem) = self.ambiguous_installed_target(&request.raw_targets) {
+            } else if let Some(problem) = self.ambiguous_installed_target(request) {
                 return (String::new(), problem, None);
             }
         }
@@ -6739,35 +6767,63 @@ impl Session {
     }
 
     /// actions.py `action_uninstall` runs `dep_expand(x, mydb=vardb)` on each
-    /// argument: a name without a category gets the category of the one
-    /// installed cp with that name (`cpv_expand` prefers the non-virtual of a
-    /// virtual/non-virtual pair; real ambiguity was rejected before). A name
-    /// nothing installed has is left as is, so it matches nothing.
+    /// argument: for one without a category, `orig_dep` with its package
+    /// name replaced by cpv_expand's key (dep_expand.py:57-58, see
+    /// [`Self::installed_cpv_expand`]; its AmbiguousPackageName was reported
+    /// before). With no key cpv_expand gives `null/<pn>`; the target is
+    /// left as is then, as unmerge.py:233 prints it without `null/` and
+    /// [`Self::removal_argument_atoms`] puts `null/` back.
     pub(crate) fn expand_installed_short_name(&self, target: &str) -> String {
-        let Some((operator, name, rest)) = uncategorized_atom_name(target) else {
+        let Some((orig_dep, atom)) = crate::atom::dep_expand_null_atom(target) else {
             return target.to_string();
         };
-        let cps = self.installed_cps_named(&name);
-        let chosen = match cps.len() {
-            1 => cps.iter().next(),
-            2 => cps.iter().find(|cp| !cp.starts_with("virtual/")),
-            _ => None,
-        };
-        match chosen.and_then(|cp| cp.split_once('/')) {
-            Some((category, _)) => format!("{operator}{category}/{rest}"),
-            None => target.to_string(),
+        match self.installed_cpv_expand(&atom.package) {
+            Ok(Some(key)) => orig_dep.replacen(&atom.package, &key, 1),
+            _ => target.to_string(),
         }
     }
 
-    /// The installed cps whose package name is `name` (`cpv_expand`'s
-    /// vardb lookup for a name without a category).
-    fn installed_cps_named(&self, name: &str) -> BTreeSet<String> {
-        self.installed
+    /// cpv_expand.py:59-100 over the vardb for a package name `myp` without
+    /// a category: every installed category (`dbapi.categories`, sorted,
+    /// dbapi/__init__.py:48) whose `cat/myp` has packages is a match. More
+    /// than one match is AmbiguousPackageName (`Err` with the matches,
+    /// :72-88) unless one of them is in acct-group/, acct-user/ or
+    /// virtual/; then the key is the last other match (:75-83), if any. One
+    /// match is the key (:89-90). With no key, the first provider of
+    /// get_virts_p()[myp] is (:92-97), else `Ok(None)`: `null/` (:99-100).
+    fn installed_cpv_expand(&self, myp: &str) -> Result<Option<String>, Vec<String>> {
+        let matches: Vec<String> = self
+            .installed
             .cpv_all()
             .into_iter()
             .map(|cpv| crate::version::split_cpv(&cpv).0)
-            .filter(|cp| cp.rsplit('/').next() == Some(name))
-            .collect()
+            .filter(|cp| cp.split_once('/').is_some_and(|(_, pn)| pn == myp))
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        let mut mykey = None;
+        if matches.len() > 1 {
+            let mut virtual_name_collision = false;
+            for x in &matches {
+                if !["acct-group/", "acct-user/", "virtual/"]
+                    .iter()
+                    .any(|prefix| x.starts_with(prefix))
+                {
+                    mykey = Some(x.clone());
+                } else {
+                    virtual_name_collision = true;
+                }
+            }
+            if !virtual_name_collision {
+                return Err(matches);
+            }
+        } else if let [only] = matches.as_slice() {
+            mykey = Some(only.clone());
+        }
+        if mykey.is_none() {
+            mykey = self.profile_virts_p(myp);
+        }
+        Ok(mykey)
     }
 
     /// `post_emerge` after the vdb changed: the news update (FEATURES news),
@@ -6820,9 +6876,7 @@ impl Session {
             }
             let atom_text = if crate::atom::is_valid_package_atom(argument, true) {
                 argument.clone()
-            } else if ignore_missing_eq
-                && crate::atom::is_valid_package_atom(&format!("={argument}"), true)
-            {
+            } else if uninstall_dep_expands(argument, ignore_missing_eq) {
                 format!("={argument}")
             } else if argument.starts_with('/') || argument.starts_with("./") {
                 // Owner lookups (iter_owners) are not ported.
@@ -6835,9 +6889,7 @@ impl Session {
             };
             // dep_expand(x, mydb=vardb) raises AmbiguousPackageName for any
             // argument without a category, operator, slot or USE dep included.
-            if let Some((_, name, _)) = uncategorized_atom_name(&atom_text)
-                && let Some(problem) = self.ambiguous_installed_name(argument, &name)
-            {
+            if let Some(problem) = self.ambiguous_installed_name(argument) {
                 return UninstallArguments::Abort(problem);
             }
             if crate::atom::parse_package_atom(&atom_text, true)
@@ -12757,42 +12809,66 @@ fn profile_paths(config_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
 }
 
 impl Session {
-    /// The package names of `VirtualsManager.get_virts_p()`: the old-style
-    /// virtuals the profiles' `virtuals` files define
-    /// (`_read_dirVirtuals`, VirtualsManager.py:45-109), stacked
-    /// incrementally (`stack_dictlist(..., incremental=True)`), whose
-    /// provider list is not empty. The vartree adds none
-    /// (`vartree.get_all_provides()` returns `{}`, vartree.py:1804-1805).
+    /// The package names of `VirtualsManager.get_virts_p()`
+    /// ([`Self::profile_dir_virtuals`]' keys).
     fn profile_virtual_names(&self) -> BTreeSet<String> {
+        self.profile_dir_virtuals()
+            .into_iter()
+            .filter_map(|(key, _)| key.split_once('/').map(|(_, name)| name.to_string()))
+            .collect()
+    }
+
+    /// `str(settings.get_virts_p().get(myp)[0])` as cpv_expand.py:95-97
+    /// reads it: get_virts_p (VirtualsManager.py:240-251) keeps, per
+    /// package name, the provider list of the first virtual key with that
+    /// name, in [`Self::profile_dir_virtuals`]' order.
+    fn profile_virts_p(&self, myp: &str) -> Option<String> {
+        self.profile_dir_virtuals()
+            .into_iter()
+            .find(|(key, _)| key.split_once('/').is_some_and(|(_, name)| name == myp))
+            .and_then(|(_, providers)| providers.into_iter().next())
+    }
+
+    /// `VirtualsManager.getvirtuals()` (VirtualsManager.py:137-177): the
+    /// old-style virtuals the profiles' `virtuals` files define
+    /// (`_read_dirVirtuals`, :45-113), each file read with grabdict (a key
+    /// repeated on a later line extends its list, util/__init__.py:443-444),
+    /// stacked with `stack_dictlist(..., incremental=True)` (:213-270: keys
+    /// in first-insertion order, a key whose list ends empty deleted) and
+    /// each list reversed (:111-113). The vartree adds none
+    /// (`vartree.get_all_provides()` returns `{}`, vartree.py:1804-1805),
+    /// so `_compile_virtuals` returns these lists unchanged.
+    fn profile_dir_virtuals(&self) -> Vec<(String, Vec<String>)> {
         let Ok(mut profiles) = profile_paths(&self.config_root) else {
-            return BTreeSet::new();
+            return Vec::new();
         };
         if profiles.is_empty() {
-            return BTreeSet::new();
+            return Vec::new();
         }
         let custom_profile = self.config_root.join("etc/portage/profile");
         if custom_profile.is_dir() {
             profiles.push(custom_profile);
         }
-        let mut stacked: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut stacked: Vec<(String, Vec<String>)> = Vec::new();
         for profile in profiles {
             let text = std::fs::read_to_string(profile.join("virtuals")).unwrap_or_default();
-            // grabdict: the first word keys the rest; a later line replaces.
-            let mut file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            // grabdict (util/__init__.py:423-446): words up to the first one
+            // starting with '#', at least two of them; the first word keys
+            // the rest, appended to what earlier lines gave it.
+            let mut file: Vec<(String, Vec<String>)> = Vec::new();
             for line in text.lines() {
                 let words: Vec<&str> = line
-                    .split('#')
-                    .next()
-                    .unwrap_or_default()
                     .split_whitespace()
+                    .take_while(|word| !word.starts_with('#'))
                     .collect();
                 if let [key, values @ ..] = words.as_slice()
                     && !values.is_empty()
                 {
-                    file.insert(
-                        key.to_string(),
-                        values.iter().map(|v| v.to_string()).collect(),
-                    );
+                    let values = values.iter().map(|v| v.to_string());
+                    match file.iter_mut().find(|(existing, _)| existing == key) {
+                        Some((_, list)) => list.extend(values),
+                        None => file.push((key.to_string(), values.collect())),
+                    }
                 }
             }
             for (key, values) in file {
@@ -12813,23 +12889,35 @@ impl Session {
                 if providers.is_empty() {
                     continue;
                 }
-                let list = stacked.entry(key).or_default();
+                let index = match stacked.iter().position(|(existing, _)| *existing == key) {
+                    Some(index) => index,
+                    None => {
+                        stacked.push((key, Vec::new()));
+                        stacked.len() - 1
+                    }
+                };
+                let list = &mut stacked[index].1;
                 for provider in providers {
                     if provider == "-*" {
                         list.clear();
                     } else if let Some(removed) = provider.strip_prefix('-') {
-                        list.retain(|existing| existing != removed);
+                        if let Some(position) = list.iter().position(|existing| existing == removed)
+                        {
+                            list.remove(position);
+                        }
                     } else if !list.contains(&provider) {
                         list.push(provider);
                     }
                 }
+                if list.is_empty() {
+                    stacked.remove(index);
+                }
             }
         }
+        for (_, providers) in &mut stacked {
+            providers.reverse();
+        }
         stacked
-            .into_iter()
-            .filter(|(_, providers)| !providers.is_empty())
-            .filter_map(|(key, _)| key.split_once('/').map(|(_, name)| name.to_string()))
-            .collect()
     }
 
     /// The profile Portage names in the descriptions of the @system and
@@ -12847,15 +12935,13 @@ fn active_profile_path(config_root: &Path) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
-/// The atoms of the targets that came from an `@set` argument. Portage's
-/// `select_files` builds each SetArg with the same `onlydeps` flag as an
-/// atom argument, so under `--onlydeps` their packages are not merged either.
-fn set_target_atoms(targets: &[crate::session_targets::ExpandedTarget]) -> Vec<String> {
-    targets
-        .iter()
-        .filter(|target| target.named_by_any_set())
-        .map(|target| target.atom.clone())
-        .collect()
+/// The expanded atoms of every argument: atom arguments as `_select_files`
+/// expanded them (`_dep_expand` for a category-less one) and the atoms of
+/// `@set` arguments. Portage's `select_files` builds each AtomArg and SetArg
+/// with the same `onlydeps` flag, so under `--onlydeps` none of their
+/// packages are merged.
+fn requested_target_atoms(targets: &[crate::session_targets::ExpandedTarget]) -> Vec<String> {
+    targets.iter().map(|target| target.atom.clone()).collect()
 }
 
 /// The atoms of the `targets` that `include` selects, parsed as dependency
@@ -13130,6 +13216,7 @@ fn render_plan_streams(
                     request,
                     session,
                     &params,
+                    &AtomArguments::new(session, request),
                     target,
                     unsatisfied,
                 );
@@ -13647,6 +13734,7 @@ fn render_use_change_streams(
     let available = session.resolver_available(request);
     let installed = session.resolver_installed(request);
     let resolver = Resolver::new(&available, &installed, params.clone());
+    let arguments = AtomArguments::new(session, request);
     for change in changes {
         let mut comment = Vec::new();
         // _display_autounmask reads the chain from the graph it displays
@@ -13665,8 +13753,12 @@ fn render_use_change_streams(
                 dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated, false)
             ));
         }
+        // An AtomArg node is named `str(node)`, its argument as typed.
         if let Some(target) = &chain.target {
-            comment.push(format!("required by {target} (argument)"));
+            let argument = arguments
+                .get(target)
+                .map_or_else(|| target.clone(), str::to_string);
+            comment.push(format!("required by {argument} (argument)"));
         }
         problems.push_str(&format!("# {}\n", comment.join("\n# ")));
         problems.push_str(&use_change_line(session, &resolver, change));
@@ -13758,6 +13850,7 @@ fn render_use_change_streams(
                         request,
                         session,
                         params,
+                        &arguments,
                         target,
                         resolved.unsatisfied_chain.as_ref(),
                     );
@@ -15555,6 +15648,7 @@ fn render_missed_updates(
         let cp = crate::version::split_cpv(cpv).0;
         request.options.onlydeps && request.targets.iter().any(|atom| atom.cp() == cp)
     };
+    let arguments = AtomArguments::new(session, request);
     for (update, atom, backtrack_masked) in &unsatisfied {
         // The check_backtrack pass of _show_unsatisfied_dep runs for every
         // update, the backtrack-masked ones included, before the report.
@@ -15583,7 +15677,15 @@ fn render_missed_updates(
             installed: Vec::new(),
             set_parent: false,
         };
-        render_unsatisfied_target(out, request, session, params, atom, Some(&chain));
+        render_unsatisfied_target(
+            out,
+            request,
+            session,
+            params,
+            &arguments,
+            atom,
+            Some(&chain),
+        );
         out.push('\n');
     }
     let abbreviated: Vec<&MissedUpdate> = unsatisfied
@@ -15685,11 +15787,45 @@ fn render_missed_update_slot_conflicts(
     }
 }
 
+/// The atom arguments of a request by the atom `_select_files` expanded each
+/// to: `AtomArg.arg`, as typed. The request's targets are expanded at most
+/// once per render, on the first lookup.
+struct AtomArguments<'a> {
+    session: &'a Session,
+    request: &'a EmergeRequest,
+    expanded: std::cell::OnceCell<Vec<crate::session_targets::ExpandedTarget>>,
+}
+
+impl<'a> AtomArguments<'a> {
+    fn new(session: &'a Session, request: &'a EmergeRequest) -> Self {
+        Self {
+            session,
+            request,
+            expanded: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The atom argument whose expanded atom is `atom`; `None` when no atom
+    /// argument expanded to it (a set member or a dependency).
+    fn get(&self, atom: &str) -> Option<&str> {
+        self.expanded
+            .get_or_init(|| {
+                self.session
+                    .expand_request_targets_with_origin(self.request)
+                    .unwrap_or_default()
+            })
+            .iter()
+            .find(|target| target.atom == atom)
+            .and_then(|target| target.atom_argument())
+    }
+}
+
 fn render_unsatisfied_target(
     out: &mut String,
     request: &EmergeRequest,
     session: &Session,
     params: &ResolveParams,
+    arguments: &AtomArguments<'_>,
     target: &str,
     unsatisfied: Option<&UnsatisfiedParents>,
 ) {
@@ -15735,12 +15871,21 @@ fn render_unsatisfied_target(
     });
     let requested = target;
     // It names a package's dependency by `atom.unevaluated_atom`, its USE
-    // conditionals unbound, and "Discard null/ from failed cpv_expand
-    // category expansion" (depgraph.py:6515-6516).
-    let target = unsatisfied
+    // conditionals unbound, an atom argument by the argument as typed
+    // (`if isinstance(myparent, AtomArg): xinfo = f'"{myparent}"'`), and
+    // "Discard null/ from failed cpv_expand category expansion"
+    // (depgraph.py:6504-6516).
+    let unevaluated_atom = unsatisfied
         .and_then(|chain| chain.atom.as_deref())
-        .unwrap_or(requested)
-        .replace("null/", "");
+        .unwrap_or(requested);
+    let target = if parent.is_none() && unevaluated_atom == requested {
+        arguments
+            .get(requested)
+            .map_or_else(|| requested.to_string(), str::to_string)
+    } else {
+        unevaluated_atom.to_string()
+    }
+    .replace("null/", "");
     let message_start = out.len();
     out.push_str(&format!(
         "\nemerge: there are no ebuilds to satisfy \"{target}\".\n"
@@ -15797,7 +15942,10 @@ fn render_unsatisfied_target(
     }
     render_unsatisfied_parents(out, request, session, params, unsatisfied);
 
-    if let Some(matches) = misspell_suggestions(request, session, requested) {
+    if parent.is_some() {
+        return;
+    }
+    if let Some(matches) = misspell_suggestions(request, session, arguments, requested) {
         out.push_str("\nemerge: searching for similar names...");
         match matches.as_slice() {
             [] => out.push_str(" nothing similar found.\n"),
@@ -15842,6 +15990,7 @@ fn render_unsatisfied_set_members(
     params: &ResolveParams,
     members: &[crate::session_targets::ExpandedTarget],
 ) {
+    let arguments = AtomArguments::new(session, request);
     for member in members {
         let chain = UnsatisfiedParents {
             use_atoms: Vec::new(),
@@ -15851,7 +16000,15 @@ fn render_unsatisfied_set_members(
             installed: Vec::new(),
             set_parent: true,
         };
-        render_unsatisfied_target(out, request, session, params, &member.atom, Some(&chain));
+        render_unsatisfied_target(
+            out,
+            request,
+            session,
+            params,
+            &arguments,
+            &member.atom,
+            Some(&chain),
+        );
     }
 }
 
@@ -16296,18 +16453,13 @@ fn render_unsatisfied_parents(
 fn misspell_suggestions(
     request: &EmergeRequest,
     session: &Session,
+    arguments: &AtomArguments<'_>,
     target: &str,
 ) -> Option<Vec<String>> {
+    // `isinstance(myparent, AtomArg)` (depgraph.py:7062-7066): the target
+    // is the atom an argument expanded to (`_select_files`).
     if request.options.misspell_suggestions == crate::cli::YesNo::No
-        || !request.raw_targets.iter().any(|raw| {
-            // _select_files turned a short name no db has into
-            // `null/<name>` or `virtual/<name>` (depgraph.py:5342-5357).
-            raw == target
-                || (!raw.contains('/')
-                    && [format!("null/{raw}"), format!("virtual/{raw}")]
-                        .iter()
-                        .any(|expanded| expanded == target))
-        })
+        || arguments.get(target).is_none()
     {
         return None;
     }
@@ -16399,57 +16551,31 @@ pub(crate) enum UninstallArguments {
     Unported,
 }
 
-/// Splits an argument that names no category, as `dep_expand` /
-/// `insert_category_into_atom` see it: the operator prefix, the package name
-/// (version and `*` dropped when there is an operator) and the atom text after
-/// the operator. `None` when the part before any `:` holds a `/`
-/// (`is_valid_package_atom`'s category test).
-fn uncategorized_atom_name(target: &str) -> Option<(&str, String, &str)> {
-    if crate::atom::names_category(target) {
-        return None;
-    }
-    let operator_len = target
-        .find(|c: char| !matches!(c, '<' | '>' | '=' | '~' | '!'))
-        .unwrap_or(target.len());
-    let (operator, rest) = target.split_at(operator_len);
-    let atom_text = &rest[..rest.find([':', '[']).unwrap_or(rest.len())];
-    let name = if operator.is_empty() {
-        atom_text.to_string()
-    } else {
-        let atom_text = atom_text.strip_suffix('*').unwrap_or(atom_text);
-        crate::version::split_cpv(atom_text).0
-    };
-    Some((operator, name, rest))
-}
-
-fn is_unqualified_package_target(target: &str) -> bool {
-    !target.contains('/')
-        && !matches!(
-            target.as_bytes().first(),
-            Some(b'<' | b'>' | b'=' | b'~' | b'!')
-        )
-        && !target.contains('[')
-        && !target.contains(':')
-}
-
 /// The (category, package) of an unsatisfied argument atom; the category is
 /// `None` when the argument named no category (Portage's `null/` from a
 /// failed `cpv_expand`).
+/// Whether action_uninstall hands argument `x` to dep_expand
+/// (actions.py:2785-2787): `is_valid_package_atom(x, allow_repo=True) or
+/// (ignore_missing_eq and is_valid_package_atom("=" + str(x)))`, the second
+/// test with is_valid_package_atom's default allow_repo=False
+/// (_emerge/is_valid_package_atom.py:19).
+fn uninstall_dep_expands(x: &str, ignore_missing_eq: bool) -> bool {
+    crate::atom::is_valid_package_atom(x, true)
+        || (ignore_missing_eq && crate::atom::is_valid_package_atom(&format!("={x}"), false))
+}
+
+/// depgraph.py `_show_unsatisfied_dep` (:7046-7050, :7080) reads the atom's
+/// category and package and treats the `null` category as none; a target
+/// that names no category is read as dep_expand reads it
+/// ([`crate::atom::dep_expand_null_atom`]).
 fn unsatisfied_target_cp(target: &str) -> Option<(Option<String>, String)> {
-    let body = target.trim_start_matches(['!', '<', '>', '=', '~']);
-    let prefix = &target[..target.len() - body.len()];
-    let qualified = body
-        .split([':', '['])
-        .next()
-        .is_some_and(|name| name.contains('/'));
-    let atom_text = if qualified {
-        target.to_string()
-    } else {
-        format!("{prefix}null/{body}")
+    let atom = match crate::atom::dep_expand_null_atom(target) {
+        Some((_, atom)) => atom,
+        None => crate::atom::Atom::parse_with_options(target, crate::atom::DEPENDENCY_ATOM_OPTIONS)
+            .ok()?,
     };
-    let atom = crate::atom::Atom::parse(&atom_text).ok()?;
-    let category = (qualified && atom.category != "null").then(|| atom.category.clone());
-    Some((category, atom.package.clone()))
+    let category = (atom.category != "null").then(|| atom.category.clone());
+    Some((category, atom.package))
 }
 
 impl Session {
