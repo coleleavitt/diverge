@@ -586,13 +586,16 @@ struct BacktrackMask {
 }
 
 /// A `_BacktrackNode`: its parameter's runtime_pkg_mask, its `mask_steps`
-/// and the USE changes and circular_dependency `_feedback_config` carried
-/// into it.
+/// and the USE, keyword and package.mask changes and circular_dependency
+/// `_feedback_config` carried into it (`needed_use_config_changes`,
+/// `needed_unstable_keywords`, `needed_p_mask_changes`).
 #[derive(Debug, Clone)]
 struct BacktrackNode {
     masks: Vec<BacktrackMask>,
     mask_steps: usize,
     use_changes: crate::depgraph::UseChanges,
+    unstable_keywords: Vec<String>,
+    p_mask_changes: Vec<String>,
     circular_dependency: crate::depgraph::CircularDependency,
 }
 
@@ -648,7 +651,12 @@ impl BacktrackNode {
             ) => left.len() == right.len() && left.iter().all(|pair| right.contains(pair)),
             _ => left == right,
         };
+        let same_set = |left: &[String], right: &[String]| {
+            left.len() == right.len() && left.iter().all(|cpv| right.contains(cpv))
+        };
         self.use_changes == other.use_changes
+            && same_set(&self.unstable_keywords, &other.unstable_keywords)
+            && same_set(&self.p_mask_changes, &other.p_mask_changes)
             && self.circular_dependency == other.circular_dependency
             && self.masks.len() == other.masks.len()
             && self.masks.iter().all(|mask| {
@@ -1193,6 +1201,7 @@ impl Session {
             // `_autounmask is True` and `not autounmask_keep_use`
             // (depgraph.py:7492-7507).
             .with_autounmask_use_changes(autounmask.autounmask && !autounmask.keep_use)
+            .with_session_backtracks_missing_deps(true)
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -1468,6 +1477,7 @@ impl Session {
                         .and_then(|chain| chain.atom.as_deref()),
                 },
                 &resolved.use_changes_recorded,
+                &resolved.outcome,
                 FirstRunConfig {
                     circular_dependency: &resolved.circular_dependency,
                     steps: resolved.config_steps + resolved.mask_steps,
@@ -1751,13 +1761,17 @@ impl Session {
         }
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
-        // The vardb the runtime masks leave whole (Resolver::with_vardb).
+        // A runtime_pkg_mask entry masks the ebuild for selection only
+        // (`_select_pkg_highest_available_imp` skips `pkg in
+        // _runtime_pkg_mask`, depgraph.py:7910-7912); the ebuild still
+        // exists, so its installed package stays a target.
         let unmasked = self.masked_dbs(request, &[], cache);
         let vardb = &unmasked.1;
         let mut targets = match self.resolution_targets(
             request,
-            &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
-            available,
+            &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                .with_vardb(&unmasked.1),
+            &unmasked.0,
         ) {
             Ok(targets) => targets,
             Err(error) => {
@@ -1974,6 +1988,14 @@ impl Session {
                 &params,
                 &mut outcome,
             );
+            // The resolver knows its --onlydeps argument nodes; a dependency
+            // the target walk re-matches against one does not keep it.
+            outcome.mergelist.retain(|cpv| {
+                !plan.iter().any(|item| {
+                    matches!(item, ResolverPlanItem::Merge(merge)
+                        if merge.onlydeps_argument && merge.cpv == *cpv)
+                })
+            });
         }
         reconcile_resolver_plan(&mut plan, &outcome.mergelist);
         outcome.mergelist = resolver_plan_legacy_mergelist(&plan);
@@ -2067,6 +2089,7 @@ impl Session {
         request: &EmergeRequest,
         first_run: RunFeedback<'_>,
         first_use_changes: &crate::depgraph::UseChanges,
+        first_outcome: &ResolveOutcome,
         first_config: FirstRunConfig<'_>,
         cache: &ResolutionCache,
     ) -> (usize, Option<SessionResolveOutcome>) {
@@ -2084,6 +2107,8 @@ impl Session {
                 masks: Vec::new(),
                 mask_steps: 0,
                 use_changes: crate::depgraph::UseChanges::new(),
+                unstable_keywords: Vec::new(),
+                p_mask_changes: Vec::new(),
                 circular_dependency: crate::depgraph::CircularDependency::new(),
             },
             max_depth,
@@ -2096,6 +2121,8 @@ impl Session {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: first_use_changes.clone(),
+            unstable_keywords: first_outcome.unstable_keywords.clone(),
+            p_mask_changes: first_outcome.p_mask_changes.clone(),
             circular_dependency: first_config.circular_dependency.clone(),
         };
         let mut backtracked = first_config.steps;
@@ -2138,12 +2165,27 @@ impl Session {
                 &mut current.use_changes,
                 &rerun.use_changes_recorded,
             );
+            for (carried, recorded) in [
+                (
+                    &mut current.unstable_keywords,
+                    &rerun.outcome.unstable_keywords,
+                ),
+                (&mut current.p_mask_changes, &rerun.outcome.p_mask_changes),
+            ] {
+                for cpv in recorded {
+                    if !carried.contains(cpv) {
+                        carried.push(cpv.clone());
+                    }
+                }
+            }
             // _backtrack_depgraph: `if success or mydepgraph.need_config_change():
             // break`. A rerun that recorded an autounmask change is the
             // result as it is; get_best_run never replaces it.
             if rerun.succeeded_without_restart() || self.needs_config_change(request, &rerun) {
                 self.finish_backtracked_run(request, &mut rerun, &current.masks, backtracked);
                 rerun.use_changes_recorded = current.use_changes;
+                rerun.outcome.unstable_keywords = current.unstable_keywords;
+                rerun.outcome.p_mask_changes = current.p_mask_changes;
                 return (backtracked, Some(rerun));
             }
             // The rerun's own circular_dependency restarts are config steps
@@ -2451,10 +2493,9 @@ impl Session {
         params.dep_keys.clear();
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
-        Resolver::with_cache(available, installed, params, cache.resolver.clone())
-            .resolve(&[without_use.as_str()])
-            .error
-            .is_none()
+        let resolver = Resolver::with_cache(available, installed, params, cache.resolver.clone());
+        resolver.resolve(&[without_use.as_str()]).error.is_none()
+            || resolver.autounmask_selects(&parsed)
     }
 
     /// The parent Portage would mask when this resolver rejected it up front
@@ -8299,6 +8340,7 @@ impl Session {
                     ResolverPlanItem::Merge(crate::depgraph::MergeItem {
                         cpv: cpv.clone(),
                         already_installed: false,
+                        onlydeps_argument: false,
                     })
                 })
                 .collect();
@@ -12678,6 +12720,7 @@ fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String
                 ResolverPlanItem::Merge(crate::depgraph::MergeItem {
                     cpv: cpv.clone(),
                     already_installed: false,
+                    onlydeps_argument: false,
                 })
             })
             .collect();
@@ -12695,6 +12738,7 @@ fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String
             plan.push(ResolverPlanItem::Merge(crate::depgraph::MergeItem {
                 cpv: cpv.clone(),
                 already_installed: false,
+                onlydeps_argument: false,
             }));
         }
     }
@@ -16691,6 +16735,8 @@ mod backtracker_tests {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: UseChanges::new(),
+            unstable_keywords: Vec::new(),
+            p_mask_changes: Vec::new(),
             circular_dependency: crate::depgraph::CircularDependency::new(),
         }
     }
