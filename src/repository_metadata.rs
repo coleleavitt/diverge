@@ -4006,37 +4006,96 @@ fn evaluate_condition(
 /// the rest as a pattern, which [`evaluate_test_expression`] does not model
 /// (it treats a word as all pattern or all literal).
 fn partly_quoted_glob(input: &str) -> bool {
-    let mut quote = None;
-    let mut escaped = false;
     let (mut quoted_part, mut glob) = (false, false);
-    for current in input.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, current) {
-            (Some(open), _) if current == open => quote = None,
-            (Some('"'), '\\') => escaped = true,
-            (Some(_), _) => {}
-            (None, '\\') => {
-                escaped = true;
-                quoted_part = true;
-            }
-            (None, '\'' | '"') => {
-                quote = Some(current);
-                quoted_part = true;
-            }
-            (None, '*' | '?' | '[') => glob = true,
-            (None, _) if current.is_whitespace() => {
+    for (_, current, kind) in ShellScan::new(input) {
+        match kind {
+            ShellChar::Quoting => quoted_part = true,
+            ShellChar::Quoted => {}
+            ShellChar::Unquoted if matches!(current, '*' | '?' | '[') => glob = true,
+            ShellChar::Unquoted if current.is_whitespace() => {
                 if quoted_part && glob {
                     return true;
                 }
                 (quoted_part, glob) = (false, false);
             }
-            (None, _) => {}
+            ShellChar::Unquoted => {}
         }
     }
     quoted_part && glob
+}
+
+/// How [`ShellScan`] sees one character of shell text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellChar {
+    /// Outside any quoting.
+    Unquoted,
+    /// A quote delimiter or an escaping backslash.
+    Quoting,
+    /// Inside quotes, or the character a backslash escapes.
+    Quoted,
+}
+
+/// The one quote/escape scanner of the shell text helpers: bash's single
+/// quotes (no escapes inside), double quotes (backslash escapes) and
+/// backslash escapes outside quotes. Paren depth is the caller's.
+struct ShellScan<'a> {
+    chars: std::str::CharIndices<'a>,
+    quote: Option<char>,
+    escaped: bool,
+}
+
+impl<'a> ShellScan<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            chars: input.char_indices(),
+            quote: None,
+            escaped: false,
+        }
+    }
+
+    /// Whether the text ended outside quotes and not after a lone backslash.
+    fn closed(&self) -> bool {
+        self.quote.is_none() && !self.escaped
+    }
+}
+
+impl Iterator for ShellScan<'_> {
+    type Item = (usize, char, ShellChar);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (index, current) = self.chars.next()?;
+        if self.escaped {
+            self.escaped = false;
+            return Some((index, current, ShellChar::Quoted));
+        }
+        let kind = match (self.quote, current) {
+            (Some(open), _) if current == open => {
+                self.quote = None;
+                ShellChar::Quoting
+            }
+            (Some('"'), '\\') | (None, '\\') => {
+                self.escaped = true;
+                ShellChar::Quoting
+            }
+            (Some(_), _) => ShellChar::Quoted,
+            (None, '\'' | '"') => {
+                self.quote = Some(current);
+                ShellChar::Quoting
+            }
+            (None, _) => ShellChar::Unquoted,
+        };
+        Some((index, current, kind))
+    }
+}
+
+/// Tracks unquoted paren depth over [`ShellScan`]; `None` on a `)` that
+/// closes nothing.
+fn paren_depth(depth: usize, current: char, kind: ShellChar) -> Option<usize> {
+    match (kind, current) {
+        (ShellChar::Unquoted, '(') => Some(depth + 1),
+        (ShellChar::Unquoted, ')') => depth.checked_sub(1),
+        _ => Some(depth),
+    }
 }
 
 fn evaluate_test_expression(
@@ -5133,36 +5192,22 @@ fn array_index(
 fn top_level_words(input: &str) -> Option<Vec<&str>> {
     let mut words = Vec::new();
     let mut start = None;
-    let mut quote = None;
-    let mut escaped = false;
     let mut depth = 0usize;
-    for (index, current) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        let boundary = quote.is_none() && depth == 0 && current.is_whitespace();
-        if boundary {
+    let mut scan = ShellScan::new(input);
+    for (index, current, kind) in scan.by_ref() {
+        if kind == ShellChar::Unquoted && depth == 0 && current.is_whitespace() {
             if let Some(begin) = start.take() {
                 words.push(&input[begin..index]);
             }
             continue;
         }
         start.get_or_insert(index);
-        match (quote, current) {
-            (Some(open), _) if current == open => quote = None,
-            (Some('"'), '\\') | (None, '\\') => escaped = true,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(current),
-            (None, '(') => depth += 1,
-            (None, ')') => depth = depth.checked_sub(1)?,
-            (None, _) => {}
-        }
+        depth = paren_depth(depth, current, kind)?;
     }
     if let Some(begin) = start {
         words.push(&input[begin..]);
     }
-    (quote.is_none() && depth == 0 && !escaped).then_some(words)
+    (scan.closed() && depth == 0).then_some(words)
 }
 
 /// The inside of an array literal `( ... )` that spans all of `rhs`. `None`
@@ -5170,25 +5215,12 @@ fn top_level_words(input: &str) -> Option<Vec<&str>> {
 /// rest is a second assignment, not more elements.
 fn array_literal_inner(rhs: &str) -> Option<&str> {
     let inner = rhs.trim().strip_prefix('(')?.strip_suffix(')')?;
-    let mut quote = None;
-    let mut escaped = false;
     let mut depth = 0usize;
-    for current in inner.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, current) {
-            (Some(open), _) if current == open => quote = None,
-            (Some('"'), '\\') | (None, '\\') => escaped = true,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(current),
-            (None, '(') => depth += 1,
-            (None, ')') => depth = depth.checked_sub(1)?,
-            (None, _) => {}
-        }
+    let mut scan = ShellScan::new(inner);
+    for (_, current, kind) in scan.by_ref() {
+        depth = paren_depth(depth, current, kind)?;
     }
-    (quote.is_none() && depth == 0).then_some(inner)
+    (scan.closed() && depth == 0).then_some(inner)
 }
 
 fn array_assignment_value(
@@ -7163,5 +7195,27 @@ fn bounded_expansion(value: String, path: &Path, line: usize) -> Result<String, 
         ))
     } else {
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod shell_scan_tests {
+    use super::*;
+
+    // One scanner for the three helpers: a trailing lone backslash leaves
+    // an array literal open (bash reads `\)` as a literal paren), as it
+    // already did for top_level_words.
+    #[test]
+    fn shell_text_helpers_share_quoting_rules() {
+        assert_eq!(
+            top_level_words("a 'b c' (d e)"),
+            Some(vec!["a", "'b c'", "(d e)"])
+        );
+        assert_eq!(top_level_words("a \\"), None);
+        assert_eq!(array_literal_inner("( a \"b)\" c )"), Some(" a \"b)\" c "));
+        assert_eq!(array_literal_inner("(a \\)"), None);
+        assert!(partly_quoted_glob("[[ ${PV} == \"9999\"* ]]"));
+        assert!(!partly_quoted_glob("[[ ${PV} == 9999* ]]"));
+        assert!(!partly_quoted_glob("[[ ${PV} == \"9999*\" ]]"));
     }
 }
