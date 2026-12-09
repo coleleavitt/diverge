@@ -1,0 +1,95 @@
+[
+  {
+    "thread": "T125",
+    "root_cause": "With --autounmask=y, when a dependency string of an ebuild had an atom nothing could be selected for, the port recorded _needed_unstable_keywords for the ~arch packages of the atoms after it and of the later strings too. Portage never selects those atoms: _minimize_children's generator yields the missing atom first, _add_dep returns 0 for it and _add_pkg_deps returns. So unstable_keywords listed extra cpvs.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/bar:1 !dev-libs/qux",
+          "DEPEND": "dev-libs/baz[ssl] dev-libs/bar:2[ssl]"
+        },
+        "dev-libs/bar-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "5",
+          "SLOT": "2",
+          "IUSE": "ssl",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/baz-1": {
+          "EAPI": "5",
+          "IUSE": "doc"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T125",
+    "root_cause": "With --autounmask=y, when a dependency string of an ebuild had an atom nothing could be selected for, the port recorded _needed_unstable_keywords for the ~arch packages of the atoms after it and of the later strings too. Portage never selects those atoms: _minimize_children's generator yields the missing atom first, _add_dep returns 0 for it and _add_pkg_deps returns. So unstable_keywords listed extra cpvs.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/d dev-libs/c dev-libs/b"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T125",
+    "root_cause": "With --autounmask=y, when a dependency string of an ebuild had an atom nothing could be selected for, the port recorded _needed_unstable_keywords for the ~arch packages of the atoms after it and of the later strings too. Portage never selects those atoms: _minimize_children's generator yields the missing atom first, _add_dep returns 0 for it and _add_pkg_deps returns. So unstable_keywords listed extra cpvs.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/d",
+          "DEPEND": "dev-libs/c dev-libs/b"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/a"
+      ]
+    }
+  }
+]
