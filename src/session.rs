@@ -12673,6 +12673,42 @@ fn dep_chain_package_name(
     name
 }
 
+/// The note `_display_autounmask` writes when `_autounmask_backtrack_disabled`
+/// is set (`_emerge/depgraph.py:11249-11258`).
+const AUTOUNMASK_BACKTRACK_DISABLED_NOTE: &str = "\n * In order to avoid wasting time, backtracking has terminated early\n \
+     * due to the above autounmask change(s). The --autounmask-backtrack=y\n \
+     * option can be used to force further backtracking, but there is no\n \
+     * guarantee that it will produce a solution.\n";
+
+/// Whether `depgraph.need_config_change` sets `_autounmask_backtrack_disabled`
+/// for a run that recorded autounmask changes and ended on a slot conflict:
+/// the slot conflict branch (`_emerge/depgraph.py:11849-11863`) returns True
+/// first when the handler suggests changes (no note), unless
+/// `_accept_blocker_conflicts()`; then the autounmask branch (:11865-11883)
+/// needs `_allow_backtracking`, `--autounmask-backtrack != y` and, under
+/// `--autounmask-continue`, `--autounmask-backtrack=n`.
+fn autounmask_backtrack_disabled_by_slot_conflict(
+    request: &EmergeRequest,
+    session: &Session,
+    graph: &crate::slot_conflict::ConflictGraph,
+) -> bool {
+    let options = &request.options;
+    if !accept_blocker_conflicts(request, graph)
+        && !crate::session_slot_conflict::conflict_report(session, request, graph)
+            .changes
+            .is_empty()
+    {
+        return false;
+    }
+    // `_allow_backtracking = max_retries > 0` (nodeps sets max_retries 0).
+    let allow_backtracking =
+        graph.allow_backtracking && options.backtrack != Some(0) && !options.nodeps;
+    if !allow_backtracking || options.autounmask_backtrack.is_yes() {
+        return false;
+    }
+    !(options.autounmask_continue.is_yes() && options.autounmask_backtrack != crate::cli::YesNo::No)
+}
+
 /// `depgraph._display_autounmask` for USE changes, then the rest of
 /// `display_problems`: the merge list when the graph is complete, otherwise
 /// the failure that stopped it (with backtracking cut short by the change).
@@ -12733,6 +12769,37 @@ fn render_use_change_streams(
             );
             (stdout, problems)
         }
+        Some(ResolveFailure::SlotConflict) => {
+            // _resolve still serialized the run (`self.altlist()`,
+            // depgraph.py:5695-5698) before returning False on the slot
+            // conflict (:5700-5705), and display_problems'
+            // _show_slot_collision_notice (:11274-11276) shows that list first
+            // (_show_merge_list, :1738); the caller writes the conflict itself
+            // ahead of these _display_autounmask (:11296) lines.
+            let (stdout, missing) = render_plan_streams(
+                request,
+                &resolved.outcome,
+                session,
+                &resolved.missing_targets,
+                Some(&resolved.plan),
+                stats,
+                None,
+                Some(params),
+                Some(&resolved.display_graph),
+            );
+            // need_config_change (:11849-11863) returns True without the
+            // note when the slot conflict handler suggests changes; otherwise
+            // its autounmask branch (:11865-11883) sets
+            // _autounmask_backtrack_disabled, which prints the note
+            // (:11249-11258).
+            if let Some(graph) = &resolved.conflict_graph
+                && autounmask_backtrack_disabled_by_slot_conflict(request, session, graph)
+            {
+                problems.push_str(AUTOUNMASK_BACKTRACK_DISABLED_NOTE);
+            }
+            problems.push_str(&missing);
+            (stdout, problems)
+        }
         Some(err) => {
             // `_autounmask_backtrack_disabled`: the failed run would have
             // backtracked on the missing dependency of a selected package.
@@ -12743,12 +12810,7 @@ fn render_use_change_streams(
                 && request.options.backtrack != Some(0)
                 && !request.options.autounmask_backtrack.is_yes()
             {
-                problems.push_str(
-                    "\n * In order to avoid wasting time, backtracking has terminated early\n \
-                     * due to the above autounmask change(s). The --autounmask-backtrack=y\n \
-                     * option can be used to force further backtracking, but there is no\n \
-                     * guarantee that it will produce a solution.\n",
-                );
+                problems.push_str(AUTOUNMASK_BACKTRACK_DISABLED_NOTE);
             }
             match err {
                 ResolveFailure::Unsatisfied(target) => {
