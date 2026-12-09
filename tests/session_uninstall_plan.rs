@@ -1,7 +1,8 @@
 //! Session execution coverage for typed resolver uninstall operations.
 //!
 //! Reference: `research/portage/lib/portage/tests/resolver/
-//! test_slot_operator_exclusive_slots.py`.
+//! test_slot_operator_exclusive_slots.py` and `_emerge/depgraph.py`
+//! (`_validate_blockers`, `_serialize_tasks`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,7 +18,7 @@ const APP: &str = "app-misc/consumer-1";
 
 struct ObservingSpawner {
     root: PathBuf,
-    consumer_started_after_uninstall: bool,
+    consumer_started_before_uninstall: bool,
 }
 
 impl PhaseSpawner for ObservingSpawner {
@@ -26,8 +27,8 @@ impl PhaseSpawner for ObservingSpawner {
             && env.get("CATEGORY").map(String::as_str) == Some("app-misc")
             && env.get("PF").map(String::as_str) == Some("consumer-1")
         {
-            self.consumer_started_after_uninstall =
-                !self.root.join("var/db/pkg/dev-libs/provider-1").exists()
+            self.consumer_started_before_uninstall =
+                self.root.join("var/db/pkg/dev-libs/provider-1").exists()
                     && self.root.join("var/db/pkg/dev-libs/provider-2").is_dir();
         }
         PhaseOutcome {
@@ -38,18 +39,29 @@ impl PhaseSpawner for ObservingSpawner {
     }
 }
 
+/// A weak blocker against an installed package nothing replaces becomes an
+/// uninstall task the blocking merge waits for (depgraph.py:9216-9220,
+/// 9269-9289); `_serialize_tasks` schedules it and lists it after that merge
+/// (:10215-10238), and the session unmerges at that plan point. A strong
+/// blocker forbids the overlap: the task is never scheduled
+/// (forbid_overlap, :10064-10073), so it is dropped and the blocker stays
+/// unsolved (:10271-10291). Both merge lists are emerge's (checked with the
+/// theseus resolve adapter).
 #[test]
-fn session_executes_strong_blocker_uninstall_at_its_resolver_plan_point() {
+fn session_executes_blocker_uninstall_at_its_resolver_plan_point() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let repo = root.join("var/db/repos/gentoo");
     write(&repo.join("profiles/repo_name"), "gentoo\n");
     package(&repo, NEW, "SLOT=1\n");
-    package(
-        &repo,
-        APP,
-        "SLOT=0\nRDEPEND=\"dev-libs/provider:1 !!dev-libs/provider:0\"\n",
-    );
+    let consumer_ebuild = |blocker: &str| {
+        package(
+            &repo,
+            APP,
+            &format!("SLOT=0\nRDEPEND=\"dev-libs/provider:1 {blocker}dev-libs/provider:0\"\n"),
+        );
+    };
+    consumer_ebuild("!!");
     write(
         &root.join("etc/portage/repos.conf"),
         &format!("[gentoo]\nlocation = {}\n", repo.display()),
@@ -77,16 +89,23 @@ fn session_executes_strong_blocker_uninstall_at_its_resolver_plan_point() {
     write(&provider_image.join("usr/lib/provider-2"), "new\n");
     write(&consumer_image.join("usr/bin/consumer"), "consumer\n");
 
-    let session = Session::load(root, root).unwrap();
     let request = diverge::parse(["app-misc/consumer"]).unwrap();
+    let session = Session::load(root, root).unwrap();
+    let strong = session.resolve(&request);
+    assert!(strong.error.is_some());
+    assert_eq!(strong.mergelist, [NEW, APP, "!!dev-libs/provider:0"]);
+
+    consumer_ebuild("!");
+    let session = Session::load(root, root).unwrap();
     let legacy = session.resolve(&request);
+    assert_eq!(legacy.error, None);
     assert_eq!(
         legacy.mergelist,
         [
             NEW,
-            &format!("[uninstall]{OLD}"),
-            "!!dev-libs/provider:0",
             APP,
+            &format!("[uninstall]{OLD}"),
+            "!dev-libs/provider:0",
         ]
     );
 
@@ -94,11 +113,11 @@ fn session_executes_strong_blocker_uninstall_at_its_resolver_plan_point() {
     let dependency = pretend.find(NEW).unwrap();
     let uninstall = pretend.find(&format!("[uninstall     ] {OLD}")).unwrap();
     let dependent = pretend.find(APP).unwrap();
-    assert!(dependency < uninstall && uninstall < dependent, "{pretend}");
+    assert!(dependency < dependent && dependent < uninstall, "{pretend}");
 
     let mut spawner = ObservingSpawner {
         root: root.to_path_buf(),
-        consumer_started_after_uninstall: false,
+        consumer_started_before_uninstall: false,
     };
     let report = session
         .merge_action(&request, &mut spawner, |cpv| match cpv {
@@ -110,7 +129,7 @@ fn session_executes_strong_blocker_uninstall_at_its_resolver_plan_point() {
 
     assert_eq!(report.merged, [NEW, APP]);
     assert_eq!(report.unmerged, [OLD]);
-    assert!(spawner.consumer_started_after_uninstall);
+    assert!(spawner.consumer_started_before_uninstall);
     assert!(!old_file.exists());
     assert!(!root.join("var/db/pkg/dev-libs/provider-1").exists());
     assert!(root.join("var/db/pkg/dev-libs/provider-2").is_dir());

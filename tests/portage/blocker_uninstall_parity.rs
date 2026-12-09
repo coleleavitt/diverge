@@ -283,8 +283,16 @@ fn onlydeps_argument_is_not_in_the_package_tracker() {
 /// An installed package's blockers leave with it: when a slot-operator
 /// rebuild replaces it with the same version, whose ebuild no longer blocks,
 /// Portage merges the formerly blocked package.
+/// A rebuilt installed package's blockers are read like any installed
+/// package's (`_validate_blockers`, depgraph.py:8983-9118), through the
+/// FakeVartree, so with dynamic deps they come from the ebuild, which no
+/// longer has `!dev-libs/X`. With --dynamic-deps=n the installed Q-1 keeps
+/// it: the X-1 merge waits for Q-1's uninstall task (:9247-9249,
+/// :9269-9289), which the rebuilt Q-1 removes when it is merged
+/// (:10345-10377), so X-1 follows Q-1. Both orders are emerge's (checked
+/// with the theseus resolve adapter).
 #[test]
-fn rebuilt_installed_package_drops_its_old_blockers() {
+fn rebuilt_installed_package_blocks_until_it_is_replaced() {
     let available = db(&[
         ("app-misc/Q-1", pkg(&[("RDEPEND", "dev-libs/C:=")])),
         ("dev-libs/C-2", pkg_slot("0/2", &[])),
@@ -297,16 +305,26 @@ fn rebuilt_installed_package_drops_its_old_blockers() {
         ),
         ("dev-libs/C-1", pkg_slot("0/1", &[])),
     ]);
-    let params = ResolveParams::default()
-        .with_update(true)
-        .with_deep(true)
-        .with_protected_atoms(["app-misc/Q"]);
+    let params = |dynamic_deps: bool| {
+        ResolveParams::default()
+            .with_update(true)
+            .with_deep(true)
+            .with_dynamic_deps(dynamic_deps)
+            .with_protected_atoms(["app-misc/Q"])
+    };
     let outcome =
-        Resolver::new(&available, &installed, params).resolve(&["app-misc/Q", "dev-libs/X"]);
+        Resolver::new(&available, &installed, params(true)).resolve(&["app-misc/Q", "dev-libs/X"]);
     assert_eq!(outcome.error, None);
     assert_eq!(
         outcome.mergelist,
         ["dev-libs/C-2", "dev-libs/X-1", "app-misc/Q-1"]
+    );
+    let outcome =
+        Resolver::new(&available, &installed, params(false)).resolve(&["app-misc/Q", "dev-libs/X"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/C-2", "app-misc/Q-1", "dev-libs/X-1"]
     );
 }
 
@@ -1382,4 +1400,218 @@ fn installed_any_of_blockers_follow_dep_check() {
         true,
         &["app-misc/B"]
     ));
+}
+
+/// `_validate_blockers` reads the blockers of every installed package
+/// (depgraph.py:8983-9118), the replaced ones too: the installed foo-2's
+/// `!>=dev-libs/libpng-1` blocks the libpng merge (`parent.operation ==
+/// "nomerge"`, :9247-9249), whose merge then waits for foo-2's uninstall
+/// task (:9269-9289). `_serialize_tasks` removes that task when it pops
+/// foo-3, the merge in foo-2's slot ("The package will be replaced by this
+/// one", :10345-10377), so foo-3 goes first and no `[uninstall]` is listed.
+/// When foo-3 needs libpng at build time, the task is scheduled instead
+/// (:10028-10258) and foo-3 must precede it (:10240-10252); popping foo-3
+/// removes it and lists the blocker it solved (:10381-10388).
+#[test]
+fn a_replaced_installed_packages_blocker_waits_for_the_replacement() {
+    let installed = db(&[(
+        "media-libs/foo-2",
+        pkg(&[("RDEPEND", "!>=dev-libs/libpng-1")]),
+    )]);
+    let params = || ResolveParams::default().with_update(true);
+
+    let available = db(&[
+        ("dev-libs/libpng-1.5", pkg(&[])),
+        ("media-libs/foo-3", pkg(&[])),
+    ]);
+    let outcome = Resolver::new(&available, &installed, params())
+        .resolve(&["dev-libs/libpng", "media-libs/foo"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["media-libs/foo-3", "dev-libs/libpng-1.5"]
+    );
+
+    let available = db(&[
+        ("dev-libs/libpng-1.5", pkg(&[])),
+        ("media-libs/foo-3", pkg(&[("DEPEND", "dev-libs/libpng")])),
+    ]);
+    let outcome = Resolver::new(&available, &installed, params())
+        .resolve(&["dev-libs/libpng", "media-libs/foo"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/libpng-1.5",
+            "media-libs/foo-3",
+            "!>=dev-libs/libpng-1"
+        ]
+    );
+}
+
+/// An uninstall task for an installed package that a merge in its slot
+/// replaces: the blocking merge waits for it (depgraph.py:9216-9220,
+/// 9269-9289), and the replacing merge removes it ("The package will be
+/// replaced by this one", :10345-10377).
+/// - Strong: never scheduled (forbid_overlap, :10064-10073). When the
+///   replacement can merge first, the task goes away unseen; when the
+///   replacement needs the blocking package, the task is dropped and the
+///   blocker stays unsolved (:10271-10291, 10390-10393).
+/// - Weak: scheduled (:10215-10238), so the replacement's merge lists the
+///   blocker it solved after itself (:10381-10388); in another slot nothing
+///   replaces the package and the uninstall is listed.
+/// - A strong blocker that also matches a merge is unresolved and gives no
+///   task (:9250-9252, 9269), and does not make another blocker's task
+///   forbid the overlap.
+///
+/// Each merge list is emerge's (checked with the theseus resolve adapter).
+#[test]
+fn replaced_blocked_package_uninstall_task_is_removed_by_its_replacement() {
+    let installed = db(&[("media-libs/qux-1", pkg(&[]))]);
+    let resolve = |core: &str, qux: &[(&str, &str)], slot: &str, args: &[&str]| {
+        let available = db(&[
+            ("app-misc/core-3", pkg(&[("RDEPEND", core)])),
+            ("media-libs/qux-2", pkg_slot(slot, qux)),
+        ]);
+        let params = ResolveParams::default().with_protected_atoms(["media-libs/qux"]);
+        Resolver::new(&available, &installed, params).resolve(args)
+    };
+    let both = ["app-misc/core", "media-libs/qux"];
+    let needs_core = [("RDEPEND", "app-misc/core")];
+
+    let outcome = resolve("!!<media-libs/qux-1.5", &[], "0", &both);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["media-libs/qux-2", "app-misc/core-3"]);
+
+    let outcome = resolve("!!<media-libs/qux-1.5", &needs_core, "0", &both);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "app-misc/core-3",
+            "media-libs/qux-2",
+            "!!<media-libs/qux-1.5"
+        ]
+    );
+
+    let outcome = resolve("!<media-libs/qux-1.5", &needs_core, "0", &both);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "app-misc/core-3",
+            "media-libs/qux-2",
+            "!<media-libs/qux-1.5"
+        ]
+    );
+
+    let outcome = resolve("!<media-libs/qux-1.5", &[], "2", &both);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "media-libs/qux-2",
+            "app-misc/core-3",
+            "[uninstall]media-libs/qux-1",
+            "!<media-libs/qux-1.5",
+        ]
+    );
+
+    let outcome = resolve(
+        "!!media-libs/qux media-libs/qux !<media-libs/qux-1.5",
+        &needs_core,
+        "0",
+        &both,
+    );
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "app-misc/core-3",
+            "media-libs/qux-2",
+            "!<media-libs/qux-1.5",
+            "!!media-libs/qux",
+        ]
+    );
+}
+
+/// A Blocker is one node per (root, atom, eapi) in `_blocker_parents`: the
+/// installed baz-3 (replaced by its reinstall) and the merged baz-3 share
+/// `!sys-apps/util`. The installed parent's uninstall task is removed by the
+/// reinstall, but the merge parent leaves the blocker in
+/// `_unsolvable_blockers`, so it is not listed as solved
+/// (depgraph.py:10376-10377); it is listed once, as unsolved.
+#[test]
+fn a_blocker_unsolved_for_one_parent_is_not_also_listed_as_solved() {
+    let deps = [("RDEPEND", "!sys-apps/util sys-apps/util")];
+    let available = db(&[
+        ("sys-apps/baz-3", pkg(&deps)),
+        ("sys-apps/util-3", pkg(&[])),
+    ]);
+    let installed = db(&[("sys-apps/baz-3", pkg(&deps))]);
+    let params = ResolveParams::default().with_dynamic_deps(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["sys-apps/baz"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        ["sys-apps/util-3", "sys-apps/baz-3", "!sys-apps/util"]
+    );
+}
+
+/// The installed zlib-3's `!media-libs/bar` blocks the bar merge. The first,
+/// incomplete serialization schedules zlib-3's uninstall task (zlib is in no
+/// world atom), so `_serialize_tasks` turns complete mode on and serializes
+/// again (depgraph.py:10400-10416); the completed graph holds zlib-3 with a
+/// parent (the world package baz), so the blocker is unresolved and has no
+/// task (:9259-9267). Nothing waits for an uninstall, and bar-2-r1 merges
+/// first in digraph order.
+#[test]
+fn an_uninstall_task_of_the_first_serialization_goes_away_in_complete_mode() {
+    let installed = db(&[
+        ("media-libs/baz-1", pkg(&[("RDEPEND", "media-libs/zlib")])),
+        ("media-libs/zlib-3", pkg(&[("RDEPEND", "!media-libs/bar")])),
+    ]);
+    let available = db(&[
+        ("media-libs/bar-2-r1", pkg(&[])),
+        ("media-libs/core-1", pkg(&[])),
+    ]);
+    let params = ResolveParams::default().with_protected_atoms(["media-libs/baz"]);
+    let outcome = Resolver::new(&available, &installed, params)
+        .resolve(&["media-libs/bar", "media-libs/core"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "media-libs/bar-2-r1",
+            "media-libs/core-1",
+            "!media-libs/bar"
+        ]
+    );
+
+    // With `!!media-libs/core` between two merges unsolvable, there is no
+    // retry (`not unsolvable_blockers`), so the first serialization stands:
+    // the world check refuses nothing (zlib is in no world atom), the
+    // uninstall is scheduled after the bar merge it waits for, and its
+    // blocker is listed as solved.
+    let available = db(&[
+        (
+            "media-libs/bar-2-r1",
+            pkg(&[("RDEPEND", "!!media-libs/core")]),
+        ),
+        ("media-libs/core-1", pkg(&[])),
+    ]);
+    let params = ResolveParams::default().with_protected_atoms(["media-libs/baz"]);
+    let outcome = Resolver::new(&available, &installed, params)
+        .resolve(&["media-libs/bar", "media-libs/core"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "media-libs/core-1",
+            "media-libs/bar-2-r1",
+            "[uninstall]media-libs/zlib-3",
+            "!media-libs/bar",
+            "!!media-libs/core",
+        ]
+    );
 }
