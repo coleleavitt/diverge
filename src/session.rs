@@ -533,12 +533,16 @@ impl BacktrackMask {
 }
 
 /// A `_BacktrackNode`: its parameter's runtime_pkg_mask, its `mask_steps`
-/// and the USE changes `_feedback_config` carried into it.
+/// and the USE, keyword and package.mask changes `_feedback_config` carried
+/// into it (`needed_use_config_changes`, `needed_unstable_keywords`,
+/// `needed_p_mask_changes`).
 #[derive(Debug, Clone)]
 struct BacktrackNode {
     masks: Vec<BacktrackMask>,
     mask_steps: usize,
     use_changes: crate::depgraph::UseChanges,
+    unstable_keywords: Vec<String>,
+    p_mask_changes: Vec<String>,
 }
 
 impl BacktrackNode {
@@ -577,7 +581,12 @@ impl BacktrackNode {
             }
             _ => left == right,
         };
+        let same_set = |left: &[String], right: &[String]| {
+            left.len() == right.len() && left.iter().all(|cpv| right.contains(cpv))
+        };
         self.use_changes == other.use_changes
+            && same_set(&self.unstable_keywords, &other.unstable_keywords)
+            && same_set(&self.p_mask_changes, &other.p_mask_changes)
             && self.masks.len() == other.masks.len()
             && self.masks.iter().all(|mask| {
                 other
@@ -1380,6 +1389,7 @@ impl Session {
                         .and_then(|chain| chain.atom.as_deref()),
                 },
                 &resolved.use_changes_recorded,
+                &resolved.outcome,
                 cache,
             );
             if let Some(rerun) = rerun {
@@ -1871,6 +1881,7 @@ impl Session {
         request: &EmergeRequest,
         first_run: RunFeedback<'_>,
         first_use_changes: &crate::depgraph::UseChanges,
+        first_outcome: &ResolveOutcome,
         cache: &ResolutionCache,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
@@ -1888,6 +1899,8 @@ impl Session {
                 masks: Vec::new(),
                 mask_steps: 0,
                 use_changes: crate::depgraph::UseChanges::new(),
+                unstable_keywords: Vec::new(),
+                p_mask_changes: Vec::new(),
             },
             max_depth,
         );
@@ -1897,6 +1910,8 @@ impl Session {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: first_use_changes.clone(),
+            unstable_keywords: first_outcome.unstable_keywords.clone(),
+            p_mask_changes: first_outcome.p_mask_changes.clone(),
         };
         let mut children = self.backtrack_feedback(request, &current, first_run, cache);
         // `_backtrack_depgraph` (depgraph.py:12378-12418), after the run of
@@ -1929,6 +1944,19 @@ impl Session {
                 &mut current.use_changes,
                 &rerun.use_changes_recorded,
             );
+            for (carried, recorded) in [
+                (
+                    &mut current.unstable_keywords,
+                    &rerun.outcome.unstable_keywords,
+                ),
+                (&mut current.p_mask_changes, &rerun.outcome.p_mask_changes),
+            ] {
+                for cpv in recorded {
+                    if !carried.contains(cpv) {
+                        carried.push(cpv.clone());
+                    }
+                }
+            }
             // _backtrack_depgraph: `if success or mydepgraph.need_config_change():
             // break`. A rerun that recorded an autounmask change is the
             // result as it is; get_best_run never replaces it.
@@ -1940,6 +1968,8 @@ impl Session {
                     .collect();
                 self.finish_backtracked_run(request, &mut rerun, &mask_atoms, backtracked);
                 rerun.use_changes_recorded = current.use_changes;
+                rerun.outcome.unstable_keywords = current.unstable_keywords;
+                rerun.outcome.p_mask_changes = current.p_mask_changes;
                 return (backtracked, Some(rerun));
             }
             let feedback = RunFeedback {
@@ -2199,10 +2229,9 @@ impl Session {
         params.dep_keys.clear();
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
-        Resolver::with_cache(available, installed, params, cache.resolver.clone())
-            .resolve(&[without_use.as_str()])
-            .error
-            .is_none()
+        let resolver = Resolver::with_cache(available, installed, params, cache.resolver.clone());
+        resolver.resolve(&[without_use.as_str()]).error.is_none()
+            || resolver.autounmask_selects(&parsed)
     }
 
     /// The parent Portage would mask when this resolver rejected it up front
@@ -15394,6 +15423,8 @@ mod backtracker_tests {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: UseChanges::new(),
+            unstable_keywords: Vec::new(),
+            p_mask_changes: Vec::new(),
         }
     }
 

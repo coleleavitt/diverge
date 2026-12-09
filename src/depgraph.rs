@@ -1710,6 +1710,15 @@ pub struct ResolvePlanOutcome {
     /// For a failure: the packages the final pass had selected before it
     /// failed, in selection order.
     pub selected_before_failure: Vec<String>,
+    /// The packages every pass of the run this outcome reports selected,
+    /// the passes backtracking went through to reach it included: a
+    /// keyword or package.mask change `_pkg_visibility_check` records when
+    /// autounmask selects a package is in `_backtrack_infos["config"]`, and
+    /// `Backtracker._feedback_config` copies it into the node every later
+    /// run starts from (backtracking.py `para.needed_unstable_keywords
+    /// .update(data)`), so the run reports it even when that run never
+    /// selects the package.
+    pub selected_by_run: Vec<String>,
     /// The autounmask USE changes (`_needed_use_config_changes`), per cpv,
     /// of the run this outcome reports: the ones it recorded itself plus the
     /// ones of every run backtracking went through to reach it.
@@ -1963,6 +1972,7 @@ impl ResolvePlanOutcome {
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
             selected_before_failure: Vec::new(),
+            selected_by_run: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
             autounmask_change_recorded: false,
@@ -1989,6 +1999,7 @@ impl ResolvePlanOutcome {
             missing_chain: MissingChain::default(),
             unsatisfied_chain: None,
             selected_before_failure: Vec::new(),
+            selected_by_run: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
             autounmask_change_recorded: false,
@@ -3632,13 +3643,19 @@ impl<'a> Resolver<'a> {
         // The levels come in _autounmask_levels' order: ~arch before
         // package.mask ("4. USE + license + masks"), and both together last,
         // so the candidates needing the earliest level win.
+        // A candidate whose changes this run already recorded passes
+        // `_pkg_visibility_check` at the first level, USE ("Package has
+        // already been unmasked", depgraph.py:7636-7653), after the
+        // level-less call but before any level that allows a new change.
+        let rank = |cpv: &String| match self.autounmask_level_needed(cpv) {
+            AutounmaskLevel::None => 0,
+            _ if self.autounmask_considered.borrow().contains(cpv) => 1,
+            level => 2 + level as usize,
+        };
         if self.params.autounmask_strict_accept_keywords.is_some()
-            && let Some(level) = matches
-                .iter()
-                .map(|cpv| self.autounmask_level_needed(cpv))
-                .min()
+            && let Some(level) = matches.iter().map(rank).min()
         {
-            matches.retain(|cpv| self.autounmask_level_needed(cpv) == level);
+            matches.retain(|cpv| rank(cpv) == level);
         }
         self.record_selection_aux_gets(atom, &matches);
         // match_atom already returns cpvs sorted ascending, so the best
@@ -3832,9 +3849,9 @@ impl<'a> Resolver<'a> {
                         .is_none_or(|versions| !versions.contains(cpv))
             })
             .collect();
-        let selectable = |cpv: &String, level: AutounmaskLevel| {
+        let selectable = |cpv: &String, level: Option<AutounmaskLevel>| {
             full.contains(cpv)
-                || (level != AutounmaskLevel::None
+                || (level.is_some()
                     && use_deps
                         .as_ref()
                         .is_some_and(|use_deps| self.use_adjustable(cpv, use_deps)))
@@ -3845,19 +3862,56 @@ impl<'a> Resolver<'a> {
         if !self.params.emptytree && self.installed_satisfies_for(atom, required_iuse) {
             return;
         }
-        let mut considered = self.autounmask_considered.borrow_mut();
-        for level in [
-            AutounmaskLevel::None,
-            AutounmaskLevel::UnstableKeywords,
-            AutounmaskLevel::UnstableKeywordsAndPackageMasks,
-        ] {
+        let considered_has = |cpv: &String| self.autounmask_considered.borrow().contains(cpv);
+        // `_select_pkg_highest_available_imp` (depgraph.py:7540-7588) tries
+        // the level-less call, then each `_autounmask_levels` level
+        // (:7503-7538): USE (unless --autounmask-use=n), unstable keywords,
+        // "USE + license + masks" with the keywords respected again
+        // (:7522-7529), then both. `_pkg_visibility_check` refuses a
+        // candidate whose masks the level does not allow (:7655-7668), and
+        // at any level accepts one whose changes this run already recorded
+        // ("Package has already been unmasked", :7636-7653).
+        let allows = |level: Option<AutounmaskLevel>, cpv: &String, needed: AutounmaskLevel| {
+            let Some(level) = level else {
+                return needed == AutounmaskLevel::None;
+            };
+            match needed {
+                AutounmaskLevel::None => true,
+                _ if considered_has(cpv) => true,
+                AutounmaskLevel::UnstableKeywords => matches!(
+                    level,
+                    AutounmaskLevel::UnstableKeywords
+                        | AutounmaskLevel::UnstableKeywordsAndPackageMasks
+                ),
+                AutounmaskLevel::PackageMasks => matches!(
+                    level,
+                    AutounmaskLevel::PackageMasks
+                        | AutounmaskLevel::UnstableKeywordsAndPackageMasks
+                ),
+                AutounmaskLevel::UnstableKeywordsAndPackageMasks => {
+                    level == AutounmaskLevel::UnstableKeywordsAndPackageMasks
+                }
+            }
+        };
+        let use_level = self
+            .params
+            .autounmask_use_changes
+            .then_some(Some(AutounmaskLevel::None));
+        let levels = [None].into_iter().chain(use_level).chain([
+            Some(AutounmaskLevel::UnstableKeywords),
+            Some(AutounmaskLevel::PackageMasks),
+            Some(AutounmaskLevel::UnstableKeywordsAndPackageMasks),
+        ]);
+        for level in levels {
             for cpv in &candidates {
                 let needed = self.autounmask_level_needed(cpv);
-                if needed > level {
+                if !allows(level, cpv, needed) {
                     continue;
                 }
-                if needed != AutounmaskLevel::None && !considered.contains(cpv) {
-                    considered.push(cpv.clone());
+                if needed != AutounmaskLevel::None
+                    && !self.autounmask_considered.borrow().contains(cpv)
+                {
+                    self.autounmask_considered.borrow_mut().push(cpv.clone());
                 }
                 if selectable(cpv, level) {
                     return;
@@ -5294,9 +5348,20 @@ impl<'a> Resolver<'a> {
         // ebuild of the same cpv is visible). An installed package whose
         // ebuild was removed, masked or keyworded away gives way to the best
         // visible ebuild, even a lower version or one in another slot.
+        //
+        // `_equiv_ebuild_visible(pkg, autounmask_level=...)` checks at the
+        // level being tried (depgraph.py:8059-8075): when the selected
+        // ebuild needs no autounmask change it is the first, level-less
+        // selection (:7543-7545), where an ebuild that needs a keyword or
+        // package.mask change is not visible.
+        let level_zero = self.params.autounmask_strict_accept_keywords.is_some()
+            && self.visible_without_autounmask(&available_cpv);
         if self.params.update
             && !installed.is_empty()
-            && !installed.iter().any(|cpv| self.equiv_ebuild_visible(cpv))
+            && !installed.iter().any(|cpv| {
+                self.equiv_ebuild_visible(cpv)
+                    && (!level_zero || self.visible_without_autounmask(cpv))
+            })
         {
             return true;
         }
@@ -5851,6 +5916,10 @@ impl<'a> Resolver<'a> {
         // The root run's own changes: the root node's parameters are empty,
         // so get_best_run's rerun of it holds only what attempt 0 records.
         let mut root_use_changes = UseChanges::new();
+        // The packages the passes so far selected (`selected_by_run`), and
+        // the root run's own.
+        let mut carried_selections: Vec<String> = Vec::new();
+        let mut root_selections: Vec<String> = Vec::new();
         // The passes that only added a shared-version pin (see the Conflict
         // arm); every other retry is a mask step.
         let mut pin_steps = 0;
@@ -5885,8 +5954,14 @@ impl<'a> Resolver<'a> {
                 let recorded = trace.all_use_changes();
                 if attempt == 0 {
                     root_use_changes.clone_from(&recorded);
+                    root_selections.clone_from(&trace.selected);
                 }
                 merge_use_changes(&mut carried_use_changes, &recorded);
+                for cpv in &trace.selected {
+                    if !carried_selections.contains(cpv) {
+                        carried_selections.push(cpv.clone());
+                    }
+                }
             }
             match result {
                 PassResult::Resolved(_, _, _, trigger_reinstalls)
@@ -5909,6 +5984,7 @@ impl<'a> Resolver<'a> {
                         self.masked_installed(&graph_installed.complete);
                     outcome.missing_dep_masks = missing_dep_masks;
                     outcome.use_changes_recorded = carried_use_changes;
+                    outcome.selected_by_run = carried_selections;
                     return outcome;
                 }
                 PassResult::Failed { failure, trace } => {
@@ -5953,6 +6029,7 @@ impl<'a> Resolver<'a> {
                     {
                         let mut outcome = ResolvePlanOutcome::failure(failure);
                         outcome.use_changes_recorded = carried_use_changes;
+                        outcome.selected_by_run = carried_selections;
                         return outcome;
                     }
                     // _add_pkg: an unmet REQUIRED_USE sets _skip_restart and
@@ -5962,6 +6039,7 @@ impl<'a> Resolver<'a> {
                         let mut outcome =
                             ResolvePlanOutcome::failure(failure).with_unsatisfied_chain(&trace);
                         outcome.use_changes_recorded = carried_use_changes;
+                        outcome.selected_by_run = carried_selections;
                         return outcome.halted_on_config_change(&missing_dep_masks);
                     }
                     // Portage's _validate_blockers reports an unresolvable
@@ -5985,6 +6063,7 @@ impl<'a> Resolver<'a> {
                         outcome.outcome.mergelist =
                             trace.blocked_mergelist.clone().unwrap_or_default();
                         outcome.use_changes_recorded = carried_use_changes;
+                        outcome.selected_by_run = carried_selections;
                         return outcome;
                     }
                     // A dependency that fails only on its USE deps records
@@ -6080,6 +6159,7 @@ impl<'a> Resolver<'a> {
                         .with_missing_chain(chain)
                         .with_unsatisfied_chain(&trace);
                     outcome.use_changes_recorded = carried_use_changes;
+                    outcome.selected_by_run = carried_selections;
                     if recorded_autounmask_change(&trace) {
                         return outcome.halted_on_config_change(&missing_dep_masks);
                     }
@@ -6188,9 +6268,11 @@ impl<'a> Resolver<'a> {
                             // changes.
                             if recorded_autounmask_change(&trace) {
                                 outcome.use_changes_recorded = carried_use_changes;
+                                outcome.selected_by_run = carried_selections;
                                 return outcome.halted_on_config_change(&missing_dep_masks);
                             }
                             outcome.use_changes_recorded = root_use_changes;
+                            outcome.selected_by_run = root_selections;
                             return outcome;
                         }
                     }
@@ -6204,6 +6286,7 @@ impl<'a> Resolver<'a> {
                 "backtrack limit exceeded".to_string(),
             ));
             outcome.use_changes_recorded = root_use_changes;
+            outcome.selected_by_run = root_selections;
             outcome
         })
     }
@@ -6386,7 +6469,11 @@ impl<'a> Resolver<'a> {
             relaxed_outcome.selected_before_failure.clone()
         };
         let mut selected = selected;
-        for cpv in relaxed.autounmask_considered.borrow().iter() {
+        for cpv in relaxed_outcome
+            .selected_by_run
+            .iter()
+            .chain(relaxed.autounmask_considered.borrow().iter())
+        {
             if !selected.contains(cpv) {
                 selected.push(cpv.clone());
             }
@@ -6395,12 +6482,25 @@ impl<'a> Resolver<'a> {
         if unstable_keywords.is_empty() && p_mask_changes.is_empty() {
             return None;
         }
-        if relaxed_outcome.outcome.error.is_none() {
+        // `_have_autounmask_changes` (depgraph.py:11887-11904) counts only
+        // changes of packages in `digraph.nodes`: a complete graph fails on
+        // need_config_change when one of its merges needed a change, and
+        // otherwise succeeds while still reporting the changes an earlier
+        // run carried over. A failed relaxed run carries the flag its own
+        // gate set (halted_on_config_change).
+        let in_graph = |cpv: &String| {
+            relaxed_outcome
+                .plan
+                .iter()
+                .any(|item| matches!(item, ResolverPlanItem::Merge(merge) if merge.cpv == *cpv))
+        };
+        if relaxed_outcome.outcome.error.is_none()
+            && unstable_keywords
+                .iter()
+                .chain(&p_mask_changes)
+                .any(in_graph)
+        {
             relaxed_outcome.outcome.error = Some(ResolveFailure::AutounmaskRequired);
-            // A complete graph's changes all belong to its merges, which are
-            // in `digraph.nodes`, so need_config_change holds
-            // (`_have_autounmask_changes`). A failed relaxed run carries the
-            // flag its own gate set (halted_on_config_change).
             relaxed_outcome.autounmask_change_recorded = true;
         }
         relaxed_outcome.outcome.unstable_keywords = unstable_keywords;
@@ -6901,7 +7001,20 @@ impl<'a> Resolver<'a> {
             return false;
         }
         atom.use_deps = None;
-        !self.matching_visible(&atom).is_empty() || !self.installed.match_atom(&atom).is_empty()
+        !self.matching_visible(&atom).is_empty()
+            || !self.installed.match_atom(&atom).is_empty()
+            || self.autounmask_selects(&atom)
+    }
+
+    /// Whether an autounmask level selects a package for `atom` that only
+    /// a keyword or package.mask change makes visible: while autounmask is
+    /// on, `_select_package` runs the levels after the level-less call
+    /// (`_select_pkg_highest_available_imp`, depgraph.py:7549-7575), so
+    /// `_add_dep`'s `dep.atom.without_use` check (:3488-3499) counts such a
+    /// package too.
+    pub(crate) fn autounmask_selects(&self, atom: &Atom) -> bool {
+        self.autounmask_resolver()
+            .is_some_and(|relaxed| !relaxed.matching_visible(atom).is_empty())
     }
 
     /// Portage's _feedback_slot_conflict for the slot conflict that
@@ -7717,6 +7830,24 @@ impl GraphBuilder<'_> {
         wanted
     }
 
+    /// `_minimize_children`'s first loop (depgraph.py:4776-4786) calls
+    /// `_select_package` for every atom of the string, in order, before any
+    /// is added: the keyword and package.mask changes each selection
+    /// records (`record_autounmask_candidates`) are in place for the next
+    /// atom's selection.
+    fn record_selection_changes(&self, dep_atoms: &[DependencyAtom]) {
+        for dependency in dep_atoms {
+            if dependency.blocker.is_none() {
+                self.resolver.record_autounmask_candidates(
+                    &dependency.atom,
+                    &dependency.required_iuse,
+                    &self.pins,
+                    &self.rejected_versions,
+                );
+            }
+        }
+    }
+
     fn select_dependency(&self, dependency: &DependencyAtom) -> Option<String> {
         self.select_with_iuse(&dependency.atom, &dependency.required_iuse)
     }
@@ -8089,6 +8220,33 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> bool {
+        let installed_wanted = self.resolver.installed_satisfies_for(atom, required_iuse)
+            && (!is_target
+                || self.resolver.selective_target()
+                || self.resolver.params.installed_set_members.contains(atom));
+        // `_select_pkg_highest_available_imp` (depgraph.py:7540-7588) first
+        // selects without an autounmask level, and keeps that package when
+        // it is an installed one `_want_installed_pkg` accepts (:7550-7551,
+        // :7559-7560). Without a level no ebuild that needs a keyword or
+        // package.mask change is visible, so when none visible without one
+        // matches, `_wrapped_select_pkg_highest_available_imp` reaches the
+        // installed package and accepts it without a visibility check
+        // (`elif not pkg.installed or (matched_packages and not
+        // avoid_update)`, :8024): the autounmask levels never run.
+        if installed_wanted
+            && self
+                .resolver
+                .params
+                .autounmask_strict_accept_keywords
+                .is_some()
+            && !self
+                .resolver
+                .matching_visible_for(atom, required_iuse)
+                .iter()
+                .any(|cpv| self.resolver.visible_without_autounmask(cpv))
+        {
+            return true;
+        }
         let installed_rejected = self.resolver.update_passes_over_installed(
             atom,
             required_iuse,
@@ -8954,9 +9112,10 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> Result<(), ResolveFailure> {
-        let (dep_atoms, probed) = self.unselectable_first(dep_atoms);
-        self.record_probed(probed);
         let child_depth = dependency_depth(cpv, depth);
+        self.record_selection_changes(&dep_atoms);
+        let (dep_atoms, probed) = self.unselectable_first(dep_atoms, child_depth);
+        self.record_probed(probed);
         let dep_atoms = self.minimize_packages(
             &PackageInstance {
                 cpv: cpv.to_string(),
@@ -9176,6 +9335,7 @@ impl GraphBuilder<'_> {
     fn unselectable_first(
         &self,
         dep_atoms: Vec<DependencyAtom>,
+        child_depth: usize,
     ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
         // `_add_pkg_deps` adds a package's dependency strings in the order
         // RDEPEND, PDEPEND, DEPEND, BDEPEND (each key's test string first)
@@ -9188,7 +9348,7 @@ impl GraphBuilder<'_> {
         // `_pop_disjunction` resolves them once the plain atoms are in the
         // graph, so a DEPEND atom's package can satisfy an RDEPEND choice.
         let strings = dependency_strings(&dep_atoms);
-        self.minimize_children(&dep_atoms, strings)
+        self.minimize_children(&dep_atoms, strings, child_depth)
     }
 
     /// `depgraph._minimize_children` over each dependency string (the atoms
@@ -9202,6 +9362,7 @@ impl GraphBuilder<'_> {
         &self,
         dep_atoms: &[DependencyAtom],
         strings: Vec<DepString>,
+        child_depth: usize,
     ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
         // `_add_pkg_deps` calls `_add_pkg_dep_string` for each string in
         // turn, and `_add_dep` only adds a selected child to the graph and
@@ -9252,8 +9413,13 @@ impl GraphBuilder<'_> {
                 } else if let Some(cpv) = self.select_dependency(dependency) {
                     // `_select_package` has picked it: in an earlier
                     // string, and in the failing one before its first
-                    // missing atom.
-                    if !missing_in_string {
+                    // missing atom. When it keeps the installed package
+                    // (`predicted_child`, as `expand_atom` will), it
+                    // selects no ebuild and records no change.
+                    let keeps_installed = self
+                        .predicted_child(dependency, child_depth)
+                        .is_some_and(|child| child.installed);
+                    if !missing_in_string && !keeps_installed {
                         let use_change = if self
                             .resolver
                             .use_dep_met_only_by_override(&cpv, &dependency.atom)
@@ -9534,7 +9700,7 @@ impl GraphBuilder<'_> {
         // it) is decided in that order, and the selected children are pushed
         // on _dep_stack in it.
         let strings = dependency_strings(&dependencies);
-        let (dependencies, probed) = self.minimize_children(&dependencies, strings);
+        let (dependencies, probed) = self.minimize_children(&dependencies, strings, child_depth);
         self.record_probed(probed);
         let dependencies = self.minimize_packages(
             &PackageInstance {
