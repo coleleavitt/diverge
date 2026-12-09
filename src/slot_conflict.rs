@@ -71,6 +71,9 @@ pub struct SlotConflictMask {
     /// `Backtracker._check_runtime_pkg_mask` keeps the mask only while one
     /// of their parents is not masked itself.
     pub conflict_atoms: Vec<(ConflictParent, String)>,
+    /// The mask as `_get_missed_updates` reports it when the run that
+    /// masked the package succeeds ("slot conflict" mask type).
+    pub missed_update: ConflictMissedUpdate,
 }
 
 /// One choice of a slot conflict's backtrack data: the packages one
@@ -483,6 +486,218 @@ fn with_use(package: &ConflictPackage, use_enabled: &BTreeSet<String>) -> Confli
     let mut package = package.clone();
     package.candidate.use_enabled = use_enabled.clone();
     package
+}
+
+/// One entry of `_dynamic_config._conflict_missed_update`, which
+/// `_solve_non_slot_operator_slot_conflicts` records for a conflict package
+/// it removed from the graph (depgraph.py:2102-2121).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictMissedUpdate {
+    /// The removed package (`pkg in non_forced`).
+    pub package: PackageInstance,
+    /// `_conflict_missed_update[pkg]["slot conflict"]`: the `(parent, atom)`
+    /// pairs of the other packages of its conflict whose atom does not match
+    /// it, in the order the set iterates.
+    pub parent_atoms: Vec<ParentAtom>,
+    /// What `pkg_use_display` and `format_unmatched_atom` read of the
+    /// package and of its package parents.
+    pub packages: BTreeMap<PackageInstance, ConflictPackage>,
+}
+
+/// `_solve_non_slot_operator_slot_conflicts`' "Record missed updates" for
+/// `removed`, a package of one of `graph`'s conflicts that the solution
+/// removes:
+///
+/// ```text
+/// for other in conflict:
+///     if other is pkg:
+///         continue
+///     for parent, atom in self._dynamic_config._parent_atoms.get(other, []):
+///         if not atom.match(pkg.with_use(self._pkg_use_enabled(pkg))):
+///             self._dynamic_config._conflict_missed_update[pkg].setdefault(
+///                 "slot conflict", set()).add((parent, atom))
+/// ```
+///
+/// None when `removed` is in no conflict of `graph`.
+pub fn conflict_missed_update(
+    graph: &ConflictGraph,
+    removed: &PackageInstance,
+) -> Option<ConflictMissedUpdate> {
+    let conflict = graph
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.packages.contains(removed))?;
+    let removed_info = graph.packages.get(removed)?;
+    let mut interner = Interner {
+        graph,
+        pairs: Vec::new(),
+    };
+    let mut missed: PySet<usize> = PySet::new();
+    for other in &conflict.packages {
+        if other == removed {
+            continue;
+        }
+        let Some(parents) = interner.parent_set(other) else {
+            continue;
+        };
+        for pair in parents.iter().copied() {
+            let (_, atom, unevaluated) = &interner.pairs[pair];
+            if !matches_evaluated(atom, unevaluated, removed_info) {
+                missed.add(interner.pair_hash(pair), pair);
+            }
+        }
+    }
+    let parent_atoms: Vec<ParentAtom> = missed
+        .iter()
+        .map(|pair| {
+            let (parent, atom, unevaluated) = &interner.pairs[*pair];
+            ParentAtom {
+                parent: parent.clone(),
+                atom: atom.clone(),
+                unevaluated: unevaluated.clone(),
+            }
+        })
+        .collect();
+    let mut packages = BTreeMap::new();
+    packages.insert(removed.clone(), removed_info.clone());
+    for entry in &parent_atoms {
+        if let ConflictParent::Package(parent) = &entry.parent
+            && let Some(info) = graph.packages.get(parent)
+        {
+            packages.insert(parent.clone(), info.clone());
+        }
+    }
+    Some(ConflictMissedUpdate {
+        package: removed.clone(),
+        parent_atoms,
+        packages,
+    })
+}
+
+/// `format_unmatched_atom(pkg, atom, pkg_use_enabled)`
+/// (`_emerge/resolver/output.py:892-994`): `atom` as text, and a line as long
+/// as it with `^` under each character of the parts `package` does not
+/// match (cp; else operator and version, slot/sub-slot, and the USE
+/// tokens). Soname atoms (`if atom.soname: return f"{atom}", ""`) are not
+/// dependency atoms here.
+pub fn format_unmatched_atom(
+    package: &ConflictPackage,
+    atom: &Atom,
+    unevaluated: &Atom,
+) -> (String, String) {
+    let atom_str = atom.to_string();
+    let mut highlight: BTreeSet<usize> = BTreeSet::new();
+    let perform_coloring = |highlight: &BTreeSet<usize>| {
+        let marker: String = (0..atom_str.chars().count())
+            .map(|index| if highlight.contains(&index) { '^' } else { ' ' })
+            .collect();
+        (atom_str.clone(), marker)
+    };
+    let atom_cp = atom.cp();
+    if atom_cp != crate::version::split_cpv(&package.candidate.cpv).0 {
+        // Highlight the cp part only.
+        if let Some(start) = atom_str.find(&atom_cp) {
+            highlight.extend(start..start + atom_cp.len());
+        }
+        return perform_coloring(&highlight);
+    }
+
+    // `version_atom = atom.without_repo.without_slot.without_use`
+    let mut version_atom = atom.without_slot().without_use();
+    version_atom.repo = None;
+    let highlight_version = !matches(&version_atom, package);
+
+    let package_slot = package.candidate.slot.as_deref().unwrap_or("0");
+    let package_sub_slot = package
+        .candidate
+        .sub_slot
+        .as_deref()
+        .unwrap_or(package_slot);
+    let highlight_slot = atom.slot().is_some_and(|slot| slot != package_slot)
+        || atom
+            .sub_slot()
+            .is_some_and(|sub_slot| sub_slot != package_sub_slot);
+
+    if highlight_version {
+        // `if op == "=*": op = "="; ver += "*"`
+        let (op, ver) = match atom.operator {
+            Some(Operator::EqualGlob) => (
+                Some("="),
+                atom.version.as_deref().map(|version| format!("{version}*")),
+            ),
+            operator => (operator.map(Operator::as_portage_str), atom.version.clone()),
+        };
+        if let Some(op) = op {
+            highlight.extend(0..op.len());
+        }
+        if let Some(ver) = ver
+            && let Some(start) = atom_str.rfind(&ver)
+        {
+            highlight.extend(start..start + ver.len());
+        }
+    }
+
+    if highlight_slot && let Some(slot) = atom.slot() {
+        let mut slot_str = format!(":{slot}");
+        if let Some(sub_slot) = atom.sub_slot() {
+            slot_str.push_str(&format!("/{sub_slot}"));
+        }
+        if let Some(operator) = atom.slot_operator() {
+            slot_str.push_str(operator);
+        }
+        if let Some(start) = atom_str.find(&slot_str) {
+            highlight.extend(start..start + slot_str.len());
+        }
+    }
+
+    let mut highlight_use: Vec<String> = Vec::new();
+    if let Some(use_dep) = atom.use_dep() {
+        // `use_atom = f"{atom.cp}[{atom.use!s}]"`
+        let use_atom = {
+            let mut use_atom = version_atom.clone();
+            use_atom.operator = None;
+            use_atom.version = None;
+            use_atom.with_use_dep(&use_dep)
+        };
+        if !matches(&use_atom, package) {
+            let required = unevaluated
+                .use_dep()
+                .map(|use_dep| use_dep.required)
+                .unwrap_or_default();
+            let missing_iuse: Vec<String> = str_order(&required)
+                .into_iter()
+                .filter(|flag| !package.is_valid_flag(flag))
+                .collect();
+            if !missing_iuse.is_empty() {
+                highlight_use = missing_iuse;
+            } else {
+                // Use conditionals not met.
+                let violated = use_dep.violated_conditionals(
+                    package.use_enabled(),
+                    |flag| package.is_valid_flag(flag),
+                    None,
+                );
+                highlight_use = union_order(&violated);
+            }
+        }
+        if !highlight_use.is_empty()
+            && let Some(open) = atom_str.find('[')
+        {
+            let mut index = open + 1;
+            for token in &use_dep.tokens {
+                let name = token
+                    .text
+                    .trim_start_matches(['-', '!'])
+                    .trim_end_matches(['=', '?']);
+                if highlight_use.iter().any(|flag| flag == name) {
+                    highlight.extend(index..index + token.text.len());
+                }
+                index += token.text.len() + 1;
+            }
+        }
+    }
+
+    perform_coloring(&highlight)
 }
 
 /// `slot_conflict_handler(depgraph)`, then `get_conflict()` and

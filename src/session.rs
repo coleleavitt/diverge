@@ -458,6 +458,8 @@ struct SessionResolveOutcome {
     /// The resolver's own parent-version retries for a missing dependency
     /// (`ResolvePlanOutcome::missing_dep_masks`).
     missing_dep_masks: Vec<(String, String)>,
+    /// `ResolvePlanOutcome::conflict_missed_updates`.
+    conflict_missed_updates: Vec<crate::slot_conflict::ConflictMissedUpdate>,
     /// `ResolvePlanOutcome::config_steps`.
     config_steps: usize,
     /// `ResolvePlanOutcome::circular_dependency`: the parameter the backtrack
@@ -478,7 +480,7 @@ struct SessionResolveOutcome {
     /// The backtracker's runtime_pkg_mask this run was resolved with, each
     /// with the dependency it was masked for. The autounmask USE reruns of a
     /// run keep them: they continue that run.
-    runtime_masks: Vec<(RuntimeMask, Option<String>)>,
+    runtime_masks: Vec<BacktrackMask>,
     /// The autounmask USE changes this run holds, its own and those carried
     /// over from the runs backtracking went through
     /// (`ResolvePlanOutcome::use_changes_recorded`).
@@ -511,22 +513,45 @@ impl SessionResolveOutcome {
     }
 }
 
-/// A package `runtime_pkg_mask` masked for a "missing dependency" that the
-/// successful run did not replace: `_show_missed_update_unsatisfied_dep`
-/// reports it as a skipped update.
+/// One entry of `depgraph._get_missed_updates`: an update the successful
+/// run skipped, the highest one per slot, reported by `_show_missed_update`.
 #[derive(Debug, Clone)]
 struct MissedUpdate {
-    /// The masked (skipped) ebuild.
+    /// The skipped ebuild.
     cpv: String,
-    /// The dependency it could not satisfy.
-    atom: String,
     /// The package the run selected in that slot.
     selected: String,
     selected_installed: bool,
-    /// `_show_unsatisfied_dep(..., check_backtrack=True)` raised
-    /// `_backtrack_mask`: the atom's own candidates were masked by
-    /// backtracking, so only the slot is listed.
-    backtrack_masked: bool,
+    reason: MissedReason,
+}
+
+/// The mask type `_get_missed_updates` keeps for a [`MissedUpdate`].
+#[derive(Debug, Clone)]
+enum MissedReason {
+    /// A `runtime_pkg_mask` "missing dependency" entry:
+    /// `_show_missed_update_unsatisfied_dep` reports it.
+    MissingDependency {
+        /// The dependency it could not satisfy.
+        atom: String,
+        /// `_show_unsatisfied_dep(..., check_backtrack=True)` raised
+        /// `_backtrack_mask`: the atom's own candidates were masked by
+        /// backtracking, so only the slot is listed.
+        backtrack_masked: bool,
+    },
+    /// A `_conflict_missed_update` "slot conflict" entry:
+    /// `_show_missed_update_slot_conflicts` reports it.
+    SlotConflict(crate::slot_conflict::ConflictMissedUpdate),
+}
+
+/// An entry `_get_missed_updates` reads: a `runtime_pkg_mask` "missing
+/// dependency" mask with its atom, or a `_conflict_missed_update` entry.
+#[derive(Debug, Clone)]
+enum MissedCandidate {
+    MissingDependency {
+        mask: RuntimeMask,
+        atom: Option<String>,
+    },
+    SlotConflict(crate::slot_conflict::ConflictMissedUpdate),
 }
 
 /// One `runtime_pkg_mask` entry of Portage's backtracker: a package
@@ -544,8 +569,12 @@ enum MaskInfo {
     /// with the unsatisfied atom.
     MissingDependency(Option<String>),
     /// `{"slot conflict": parent_atoms}` (`_feedback_slot_conflict`): the
-    /// (parent, atom) pairs the masked package does not match.
-    SlotConflict(Vec<(crate::depgraph::ConflictParent, String)>),
+    /// (parent, atom) pairs the masked package does not match, and what
+    /// `_get_missed_updates` shows of them.
+    SlotConflict {
+        parent_atoms: Vec<(crate::depgraph::ConflictParent, String)>,
+        missed_update: crate::slot_conflict::ConflictMissedUpdate,
+    },
 }
 
 /// One `runtime_pkg_mask` entry of a backtrack node.
@@ -553,16 +582,6 @@ enum MaskInfo {
 struct BacktrackMask {
     mask: RuntimeMask,
     info: MaskInfo,
-}
-
-impl BacktrackMask {
-    /// The unsatisfied atom of a "missing dependency" mask.
-    fn atom(&self) -> Option<String> {
-        match &self.info {
-            MaskInfo::MissingDependency(atom) => atom.clone(),
-            MaskInfo::SlotConflict(_) => None,
-        }
-    }
 }
 
 /// A `_BacktrackNode`: its parameter's runtime_pkg_mask, its `mask_steps`
@@ -617,9 +636,15 @@ impl BacktrackNode {
     /// so both compare in any order.
     fn same_parameters(&self, other: &Self) -> bool {
         let info_eq = |left: &MaskInfo, right: &MaskInfo| match (left, right) {
-            (MaskInfo::SlotConflict(left), MaskInfo::SlotConflict(right)) => {
-                left.len() == right.len() && left.iter().all(|pair| right.contains(pair))
-            }
+            (
+                MaskInfo::SlotConflict {
+                    parent_atoms: left, ..
+                },
+                MaskInfo::SlotConflict {
+                    parent_atoms: right,
+                    ..
+                },
+            ) => left.len() == right.len() && left.iter().all(|pair| right.contains(pair)),
             _ => left == right,
         };
         self.use_changes == other.use_changes
@@ -656,7 +681,7 @@ impl BacktrackNode {
         };
         self.masks.iter().all(|mask| match &mask.info {
             MaskInfo::MissingDependency(_) => true,
-            MaskInfo::SlotConflict(parent_atoms) => {
+            MaskInfo::SlotConflict { parent_atoms, .. } => {
                 let missing_dependency = self.masks.iter().any(|other| {
                     other.mask == mask.mask && matches!(other.info, MaskInfo::MissingDependency(_))
                 });
@@ -1528,52 +1553,82 @@ impl Session {
         &self,
         request: &EmergeRequest,
         resolved: &mut SessionResolveOutcome,
-        masks: &[(RuntimeMask, Option<String>)],
+        masks: &[BacktrackMask],
         steps: usize,
     ) {
         resolved.runtime_masks = masks.to_vec();
         resolved.backtracked = steps;
         resolved.backtrack_steps = steps;
-        resolved.missed_updates = if resolved.outcome.error.is_none() && !masks.is_empty() {
-            self.missed_updates(request, resolved, masks)
-        } else {
-            Vec::new()
-        };
+        resolved.missed_updates = Vec::new();
+        if resolved.outcome.error.is_none() {
+            // `for pkg, mask_reasons in runtime_pkg_mask.items()`, then `for
+            // mask_type, parent_atoms in mask_reasons.items(): if not
+            // parent_atoms: continue; ...; break`: the first mask type of a
+            // package with parent atoms.
+            let mut candidates: Vec<MissedCandidate> = Vec::new();
+            let mut seen: Vec<&RuntimeMask> = Vec::new();
+            for mask in masks {
+                if seen.contains(&&mask.mask) {
+                    continue;
+                }
+                seen.push(&mask.mask);
+                let reason = masks
+                    .iter()
+                    .filter(|other| other.mask == mask.mask)
+                    .find_map(|other| match &other.info {
+                        MaskInfo::MissingDependency(atom) => {
+                            Some(MissedCandidate::MissingDependency {
+                                mask: other.mask.clone(),
+                                atom: atom.clone(),
+                            })
+                        }
+                        MaskInfo::SlotConflict {
+                            parent_atoms,
+                            missed_update,
+                        } => (!parent_atoms.is_empty())
+                            .then(|| MissedCandidate::SlotConflict(missed_update.clone())),
+                    });
+                candidates.extend(reason);
+            }
+            resolved.missed_updates = self.missed_updates(request, resolved, &candidates);
+        }
         self.count_internal_masks(request, resolved);
     }
 
     /// A resolution whose passes rejected parent versions for a missing
     /// dependency took one Portage backtrack per rejection, and for a
     /// complete graph those ebuilds are missed updates when the run settled
-    /// on less.
+    /// on less. `_get_missed_updates` then reads `_conflict_missed_update`
+    /// (`chain(runtime_pkg_mask.items(), _conflict_missed_update.items())`).
     fn count_internal_masks(&self, request: &EmergeRequest, resolved: &mut SessionResolveOutcome) {
         // The resolver's own `_feedback_config` restarts
         // (`_slot_operator_trigger_reinstalls`, circular_dependency) count
         // like any other `need_restart` (`backtracked += 1`), and so do the
         // mask steps before a run shown as it is.
         resolved.backtracked += resolved.config_steps + resolved.mask_steps;
-        if resolved.missing_dep_masks.is_empty() {
-            return;
-        }
-        let masks: Vec<(RuntimeMask, Option<String>)> = resolved
-            .missing_dep_masks
-            .iter()
-            .map(|(cpv, atom)| {
-                (
-                    RuntimeMask {
-                        cpv: cpv.clone(),
-                        installed: false,
-                    },
-                    Some(atom.clone()),
-                )
-            })
-            .collect();
-        resolved.backtracked += masks.len();
+        resolved.backtracked += resolved.missing_dep_masks.len();
         if resolved.outcome.error.is_some() {
             return;
         }
-        let mut missed = self.missed_updates(request, resolved, &masks);
-        resolved.missed_updates.append(&mut missed);
+        let candidates: Vec<MissedCandidate> = resolved
+            .missing_dep_masks
+            .iter()
+            .map(|(cpv, atom)| MissedCandidate::MissingDependency {
+                mask: RuntimeMask {
+                    cpv: cpv.clone(),
+                    installed: false,
+                },
+                atom: Some(atom.clone()),
+            })
+            .chain(
+                resolved
+                    .conflict_missed_updates
+                    .iter()
+                    .cloned()
+                    .map(MissedCandidate::SlotConflict),
+            )
+            .collect();
+        resolved.missed_updates = self.missed_updates(request, resolved, &candidates);
     }
 
     /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
@@ -1660,6 +1715,8 @@ impl Session {
                         error: Some(ResolveFailure::InvalidPolicy(error)),
                         unstable_keywords: Vec::new(),
                         p_mask_changes: Vec::new(),
+                        force_reinstall: BTreeSet::new(),
+                        forced_rebuilds: Vec::new(),
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
@@ -1673,6 +1730,7 @@ impl Session {
                     masked_installed: Vec::new(),
                     unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    conflict_missed_updates: Vec::new(),
                     config_steps: 0,
                     circular_dependency: circular.clone(),
                     circular_deps_for_display: false,
@@ -1692,6 +1750,9 @@ impl Session {
         }
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
+        // The vardb the runtime masks leave whole (Resolver::with_vardb).
+        let unmasked = self.masked_dbs(request, &[], cache);
+        let vardb = &unmasked.1;
         let mut targets = match self.resolution_targets(
             request,
             &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
@@ -1705,6 +1766,8 @@ impl Session {
                         error: Some(error),
                         unstable_keywords: Vec::new(),
                         p_mask_changes: Vec::new(),
+                        force_reinstall: BTreeSet::new(),
+                        forced_rebuilds: Vec::new(),
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
@@ -1718,6 +1781,7 @@ impl Session {
                     masked_installed: Vec::new(),
                     unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
+                    conflict_missed_updates: Vec::new(),
                     config_steps: 0,
                     circular_dependency: circular.clone(),
                     circular_deps_for_display: false,
@@ -1760,6 +1824,7 @@ impl Session {
                 .collect();
             let resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .with_vardb(vardb)
                     .resolve_plan(&target_refs);
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
                 break resolved;
@@ -1812,7 +1877,7 @@ impl Session {
             && self.conditional_complete_graph_required(
                 request,
                 available,
-                installed,
+                vardb,
                 &params,
                 &resolved.plan,
             )
@@ -1825,6 +1890,7 @@ impl Session {
                 .collect();
             resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .with_vardb(vardb)
                     .resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);
@@ -1832,6 +1898,7 @@ impl Session {
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
         let missing_dep_masks = resolved.missing_dep_masks.clone();
+        let conflict_missed_updates = resolved.conflict_missed_updates.clone();
         let config_steps = resolved.config_steps;
         let circular_dependency = resolved.circular_dependency.clone();
         let circular_deps_for_display = resolved.circular_deps_for_display;
@@ -1841,7 +1908,7 @@ impl Session {
         let mut masked_installed = resolved.masked_installed.clone();
         let display_graph = resolved.display_graph.clone();
         if resolved.error.is_none()
-            && self.portage_complete_mode(request, available, installed, &params, &resolved.plan)
+            && self.portage_complete_mode(request, available, vardb, &params, &resolved.plan)
         {
             masked_installed.extend(resolved.masked_installed_complete.iter().cloned());
         }
@@ -1932,6 +1999,7 @@ impl Session {
             masked_installed,
             unsatisfied_set_members,
             missing_dep_masks,
+            conflict_missed_updates,
             config_steps,
             circular_dependency,
             circular_deps_for_display,
@@ -2015,10 +2083,7 @@ impl Session {
         let mut children = self.backtrack_feedback(request, &current, first_run, cache);
         // The last rerun, with its node's masks, when it ended on a cycle
         // `_serialize_tasks` could not break (`_circular_deps_for_display`).
-        let mut last_cycle_run: Option<(
-            SessionResolveOutcome,
-            Vec<(RuntimeMask, Option<String>)>,
-        )> = None;
+        let mut last_cycle_run: Option<(SessionResolveOutcome, Vec<BacktrackMask>)> = None;
         // `_backtrack_depgraph` (depgraph.py:12378-12418), after the run of
         // `current`: `if success or mydepgraph.need_config_change() or not
         // allow_backtracking or backtracked >= max_retries: break`, `elif
@@ -2054,16 +2119,11 @@ impl Session {
                 &mut current.use_changes,
                 &rerun.use_changes_recorded,
             );
-            let mask_atoms: Vec<(RuntimeMask, Option<String>)> = current
-                .masks
-                .iter()
-                .map(|mask| (mask.mask.clone(), mask.atom()))
-                .collect();
             // _backtrack_depgraph: `if success or mydepgraph.need_config_change():
             // break`. A rerun that recorded an autounmask change is the
             // result as it is; get_best_run never replaces it.
             if rerun.succeeded_without_restart() || self.needs_config_change(request, &rerun) {
-                self.finish_backtracked_run(request, &mut rerun, &mask_atoms, backtracked);
+                self.finish_backtracked_run(request, &mut rerun, &current.masks, backtracked);
                 rerun.use_changes_recorded = current.use_changes;
                 return (backtracked, Some(rerun));
             }
@@ -2087,17 +2147,17 @@ impl Session {
             children = self.backtrack_feedback(request, &current, feedback, cache);
             last_cycle_run = rerun
                 .circular_deps_for_display
-                .then_some((rerun, mask_atoms));
+                .then_some((rerun, current.masks.clone()));
         }
         // `if backtracked and not success and not
         // mydepgraph.need_display_problems()` (depgraph.py:12420): a last
         // run that set `_circular_deps_for_display` (:11834-11835) is shown
         // as it is, without get_best_run's rerun.
-        if let Some((mut run, mask_atoms)) = last_cycle_run {
+        if let Some((mut run, masks)) = last_cycle_run {
             // Its config and mask steps are already in `backtracked`.
             run.config_steps = 0;
             run.mask_steps = 0;
-            self.finish_backtracked_run(request, &mut run, &mask_atoms, backtracked);
+            self.finish_backtracked_run(request, &mut run, &masks, backtracked);
             run.use_changes_recorded = current.use_changes;
             return (backtracked, Some(run));
         }
@@ -2135,7 +2195,10 @@ impl Session {
                             cpv: conflict.package.cpv.clone(),
                             installed: conflict.package.installed,
                         },
-                        info: MaskInfo::SlotConflict(conflict.conflict_atoms.clone()),
+                        info: MaskInfo::SlotConflict {
+                            parent_atoms: conflict.conflict_atoms.clone(),
+                            missed_update: conflict.missed_update.clone(),
+                        },
                     }))
                 })
                 .collect();
@@ -2161,15 +2224,17 @@ impl Session {
         })]
     }
 
-    /// Portage's `depgraph._get_missed_updates` for the "missing dependency"
-    /// masks: a masked ebuild (installed instances are left out) whose slot
-    /// the successful run filled with a lower version, or with the installed
-    /// package of the same version, the highest one per slot, in mask order.
+    /// Portage's `depgraph._get_missed_updates`: of the masked ebuilds and
+    /// the conflict packages `_solve_non_slot_operator_slot_conflicts`
+    /// removed (installed instances are left out), those whose slot the
+    /// successful run filled with a lower version, or with the installed
+    /// package of the same version; the highest one per slot, added to the
+    /// run's `missed_updates` in `candidates` order.
     fn missed_updates(
         &self,
         request: &EmergeRequest,
         resolved: &SessionResolveOutcome,
-        mask_atoms: &[(RuntimeMask, Option<String>)],
+        candidates: &[MissedCandidate],
     ) -> Vec<MissedUpdate> {
         let available = self.resolver_available(request);
         let installed = self.resolver_installed(request);
@@ -2191,8 +2256,8 @@ impl Session {
         let masked_ebuilds: Vec<&str> = resolved
             .runtime_masks
             .iter()
-            .filter(|(mask, _)| !mask.installed)
-            .map(|(mask, _)| mask.cpv.as_str())
+            .filter(|mask| !mask.mask.installed)
+            .map(|mask| mask.mask.cpv.as_str())
             .chain(
                 resolved
                     .missing_dep_masks
@@ -2200,62 +2265,85 @@ impl Session {
                     .map(|(cpv, _)| cpv.as_str()),
             )
             .collect();
-        let mut missed: Vec<MissedUpdate> = Vec::new();
-        for (mask, atom) in mask_atoms {
-            let Some(atom) = atom else {
-                continue;
+        let mut missed = resolved.missed_updates.clone();
+        for candidate in candidates {
+            // `for mask_type, parent_atoms in mask_reasons.items(): if not
+            // parent_atoms: continue`: an entry without parent atoms is
+            // never kept.
+            let (cpv, reason) = match candidate {
+                MissedCandidate::MissingDependency {
+                    mask,
+                    atom: Some(atom),
+                } if !mask.installed => {
+                    let backtrack_masked =
+                        Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                            .ok()
+                            .is_some_and(|parsed| {
+                                available
+                                    .match_atom(&parsed)
+                                    .iter()
+                                    .any(|cpv| masked_ebuilds.contains(&cpv.as_str()))
+                            });
+                    (
+                        &mask.cpv,
+                        MissedReason::MissingDependency {
+                            atom: atom.clone(),
+                            backtrack_masked,
+                        },
+                    )
+                }
+                MissedCandidate::SlotConflict(update)
+                    if !update.package.installed && !update.parent_atoms.is_empty() =>
+                {
+                    (
+                        &update.package.cpv,
+                        MissedReason::SlotConflict(update.clone()),
+                    )
+                }
+                _ => continue,
             };
-            if mask.installed || available.metadata(&mask.cpv).is_none() {
+            if available.metadata(cpv).is_none() {
                 continue;
             }
-            let slot = slot_of(&available, &mask.cpv);
+            let slot = slot_of(&available, cpv);
             // The package tracker's matches for the slot: merges first, then
             // the installed package the run kept.
             let mut chosen: Vec<(String, bool)> = merges
                 .iter()
-                .filter(|cpv| slot_of(&available, cpv) == slot)
-                .map(|cpv| (cpv.clone(), false))
+                .filter(|merge| slot_of(&available, merge) == slot)
+                .map(|merge| (merge.clone(), false))
                 .collect();
             if chosen.is_empty() {
                 chosen.extend(
                     installed
                         .cpv_all()
                         .into_iter()
-                        .filter(|cpv| slot_of(&installed, cpv) == slot)
-                        .map(|cpv| (cpv, true)),
+                        .filter(|other| slot_of(&installed, other) == slot)
+                        .map(|other| (other, true)),
                 );
             }
             let Some((selected, selected_installed)) = chosen.first().cloned() else {
                 continue;
             };
-            let replaced = chosen.iter().any(|(cpv, chosen_installed)| {
-                let order = crate::version::vercmp(&version(cpv), &version(&mask.cpv));
+            let replaced = chosen.iter().any(|(other, chosen_installed)| {
+                let order = crate::version::vercmp(&version(other), &version(cpv));
                 order.is_gt() || (!chosen_installed && order.is_eq())
             });
             if replaced {
                 continue;
             }
-            let backtrack_masked = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
-                .ok()
-                .is_some_and(|parsed| {
-                    available
-                        .match_atom(&parsed)
-                        .iter()
-                        .any(|cpv| masked_ebuilds.contains(&cpv.as_str()))
-                });
             let entry = MissedUpdate {
-                cpv: mask.cpv.clone(),
-                atom: atom.clone(),
+                cpv: cpv.clone(),
                 selected,
                 selected_installed,
-                backtrack_masked,
+                reason,
             };
             match missed
                 .iter_mut()
                 .find(|other| slot_of(&available, &other.cpv) == slot)
             {
                 Some(other) => {
-                    if crate::version::vercmp(&version(&other.cpv), &version(&mask.cpv)).is_lt() {
+                    if !crate::version::vercmp(&version(&other.cpv), &version(cpv)).is_gt() {
                         *other = entry;
                     }
                 }
@@ -2288,7 +2376,7 @@ impl Session {
             .masks
             .iter()
             .filter(|mask| {
-                matches!(&mask.info, MaskInfo::SlotConflict(parents) if parents.is_empty())
+                matches!(&mask.info, MaskInfo::SlotConflict { parent_atoms, .. } if parent_atoms.is_empty())
                     && node
                         .masks
                         .iter()
@@ -3862,6 +3950,12 @@ impl Session {
             // `_masked_installed` report (depgraph.py:11414-11433).
             render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         }
+        render_abi_rebuild_info(
+            &mut stdout,
+            request,
+            self,
+            &resolved.outcome.forced_rebuilds,
+        );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
     }
@@ -3923,7 +4017,7 @@ impl Session {
         // The USE reruns continue the run that recorded the change, so they
         // keep the runtime_pkg_mask that run was resolved with.
         let masks = resolved.runtime_masks.clone();
-        let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|(mask, _)| mask.clone()).collect();
+        let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|mask| mask.mask.clone()).collect();
         let circular = resolved.backtrack_circular.clone();
         // The USE reruns continue that run, so _backtrack_depgraph's counter
         // stays where the backtracker left it.
@@ -8156,6 +8250,8 @@ impl Session {
                     error: None,
                     unstable_keywords: Vec::new(),
                     p_mask_changes: Vec::new(),
+                    force_reinstall: BTreeSet::new(),
+                    forced_rebuilds: Vec::new(),
                 },
                 plan,
                 HashMap::new(),
@@ -8199,6 +8295,8 @@ impl Session {
                     error: None,
                     unstable_keywords: outcome.unstable_keywords,
                     p_mask_changes: outcome.p_mask_changes,
+                    force_reinstall: outcome.force_reinstall,
+                    forced_rebuilds: outcome.forced_rebuilds,
                 },
             );
         }
@@ -8418,6 +8516,8 @@ impl Session {
                     error: None,
                     unstable_keywords: Vec::new(),
                     p_mask_changes: Vec::new(),
+                    force_reinstall: BTreeSet::new(),
+                    forced_rebuilds: Vec::new(),
                 },
             )?
         };
@@ -9195,6 +9295,8 @@ impl Session {
             error: None,
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            force_reinstall: BTreeSet::new(),
+            forced_rebuilds: Vec::new(),
         };
         let resolve_params = self.resolve_params(request);
         crate::session_fetch::fetch_only(self, &resolve_params, outcome)
@@ -9236,6 +9338,8 @@ impl Session {
             error: None,
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            force_reinstall: BTreeSet::new(),
+            forced_rebuilds: Vec::new(),
         };
         let (stdout, stderr) =
             render_plan_streams(request, &outcome, self, &[], None, stats, None, None, None);
@@ -12736,6 +12840,7 @@ fn render_plan_streams(
         .cloned()
         .unwrap_or_else(|| session.resolve_params(request));
     let mut display = MergeListDisplay::new(options);
+    display.force_reinstall.clone_from(&outcome.force_reinstall);
     // The repository copy of each package the resolution selected.
     let available = session.resolver_available(request);
     // action_build drops --tree under --nodeps.
@@ -13918,6 +14023,9 @@ struct MergeListDisplay {
     verbosity: u8,
     counters: PackageCounters,
     myfetchlist: HashSet<String>,
+    /// The merges a `force_reinstall` argument matches
+    /// (`ResolveOutcome::force_reinstall`).
+    force_reinstall: BTreeSet<String>,
 }
 
 impl MergeListDisplay {
@@ -13933,6 +14041,7 @@ impl MergeListDisplay {
             verbosity,
             counters: PackageCounters::default(),
             myfetchlist: HashSet::new(),
+            force_reinstall: BTreeSet::new(),
         }
     }
 
@@ -14288,7 +14397,13 @@ impl MergeListDisplay {
         let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
         let mut attrs = String::new();
         attrs.push(flag(interactive, 'I'));
-        attrs.push(flag(new, 'N'));
+        // `if ordered and pkg_info.merge and not pkg_info.attr_display.new:
+        // for arg, atom in depgraph._iter_atoms_for_pkg(pkg): if
+        // arg.force_reinstall: ...force_reinstall = True`, shown as "r" in
+        // the "N" column (output.py:813-817, output_helpers.py:611-615).
+        let force_reinstall =
+            position.ordered && merge && !new && self.force_reinstall.contains(cpv);
+        attrs.push(if force_reinstall { 'r' } else { flag(new, 'N') });
         attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
         attrs.push(fetch_symbol);
         attrs.push(flag(new_version, 'U'));
@@ -14835,6 +14950,34 @@ fn render_missing_set_targets(
 
 /// Portage's `Package.__str__`: `(cpv:slot/sub_slot::repo, installed)` or
 /// `(..., ebuild scheduled for merge)`.
+/// `depgraph._show_abi_rebuild_info` (depgraph.py:1146-1158), which
+/// `display_problems` runs unless --verbose-slot-rebuilds=n (:11288-11290):
+/// each child of `_forced_rebuilds` and the parents it rebuilds, on stdout.
+fn render_abi_rebuild_info(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    forced_rebuilds: &[crate::depgraph::ForcedRebuild],
+) {
+    if forced_rebuilds.is_empty() || request.options.verbose_slot_rebuilds == crate::cli::YesNo::No
+    {
+        return;
+    }
+    out.push_str("\nThe following packages are causing rebuilds:\n\n");
+    for rebuild in forced_rebuilds {
+        out.push_str(&format!(
+            "  {} causes rebuilds for:\n",
+            package_repr(session, &rebuild.child, false, true)
+        ));
+        for parent in &rebuild.parents {
+            out.push_str(&format!(
+                "    {}\n",
+                package_repr(session, parent, false, true)
+            ));
+        }
+    }
+}
+
 pub(crate) fn package_repr(session: &Session, cpv: &str, installed: bool, merge: bool) -> String {
     let metadata = if installed {
         session.installed.metadata(cpv)
@@ -14870,9 +15013,11 @@ pub(crate) fn package_repr(session: &Session, cpv: &str, installed: bool, merge:
     format!("({cpv}{build_id}:{slot}/{sub_slot}::{repo}, {kind})")
 }
 
-/// `depgraph._show_missed_update_unsatisfied_dep`, run by
-/// `display_problems` when nothing is left unresolved; `--quiet` without
-/// `--debug` drops it (`_show_missed_update`).
+/// `depgraph._show_missed_update`, run by `display_problems` when nothing
+/// is left unresolved: the slot conflict updates
+/// (`_show_missed_update_slot_conflicts`), then the unsatisfied dependency
+/// ones (`_show_missed_update_unsatisfied_dep`); `--quiet` without
+/// `--debug` drops both.
 fn render_missed_updates(
     out: &mut String,
     request: &EmergeRequest,
@@ -14883,24 +15028,56 @@ fn render_missed_updates(
     if missed.is_empty() || (request.options.quiet.is_yes() && !request.options.debug) {
         return;
     }
-    // --onlydeps: the argument packages are in the graph as nomerge nodes.
-    let onlydeps_argument = |cpv: &str| {
-        let cp = crate::version::split_cpv(cpv).0;
-        request.options.onlydeps && request.targets.iter().any(|atom| atom.cp() == cp)
-    };
+    // `str(pkg.slot_atom)`, then `if pkg.root_config.settings["ROOT"] !=
+    // "/": writemsg(f" for {pkg.root}")`, where pkg.root is
+    // `settings["EROOT"]` (RootConfig.py:20), ending with a slash.
+    let root = session.target_root();
     let slot_atom = |cpv: &str| {
         let slot = session
             .available
             .metadata(cpv)
             .and_then(|metadata| metadata.slot.clone())
             .unwrap_or_else(|| "0".to_string());
-        format!("{}:{slot}", crate::version::split_cpv(cpv).0)
+        let mut text = format!("{}:{slot}", crate::version::split_cpv(cpv).0);
+        if root != Path::new("/") {
+            text.push_str(&format!(
+                " for {}/",
+                session.eroot.to_string_lossy().trim_end_matches('/')
+            ));
+        }
+        text
     };
-    for update in missed {
+    let conflicts: Vec<&crate::slot_conflict::ConflictMissedUpdate> = missed
+        .iter()
+        .filter_map(|update| match &update.reason {
+            MissedReason::SlotConflict(conflict) => Some(conflict),
+            MissedReason::MissingDependency { .. } => None,
+        })
+        .collect();
+    render_missed_update_slot_conflicts(out, request, session, params, &conflicts, &slot_atom);
+    let unsatisfied: Vec<(&MissedUpdate, &str, bool)> = missed
+        .iter()
+        .filter_map(|update| match &update.reason {
+            MissedReason::MissingDependency {
+                atom,
+                backtrack_masked,
+            } => Some((update, atom.as_str(), *backtrack_masked)),
+            MissedReason::SlotConflict(_) => None,
+        })
+        .collect();
+    if unsatisfied.is_empty() {
+        return;
+    }
+    // --onlydeps: the argument packages are in the graph as nomerge nodes.
+    let onlydeps_argument = |cpv: &str| {
+        let cp = crate::version::split_cpv(cpv).0;
+        request.options.onlydeps && request.targets.iter().any(|atom| atom.cp() == cp)
+    };
+    for (update, atom, backtrack_masked) in &unsatisfied {
         // The check_backtrack pass of _show_unsatisfied_dep runs for every
         // update, the backtrack-masked ones included, before the report.
-        out.push_str(&session.show_unsatisfied_dep_output(&update.atom));
-        if update.backtrack_masked {
+        out.push_str(&session.show_unsatisfied_dep_output(atom));
+        if *backtrack_masked {
             continue;
         }
         out.push_str(
@@ -14920,16 +15097,17 @@ fn render_missed_updates(
             use_atoms: Vec::new(),
             packages: vec![update.cpv.clone()],
             roots: Vec::new(),
-            atom: Some(update.atom.clone()),
+            atom: Some(atom.to_string()),
             installed: Vec::new(),
             set_parent: false,
         };
-        render_unsatisfied_target(out, request, session, params, &update.atom, Some(&chain));
+        render_unsatisfied_target(out, request, session, params, atom, Some(&chain));
         out.push('\n');
     }
-    let abbreviated: Vec<&MissedUpdate> = missed
+    let abbreviated: Vec<&MissedUpdate> = unsatisfied
         .iter()
-        .filter(|update| update.backtrack_masked)
+        .filter(|(_, _, backtrack_masked)| *backtrack_masked)
+        .map(|(update, _, _)| *update)
         .collect();
     if !abbreviated.is_empty() {
         out.push_str(
@@ -14940,6 +15118,88 @@ fn render_missed_updates(
             out.push_str(&slot_atom(&update.cpv));
             out.push('\n');
         }
+    }
+}
+
+/// `depgraph._show_missed_update_slot_conflicts` (depgraph.py:1665-1725);
+/// `slot_atom` is `str(pkg.slot_atom)` with its ROOT suffix.
+fn render_missed_update_slot_conflicts(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    conflicts: &[&crate::slot_conflict::ConflictMissedUpdate],
+    slot_atom: &dyn Fn(&str) -> String,
+) {
+    if conflicts.is_empty() {
+        return;
+    }
+    let indent = "  ";
+    // `str(pkg)` and `pkg_use_display(pkg, myopts, modified_use=...)`.
+    let with_use = |update: &crate::slot_conflict::ConflictMissedUpdate,
+                    package: &crate::depgraph::PackageInstance| {
+        let repr = package_repr(session, &package.cpv, package.installed, !package.installed);
+        let metadata = if package.installed {
+            session.installed.metadata(&package.cpv)
+        } else {
+            session.available.metadata(&package.cpv)
+        };
+        let use_display = match (metadata, update.packages.get(package)) {
+            (Some(metadata), Some(info)) => pkg_use_display_with(
+                session,
+                params,
+                &package.cpv,
+                metadata,
+                &info.candidate.use_enabled,
+                request.options.alphabetical,
+            ),
+            _ => String::new(),
+        };
+        (repr, use_display)
+    };
+    out.push_str(
+        "\nWARNING: One or more updates/rebuilds have been skipped due to a dependency conflict:\n\n",
+    );
+    for update in conflicts {
+        out.push_str(&slot_atom(&update.package.cpv));
+        out.push_str("\n\n");
+        let (repr, use_display) = with_use(update, &update.package);
+        out.push_str(&format!("{indent}{repr} {use_display} conflicts with\n"));
+        let Some(info) = update.packages.get(&update.package) else {
+            continue;
+        };
+        for entry in &update.parent_atoms {
+            match &entry.parent {
+                // For PackageArg and AtomArg types, it's redundant to
+                // display the atom attribute.
+                crate::depgraph::ConflictParent::Argument(
+                    argument @ crate::depgraph::ArgumentParent::Atom(_),
+                ) => {
+                    out.push_str(&format!("{indent}{indent}{}\n", argument.arg()));
+                }
+                parent => {
+                    // Display the specific atom from SetArg or Package types.
+                    let (atom, marker) = crate::slot_conflict::format_unmatched_atom(
+                        info,
+                        &entry.atom,
+                        &entry.unevaluated,
+                    );
+                    let (parent, use_display) = match parent {
+                        crate::depgraph::ConflictParent::Package(package) => {
+                            with_use(update, package)
+                        }
+                        crate::depgraph::ConflictParent::Argument(argument) => {
+                            (argument.arg(), String::new())
+                        }
+                    };
+                    out.push_str(&format!(
+                        "{indent}{indent}{atom} required by {parent} {use_display}\n"
+                    ));
+                    out.push_str(&format!("{indent}{indent}{marker}\n"));
+                }
+            }
+        }
+        out.push('\n');
     }
 }
 
@@ -16183,12 +16443,20 @@ mod backtracker_tests {
     fn conflict(cpv: &str, parents: &[(ConflictParent, &str)]) -> BacktrackMask {
         BacktrackMask {
             mask: ebuild(cpv),
-            info: MaskInfo::SlotConflict(
-                parents
+            info: MaskInfo::SlotConflict {
+                parent_atoms: parents
                     .iter()
                     .map(|(parent, atom)| (parent.clone(), (*atom).to_string()))
                     .collect(),
-            ),
+                missed_update: crate::slot_conflict::ConflictMissedUpdate {
+                    package: PackageInstance {
+                        cpv: cpv.to_string(),
+                        installed: false,
+                    },
+                    parent_atoms: Vec::new(),
+                    packages: std::collections::BTreeMap::new(),
+                },
+            },
         }
     }
 
