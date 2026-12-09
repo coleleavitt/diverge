@@ -128,6 +128,17 @@ impl PackageTracker {
         in_slot.first().copied()
     }
 
+    /// `next(reversed(list(self._package_tracker.match(root, slot_atom,
+    /// installed=False))), None)`: the highest version in the slot.
+    pub fn highest_in_slot(&self, cp: &str, slot: &str) -> Option<&PackageInstance> {
+        self.cp_pkgs
+            .get(cp)?
+            .iter()
+            .filter(|(_, other_slot)| other_slot == slot)
+            .map(|(package, _)| package)
+            .max_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv))
+    }
+
     /// `PackageTracker.add_pkg`.
     pub fn add(&mut self, package: PackageInstance, slot: String) {
         let cp = crate::version::split_cpv(&package.cpv).0;

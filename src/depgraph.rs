@@ -1661,6 +1661,15 @@ pub enum ResolverPlanItem {
         blocker_parent: String,
         replacement: String,
     },
+    /// A blocker a scheduled uninstall solved when the merge replacing the
+    /// uninstalled package made the uninstall unnecessary: `_serialize_tasks`
+    /// lists it after that merge (`retlist.extend(solved_blockers)`,
+    /// depgraph.py:10381-10388).
+    SolvedBlocker {
+        blocker: String,
+        /// The package whose dependencies hold `blocker`.
+        blocker_parent: String,
+    },
 }
 
 /// The outcome of a resolution.
@@ -1940,6 +1949,7 @@ fn plan_mergelist(plan: &[ResolverPlanItem]) -> Vec<String> {
                 mergelist.push(format!("[uninstall]{cpv}"));
                 mergelist.push(blocker.clone());
             }
+            ResolverPlanItem::SolvedBlocker { blocker, .. } => mergelist.push(blocker.clone()),
         }
     }
     mergelist
@@ -3008,6 +3018,11 @@ pub struct DisplayGraph {
     pub installed: BTreeSet<String>,
     /// `_dynamic_config._set_nodes`: the packages the arguments selected.
     pub set_nodes: BTreeSet<String>,
+    /// (blocker, uninstalled package, upgrade) for each uninstall task
+    /// whose package a merge replaces: `_tree_display` adds
+    /// `mygraph.add(uninstall, blocker)` (output_helpers.py:381-384) and
+    /// `mygraph.add(upgrade_node, blocker)` (:389-398) for them.
+    pub upgrade_blockers: Vec<(String, String, String)>,
 }
 
 /// A package whose dependencies wait on Portage's `_dep_stack`: `_add_pkg`
@@ -3205,7 +3220,7 @@ impl<'a> Resolver<'a> {
                     cpv: item.cpv.clone(),
                     source: resolved_package_source(&prepared.available, &item.cpv),
                 }),
-                ResolverPlanItem::Uninstall { .. } => None,
+                ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. } => None,
             })
             .collect();
         CandidateResolveOutcome {
@@ -6393,7 +6408,9 @@ impl<'a> Resolver<'a> {
                 .iter()
                 .filter_map(|item| match item {
                     ResolverPlanItem::Merge(item) => Some(item.cpv.clone()),
-                    ResolverPlanItem::Uninstall { .. } => None,
+                    ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. } => {
+                        None
+                    }
                 })
                 .collect()
         } else {
@@ -6754,8 +6771,10 @@ impl<'a> Resolver<'a> {
 
         let mut trace = builder.trace.clone();
         let graph_installed = builder.graph_installed_packages();
-        // Only display() under --tree reads it.
+        // Only display() under --tree reads it. It reads the installed
+        // packages' blockers, which `finish` collects (again) first.
         let display_graph = if self.params.tree_mode {
+            builder.collect_installed_blockers();
             builder.display_graph(&graph_installed.main.iter().cloned().collect())
         } else {
             DisplayGraph::default()
@@ -8107,6 +8126,31 @@ impl GraphBuilder<'_> {
                 || !self.wants_reinstall(atom, required_iuse, is_target, depth))
     }
 
+    /// The find_existing_node pass of `_wrapped_select_pkg_highest_available_imp`
+    /// (depgraph.py:8215-8260): the highest visible match picks the slot,
+    /// and the highest graph node in that slot (`_package_tracker.match(root,
+    /// pkg.slot_atom, installed=False)`, installed instances the graph holds
+    /// included) is returned when the atom matches it with its own USE
+    /// (`atom.match(e_pkg.with_use(...))`). It is in the pick's slot, so the
+    /// "higher version available in a different slot" exception
+    /// (:8247-8256) does not apply.
+    fn find_existing_node(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> Option<PackageInstance> {
+        let best = self.select_with_iuse(atom, required_iuse)?;
+        let (cp, slot) = package_slot_key(self.resolver.available, &best);
+        self.trace
+            .tracker
+            .highest_in_slot(&cp, &slot)
+            .filter(|node| {
+                self.resolver
+                    .package_matches_with_own_use(atom, &node.cpv, node.installed)
+            })
+            .cloned()
+    }
+
     /// The package `_select_package` returns for a (non-argument)
     /// dependency atom, as `expand_atom` selects it: the installed package
     /// it keeps, else the ebuild it selects, else an installed package that
@@ -8128,6 +8172,9 @@ impl GraphBuilder<'_> {
         };
         if self.resolver.package_provided_satisfies(atom) {
             return None;
+        }
+        if let Some(node) = self.find_existing_node(atom, &dependency.required_iuse) {
+            return Some(node);
         }
         if self.keeps_installed(atom, &dependency.required_iuse, false, depth) {
             return installed(self);
@@ -9047,7 +9094,15 @@ impl GraphBuilder<'_> {
                 continue;
             }
             // Record an edge: the dependency package must precede this one.
-            if let Some(dep_cpv) = self.select_dependency(dependency) {
+            // A child _minimize_children chose (`Dependency.child`) is the
+            // package `_add_dep` adds the edge to (depgraph.py:4586-4594);
+            // an installed (nomerge) child orders no ebuild.
+            let edge_child = match &dependency.child {
+                Some(child) if child.installed => None,
+                Some(child) => Some(child.cpv.clone()),
+                None => self.select_dependency(dependency),
+            };
+            if let Some(dep_cpv) = edge_child {
                 let direct_runtime_self = dep_cpv == cpv
                     && !dependency.priority_kind().is_build()
                     && dependency.atom.category != "virtual";
@@ -11047,9 +11102,7 @@ impl GraphBuilder<'_> {
             self.check_complete_graph()
                 .map_err(|failure| (failure, None))?;
         }
-        let order = self
-            .merge_order(&BTreeSet::new())
-            .map_err(|failure| (failure, None))?;
+        let order = self.merge_order().map_err(|failure| (failure, None))?;
         let mut resolution = self
             .blocker_uninstalls(&order)
             .map_err(|failure| (failure, None))?;
@@ -11059,16 +11112,16 @@ impl GraphBuilder<'_> {
         // The uninstalls are anchored to the merge order, so they are
         // recomputed once against the order they produce.
         let mut serialized = None;
-        if !resolution.tasks.is_empty() || !resolution.before.is_empty() {
+        if !resolution.tasks.is_empty() {
             let order = self
-                .merge_steps(&resolution.deferred(&self), &resolution.tasks)
+                .merge_steps(&resolution.tasks)
                 .map_err(|failure| (failure, None))?
                 .packages();
             resolution = self
                 .blocker_uninstalls(&order)
                 .map_err(|failure| (failure, None))?;
             serialized = Some(
-                self.merge_steps(&resolution.deferred(&self), &resolution.tasks)
+                self.merge_steps(&resolution.tasks)
                     .map_err(|failure| (failure, None))?,
             );
         }
@@ -11077,7 +11130,6 @@ impl GraphBuilder<'_> {
             dropped: Vec::new(),
         });
         let BlockerUninstalls {
-            before: strong_uninstalls,
             tasks,
             mut unsolved,
         } = resolution;
@@ -11096,21 +11148,27 @@ impl GraphBuilder<'_> {
                 unsolved.push(self.unsolved_blocker(blocker.clone(), blocker_parent, cpv));
             }
         }
-        let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
-        for (owner, item) in strong_uninstalls {
-            before.entry(owner).or_default().push(item);
-        }
         let mut plan = Vec::new();
         for step in steps {
             match step {
-                OrderStep::Package(cpv) => {
-                    plan.append(&mut before.remove(&cpv).unwrap_or_default());
-                    plan.push(ResolverPlanItem::Merge(MergeItem {
-                        cpv,
-                        already_installed: false,
-                    }));
-                }
+                OrderStep::Package(cpv) => plan.push(ResolverPlanItem::Merge(MergeItem {
+                    cpv,
+                    already_installed: false,
+                })),
                 OrderStep::Uninstall(index) => plan.extend(tasks[index].item.clone()),
+                OrderStep::SolvedBlocker(index) => {
+                    if let Some(ResolverPlanItem::Uninstall {
+                        blocker,
+                        blocker_parent,
+                        ..
+                    }) = &tasks[index].item
+                    {
+                        plan.push(ResolverPlanItem::SolvedBlocker {
+                            blocker: blocker.clone(),
+                            blocker_parent: blocker_parent.clone(),
+                        });
+                    }
+                }
             }
         }
         let failure = merge_blocked.or_else(|| unsolved.first().map(|entry| entry.failure.clone()));
@@ -11122,17 +11180,13 @@ impl GraphBuilder<'_> {
         Ok(plan)
     }
 
-    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, ResolveFailure> {
-        Ok(self.merge_steps(deferred, &[])?.packages())
+    fn merge_order(&self) -> Result<Vec<String>, ResolveFailure> {
+        Ok(self.merge_steps(&[])?.packages())
     }
 
     /// The merge order with the blocker uninstall `tasks` placed where
     /// `_serialize_tasks` selects them, and the tasks it dropped.
-    fn merge_steps(
-        &self,
-        deferred: &BTreeSet<String>,
-        tasks: &[UninstallTask],
-    ) -> Result<Serialized, ResolveFailure> {
+    fn merge_steps(&self, tasks: &[UninstallTask]) -> Result<Serialized, ResolveFailure> {
         let OrderingGraph {
             nomerge,
             edges,
@@ -11160,7 +11214,6 @@ impl GraphBuilder<'_> {
         let ordered = topological_order(
             &nodes,
             &edges,
-            deferred,
             tasks,
             &SerializeInputs {
                 insertion: &insertion,
@@ -11282,12 +11335,27 @@ impl GraphBuilder<'_> {
             .map(|(cpv, index)| (index, cpv))
             .collect();
         nodes.sort();
+        let mut upgrade_blockers: Vec<(String, String, String)> = Vec::new();
+        let mut owners: Vec<&String> = Vec::new();
+        for (_, owner, owner_installed) in &self.blockers {
+            if *owner_installed && !owners.contains(&owner) {
+                owners.push(owner);
+                if let Some(task) = self.replaced_owner_task(owner) {
+                    upgrade_blockers.push((
+                        task.blocker.to_string(),
+                        (*owner).clone(),
+                        task.replacement,
+                    ));
+                }
+            }
+        }
         DisplayGraph {
             parents,
             children,
             nodes: nodes.into_iter().map(|(_, cpv)| cpv).collect(),
             installed: nomerge.clone(),
             set_nodes: self.roots.iter().cloned().collect(),
+            upgrade_blockers,
         }
     }
 
@@ -11929,7 +11997,6 @@ impl GraphBuilder<'_> {
             .map(|(index, cpv)| (cpv.as_str(), index))
             .collect();
         let mut planned = BTreeSet::new();
-        let mut before = Vec::new();
         let mut tasks: Vec<UninstallTask> = Vec::new();
         let mut unsolved = Vec::new();
         // The installed packages with a refused uninstall task (see
@@ -11952,6 +12019,45 @@ impl GraphBuilder<'_> {
             // final graph still needs it (installed_blocker_unsolved); its
             // blockers against other installed packages are ignored (the
             // damage is done).
+            // The blockers of an installed package a merge replaces still
+            // count: _validate_blockers reads every installed package's
+            // (depgraph.py:8983-9118), and for a merge one blocks
+            // (`parent.operation == "nomerge"`, :9247-9249) adds an uninstall
+            // task the merge waits for (:9269-9289). The owner is not in the
+            // digraph (the replacement holds its slot), so the "Make sure we
+            // don't unmerge any package that have been pulled into the graph"
+            // check (:9261-9267) passes. The replacement's merge removes the
+            // task again (`replaced_by`).
+            if *owner_installed && self.slot_replacement(owner).is_some() {
+                if planned.contains(owner) {
+                    continue;
+                }
+                let Some(task) = self.replaced_owner_task(owner) else {
+                    continue;
+                };
+                planned.insert(owner.clone());
+                // The uninstall selection refuses the task for a strong
+                // blocker (forbid_overlap, :10069-10073) or a package
+                // portage needs (heuristic_overlap, :10075-10106). The world
+                // check (:10137-10169) is satisfied by the replacement: a
+                // @selected atom names a cp, optionally with a slot, which
+                // the merge in the same slot matches.
+                let refused =
+                    task.strong || self.portage_essential(owner, std::slice::from_ref(owner));
+                tasks.push(UninstallTask {
+                    blocker_order,
+                    owners: task.blocked,
+                    refused,
+                    replaced_by: Some(task.replacement.clone()),
+                    item: Some(ResolverPlanItem::Uninstall {
+                        cpv: owner.clone(),
+                        blocker: task.blocker.to_string(),
+                        blocker_parent: owner.clone(),
+                        replacement: task.replacement,
+                    }),
+                });
+                continue;
+            }
             if *owner_installed {
                 let blocked = self.blocked_merges(blocker, owner, true);
                 let Some(first_blocked) = blocked.first() else {
@@ -11999,6 +12105,8 @@ impl GraphBuilder<'_> {
                 tasks.push(UninstallTask {
                     blocker_order,
                     owners: waiting,
+                    refused: false,
+                    replaced_by: None,
                     item: Some(ResolverPlanItem::Uninstall {
                         cpv: owner.clone(),
                         blocker: blocker.to_string(),
@@ -12015,9 +12123,13 @@ impl GraphBuilder<'_> {
                 continue;
             }
             // A blocker between two merges cannot be solved by an uninstall
-            // (_validate_blockers adds it to _unsolvable_blockers).
+            // (_validate_blockers adds it to _unsolvable_blockers). It sets
+            // unresolved_blocks (depgraph.py:9250-9252), so none of the
+            // blocker's depends_on_order pairs becomes an uninstall task
+            // (`if not unresolved_blocks and depends_on_order`, :9269).
             if let Some(blocked) = self.blocked_merge(blocker, owner, false) {
                 unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked));
+                continue;
             }
             for installed in self.resolver.installed.cpv_all() {
                 if planned.contains(&installed)
@@ -12073,6 +12185,8 @@ impl GraphBuilder<'_> {
                     tasks.push(UninstallTask {
                         blocker_order,
                         owners: self.blocking_owners(&installed),
+                        refused: false,
+                        replaced_by: None,
                         item: Some(ResolverPlanItem::Uninstall {
                             cpv: installed,
                             blocker: blocker.to_string(),
@@ -12082,21 +12196,26 @@ impl GraphBuilder<'_> {
                     });
                     continue;
                 };
-                let same_slot = package_slot_key(self.resolver.installed, &installed)
-                    == package_slot_key(self.resolver.available, &replacement);
-                if same_slot && positions.get(replacement.as_str()) <= positions.get(owner.as_str())
+                let installed_slot = package_slot_key(self.resolver.installed, &installed);
+                // A weak blocker ignores a package in its parent's own slot
+                // (`pkg.slot_atom == parent.slot_atom and not
+                // blocker.atom.blocker.overlap.forbid`, depgraph.py:9196-9206).
+                if blocker.blocker != Some(Blocker::Strong)
+                    && installed_slot == package_slot_key(self.resolver.available, owner)
                 {
                     continue;
                 }
+                let same_slot =
+                    installed_slot == package_slot_key(self.resolver.available, &replacement);
                 // A merge in another slot leaves the blocked package installed,
                 // and _validate_blockers never uninstalls a package the final
                 // graph still needs (a required set, or a dependency of it).
                 // The same slot's merge replaces it ("except through
                 // replacement"); a task for another slot's package is checked
                 // by heuristic_overlap.
-                let essential = !same_slot
-                    && self.portage_essential(&installed, &self.blocking_owners(&installed));
-                if essential || (!same_slot && self.final_graph_needs(&installed)?) {
+                let essential =
+                    self.portage_essential(&installed, &self.blocking_owners(&installed));
+                if !same_slot && (essential || self.final_graph_needs(&installed)?) {
                     unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, &installed));
                     let strong = blocker.blocker == Some(Blocker::Strong);
                     self.push_refused_task(
@@ -12111,29 +12230,29 @@ impl GraphBuilder<'_> {
                     continue;
                 }
                 planned.insert(installed.clone());
-                let item = ResolverPlanItem::Uninstall {
-                    cpv: installed.clone(),
-                    blocker: blocker.to_string(),
-                    blocker_parent: owner.clone(),
-                    replacement,
-                };
-                if blocker.blocker == Some(Blocker::Strong) {
-                    before.push((owner.clone(), item));
-                } else {
-                    tasks.push(UninstallTask {
-                        blocker_order,
-                        owners: self.blocking_owners(&installed),
-                        item: Some(item),
-                    });
-                }
+                // The owners wait for the uninstall task (depends_on_order,
+                // depgraph.py:9216-9220, 9269-9289). _serialize_tasks never
+                // schedules it for a strong blocker (forbid_overlap,
+                // :10069-10073) or a package portage needs (heuristic_overlap,
+                // :10075-10106); a merge in the package's slot removes it
+                // (:10345-10377, `replaced_by`), listing its blocker when it
+                // was scheduled (:10381-10388).
+                tasks.push(UninstallTask {
+                    blocker_order,
+                    owners: self.blocking_owners(&installed),
+                    refused: self.task_forbids_overlap(&installed) || essential,
+                    replaced_by: same_slot.then(|| replacement.clone()),
+                    item: Some(ResolverPlanItem::Uninstall {
+                        cpv: installed,
+                        blocker: blocker.to_string(),
+                        blocker_parent: owner.clone(),
+                        replacement,
+                    }),
+                });
             }
         }
         tasks.sort_by_key(|task| task.blocker_order);
-        Ok(BlockerUninstalls {
-            before,
-            tasks,
-            unsolved,
-        })
+        Ok(BlockerUninstalls { tasks, unsolved })
     }
 
     /// The selected packages whose blockers match `installed`, in blocker
@@ -12148,6 +12267,18 @@ impl GraphBuilder<'_> {
             }
         }
         owners
+    }
+
+    /// `forbid_overlap` of the uninstall task of `installed`: a strong
+    /// blocker among its parents in `_blocker_uninstalls`
+    /// (depgraph.py:10064-10073). A blocker that also blocks a merge is
+    /// unresolved and gives the task no edge (:9250-9252, 9269), so it does
+    /// not count.
+    fn task_forbids_overlap(&self, installed: &str) -> bool {
+        self.blockers_of(installed).any(|(blocker, owner)| {
+            blocker.blocker == Some(Blocker::Strong)
+                && self.blocked_merge(blocker, owner, false).is_none()
+        })
     }
 
     /// Whether a strong blocker of a selected package matches `installed`.
@@ -12249,6 +12380,8 @@ impl GraphBuilder<'_> {
                 blocker_order,
                 owners,
                 item: None,
+                refused: true,
+                replaced_by: None,
             });
         }
     }
@@ -13343,20 +13476,65 @@ impl GraphBuilder<'_> {
         // no installed package, and blocked_final
         // (`self._dynamic_config._package_tracker.match(myroot, atom)`,
         // :9174-9180) never holds it.
-        if owner_installed
-            && self
-                .tracked_merges()
-                .any(|cpv| package_slot_key(self.resolver.available, cpv) == owner_slot)
-        {
+        if owner_installed && self.slot_replacement(owner).is_some() {
             return Vec::new();
         }
+        self.blocked_final(blocker, &owner_slot)
+    }
+
+    /// `blocked_final` of `_validate_blockers` (depgraph.py:9174-9180,
+    /// 9224-9234): the tracked merges `blocker` matches, less those in the
+    /// blocker parent's slot `owner_slot` unless the blocker is strong.
+    fn blocked_final(&self, blocker: &Atom, owner_slot: &SlotKey) -> Vec<&String> {
         let weak = blocker.blocker != Some(Blocker::Strong);
         self.tracked_merges()
             .filter(|cpv| {
                 self.merge_matches_blocker(cpv, blocker)
-                    && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
+                    && !(weak && package_slot_key(self.resolver.available, cpv) == *owner_slot)
             })
             .collect()
+    }
+
+    /// The uninstall task `_validate_blockers` adds for the installed
+    /// package `owner` that a merge replaces, when its blockers block a
+    /// merge (see `blocker_uninstalls`): the first such blocker, the merges
+    /// that wait for the task, and whether one of those blockers is strong.
+    fn replaced_owner_task(&self, owner: &str) -> Option<ReplacedOwnerTask<'_>> {
+        let replacement = self.slot_replacement(owner)?.clone();
+        let owner_slot = package_slot_key(self.resolver.installed, owner);
+        let mut first: Option<&Atom> = None;
+        let mut blocked: Vec<String> = Vec::new();
+        let mut strong = false;
+        for (blocker, other_owner, owner_installed) in &self.blockers {
+            if !*owner_installed || other_owner != owner {
+                continue;
+            }
+            let matched = self.blocked_final(blocker, &owner_slot);
+            if matched.is_empty() {
+                continue;
+            }
+            first.get_or_insert(blocker);
+            strong |= blocker.blocker == Some(Blocker::Strong);
+            for cpv in matched {
+                if !blocked.contains(cpv) {
+                    blocked.push(cpv.clone());
+                }
+            }
+        }
+        Some(ReplacedOwnerTask {
+            blocker: first?,
+            blocked,
+            strong,
+            replacement,
+        })
+    }
+
+    /// The tracked merge in the slot of the installed package `installed`,
+    /// the package that replaces it.
+    fn slot_replacement(&self, installed: &str) -> Option<&String> {
+        let slot = package_slot_key(self.resolver.installed, installed);
+        self.tracked_merges()
+            .find(|cpv| package_slot_key(self.resolver.available, cpv) == slot)
     }
 
     /// Whether the selected `cpv` is only an `--onlydeps` argument node:
@@ -14560,34 +14738,33 @@ struct UninstallTask {
     /// refuses to schedule (see `GraphBuilder::serialize_refuses`); its
     /// owners then wait until it is dropped.
     item: Option<ResolverPlanItem>,
+    /// `_serialize_tasks`' uninstall selection skips the task (a refused
+    /// task with no item, or a replaced task whose uninstall it refuses).
+    refused: bool,
+    /// The merge in the uninstalled package's slot. When `_serialize_tasks`
+    /// pops it, "The package will be replaced by this one, so remove the
+    /// corresponding Uninstall task if necessary" (depgraph.py:10345-10377):
+    /// the task leaves the graph, and a scheduled one lists the blockers it
+    /// solves after that merge (:10381-10388).
+    replaced_by: Option<String>,
+}
+
+/// `GraphBuilder::replaced_owner_task`.
+struct ReplacedOwnerTask<'a> {
+    blocker: &'a Atom,
+    blocked: Vec<String>,
+    strong: bool,
+    replacement: String,
 }
 
 /// The uninstalls the blockers need, as `GraphBuilder::blocker_uninstalls`
 /// plans them.
 struct BlockerUninstalls {
-    /// Uninstalls placed right before their owner (strong blockers whose
-    /// blocked package another version replaces).
-    before: Vec<(String, ResolverPlanItem)>,
     /// The uninstall tasks of the serialization, in `_blocker_uninstalls`
     /// order.
     tasks: Vec<UninstallTask>,
     /// The unsolvable blockers, with the failure each one reports.
     unsolved: Vec<UnsolvedBlocker>,
-}
-
-impl BlockerUninstalls {
-    /// The owners of the `before` uninstalls, which wait while another
-    /// package is ready.
-    fn deferred(&self, builder: &GraphBuilder<'_>) -> BTreeSet<String> {
-        let mut deferred: BTreeSet<String> =
-            self.before.iter().map(|(owner, _)| owner.clone()).collect();
-        for (_, item) in &self.before {
-            if let ResolverPlanItem::Uninstall { cpv, .. } = item {
-                deferred.extend(builder.blocking_owners(cpv));
-            }
-        }
-        deferred
-    }
 }
 
 /// One entry of the serialized merge list.
@@ -14596,6 +14773,9 @@ enum OrderStep {
     Package(String),
     /// The `UninstallTask` at this index.
     Uninstall(usize),
+    /// The blocker of the scheduled `UninstallTask` at this index, solved
+    /// by the merge that replaced its package (`replaced_by`).
+    SolvedBlocker(usize),
 }
 
 /// The serialized merge list and the uninstall tasks `_serialize_tasks`
@@ -14612,7 +14792,7 @@ impl Serialized {
             .into_iter()
             .filter_map(|step| match step {
                 OrderStep::Package(cpv) => Some(cpv),
-                OrderStep::Uninstall(_) => None,
+                OrderStep::Uninstall(_) | OrderStep::SolvedBlocker(_) => None,
             })
             .collect()
     }
@@ -14714,7 +14894,11 @@ impl OrderGraph<'_> {
             })
     }
 
-    /// The scheduled uninstall tasks whose owners are all merged.
+    /// The scheduled uninstall tasks whose owners are all merged. A task
+    /// whose package a merge replaces also waits for that merge ("a merge
+    /// node will render an uninstall node unnecessary (due to occupying the
+    /// same SLOT)": `mygraph.add(slot_node, uninst_task)`,
+    /// depgraph.py:10240-10252), which then removes it.
     fn ready_uninstalls(&self) -> Vec<usize> {
         self.uninstalls
             .iter()
@@ -14725,10 +14909,33 @@ impl OrderGraph<'_> {
                     && !task
                         .owners
                         .iter()
+                        .chain(&task.replaced_by)
                         .any(|owner| self.remaining.contains(owner))
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// `parent in mergeable_nodes and gather_deps(ignore_uninst_or_med_soft,
+    /// mergeable_nodes, set(), parent)` (depgraph.py:10198-10201,
+    /// 9670-9698): `mergeable_nodes` are the leaves at `ignore_uninst_or_med`
+    /// (:10037), which also ignores the uninstall-task edges
+    /// (BlockerDepPriority, :9700-9708); every node reachable from `start`
+    /// through the edges `ignore_uninst_or_med_soft` keeps must be one.
+    fn gather_deps(&self, start: &str, medium: IgnoreLevel, medium_soft: IgnoreLevel) -> bool {
+        let mut selected: BTreeSet<String> = BTreeSet::new();
+        let mut stack = vec![start.to_string()];
+        while let Some(node) = stack.pop() {
+            if selected.contains(&node) {
+                continue;
+            }
+            if !self.children(&node, medium, &self.remaining).is_empty() {
+                return false;
+            }
+            stack.extend(self.children(&node, medium_soft, &self.remaining));
+            selected.insert(node);
+        }
+        true
     }
 
     /// _serialize_tasks' uninstall selection ("An Uninstall task needs to
@@ -14748,7 +14955,7 @@ impl OrderGraph<'_> {
             .zip(&self.uninstall_state)
             .enumerate()
         {
-            if *state != UninstallState::Pending || task.item.is_none() {
+            if *state != UninstallState::Pending || task.refused {
                 continue;
             }
             let mut parent_deps: BTreeSet<String> = BTreeSet::new();
@@ -14764,7 +14971,7 @@ impl OrderGraph<'_> {
                     no_better = true;
                     break;
                 }
-                if self.children(owner, medium, &self.remaining).is_empty() {
+                if self.gather_deps(owner, medium, medium_soft) {
                     mergeable_parent = true;
                 }
             }
@@ -14798,10 +15005,9 @@ struct SerializeInputs<'a> {
 }
 
 /// Orders the merge graph the way `depgraph._serialize_tasks` pops it
-/// (depgraph.py:9710-10331). `deferred` nodes (owners of strong blockers
-/// resolved by an uninstall) wait while any other node is ready. Each of
-/// `uninstalls` keeps its owners from merging until it is scheduled (or
-/// dropped); it is listed once they are merged. Returns a circular-dependency
+/// (depgraph.py:9710-10331). Each of `uninstalls` keeps its owners from
+/// merging until it is scheduled, dropped, or removed by the merge that
+/// replaces its package; a scheduled one is listed once they are merged. Returns a circular-dependency
 /// error when no priority level frees a node.
 ///
 /// Each iteration, as written:
@@ -14824,7 +15030,6 @@ struct SerializeInputs<'a> {
 fn topological_order(
     nodes: &BTreeSet<String>,
     edges: &DependencyEdges,
-    deferred: &BTreeSet<String>,
     uninstalls: &[UninstallTask],
     inputs: &SerializeInputs<'_>,
 ) -> Result<Serialized, ResolveFailure> {
@@ -14841,9 +15046,7 @@ fn topological_order(
         cross: inputs.cross,
     };
     // get_nodes: mygraph.leaf_nodes(ignore_priority) in digraph order. A
-    // package with a pending uninstall task as a child is no leaf. The
-    // owners of the `deferred` (strong) uninstalls wait while another node
-    // is ready.
+    // package with a pending uninstall task as a child is no leaf.
     let get_nodes = |graph: &OrderGraph, ignore: IgnoreLevel| {
         let mut leaves: Vec<String> = graph
             .remaining
@@ -14854,9 +15057,6 @@ fn topological_order(
             })
             .cloned()
             .collect();
-        if leaves.iter().any(|cpv| !deferred.contains(cpv)) {
-            leaves.retain(|cpv| !deferred.contains(cpv));
-        }
         sort_by_rank(&mut leaves);
         leaves
     };
@@ -15083,7 +15283,22 @@ fn topological_order(
         drop_satisfied = false;
         for cpv in selected {
             graph.remaining.remove(&cpv);
-            emitted.push(OrderStep::Package(cpv));
+            emitted.push(OrderStep::Package(cpv.clone()));
+            // "The package will be replaced by this one, so remove the
+            // corresponding Uninstall task if necessary" (depgraph.py:
+            // 10345-10377); a scheduled one "Include[s] satisfied blockers in
+            // the merge list" after the merge (:10381-10388).
+            for (index, task) in uninstalls.iter().enumerate() {
+                if task.replaced_by.as_ref() != Some(&cpv) {
+                    continue;
+                }
+                match graph.uninstall_state[index] {
+                    UninstallState::Pending => {}
+                    UninstallState::Scheduled => emitted.push(OrderStep::SolvedBlocker(index)),
+                    UninstallState::Gone => continue,
+                }
+                graph.uninstall_state[index] = UninstallState::Gone;
+            }
         }
     }
 

@@ -351,3 +351,28 @@ fn a_masked_installed_argument_still_has_its_dependencies_walked_under_deep() {
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.mergelist, ["sys-apps/baz-1"]);
 }
+
+#[test]
+fn a_dependency_minimized_to_an_installed_child_orders_no_ebuild() {
+    // zlib-2 RDEPENDs "sys-apps/glib =sys-apps/glib-1" while the argument
+    // glib-2-r1 is in the graph. _minimize_children (depgraph.py:4766-4870)
+    // selects glib-2-r1 for "sys-apps/glib" (the find_existing_node pass,
+    // :8215-8260) and the installed glib-1 for "=sys-apps/glib-1", then
+    // eliminates glib-2-r1 (installed packages first): both atoms get the
+    // installed glib-1 as Dependency.child, and _add_dep adds the edge to
+    // it (:4586-4594), so no runtime cycle forms and zlib-2 merges first.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "app-misc/zlib-2",
+        "0",
+        "sys-apps/glib =sys-apps/glib-1",
+    );
+    add_ebuild(dir.path(), "sys-apps/glib-2-r1", "0", ">=app-misc/zlib-2");
+    add_installed(dir.path(), "sys-apps/glib-1", "0", "");
+
+    let outcome = resolve(dir.path(), &["sys-apps/glib"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.mergelist, ["app-misc/zlib-2", "sys-apps/glib-2-r1"]);
+}

@@ -8332,7 +8332,7 @@ impl Session {
                 .iter()
                 .filter_map(|item| match item {
                     ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv.clone()),
-                    ResolverPlanItem::Merge(_) => None,
+                    ResolverPlanItem::Merge(_) | ResolverPlanItem::SolvedBlocker { .. } => None,
                 })
                 .collect()
         };
@@ -8383,6 +8383,8 @@ impl Session {
                         }
                         continue;
                     }
+                    // A solved blocker is only listed; nothing runs for it.
+                    ResolverPlanItem::SolvedBlocker { .. } => continue,
                     ResolverPlanItem::Merge(item) => &item.cpv,
                 };
                 // A package whose pkg_pretend failed left the merge list.
@@ -12275,7 +12277,7 @@ fn resolver_plan_merges(plan: &[ResolverPlanItem]) -> Vec<String> {
     plan.iter()
         .filter_map(|item| match item {
             ResolverPlanItem::Merge(item) => Some(item.cpv.clone()),
-            ResolverPlanItem::Uninstall { .. } => None,
+            ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. } => None,
         })
         .collect()
 }
@@ -12289,16 +12291,19 @@ fn resolver_plan_legacy_mergelist(plan: &[ResolverPlanItem]) -> Vec<String> {
                 mergelist.push(format!("[uninstall]{cpv}"));
                 mergelist.push(blocker.clone());
             }
+            ResolverPlanItem::SolvedBlocker { blocker, .. } => mergelist.push(blocker.clone()),
         }
     }
     mergelist
 }
 
 fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String]) {
-    if !plan
-        .iter()
-        .any(|item| matches!(item, ResolverPlanItem::Uninstall { .. }))
-    {
+    if !plan.iter().any(|item| {
+        matches!(
+            item,
+            ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. }
+        )
+    }) {
         *plan = mergelist
             .iter()
             .map(|cpv| {
@@ -12315,6 +12320,7 @@ fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String
     plan.retain(|item| match item {
         ResolverPlanItem::Merge(item) => retained.contains(item.cpv.as_str()),
         ResolverPlanItem::Uninstall { replacement, .. } => retained.contains(replacement.as_str()),
+        ResolverPlanItem::SolvedBlocker { .. } => true,
     });
     let mut present: HashSet<String> = resolver_plan_merges(plan).into_iter().collect();
     for cpv in mergelist {
@@ -12587,6 +12593,12 @@ fn render_plan_streams(
                     ..
                 } => {
                     display.uninstall_line(&mut out, cpv, session, options, 0);
+                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options, 0);
+                }
+                ResolverPlanItem::SolvedBlocker {
+                    blocker,
+                    blocker_parent,
+                } => {
                     display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options, 0);
                 }
             }
@@ -13077,14 +13089,19 @@ enum TreeNode {
 fn tree_blocker_parents(plan: &[ResolverPlanItem], blocker: &str) -> Vec<String> {
     let mut parents: Vec<String> = Vec::new();
     for item in plan {
-        if let ResolverPlanItem::Uninstall {
+        let (ResolverPlanItem::Uninstall {
             blocker: other,
             blocker_parent,
             ..
-        } = item
-            && other == blocker
-            && !parents.contains(blocker_parent)
-        {
+        }
+        | ResolverPlanItem::SolvedBlocker {
+            blocker: other,
+            blocker_parent,
+        }) = item
+        else {
+            continue;
+        };
+        if other == blocker && !parents.contains(blocker_parent) {
             parents.push(blocker_parent.clone());
         }
     }
@@ -13110,18 +13127,26 @@ impl TreeGraph {
     /// parent)` for each `_blocker_parents.parent_nodes(blocker)` other
     /// than inst_pkg.
     ///
-    /// Two branches of that loop add nothing here. `inst_pkg_blockers`
-    /// (`_blocker_parents.child_nodes(inst_pkg)`, the uninstalled package's
-    /// own blockers) are not in the plan, which holds only the blockers
-    /// an uninstall solves. "display Blocker -> Upgrade edges" runs only
-    /// when `uninstall not in executed_uninstalls`, and every uninstall of
-    /// the plan is an entry of mylist, so executed.
+    /// `inst_pkg_blockers` (`_blocker_parents.child_nodes(inst_pkg)`, the
+    /// uninstalled package's own blockers) add nothing here: they are not
+    /// in the plan, which holds only the blockers an uninstall solves.
+    ///
+    /// "display Blocker -> Upgrade edges" (output_helpers.py:389-398) runs
+    /// for every task: `executed_uninstalls` collects the mylist nodes whose
+    /// `operation == "unmerge"`, and a Package's operation is "merge",
+    /// "nomerge" or "uninstall" (Package.py:177-181, 287-291), so the set is
+    /// empty. `upgrade_node` is the first `package_tracker.match(root,
+    /// uninstall.slot_atom)`: for a package a merge replaces, that merge
+    /// (`graph.upgrade_blockers`); otherwise the installed package itself
+    /// (installed non-replaced packages match too), a child of the blocker
+    /// that is not in mylist and is never walked to, so it changes nothing
+    /// shown.
     fn new(plan: &[ResolverPlanItem], graph: &crate::depgraph::DisplayGraph) -> Self {
         let uninstalled: BTreeSet<&String> = plan
             .iter()
             .filter_map(|item| match item {
                 ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv),
-                ResolverPlanItem::Merge(_) => None,
+                ResolverPlanItem::Merge(_) | ResolverPlanItem::SolvedBlocker { .. } => None,
             })
             .collect();
         let mut parents: HashMap<TreeNode, Vec<TreeNode>> = HashMap::new();
@@ -13170,6 +13195,25 @@ impl TreeGraph {
                 }
             }
         }
+        for (blocker, uninstalled, upgrade) in &graph.upgrade_blockers {
+            let blocker = TreeNode::Blocker(blocker.clone());
+            parents.entry(blocker.clone()).or_insert_with(|| {
+                order.push(blocker.clone());
+                Vec::new()
+            });
+            add(
+                &mut parents,
+                &mut order,
+                TreeNode::Uninstall(uninstalled.clone()),
+                blocker.clone(),
+            );
+            add(
+                &mut parents,
+                &mut order,
+                TreeNode::Package(upgrade.clone()),
+                blocker,
+            );
+        }
         // child_nodes order: the package edges in the order they joined the
         // digraph, then the Package -> Blocker -> Uninstall edges added
         // above.
@@ -13196,6 +13240,15 @@ impl TreeGraph {
                     .entry(parent.clone())
                     .or_default()
                     .push(node.clone());
+            }
+        }
+        for (blocker, _, upgrade) in &graph.upgrade_blockers {
+            let list = children
+                .entry(TreeNode::Blocker(blocker.clone()))
+                .or_default();
+            let upgrade = TreeNode::Package(upgrade.clone());
+            if !list.contains(&upgrade) {
+                list.push(upgrade);
             }
         }
         // The node order: the digraph's packages, then the blockers and
@@ -13258,6 +13311,9 @@ fn tree_display(
             ResolverPlanItem::Merge(item) => mylist.push(TreeNode::Package(item.cpv.clone())),
             ResolverPlanItem::Uninstall { cpv, blocker, .. } => {
                 mylist.push(TreeNode::Uninstall(cpv.clone()));
+                mylist.push(TreeNode::Blocker(blocker.clone()));
+            }
+            ResolverPlanItem::SolvedBlocker { blocker, .. } => {
                 mylist.push(TreeNode::Blocker(blocker.clone()));
             }
         }
