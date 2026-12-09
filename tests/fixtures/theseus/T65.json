@@ -50,5 +50,101 @@
         "dev-libs/b[foo]"
       ]
     }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "When a run recorded an autounmask USE change and ended on a slot conflict, the port printed no merge list (and \"!!! Dependency resolution failed\") and showed the conflict packages without the recorded change, while Portage's _resolve serializes the graph before returning on the conflict, so _show_slot_collision_notice shows that list, with _pkg_use_enabled's USE.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": ">=dev-libs/glib-2:0[foo] dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/glib-2"
+        },
+        "dev-libs/glib-2": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        },
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "When a run recorded an autounmask USE change and ended on a slot conflict, the port printed no merge list (and \"!!! Dependency resolution failed\") and showed the conflict packages without the recorded change, while Portage's _resolve serializes the graph before returning on the conflict, so _show_slot_collision_notice shows that list, with _pkg_use_enabled's USE.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/glib:0[foo] dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/glib-2"
+        },
+        "dev-libs/glib-2": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        },
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "When a run recorded an autounmask USE change and ended on a slot conflict, the port printed no merge list (and \"!!! Dependency resolution failed\") and showed the conflict packages without the recorded change, while Portage's _resolve serializes the graph before returning on the conflict, so _show_slot_collision_notice shows that list, with _pkg_use_enabled's USE.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/glib:0[foo] dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/glib:0[bar]"
+        },
+        "dev-libs/glib-2": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        },
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "IUSE": "foo bar"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/a"
+      ]
+    }
   }
 ]

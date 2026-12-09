@@ -8601,8 +8601,22 @@ impl GraphBuilder<'_> {
         let use_enabled: BTreeSet<String> = if built {
             metadata.use_enabled.iter().cloned().collect()
         } else {
+            // _pkg_use_enabled (depgraph.py:7707-7716) returns the USE of the
+            // package's _needed_use_config_changes entry when it has one,
+            // including the change this pass recorded when it selected the
+            // package (_select_pkg_highest_available_imp).
+            let mut overrides = self
+                .resolver
+                .params
+                .use_overrides
+                .get(&package.cpv)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(changes) = self.trace.all_use_changes().get(&package.cpv) {
+                overrides.extend(changes.clone());
+            }
             self.resolver
-                .effective_use_with_overrides(&package.cpv, metadata, None)
+                .effective_use_with_overrides(&package.cpv, metadata, Some(&overrides))
         };
         let iuse: BTreeSet<String> = if built {
             metadata
