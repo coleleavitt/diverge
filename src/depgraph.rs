@@ -484,6 +484,9 @@ pub struct ResolveParams {
     /// `_select_package` returns for them (and reports the atom) instead of
     /// failing (depgraph.py:5632-5652).
     pub installed_set_members: Vec<Atom>,
+    /// The installed cpvs an `--exclude` atom matches
+    /// (`excluded_pkgs.findAtomForPackage(pkg, ...)` for an installed pkg).
+    pub excluded_installed: BTreeSet<String>,
     /// depgraph._cross(root): the resolved root is not the running root
     /// (ROOT is not "/"), so slot-operator runtime edges become ignorable.
     pub cross_root: bool,
@@ -656,6 +659,7 @@ impl Default for ResolveParams {
             emptytree: false,
             tree_mode: false,
             installed_set_members: Vec::new(),
+            excluded_installed: BTreeSet::new(),
             cross_root: false,
             eroot: "/".to_string(),
             with_test_deps: false,
@@ -999,6 +1003,12 @@ impl ResolveParams {
     /// See [`ResolveParams::installed_set_members`].
     pub fn with_installed_set_members(mut self, atoms: Vec<Atom>) -> Self {
         self.installed_set_members = atoms;
+        self
+    }
+
+    /// See [`ResolveParams::excluded_installed`].
+    pub fn with_excluded_installed(mut self, cpvs: BTreeSet<String>) -> Self {
+        self.excluded_installed = cpvs;
         self
     }
 
@@ -2915,8 +2925,10 @@ struct GraphBuilder<'a> {
     graph_needs: RefCell<HashMap<String, (usize, bool)>>,
     /// `final_package_db` with the selection size it was built for.
     final_db: RefCell<Option<(usize, Rc<PackageDb>)>>,
-    /// `wants_reinstall` under the same pins and rejected versions.
-    reinstalls: RefCell<HashMap<AtomKey, bool>>,
+    /// `wants_reinstall` under the same pins and rejected versions, per
+    /// (atom, whether it is an argument, depth): `_want_update_pkg` depends
+    /// on the last two.
+    reinstalls: RefCell<HashMap<(AtomKey, bool, usize), bool>>,
     /// Portage's BacktrackParameter.slot_operator_replace_installed: the
     /// installed parents earlier passes' probes chose to rebuild. The
     /// backtracker copies it into every later run, which rebuilds them too.
@@ -5271,12 +5283,16 @@ impl<'a> Resolver<'a> {
     /// - `--update`: a higher visible available version exists.
     /// - `--newuse`: the available version's USE differs from the installed one.
     /// - `--deep`: always recurse (to evaluate the above transitively).
+    ///
+    /// `want_update(inst)` is `parent is None or _want_update_pkg(parent,
+    /// inst)` for the installed package `inst` (see `installed_walk_end`).
     fn wants_reinstall(
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
         pins: &BTreeMap<SlotKey, String>,
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
+        want_update: &dyn Fn(&str) -> bool,
     ) -> bool {
         let follows_slot = atom.slot_operator() == Some("=");
         if !(self.params.update
@@ -5336,18 +5352,6 @@ impl<'a> Resolver<'a> {
             return false;
         }
 
-        // Portage's _select_pkg_highest_available_imp only keeps an installed
-        // package under --update while _equiv_ebuild_visible holds for it (an
-        // ebuild of the same cpv is visible). An installed package whose
-        // ebuild was removed, masked or keyworded away gives way to the best
-        // visible ebuild, even a lower version or one in another slot.
-        if self.params.update
-            && !installed.is_empty()
-            && !installed.iter().any(|cpv| self.equiv_ebuild_visible(cpv))
-        {
-            return true;
-        }
-
         if self.params.update {
             let (_, avail_ver) = crate::version::split_cpv(&available_cpv);
             let higher = installed.iter().all(|inst| {
@@ -5364,21 +5368,142 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // _select_pkg_highest_available_imp compares the ebuild's flags with
-        // the installed package of its own slot (vardb.match_pkgs on
-        // pkg.slot_atom), not with installed versions in other slots.
-        let available_slot = package_slot_key(self.available, &available_cpv);
+        // _select_pkg_highest_available_imp compares flags at two points, and
+        // nowhere else (depgraph.py):
+        // 1. The selected ebuild against the installed package of the same
+        //    cpv, `if not installed and not useoldpkg and cpv in
+        //    vardb.match(atom)` ... `reinstall = True` (:8354-8373); the
+        //    installed db is then skipped (`want_reinstall and
+        //    matched_packages`, :7891-7896).
+        // 2. Otherwise the installed db is walked (installed_walk_end) and
+        //    only the package that ends the walk is compared with myeb, the
+        //    selected ebuild, whatever slot either is in (:8276-8331).
+        // An installed package in the ebuild's slot that is not the one
+        // ending the walk is never compared.
         if self.params.newuse
-            && installed
-                .iter()
-                .filter(|inst| package_slot_key(self.installed, inst) == available_slot)
-                .any(|inst| self.reinstall_for_flags(inst, &available_cpv))
+            && installed.iter().any(|inst| inst == &available_cpv)
+            && self.reinstall_for_flags(&available_cpv, &available_cpv)
         {
             return true;
+        }
+        match self.installed_walk_end(&installed, &available_cpv, want_update) {
+            // Every installed match was passed over (under --update: masked,
+            // or its ebuild removed, masked or keyworded away, see
+            // installed_walk_end): matched_packages holds only myeb, which is
+            // returned (:8536), even a lower version or one in another slot.
+            InstalledWalkEnd::Exhausted if !installed.is_empty() => return true,
+            InstalledWalkEnd::Exhausted => {}
+            InstalledWalkEnd::Compared(inst)
+                if self.params.newuse && self.reinstall_for_flags(&inst, &available_cpv) =>
+            {
+                return true;
+            }
+            InstalledWalkEnd::Compared(_) | InstalledWalkEnd::Excluded => {}
         }
 
         // --deep alone recurses but only reinstalls when update/newuse fire.
         false
+    }
+
+    /// The installed package that ends the installed-db walk of
+    /// `_select_pkg_highest_available_imp` once myeb (`available_cpv`) is in
+    /// matched_packages. The walk is in descending order
+    /// (_iter_match_pkgs_atom, depgraph.py:7162-7164), and the first package
+    /// that gets past these checks ends it (`break` at :8331 or :8385):
+    ///
+    /// ```text
+    /// if (pkg.installed and parent is not None
+    ///         and not self._want_update_pkg(parent, pkg)):
+    ///     pass
+    /// elif not pkg.installed or (matched_packages and not avoid_update):
+    ///     if not self._pkg_visibility_check(pkg, autounmask_level):
+    ///         continue
+    ///     identical_binary = False
+    ///     if pkg.type_name != "ebuild" and matched_packages:
+    ///         if usepkg and pkg.installed:
+    ///             for selected_pkg in matched_packages:
+    ///                 if (selected_pkg.type_name == "binary"
+    ///                         and selected_pkg.cpv == pkg.cpv
+    ///                         and selected_pkg.build_time == pkg.build_time):
+    ///                     identical_binary = True
+    ///     if (not identical_binary and pkg.built
+    ///             and (use_ebuild_visibility or matched_packages)):
+    ///         if not use_ebuild_visibility and (usepkgonly or useoldpkg):
+    ///             if pkg.installed and pkg.masks:
+    ///                 continue
+    ///         elif not self._equiv_ebuild_visible(pkg, ...):
+    ///             continue
+    ///         elif (myeb and "buildpkg-proactive" in features
+    ///                 and myeb.binpkg_wanted(...)):
+    ///             for binpkg in ...:  # a compatible binpkg of myeb
+    ///                 ... break
+    ///             else:
+    ///                 continue
+    /// ```
+    /// (:8016-8116, avoid_update = "--update" not in myopts at :7854).
+    /// `want_update(inst)` is `parent is None or _want_update_pkg(parent,
+    /// inst)`. matched_packages is never empty here (myeb is in it), so
+    /// `pkg.built and (use_ebuild_visibility or matched_packages)` holds for
+    /// every installed package. The port's resolver gets no
+    /// --useoldpkg-atoms, so useoldpkg is False. The package ending the walk
+    /// is compared only when
+    /// `not (installed and self._frozen_config.excluded_pkgs.findAtomForPackage(pkg, ...))`
+    /// (:8280-8285); an --exclude'd one ends the walk uncompared.
+    fn installed_walk_end(
+        &self,
+        installed: &[String],
+        available_cpv: &str,
+        want_update: &dyn Fn(&str) -> bool,
+    ) -> InstalledWalkEnd {
+        let mut descending: Vec<&String> = installed.iter().collect();
+        descending.sort_by(|left, right| crate::version::cpv_cmp(right, left));
+        let binary = &self.params.binary;
+        let usepkgonly = binary.mode == BinarySelectionMode::Only;
+        let use_ebuild_visibility = binary.ebuild_visibility == EbuildVisibility::Enforce;
+        for inst in descending {
+            let Some(metadata) = self.installed.metadata(inst) else {
+                continue;
+            };
+            if self.params.update && want_update(inst) {
+                if !self.installed_visible(inst, metadata) {
+                    continue;
+                }
+                let identical_binary = binary.mode != BinarySelectionMode::Disabled
+                    && available_cpv == inst
+                    && self
+                        .available
+                        .metadata(available_cpv)
+                        .is_some_and(|selected| {
+                            selected.is_binary()
+                                && selected.raw("BUILD_TIME") == metadata.raw("BUILD_TIME")
+                        });
+                let passed_over = !identical_binary
+                    && if !use_ebuild_visibility && usepkgonly {
+                        self.installed_masks(inst, metadata)
+                    } else {
+                        !self.equiv_ebuild_visible(inst)
+                            || (binary.buildpkg_proactive
+                                && !self.compatible_cached_binary_exists(available_cpv))
+                    };
+                if passed_over {
+                    continue;
+                }
+            }
+            if self.params.excluded_installed.contains(inst) {
+                return InstalledWalkEnd::Excluded;
+            }
+            return InstalledWalkEnd::Compared(inst.clone());
+        }
+        InstalledWalkEnd::Exhausted
+    }
+
+    /// `pkg.masks` of an installed package (Package._eval_masks,
+    /// _emerge/Package.py:443-492) as far as the port models masks: the
+    /// ones `installed_visible` checks plus KEYWORDS, which
+    /// Package._eval_visibility ignores for an installed package
+    /// (:506-513) but `pkg.masks` keeps.
+    fn installed_masks(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        !self.installed_visible(cpv, metadata) || !self.params.keyword_visible(cpv, metadata)
     }
 
     /// Portage's `depgraph._equiv_ebuild_visible`: the ebuild with the
@@ -7388,6 +7513,20 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// How `_select_pkg_highest_available_imp`'s installed-db walk ends
+/// (`Resolver::installed_walk_end`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstalledWalkEnd {
+    /// This installed package ends the walk and its flags are compared with
+    /// myeb (depgraph.py:8276-8331).
+    Compared(String),
+    /// An --exclude'd installed package ends the walk uncompared
+    /// (:8280-8285).
+    Excluded,
+    /// Every installed match was passed over (`continue`).
+    Exhausted,
+}
+
 /// Who asks `_select_pkg_highest_available` for a package, which decides
 /// whether the update depth limit applies.
 #[derive(Debug, Clone, Copy)]
@@ -7898,15 +8037,28 @@ impl GraphBuilder<'_> {
     }
 
     /// `Resolver::wants_reinstall` under this pass's pins and rejected
-    /// versions, once per (atom, required IUSE).
-    fn wants_reinstall(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
-        let key = (atom.clone(), required_iuse.clone());
+    /// versions, once per (atom, required IUSE, argument, depth). An
+    /// argument is selected with no parent; a dependency at `depth` asks
+    /// `_want_update_pkg(parent, inst)` (depgraph.py:8016-8023).
+    fn wants_reinstall(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        is_target: bool,
+        depth: usize,
+    ) -> bool {
+        let key = ((atom.clone(), required_iuse.clone()), is_target, depth);
         if let Some(wanted) = self.reinstalls.borrow().get(&key) {
             return *wanted;
         }
-        let wanted =
-            self.resolver
-                .wants_reinstall(atom, required_iuse, &self.pins, &self.rejected_versions);
+        let want_update = |inst: &str| is_target || self.want_update_at(depth, inst, true);
+        let wanted = self.resolver.wants_reinstall(
+            atom,
+            required_iuse,
+            &self.pins,
+            &self.rejected_versions,
+            &want_update,
+        );
         self.reinstalls.borrow_mut().insert(key, wanted);
         wanted
     }
@@ -8288,7 +8440,7 @@ impl GraphBuilder<'_> {
                     .resolver
                     .avoid_update_passes_over_installed(atom, required_iuse))
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
-                || !self.wants_reinstall(atom, required_iuse))
+                || !self.wants_reinstall(atom, required_iuse, is_target, depth))
     }
 
     /// The package `_select_package` returns for a (non-argument)
@@ -10844,6 +10996,28 @@ impl GraphBuilder<'_> {
     /// (its depth reset to 0) or, with --update, a dependency not too deep
     /// (`_too_deep(parent.depth + 1)`).
     fn want_update_pkg(&self, owner: &str, depth: usize, cpv: &str, installed: bool) -> bool {
+        self.want_update_at(dependency_depth(owner, depth), cpv, installed)
+    }
+
+    /// [`Self::want_update_pkg`] for a package reached at `child_depth`
+    /// (`parent.depth + 1`). depgraph.py:7332-7362:
+    ///
+    /// ```text
+    /// if self._frozen_config.excluded_pkgs.findAtomForPackage(pkg, ...):
+    ///     return False
+    /// ...
+    /// return (not self._dynamic_config._complete_mode
+    ///     and (arg_atoms or update) and not self._too_deep(depth))
+    /// ```
+    ///
+    /// The port's GraphBuilder selects nothing in complete mode (the
+    /// complete graph is checked by `check_complete_graph`, which reads the
+    /// installed packages' deps without selecting), so `_complete_mode` is
+    /// always False where this is asked.
+    fn want_update_at(&self, child_depth: usize, cpv: &str, installed: bool) -> bool {
+        if installed && self.resolver.params.excluded_installed.contains(cpv) {
+            return false;
+        }
         let db = if installed {
             self.resolver.installed
         } else {
@@ -10855,9 +11029,7 @@ impl GraphBuilder<'_> {
             (wildcard || cp == Some((atom.category.as_str(), atom.package.as_str())))
                 && db.cpv_matches_atom(cpv, atom)
         });
-        argument
-            || (self.resolver.params.update
-                && self.resolver.within_depth(dependency_depth(owner, depth)))
+        argument || (self.resolver.params.update && self.resolver.within_depth(child_depth))
     }
 
     /// Portage `dep_zapdeps`' promotion loop over its first bin

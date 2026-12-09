@@ -367,10 +367,102 @@ fn failed_build_without_a_log_names_none_and_prints_none() {
         .path()
         .join("var/tmp/portage/app-misc/brk-1/temp/build.log");
     assert_eq!(status, Some(1), "{stdout}");
-    let named = failed_line(root.path(), Some(&log_path));
+    // Scheduler._status_msg writes a newline before each message outside
+    // background mode (Scheduler.py:2615-2617), and the quiet job status
+    // display adds none when it resets (JobStatusDisplay.py:180-182).
+    let named = format!(
+        "\n>>> Failed to {} app-misc/brk-1 for {}/, Log file:\n\n>>>  '{}'\n",
+        diverge::cli::program_name(),
+        root.path().display(),
+        log_path.display()
+    );
     assert!(stdout.contains(&named), "{stdout}");
     let log = fs::read_to_string(&log_path).unwrap();
     assert!(!stdout.contains(&format!("{named}{log}")), "{stdout}");
+    // The build phases wrote to stdout as they ran: the die report comes
+    // after "Emerging" and before the failure message.
+    let emerging = stdout.find(">>> Emerging (1 of 1) app-misc/brk-1").unwrap();
+    let die = stdout
+        .find(" * ERROR: app-misc/brk-1::gentoo failed (setup phase):")
+        .unwrap();
+    let failed = stdout.find(&named).unwrap();
+    assert!(emerging < die && die < failed, "{stdout}");
+}
+
+// Outside background mode the phases write to emerge's stdout (EbuildPhase
+// spawns them with PORTAGE_BACKGROUND unset): the build phases after
+// "Emerging", __dyn_install's lines and sizes (phase-functions.sh:650-729),
+// then after "Installing" dblink.mergeme's QA notice for a symlink to a
+// missing file (vartree.py:5676-5691) and pkg_postinst's output. Each
+// status message follows a newline (Scheduler._status_msg) and the quiet
+// job status display ends with none. In background mode (--quiet-build=y)
+// all of it stays in the build log.
+#[cfg(unix)]
+#[test]
+fn foreground_merge_shows_the_phase_and_merge_output() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    write(
+        &repo.join("app-misc/ok/ok-1.ebuild"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nS=\"${WORKDIR}\"\n\
+         src_install() {\n\tdosym missing /usr/bin/ok\n}\n\
+         pkg_postinst() {\n\techo postinst-ran\n}\n",
+    );
+    write(
+        &repo.join("metadata/md5-cache/app-misc/ok-1"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDEFINED_PHASES=install postinst\n",
+    );
+    write(
+        &root.path().join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.path().join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\n",
+    );
+
+    let (stdout, status) = run_failing_build(root.path(), &["--oneshot", "app-misc/ok"]);
+    assert_eq!(status, None, "{stdout}");
+    let image = root.path().join("var/tmp/portage/app-misc/ok-1/image");
+    let pieces = [
+        "\n\n>>> Emerging (1 of 1) app-misc/ok-1::gentoo".to_string(),
+        format!(
+            "\n>>> Install app-misc/ok-1 into {}\n>>> Completed installing app-misc/ok-1 into {}\n\n",
+            image.display(),
+            image.display()
+        ),
+        " * Final size of build directory: ".to_string(),
+        " * Final size of installed tree:  ".to_string(),
+        "\n\n>>> Installing (1 of 1) app-misc/ok-1::gentoo".to_string(),
+        " * QA Notice: Symbolic link /usr/bin/ok points to /usr/bin/missing which does not exist.\n"
+            .to_string(),
+        "postinst-ran\n".to_string(),
+        "\n>>> Completed (1 of 1) app-misc/ok-1::gentoo".to_string(),
+    ];
+    let mut at = 0;
+    for piece in &pieces {
+        let found = stdout[at..]
+            .find(piece.as_str())
+            .unwrap_or_else(|| panic!("{piece:?} after byte {at} in:\n{stdout}"));
+        at += found + piece.len();
+    }
+    assert!(
+        !stdout.contains("Completed (1 of 1) app-misc/ok-1::gentoo\n\n\n"),
+        "{stdout}"
+    );
+
+    let (stdout, status) = run_failing_build(
+        root.path(),
+        &["--quiet-build=y", "--oneshot", "app-misc/ok"],
+    );
+    assert_eq!(status, None, "{stdout}");
+    assert!(!stdout.contains("Final size"), "{stdout}");
+    assert!(!stdout.contains("QA Notice"), "{stdout}");
+    assert!(!stdout.contains("postinst-ran"), "{stdout}");
 }
 
 fn package(repo: &Path, name: &str, peer: &str) {
