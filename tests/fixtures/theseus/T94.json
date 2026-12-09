@@ -1,0 +1,66 @@
+[
+  {
+    "thread": "T94",
+    "root_cause": "Under --update, for an || ( ) choice whose atom matches only an installed package that has masks (e.g. the ~arch KEYWORDS of a vdb entry) and whose ebuild is gone, the port counted the choice available, while Portage's _dep_check_composite_db._visible (depgraph.py:12054-12072) requires _equiv_ebuild_visible for such a package, so dep_zapdeps finds the choice unavailable and takes the next one.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/E || ( ( <dev-libs/B-2 dev-lang/D ) dev-libs/C )"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        },
+        "dev-lang/D-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T94",
+    "root_cause": "Under --update, for an || ( ) choice whose atom matches only an installed package that has masks (e.g. the ~arch KEYWORDS of a vdb entry) and whose ebuild is gone, the port counted the choice available, while Portage's _dep_check_composite_db._visible (depgraph.py:12054-12072) requires _equiv_ebuild_visible for such a package, so dep_zapdeps finds the choice unavailable and takes the next one.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( <dev-libs/B-2 dev-libs/C )"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

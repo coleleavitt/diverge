@@ -847,5 +847,107 @@
         "app-misc/a"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Under --deep the port traversed an installed package's (dynamic) deps with the ebuild-style configured USE (make.conf/profile USE filtered to IUSE), so a recorded flag outside IUSE was dropped and make.conf USE was added, taking the wrong `flag? ( )` branch and failing on a dep Portage never pulls, while depgraph._pkg_use_enabled uses the built pkg.use.enabled for built packages.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "!foo? ( dev-libs/e )"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--deep",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Under --deep the port traversed an installed package's (dynamic) deps with the ebuild-style configured USE (make.conf/profile USE filtered to IUSE), so a recorded flag outside IUSE was dropped and make.conf USE was added, taking the wrong `flag? ( )` branch and failing on a dep Portage never pulls, while depgraph._pkg_use_enabled uses the built pkg.use.enabled for built packages.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( dev-libs/e )"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "--deep",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Under --deep the port traversed an installed package's (dynamic) deps with the ebuild-style configured USE (make.conf/profile USE filtered to IUSE), so a recorded flag outside IUSE was dropped and make.conf USE was added, taking the wrong `flag? ( )` branch and failing on a dep Portage never pulls, while depgraph._pkg_use_enabled uses the built pkg.use.enabled for built packages.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "4",
+          "RDEPEND": "dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "4",
+          "RDEPEND": "foo? ( dev-libs/d ) !foo? ( dev-libs/e )"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "4"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "4"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "4",
+          "RDEPEND": "",
+          "USE": "foo"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--deep",
+        "dev-libs/a"
+      ]
+    }
   }
 ]

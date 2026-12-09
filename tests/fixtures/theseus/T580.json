@@ -1,0 +1,52 @@
+[
+  {
+    "thread": "T580",
+    "root_cause": "With --binpkg-respect-use=y, create_depgraph_params.py:64-68 sets autounmask_use to \"n\" (autounmask_keep_use, and with --autounmask unset autounmask stays None, so no autounmask at all), but the port decided autounmask and its USE level only from --autounmask/--autounmask-use in four separate places, so it applied an autounmask USE change and printed a merge list where emerge reports the 'built with USE flags' unsatisfied dep.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[foo]"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--binpkg-respect-use=y",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T580",
+    "root_cause": "With --binpkg-respect-use=y, create_depgraph_params.py:64-68 sets autounmask_use to \"n\" (autounmask_keep_use, and with --autounmask unset autounmask stays None, so no autounmask at all), but the port decided autounmask and its USE level only from --autounmask/--autounmask-use in four separate places, so it applied an autounmask USE change and printed a merge list where emerge reports the 'built with USE flags' unsatisfied dep.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[foo]"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "--autounmask=y",
+        "--binpkg-respect-use=y",
+        "dev-libs/a"
+      ]
+    }
+  }
+]

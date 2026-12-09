@@ -460,8 +460,19 @@ struct SessionResolveOutcome {
     missing_dep_masks: Vec<(String, String)>,
     /// `ResolvePlanOutcome::conflict_missed_updates`.
     conflict_missed_updates: Vec<crate::slot_conflict::ConflictMissedUpdate>,
-    /// `ResolvePlanOutcome::trigger_reinstall_steps`.
-    trigger_reinstall_steps: usize,
+    /// `ResolvePlanOutcome::config_steps`.
+    config_steps: usize,
+    /// `ResolvePlanOutcome::circular_dependency`: the parameter the backtrack
+    /// nodes created from this run copy.
+    circular_dependency: crate::depgraph::CircularDependency,
+    /// `ResolvePlanOutcome::circular_deps_for_display`.
+    circular_deps_for_display: bool,
+    /// `ResolvePlanOutcome::mask_steps`.
+    mask_steps: usize,
+    /// The backtrack node's circular_dependency this run was resolved with
+    /// (empty for the root node). The autounmask USE reruns of a run keep
+    /// it, like `runtime_masks`.
+    backtrack_circular: crate::depgraph::CircularDependency,
     /// Whether this run recorded an autounmask change, so need_config_change
     /// stops `_backtrack_depgraph` after it
     /// (`ResolvePlanOutcome::autounmask_change_recorded`).
@@ -485,6 +496,9 @@ struct SessionResolveOutcome {
     /// The packages this failed run's graph held
     /// (`ResolvePlanOutcome::graph_packages`).
     graph_packages: Vec<crate::depgraph::GraphPackage>,
+    /// The dep chain of each USE-changed package in this run's graph
+    /// (`ResolvePlanOutcome::use_change_chains`).
+    use_change_chains: BTreeMap<String, crate::depgraph::MissingChain>,
     /// The tasks and unsolvable blockers of a run that failed on blockers
     /// (`ResolvePlanOutcome::blocked`).
     blocked: Option<crate::depgraph::BlockedSerialization>,
@@ -571,12 +585,22 @@ struct BacktrackMask {
 }
 
 /// A `_BacktrackNode`: its parameter's runtime_pkg_mask, its `mask_steps`
-/// and the USE changes `_feedback_config` carried into it.
+/// and the USE changes and circular_dependency `_feedback_config` carried
+/// into it.
 #[derive(Debug, Clone)]
 struct BacktrackNode {
     masks: Vec<BacktrackMask>,
     mask_steps: usize,
     use_changes: crate::depgraph::UseChanges,
+    circular_dependency: crate::depgraph::CircularDependency,
+}
+
+/// What the first resolution's own `_feedback_config` steps left for
+/// [`Session::portage_backtrack`]: the circular_dependency of the node its
+/// run belongs to, and how many restarts they counted.
+struct FirstRunConfig<'a> {
+    circular_dependency: &'a crate::depgraph::CircularDependency,
+    steps: usize,
 }
 
 impl BacktrackNode {
@@ -605,9 +629,11 @@ impl BacktrackNode {
         self.with_masks([mask])
     }
 
-    /// `_BacktrackNode.__eq__` compares the parameters. runtime_pkg_mask is
-    /// a dict keyed by Package instance and its "slot conflict" info is a
-    /// set, so both compare in any order.
+    /// `_BacktrackNode.__eq__` compares the parameters
+    /// (`BacktrackParameter.__eq__`, backtracking.py:63-77: circular_dependency,
+    /// USE changes and runtime_pkg_mask among them). runtime_pkg_mask is a
+    /// dict keyed by Package instance and its "slot conflict" info is a set,
+    /// so both compare in any order.
     fn same_parameters(&self, other: &Self) -> bool {
         let info_eq = |left: &MaskInfo, right: &MaskInfo| match (left, right) {
             (
@@ -622,6 +648,7 @@ impl BacktrackNode {
             _ => left == right,
         };
         self.use_changes == other.use_changes
+            && self.circular_dependency == other.circular_dependency
             && self.masks.len() == other.masks.len()
             && self.masks.iter().all(|mask| {
                 other
@@ -1094,6 +1121,7 @@ impl Session {
         {
             use_tokens.push("test".to_string());
         }
+        let autounmask = autounmask_params(&request.options);
         let mut params = ResolveParams::default()
             .with_eroot(&self.eroot)
             .with_arch(self.arch())
@@ -1156,14 +1184,14 @@ impl Session {
                 request.options.complete_graph_if_new_ver != crate::cli::YesNo::No,
                 request.options.rebuild_if_new_slot != crate::cli::YesNo::No,
             )
-            .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
-            .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
-            .with_autounmask_keep_masks(autounmask_keep_masks(&request.options))
+            .with_autounmask(autounmask.autounmask)
+            .with_autounmask_keep_keywords(autounmask.keep_keywords)
+            .with_autounmask_keep_masks(autounmask.keep_masks)
             .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
-            .with_autounmask_use_changes(
-                request.options.autounmask != crate::cli::YesNo::No
-                    && request.options.autounmask_use != crate::cli::YesNo::No,
-            )
+            // _autounmask_levels yields the USE level only when
+            // `_autounmask is True` and `not autounmask_keep_use`
+            // (depgraph.py:7492-7507).
+            .with_autounmask_use_changes(autounmask.autounmask && !autounmask.keep_use)
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
@@ -1199,21 +1227,25 @@ impl Session {
         // and pops them last in, first out (depgraph.py:3311-3357), and
         // `_complete_graph` adds each one's atoms `sorted(...,  key=str)`
         // (:8779): @system, then @selected, then @profile.
-        let sorted = |mut atoms: Vec<String>| {
+        // Each atom's parent there is the SetArg of its nested set (:8780-8786).
+        let sorted = |set: &str, mut atoms: Vec<String>| {
             atoms.sort();
             atoms
+                .into_iter()
+                .map(|atom| (set.to_string(), atom))
+                .collect::<Vec<_>>()
         };
         let mut protected_atoms = Vec::new();
         if let Some(profile) = &self.profile {
-            protected_atoms.extend(sorted(profile.system_set.clone()));
+            protected_atoms.extend(sorted("system", profile.system_set.clone()));
         }
         let selected_atoms = self.world_atoms();
-        protected_atoms.extend(sorted(selected_atoms.clone()));
+        protected_atoms.extend(sorted("selected", selected_atoms.clone()));
         if let Some(profile) = &self.profile {
-            protected_atoms.extend(sorted(profile.profile_set.clone()));
+            protected_atoms.extend(sorted("profile", profile.profile_set.clone()));
         }
         params = params
-            .with_protected_atoms(protected_atoms)
+            .with_required_set_atoms(protected_atoms)
             .with_selected_atoms(selected_atoms);
         if let Some(profile) = &self.profile {
             params = params.with_system_atoms(profile.system_set.clone());
@@ -1408,7 +1440,9 @@ impl Session {
         request: &EmergeRequest,
         cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
-        let mut resolved = self.resolve_with_runtime_masks(request, &[], cache);
+        // The root node's parameter is empty (`BacktrackParameter()`).
+        let root_circular = crate::depgraph::CircularDependency::new();
+        let mut resolved = self.resolve_with_runtime_masks(request, &[], &root_circular, cache);
         // need_config_change: a run that recorded an autounmask change ends
         // _backtrack_depgraph unless --autounmask-backtrack=y, also when it
         // failed on something else. An outcome that already needs autounmask
@@ -1433,6 +1467,10 @@ impl Session {
                         .and_then(|chain| chain.atom.as_deref()),
                 },
                 &resolved.use_changes_recorded,
+                FirstRunConfig {
+                    circular_dependency: &resolved.circular_dependency,
+                    steps: resolved.config_steps + resolved.mask_steps,
+                },
                 cache,
             );
             if let Some(rerun) = rerun {
@@ -1440,16 +1478,29 @@ impl Session {
             }
             // `if backtracked and not success and not
             // mydepgraph.need_display_problems()`: a depgraph with
-            // `allow_backtracking=False` and `backtracker.get_best_run()`,
-            // the root node here (every node is a mask step). Rerunning it
-            // matters for a root run that ended on a slot conflict: the
-            // resolver's own retries went past it, the rerun keeps it.
+            // `allow_backtracking=False` and `backtracker.get_best_run()`:
+            // the node the first resolution's run belongs to (every node
+            // the session adds is a mask step), the root node or the
+            // terminal config node the resolver's own config steps reached.
+            // Rerunning it matters for a run that ended on a slot conflict:
+            // the resolver's own retries went past it, the rerun keeps it.
             if backtracked > 0 && !resolved.slot_conflict.is_empty() {
-                resolved =
-                    self.resolve_with_use_overrides(request, &[], &BTreeMap::new(), false, cache);
+                let circular = resolved.circular_dependency.clone();
+                resolved = self.resolve_with_use_overrides(
+                    request,
+                    &[],
+                    &circular,
+                    &BTreeMap::new(),
+                    false,
+                    cache,
+                );
             }
             resolved.backtracked = backtracked;
             resolved.backtrack_steps = backtracked;
+            // portage_backtrack's count starts from the resolver's own
+            // steps, so count_internal_masks must not add them again.
+            resolved.config_steps = 0;
+            resolved.mask_steps = 0;
         }
         self.count_internal_masks(request, &mut resolved);
         // `if backtracked and not success and not
@@ -1550,9 +1601,11 @@ impl Session {
     /// on less. `_get_missed_updates` then reads `_conflict_missed_update`
     /// (`chain(runtime_pkg_mask.items(), _conflict_missed_update.items())`).
     fn count_internal_masks(&self, request: &EmergeRequest, resolved: &mut SessionResolveOutcome) {
-        // `_slot_operator_trigger_reinstalls` reruns count like any other
-        // `need_restart` (`backtracked += 1`).
-        resolved.backtracked += resolved.trigger_reinstall_steps;
+        // The resolver's own `_feedback_config` restarts
+        // (`_slot_operator_trigger_reinstalls`, circular_dependency) count
+        // like any other `need_restart` (`backtracked += 1`), and so do the
+        // mask steps before a run shown as it is.
+        resolved.backtracked += resolved.config_steps + resolved.mask_steps;
         resolved.backtracked += resolved.missing_dep_masks.len();
         if resolved.outcome.error.is_some() {
             return;
@@ -1579,14 +1632,23 @@ impl Session {
     }
 
     /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
-    /// the depgraph with `runtime_pkg_mask` entries.
+    /// the depgraph with `runtime_pkg_mask` entries, starting from the node's
+    /// `circular_dependency`.
     fn resolve_with_runtime_masks(
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
+        circular: &crate::depgraph::CircularDependency,
         cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
-        self.resolve_with_use_overrides(request, runtime_masks, &BTreeMap::new(), true, cache)
+        self.resolve_with_use_overrides(
+            request,
+            runtime_masks,
+            circular,
+            &BTreeMap::new(),
+            true,
+            cache,
+        )
     }
 
     /// Resolves with autounmask USE changes applied on top of the configured
@@ -1597,6 +1659,7 @@ impl Session {
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
+        circular: &crate::depgraph::CircularDependency,
         use_overrides: &crate::depgraph::UseChanges,
         allow_backtracking: bool,
         cache: &ResolutionCache,
@@ -1604,6 +1667,7 @@ impl Session {
         self.resolve_with_late_use_changes(
             request,
             runtime_masks,
+            circular,
             use_overrides,
             &BTreeMap::new(),
             allow_backtracking,
@@ -1614,10 +1678,12 @@ impl Session {
     /// [`Self::resolve_with_use_overrides`] where the `late` overrides were
     /// recorded while their package was already in the graph
     /// ([`crate::depgraph::LateUseChange`]).
+    #[allow(clippy::too_many_arguments)]
     fn resolve_with_late_use_changes(
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
+        circular: &crate::depgraph::CircularDependency,
         use_overrides: &crate::depgraph::UseChanges,
         late: &BTreeMap<String, crate::depgraph::LateUseChange>,
         allow_backtracking: bool,
@@ -1627,6 +1693,7 @@ impl Session {
         let mut params = params
             .with_use_overrides(use_overrides)
             .with_late_use_changes(late)
+            .with_circular_dependency(circular)
             // `allow_backtracking = max_retries > 0`, where `max_retries = 0
             // if nodeps else myopts.get("--backtrack", 20)`.
             .with_allow_backtracking(
@@ -1635,10 +1702,10 @@ impl Session {
                     && !request.options.nodeps,
             );
         // need_config_change can only see USE changes autounmask records,
-        // which --autounmask=n / --autounmask-use=n turn off.
-        params.autounmask_halts_backtrack = !request.options.autounmask_backtrack.is_yes()
-            && request.options.autounmask != crate::cli::YesNo::No
-            && request.options.autounmask_use != crate::cli::YesNo::No;
+        // which autounmask_params turns off (--autounmask=n,
+        // --autounmask-use=n, --binpkg-respect-use=y).
+        params.autounmask_halts_backtrack =
+            !request.options.autounmask_backtrack.is_yes() && params.autounmask_use_changes;
         match policy_error {
             None => {}
             Some(error) => {
@@ -1664,7 +1731,11 @@ impl Session {
                     unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     conflict_missed_updates: Vec::new(),
-                    trigger_reinstall_steps: 0,
+                    config_steps: 0,
+                    circular_dependency: circular.clone(),
+                    circular_deps_for_display: false,
+                    mask_steps: 0,
+                    backtrack_circular: circular.clone(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
@@ -1672,6 +1743,7 @@ impl Session {
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                     graph_packages: Vec::new(),
+                    use_change_chains: BTreeMap::new(),
                     blocked: None,
                 };
             }
@@ -1710,7 +1782,11 @@ impl Session {
                     unsatisfied_set_members: Vec::new(),
                     missing_dep_masks: Vec::new(),
                     conflict_missed_updates: Vec::new(),
-                    trigger_reinstall_steps: 0,
+                    config_steps: 0,
+                    circular_dependency: circular.clone(),
+                    circular_deps_for_display: false,
+                    mask_steps: 0,
+                    backtrack_circular: circular.clone(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
@@ -1718,6 +1794,7 @@ impl Session {
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                     graph_packages: Vec::new(),
+                    use_change_chains: BTreeMap::new(),
                     blocked: None,
                 };
             }
@@ -1822,7 +1899,10 @@ impl Session {
         // packages the failed pass selected.
         let missing_dep_masks = resolved.missing_dep_masks.clone();
         let conflict_missed_updates = resolved.conflict_missed_updates.clone();
-        let trigger_reinstall_steps = resolved.trigger_reinstall_steps;
+        let config_steps = resolved.config_steps;
+        let circular_dependency = resolved.circular_dependency.clone();
+        let circular_deps_for_display = resolved.circular_deps_for_display;
+        let mask_steps = resolved.mask_steps;
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
         let mut masked_installed = resolved.masked_installed.clone();
@@ -1835,6 +1915,7 @@ impl Session {
         let slot_conflict = resolved.slot_conflict.clone();
         let conflict_graph = resolved.conflict_graph.clone();
         let graph_packages = resolved.graph_packages.clone();
+        let use_change_chains = resolved.use_change_chains.clone();
         let blocked = resolved.blocked.clone();
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
@@ -1919,7 +2000,11 @@ impl Session {
             unsatisfied_set_members,
             missing_dep_masks,
             conflict_missed_updates,
-            trigger_reinstall_steps,
+            config_steps,
+            circular_dependency,
+            circular_deps_for_display,
+            mask_steps,
+            backtrack_circular: circular.clone(),
             autounmask_change_recorded,
             runtime_masks: Vec::new(),
             use_changes_recorded,
@@ -1932,6 +2017,7 @@ impl Session {
             slot_conflict,
             conflict_graph,
             graph_packages,
+            use_change_chains,
             blocked,
         }
     }
@@ -1951,14 +2037,18 @@ impl Session {
     /// is left.
     ///
     /// Also returns the rerun that succeeded (or recorded a config change),
-    /// if one did: Portage's backtracker stops there and uses that depgraph.
-    /// Every node is a mask step (non-terminal), so otherwise
-    /// `get_best_run` picks the root run, which the caller keeps.
+    /// if one did: Portage's backtracker stops there and uses that depgraph,
+    /// and the last rerun when it ended on an unbroken cycle
+    /// (need_display_problems). Every node added here is a mask step
+    /// (non-terminal), so otherwise `get_best_run` picks the node of the
+    /// first resolution's run, which the caller keeps. The count starts from
+    /// that resolution's own config steps (`first_config`).
     fn portage_backtrack(
         &self,
         request: &EmergeRequest,
         first_run: RunFeedback<'_>,
         first_use_changes: &crate::depgraph::UseChanges,
+        first_config: FirstRunConfig<'_>,
         cache: &ResolutionCache,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
@@ -1966,27 +2056,34 @@ impl Session {
             .backtrack
             .map_or(20, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
         if max_retries == 0 {
-            return (0, None);
+            return (first_config.steps, None);
         }
         let max_depth = max_retries.saturating_add(1).div_euclid(2).max(1);
-        let mut backtracked = 0;
         // The root node's parameter is empty (`BacktrackParameter()`).
         let mut backtracker = Backtracker::new(
             BacktrackNode {
                 masks: Vec::new(),
                 mask_steps: 0,
                 use_changes: crate::depgraph::UseChanges::new(),
+                circular_dependency: crate::depgraph::CircularDependency::new(),
             },
             max_depth,
         );
-        // Backtracker._feedback_config: each run's USE changes go into the
-        // parameters of the nodes it creates.
+        // Backtracker._feedback_config: each run's USE changes and
+        // circular_dependency go into the parameters of the nodes it creates
+        // (backtracking.py:213-234); the first resolution's own config steps
+        // are already counted.
         let mut current = BacktrackNode {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: first_use_changes.clone(),
+            circular_dependency: first_config.circular_dependency.clone(),
         };
+        let mut backtracked = first_config.steps;
         let mut children = self.backtrack_feedback(request, &current, first_run, cache);
+        // The last rerun, with its node's masks, when it ended on a cycle
+        // `_serialize_tasks` could not break (`_circular_deps_for_display`).
+        let mut last_cycle_run: Option<(SessionResolveOutcome, Vec<BacktrackMask>)> = None;
         // `_backtrack_depgraph` (depgraph.py:12378-12418), after the run of
         // `current`: `if success or mydepgraph.need_config_change() or not
         // allow_backtracking or backtracked >= max_retries: break`, `elif
@@ -2012,7 +2109,12 @@ impl Session {
             current = node;
             let runtime_masks: Vec<RuntimeMask> =
                 current.masks.iter().map(|mask| mask.mask.clone()).collect();
-            let mut rerun = self.resolve_with_runtime_masks(request, &runtime_masks, cache);
+            let mut rerun = self.resolve_with_runtime_masks(
+                request,
+                &runtime_masks,
+                &current.circular_dependency,
+                cache,
+            );
             crate::depgraph::merge_use_changes(
                 &mut current.use_changes,
                 &rerun.use_changes_recorded,
@@ -2025,6 +2127,11 @@ impl Session {
                 rerun.use_changes_recorded = current.use_changes;
                 return (backtracked, Some(rerun));
             }
+            // The rerun's own circular_dependency restarts are config steps
+            // (`backtracked += 1` each) whose _feedback_config node, holding
+            // the cycles, is the one this rerun's feedback starts from.
+            backtracked += rerun.config_steps + rerun.mask_steps;
+            current.circular_dependency = rerun.circular_dependency.clone();
             let feedback = RunFeedback {
                 failure: rerun.outcome.error.as_ref(),
                 missing_parent: rerun.missing_parent.clone().map(|parent| RuntimeMask {
@@ -2038,6 +2145,21 @@ impl Session {
                     .and_then(|chain| chain.atom.as_deref()),
             };
             children = self.backtrack_feedback(request, &current, feedback, cache);
+            last_cycle_run = rerun
+                .circular_deps_for_display
+                .then_some((rerun, current.masks.clone()));
+        }
+        // `if backtracked and not success and not
+        // mydepgraph.need_display_problems()` (depgraph.py:12420): a last
+        // run that set `_circular_deps_for_display` (:11834-11835) is shown
+        // as it is, without get_best_run's rerun.
+        if let Some((mut run, masks)) = last_cycle_run {
+            // Its config and mask steps are already in `backtracked`.
+            run.config_steps = 0;
+            run.mask_steps = 0;
+            self.finish_backtracked_run(request, &mut run, &masks, backtracked);
+            run.use_changes_recorded = current.use_changes;
+            return (backtracked, Some(run));
         }
         (backtracked, None)
     }
@@ -3888,15 +4010,15 @@ impl Session {
         let mut needed: Vec<NeededUseChange> = Vec::new();
         let mut overrides = crate::depgraph::UseChanges::new();
         let mut late: BTreeMap<String, crate::depgraph::LateUseChange> = BTreeMap::new();
-        if request.options.autounmask == crate::cli::YesNo::No
-            || request.options.autounmask_use == crate::cli::YesNo::No
-        {
+        let autounmask = autounmask_params(&request.options);
+        if !autounmask.autounmask || autounmask.keep_use {
             return (needed, overrides);
         }
         // The USE reruns continue the run that recorded the change, so they
         // keep the runtime_pkg_mask that run was resolved with.
         let masks = resolved.runtime_masks.clone();
         let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|mask| mask.mask.clone()).collect();
+        let circular = resolved.backtrack_circular.clone();
         // The USE reruns continue that run, so _backtrack_depgraph's counter
         // stays where the backtracker left it.
         let steps = resolved.backtrack_steps;
@@ -3970,6 +4092,7 @@ impl Session {
             *resolved = self.resolve_with_late_use_changes(
                 request,
                 &runtime_masks,
+                &circular,
                 &overrides,
                 &late,
                 true,
@@ -6128,7 +6251,7 @@ impl Session {
         &self,
         request: &mut EmergeRequest,
     ) -> Result<Option<String>, SessionError> {
-        if request.options.autounmask == crate::cli::YesNo::No
+        if !autounmask_params(&request.options).autounmask
             || (!request.options.autounmask_write.is_yes()
                 && !request.options.autounmask_continue.is_yes())
             || is_empty_resume_request(request)
@@ -11397,30 +11520,84 @@ fn complete_graph_param(options: &EmergeOptions) -> bool {
         && !options.nodeps
 }
 
-/// create_depgraph_params' `autounmask_keep_keywords`: an explicit
-/// `--autounmask-keep-keywords` decides; left unset, keyword changes are only
-/// proposed under an explicit `--autounmask=y`. The default autounmask
-/// (no `--autounmask`, including `--autounmask-write`, `-only` and
-/// `-continue` on their own) only changes USE, so depgraph._autounmask_levels
-/// never yields its `allow_unstable_keywords` level.
-fn autounmask_keep_keywords(options: &EmergeOptions) -> bool {
-    match options.autounmask_keep_keywords {
-        crate::cli::YesNo::Yes => true,
-        crate::cli::YesNo::No => false,
-        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
-    }
+/// The autounmask params of create_depgraph_params
+/// (create_depgraph_params.py:47-95), the one place that decides them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutounmaskParams {
+    /// `myparams["autounmask"]`, depgraph's `_dynamic_config._autounmask`:
+    /// `_autounmask_levels` yields nothing unless it is True
+    /// (depgraph.py:7492-7493).
+    autounmask: bool,
+    /// `myparams["autounmask_keep_use"]`: no USE level (depgraph.py:7505).
+    keep_use: bool,
+    /// `myparams["autounmask_keep_keywords"]`.
+    keep_keywords: bool,
+    /// `myparams["autounmask_keep_masks"]`.
+    keep_masks: bool,
 }
 
-/// create_depgraph_params' `autounmask_keep_masks`, decided like
-/// [`autounmask_keep_keywords`]: an explicit `--autounmask-keep-masks`
-/// decides; left unset, package.mask changes (the `allow_package_masks`
-/// levels of depgraph._autounmask_levels) are only proposed under an
-/// explicit `--autounmask=y`.
-fn autounmask_keep_masks(options: &EmergeOptions) -> bool {
-    match options.autounmask_keep_masks {
-        crate::cli::YesNo::Yes => true,
-        crate::cli::YesNo::No => false,
-        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
+/// create_depgraph_params.py:47-95, line by line:
+///
+/// ```python
+/// binpkg_respect_use = myopts.get("--binpkg-respect-use")
+/// ...
+/// autounmask = myopts.get("--autounmask")
+/// autounmask_license = myopts.get(
+///     "--autounmask-license", "y" if autounmask is True else "n")
+/// autounmask_use = ("n" if myparams.get("binpkg_respect_use") == "y"
+///                   else myopts.get("--autounmask-use"))
+/// if autounmask == "n":
+///     autounmask = False
+/// else:
+///     if autounmask is None:
+///         if autounmask_use in (None, "y"): autounmask = True
+///         if autounmask_license in ("y",): autounmask = True
+///         if autounmask_keep_keywords is None: autounmask_keep_keywords = True
+///         if autounmask_keep_masks is None: autounmask_keep_masks = True
+///     else:
+///         autounmask = True
+/// myparams["autounmask_keep_use"] = True if autounmask_use == "n" else False
+/// myparams["autounmask_keep_keywords"] = (
+///     False if autounmask_keep_keywords in (None, "n") else True)
+/// ```
+///
+/// parse_opts stores `--autounmask=y` as True (main.py:834-835), so
+/// `autounmask is True` is an explicit yes. `--binpkg-respect-use=y` thus
+/// turns autounmask's USE changes off, and, with `--autounmask` unset and no
+/// `--autounmask-license=y`, autounmask itself; the default autounmask
+/// (no `--autounmask`) never yields the keyword or package.mask levels.
+fn autounmask_params(options: &EmergeOptions) -> AutounmaskParams {
+    use crate::cli::YesNo;
+    let autounmask_license = match options.autounmask_license {
+        YesNo::Unset if options.autounmask.is_yes() => YesNo::Yes,
+        YesNo::Unset => YesNo::No,
+        value => value,
+    };
+    let autounmask_use = if options.binpkg_respect_use.is_yes() {
+        YesNo::No
+    } else {
+        options.autounmask_use
+    };
+    let mut keep_keywords = options.autounmask_keep_keywords;
+    let mut keep_masks = options.autounmask_keep_masks;
+    let autounmask = match options.autounmask {
+        YesNo::No => false,
+        YesNo::Yes => true,
+        YesNo::Unset => {
+            if keep_keywords == YesNo::Unset {
+                keep_keywords = YesNo::Yes;
+            }
+            if keep_masks == YesNo::Unset {
+                keep_masks = YesNo::Yes;
+            }
+            autounmask_use != YesNo::No || autounmask_license.is_yes()
+        }
+    };
+    AutounmaskParams {
+        autounmask,
+        keep_use: autounmask_use == YesNo::No,
+        keep_keywords: keep_keywords.is_yes(),
+        keep_masks: keep_masks.is_yes(),
     }
 }
 
@@ -13150,15 +13327,23 @@ fn render_use_change_streams(
     let resolver = Resolver::new(&available, &installed, params.clone());
     for change in changes {
         let mut comment = Vec::new();
+        // _display_autounmask reads the chain from the graph it displays
+        // (`_get_dep_chain_as_comment(pkg, unsatisfied_dependency=True)`,
+        // depgraph.py:10950-10952), not from the run that recorded the
+        // change; the recorded one stands in when the walk met a SetArg.
+        let chain = resolved
+            .use_change_chains
+            .get(&change.cpv)
+            .unwrap_or(&change.chain);
         // _get_dep_chain(pkg): every node is a parent, named through
         // `patom.unevaluated_atom`.
-        for parent in &change.chain.parents {
+        for parent in &chain.parents {
             comment.push(format!(
                 "required by {}",
                 dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated, false)
             ));
         }
-        if let Some(target) = &change.chain.target {
+        if let Some(target) = &chain.target {
             comment.push(format!("required by {target} (argument)"));
         }
         problems.push_str(&format!("# {}\n", comment.join("\n# ")));
@@ -16287,6 +16472,7 @@ mod backtracker_tests {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: UseChanges::new(),
+            circular_dependency: crate::depgraph::CircularDependency::new(),
         }
     }
 
@@ -16323,6 +16509,29 @@ mod backtracker_tests {
         backtracker.add(with_use.with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_some());
+
+        // And different circular_dependency parameters (BacktrackParameter.
+        // __eq__ compares `circular_dependency` first, backtracking.py:63-65).
+        let node = |cpv: &str| crate::depgraph::CircularNode {
+            cpv: cpv.to_string(),
+            installed: false,
+        };
+        let mut backtracker = Backtracker::new(root(), 10);
+        let mut with_cycle = root();
+        with_cycle
+            .circular_dependency
+            .insert(node("app-misc/a-1"), [node("app-misc/x-1")].into());
+        backtracker.add(root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
+        backtracker.add(
+            with_cycle
+                .clone()
+                .with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+        );
+        // The same cycle reached again is the same parameter.
+        backtracker.add(with_cycle.with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
+        assert!(backtracker.get().is_some());
+        assert!(backtracker.get().is_some());
+        assert!(backtracker.get().is_none());
     }
 
     /// "slot conflict" info is a set of (parent, atom) pairs: its order does

@@ -380,43 +380,19 @@ impl<'g> Interner<'g> {
     /// cpv, operation, repo_key)` where repo_key is the repository for an
     /// ebuild and the type name otherwise.
     fn package_hash(&self, package: &PackageInstance) -> i64 {
-        let binary = self
-            .graph
-            .packages
-            .get(package)
-            .is_some_and(|info| info.binary);
-        let (type_name, operation) = match (package.installed, binary) {
-            (true, _) => ("installed", "nomerge"),
-            (false, true) => ("binary", "merge"),
-            (false, false) => ("ebuild", "merge"),
-        };
-        let repo_key = if type_name == "ebuild" {
-            self.graph
-                .packages
-                .get(package)
-                .map(|info| info.repo.clone())
-                .unwrap_or_default()
-        } else {
-            type_name.to_string()
-        };
-        tuple_hash(&[
-            str_hash(type_name),
-            str_hash(&self.graph.eroot),
-            str_hash(&package.cpv),
-            str_hash(operation),
-            str_hash(&repo_key),
-        ])
+        let info = self.graph.packages.get(package);
+        package_hash(
+            &self.graph.eroot,
+            package,
+            info.is_some_and(|info| info.binary),
+            info.map(|info| info.repo.as_str()).unwrap_or_default(),
+        )
     }
 
-    /// `hash(parent)`: a Package's, or `DependencyArg.__hash__`'s
-    /// `hash((self.arg, self.root_config.root))`.
     fn parent_hash(&self, parent: &ConflictParent) -> i64 {
-        match parent {
-            ConflictParent::Package(package) => self.package_hash(package),
-            ConflictParent::Argument(argument) => {
-                tuple_hash(&[str_hash(&argument.arg()), str_hash(&self.graph.eroot)])
-            }
-        }
+        parent_hash(&self.graph.eroot, parent, &|package| {
+            self.package_hash(package)
+        })
     }
 
     fn pair_hash(&self, pair: usize) -> i64 {
@@ -442,6 +418,44 @@ impl<'g> Interner<'g> {
             set.add(self.pair_hash(pair), pair);
         }
         Some(set)
+    }
+}
+
+/// `hash(pkg)`: `hash(Package._gen_hash_key(...))`, `(type_name, root, cpv,
+/// operation, repo_key)` where repo_key is the repository for an ebuild and
+/// the type name otherwise.
+pub fn package_hash(eroot: &str, package: &PackageInstance, binary: bool, repo: &str) -> i64 {
+    let (type_name, operation) = match (package.installed, binary) {
+        (true, _) => ("installed", "nomerge"),
+        (false, true) => ("binary", "merge"),
+        (false, false) => ("ebuild", "merge"),
+    };
+    let repo_key = if type_name == "ebuild" {
+        repo
+    } else {
+        type_name
+    };
+    tuple_hash(&[
+        str_hash(type_name),
+        str_hash(eroot),
+        str_hash(&package.cpv),
+        str_hash(operation),
+        str_hash(repo_key),
+    ])
+}
+
+/// `hash(parent)`: a Package's (`package_hash` of it), or
+/// `DependencyArg.__hash__`'s `hash((self.arg, self.root_config.root))`.
+pub fn parent_hash(
+    eroot: &str,
+    parent: &ConflictParent,
+    package_hash: &dyn Fn(&PackageInstance) -> i64,
+) -> i64 {
+    match parent {
+        ConflictParent::Package(package) => package_hash(package),
+        ConflictParent::Argument(argument) => {
+            tuple_hash(&[str_hash(&argument.arg()), str_hash(eroot)])
+        }
     }
 }
 
