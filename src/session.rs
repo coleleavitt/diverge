@@ -188,6 +188,9 @@ pub struct MergeReport {
     /// (Package.type_name "binary"), which MergeListItem announces as
     /// "Emerging binary" and Scheduler._check_manifests skips.
     pub binary: BTreeSet<String>,
+    /// --buildpkgonly (or a resumed one): the built packages are only
+    /// packed, so the Scheduler shows no install task for them.
+    pub buildpkgonly: bool,
     /// `--resume`: the resume list was loaded (action_build's resume
     /// branch), and the packages resume_depgraph dropped from it.
     pub resume: Option<Vec<DroppedResumeTask>>,
@@ -205,6 +208,18 @@ pub struct MergeReport {
     /// phases write to emerge's stdout as they run (SpawnProcess with
     /// PORTAGE_BACKGROUND unset copies the output to stdout and the log).
     pub console: BTreeMap<String, PackageConsole>,
+}
+
+impl MergeReport {
+    /// The packages the Scheduler finished: those merged, or under
+    /// --buildpkgonly those packed.
+    pub fn done(&self) -> &[String] {
+        if self.buildpkgonly {
+            &self.packaged
+        } else {
+            &self.merged
+        }
+    }
 }
 
 /// One package's phase output as a foreground emerge shows it.
@@ -5993,6 +6008,7 @@ impl Session {
             Ok(report)
                 if report.failed.is_none()
                     && (!report.merged.is_empty()
+                        || (report.buildpkgonly && !report.packaged.is_empty())
                         || !report.nomerge_favorites.is_empty()
                         || report.resume.is_some()) =>
             {
@@ -6060,6 +6076,10 @@ impl Session {
     /// The Scheduler's "Emerging", "Installing" and "Completed" lines of each
     /// merged package ("(i of total) cpv::repo"), with the world file update
     /// between the last two.
+    ///
+    /// Under --buildpkgonly the packages built are only packed: no
+    /// PackageMerge status shows for them (PackageMerge._should_show_status,
+    /// PackageMerge.py:13-18).
     fn merged_progress_lines(
         &self,
         request: &EmergeRequest,
@@ -6067,9 +6087,11 @@ impl Session {
         total: usize,
     ) -> String {
         let mut out = String::new();
-        for (index, cpv) in report.merged.iter().enumerate() {
+        for (index, cpv) in report.done().iter().enumerate() {
             out.push_str(&self.emerging_lines(request, report, cpv, index + 1, total));
-            out.push_str(&self.installed_lines(request, report, cpv, index + 1, total));
+            if !report.buildpkgonly {
+                out.push_str(&self.installed_lines(request, report, cpv, index + 1, total));
+            }
         }
         out
     }
@@ -6194,7 +6216,7 @@ impl Session {
                 ">>> Recording {cp} in \"world\" favorites file...\n"
             ));
         }
-        if report.merged.is_empty() {
+        if report.done().is_empty() {
             // Nothing merged: only the job status display's last newline,
             // which a quiet display never writes (status_display_newline).
             out.push_str(status_display_newline(&request.options, report));
@@ -6202,7 +6224,7 @@ impl Session {
         }
         out.push_str(&self.manifest_check_msg(request, report));
         out.push_str(&self.render_pkg_pretend(request, report));
-        let total = report.total.max(report.merged.len());
+        let total = report.total.max(report.done().len());
         out.push_str(&self.merged_progress_lines(request, report, total));
         out.push_str(status_display_newline(&request.options, report));
         out.push_str(&self.render_post_emerge(report));
@@ -8978,6 +9000,7 @@ impl Session {
         }
         let buildpkg = request.options.buildpkg || resume_buildpkg || effective_buildpkgonly;
         let buildpkgonly = effective_buildpkgonly;
+        report.buildpkgonly = buildpkgonly;
         let oneshot = request.options.oneshot
             || request.options.onlydeps
             || resume_onlydeps

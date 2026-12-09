@@ -268,3 +268,48 @@ fn the_image_archive_holds_permission_bits_only() {
         );
     }
 }
+
+// --buildpkgonly packs what it builds: MergeListItem shows "Emerging" and
+// PackageMerge shows nothing (PackageMerge._should_show_status,
+// PackageMerge.py:13-18); the Packages header has no settings without a
+// profile's IUSE_IMPLICIT (bintree.py:2372-2374).
+#[cfg(unix)]
+#[test]
+fn buildpkgonly_shows_only_the_build() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _allow = UnsafeEbuild::enable();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    package(&repo, "dep", "");
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\nFEATURES=\"strict -binpkg-signing\"\n",
+    );
+    let session = Session::load(root, root).unwrap();
+
+    let (stdout, _, _) = session.dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "--buildpkgonly", "app-misc/dep"]).unwrap(),
+    );
+
+    assert!(
+        stdout.contains(
+            ">>> Verifying ebuild manifests\n>>> Emerging (1 of 1) app-misc/dep-1::gentoo\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Installing"), "{stdout}");
+    assert!(!stdout.contains("Completed"), "{stdout}");
+    assert!(!stdout.contains("built as binary"), "{stdout}");
+    let index = fs::read_to_string(root.join("var/cache/binpkgs/Packages")).unwrap();
+    let header = index.split("\n\n").next().unwrap();
+    assert!(!header.contains("FEATURES"), "{header}");
+    assert!(!header.contains("ACCEPT_KEYWORDS"), "{header}");
+}
