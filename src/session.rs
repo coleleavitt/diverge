@@ -14890,11 +14890,22 @@ impl MergeListDisplay {
         if let Some(metadata) = metadata
             && (!quiet || options.verbose)
         {
-            let previous = in_slot
-                .last()
-                .copied()
-                .or_else(|| installed.last())
-                .and_then(|other| session.installed.metadata(other));
+            // `set_pkg_info`'s `pkg_info.previous_pkg` (resolver/output.py:
+            // 650-661): "Do a cpv match first, in case the SLOT has changed"
+            // (`self.vardb.cpv_exists(pkg.cpv)`), else the first installed
+            // package of the ebuild's slot (`match_pkgs(pkg.slot_atom)[0]`),
+            // else the highest installed one in another slot
+            // (`cp_matches[-1]`). `installed` is the FakeVartree view in
+            // ascending order, so `replace` is `cpv_exists`.
+            let previous = if replace {
+                Some(cpv)
+            } else {
+                in_slot
+                    .first()
+                    .map(|other| other.as_str())
+                    .or_else(|| installed.last().map(String::as_str))
+            }
+            .and_then(|other| session.installed.metadata(other));
             // A built package's USE is its own; forced flags as the
             // uninstall entry reads them.
             let (forced, cur_use) = if position.installed {

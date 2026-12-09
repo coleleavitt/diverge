@@ -134,5 +134,44 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T41",
+    "root_cause": "When a merged ebuild's cpv was installed in another slot (its SLOT changed) and another package was installed in the ebuild's slot, the port diffed the USE string against the in-slot package and printed changed flags (e.g. USE=\"foo%* -bar%\"), while Display.set_pkg_info (resolver/output.py:650-661) takes the same-cpv installed package first, so emerge prints no USE string.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "IUSE": "foo bar"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "SLOT": "0",
+          "IUSE": "foo bar",
+          "USE": "foo"
+        },
+        "dev-libs/A-0.5": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "IUSE": "baz qux",
+          "USE": "baz"
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"foo\""
+        ]
+      },
+      "args": [
+        "-p",
+        "--nodeps",
+        "=dev-libs/A-1"
+      ]
+    }
   }
 ]
