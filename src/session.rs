@@ -425,7 +425,8 @@ pub struct AutounmaskState {
 struct SessionResolveOutcome {
     outcome: ResolveOutcome,
     plan: Vec<ResolverPlanItem>,
-    missing_targets: Vec<crate::session_targets::MissingSetTarget>,
+    /// display_problems' `_missing_args` and `_pprovided_args`.
+    argument_problems: crate::session_targets::ArgumentProblems,
     /// The package whose dependency failed, for Portage's backtrack count:
     /// an ebuild or the installed (nomerge) package, which runtime_pkg_mask
     /// masks by separate backtrack steps (it holds Package instances).
@@ -1719,7 +1720,7 @@ impl Session {
                         forced_rebuilds: Vec::new(),
                     },
                     plan: Vec::new(),
-                    missing_targets: Vec::new(),
+                    argument_problems: Default::default(),
                     missing_parent: None,
                     missing_chain: crate::depgraph::MissingChain::default(),
                     unsatisfied_chain: None,
@@ -1770,7 +1771,7 @@ impl Session {
                         forced_rebuilds: Vec::new(),
                     },
                     plan: Vec::new(),
-                    missing_targets: Vec::new(),
+                    argument_problems: Default::default(),
                     missing_parent: None,
                     missing_chain: crate::depgraph::MissingChain::default(),
                     unsatisfied_chain: None,
@@ -1990,10 +1991,28 @@ impl Session {
                 );
             }
         }
+        let mut argument_problems = crate::session_targets::ArgumentProblems {
+            missing: targets.missing,
+            provided: targets.provided,
+        };
+        // An argument whose own selection failed (a chain with no parent
+        // package) ended `_resolve`'s walk there (depgraph.py:5609-5616,
+        // :5648-5653).
+        if let (Some(ResolveFailure::Unsatisfied(atom)), Some(chain)) =
+            (&outcome.error, &unsatisfied_chain)
+            && chain.packages.is_empty()
+            && let Some(stop) = targets
+                .targets
+                .iter()
+                .find(|target| target.atom == *atom)
+                .and_then(|target| target.arguments.first())
+        {
+            argument_problems.stop_at(stop.seq);
+        }
         SessionResolveOutcome {
             outcome,
             plan,
-            missing_targets: targets.missing,
+            argument_problems,
             missing_parent,
             missed_updates: Vec::new(),
             masked_installed,
@@ -3393,6 +3412,8 @@ impl Session {
             arguments.extend(request.sets.iter().map(|set| format!("@{set}")));
         }
         let mut targets: Vec<ExpandedTarget> = Vec::new();
+        // Position of each (arg, atom) pair in depgraph._resolve's walk.
+        let mut seq = 0usize;
         for argument in arguments {
             let (atoms, origin) = if let Some(set) = argument.strip_prefix('@') {
                 if !registry.contains(set) {
@@ -3406,12 +3427,17 @@ impl Session {
                 (vec![argument.clone()], TargetOrigin::Argument)
             };
             for atom in atoms {
+                // The SetArg holding the atom is the innermost nested set
+                // (`_expand_set_args` yields one SetArg per nested set,
+                // depgraph.py:3335-3341).
+                let mut parent = "args".to_string();
                 let roots = match &origin {
                     TargetOrigin::Argument => vec![format!("\"{argument}\" [argument]")],
                     TargetOrigin::Set(set) => {
                         let path = registry
                             .path_to(set, &atom)
                             .unwrap_or_else(|| vec![set.clone()]);
+                        parent = path.last().cloned().unwrap_or_else(|| set.clone());
                         path.iter()
                             .rev()
                             .enumerate()
@@ -3433,10 +3459,25 @@ impl Session {
                     }
                     Err(error) => return Err(error),
                 };
+                // depgraph.py:11351-11356: a SetArg shows the atom, an atom
+                // argument `arg.arg` as typed.
+                let argument_ref = crate::session_targets::ArgumentRef {
+                    seq,
+                    shown: match &origin {
+                        TargetOrigin::Argument => argument.clone(),
+                        TargetOrigin::Set(_) => expanded.clone(),
+                    },
+                    parent,
+                };
+                seq += 1;
                 if let Some(existing) = targets.iter_mut().find(|target| target.atom == expanded) {
                     existing.add_origin(origin.clone());
+                    existing.add_argument(argument_ref);
                 } else {
-                    targets.push(ExpandedTarget::new(expanded, origin.clone()).with_roots(roots));
+                    let mut target =
+                        ExpandedTarget::new(expanded, origin.clone()).with_roots(roots);
+                    target.add_argument(argument_ref);
+                    targets.push(target);
                 }
             }
         }
@@ -3479,6 +3520,22 @@ impl Session {
             ..Default::default()
         };
         for target in expanded {
+            // depgraph.py:5518-5522: an argument atom a package.provided
+            // entry matches goes to `_pprovided_args`, and `_resolve`
+            // `continue`s before any other check. The resolver's
+            // `expand_atom` likewise takes it as satisfied. The later
+            // old-style virtual re-checks (:5581-5595, :5620-5631) need
+            // `pkgsettings.getvirtuals()` entries, which come only from profile
+            // `virtuals` files (VirtualsManager.py:45-109, "support for
+            // PROVIDE virtuals was removed in portage-2.3.25"); the port's
+            // profile loader reads none, so they never apply.
+            if Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+                .is_ok_and(|atom| resolver.package_provided_satisfies(&atom))
+            {
+                resolution.push_provided(&target);
+                resolution.targets.push(target);
+                continue;
+            }
             if target.allows_missing_ebuild() {
                 if self.target_is_explicitly_excluded(&target.atom, &request.options.exclude) {
                     continue;
@@ -3889,7 +3946,7 @@ impl Session {
                     request,
                     &resolved.outcome,
                     self,
-                    &resolved.missing_targets,
+                    &resolved.argument_problems,
                     Some(&resolved.plan),
                     stats,
                     None,
@@ -3921,21 +3978,22 @@ impl Session {
                 blocked,
                 resolved.conflict_graph.as_ref(),
             );
-            render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
+            render_argument_problems(&mut stderr, request, &resolved.argument_problems);
             stdout.push_str(&self.changed_deps_report(request));
             return (stdout, stderr, true);
         }
         let success = resolved.outcome.error.is_none();
+        let no_problems = crate::session_targets::ArgumentProblems::default();
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
             &resolved.outcome,
             self,
             // A successful run's display_problems is written below, the
-            // missing set atoms at their own place in it.
+            // argument problems at their own place in it.
             if success {
-                &[]
+                &no_problems
             } else {
-                &resolved.missing_targets
+                &resolved.argument_problems
             },
             Some(&resolved.plan),
             stats,
@@ -3983,7 +4041,7 @@ impl Session {
             &resolved.missed_updates,
         );
         let missed_shown = !stderr.is_empty();
-        render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
+        render_argument_problems(&mut stderr, request, &resolved.argument_problems);
         render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         render_unsatisfied_set_members(
             &mut stderr,
@@ -9341,8 +9399,17 @@ impl Session {
             force_reinstall: BTreeSet::new(),
             forced_rebuilds: Vec::new(),
         };
-        let (stdout, stderr) =
-            render_plan_streams(request, &outcome, self, &[], None, stats, None, None, None);
+        let (stdout, stderr) = render_plan_streams(
+            request,
+            &outcome,
+            self,
+            &crate::session_targets::ArgumentProblems::default(),
+            None,
+            stats,
+            None,
+            None,
+            None,
+        );
         let stderr = render_dropped_resume_tasks(self, &dropped) + &stderr;
         (stdout, stderr, Some(i32::from(outcome.error.is_some())))
     }
@@ -12635,14 +12702,20 @@ fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String
 
 /// Renders the resolution outcome as an emerge-style plan report.
 fn render_plan(request: &EmergeRequest, outcome: &ResolveOutcome, session: &Session) -> String {
-    render_plan_with_missing_targets(request, outcome, session, &[], None)
+    render_plan_with_missing_targets(
+        request,
+        outcome,
+        session,
+        &crate::session_targets::ArgumentProblems::default(),
+        None,
+    )
 }
 
 fn render_plan_with_missing_targets(
     request: &EmergeRequest,
     outcome: &ResolveOutcome,
     session: &Session,
-    missing_targets: &[crate::session_targets::MissingSetTarget],
+    missing_targets: &crate::session_targets::ArgumentProblems,
     plan: Option<&[ResolverPlanItem]>,
 ) -> String {
     let (stdout, stderr) = render_plan_streams(
@@ -12779,7 +12852,7 @@ fn render_plan_streams(
     request: &EmergeRequest,
     outcome: &ResolveOutcome,
     session: &Session,
-    missing_targets: &[crate::session_targets::MissingSetTarget],
+    missing_targets: &crate::session_targets::ArgumentProblems,
     plan: Option<&[ResolverPlanItem]>,
     stats: ResolutionStats,
     unsatisfied: Option<&UnsatisfiedParents>,
@@ -12803,7 +12876,7 @@ fn render_plan_streams(
                 // display_problems writes `_missing_args` (depgraph.py:11306-11346)
                 // before it shows `_unsatisfied_deps_for_display`
                 // (depgraph.py:11435-11436).
-                render_missing_set_targets(&mut problems, request, missing_targets);
+                render_argument_problems(&mut problems, request, missing_targets);
                 let params = session.resolve_params(request);
                 render_unsatisfied_target(
                     &mut problems,
@@ -12830,7 +12903,7 @@ fn render_plan_streams(
             }
             _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
         }
-        render_missing_set_targets(&mut problems, request, missing_targets);
+        render_argument_problems(&mut problems, request, missing_targets);
         return (resolution_preamble(request, stats), problems);
     }
 
@@ -12871,7 +12944,7 @@ fn render_plan_streams(
     // the following packages are either all masked or don't exist") with
     // writemsg, i.e. to stderr, after display() printed the merge list.
     let mut problems = String::new();
-    render_missing_set_targets(&mut problems, request, missing_targets);
+    render_argument_problems(&mut problems, request, missing_targets);
     (out, problems)
 }
 
@@ -13358,7 +13431,7 @@ fn render_use_change_streams(
                 request,
                 &outcome,
                 session,
-                &resolved.missing_targets,
+                &resolved.argument_problems,
                 Some(&resolved.plan),
                 stats,
                 None,
@@ -13387,7 +13460,7 @@ fn render_use_change_streams(
                 request,
                 &resolved.outcome,
                 session,
-                &resolved.missing_targets,
+                &resolved.argument_problems,
                 Some(&resolved.plan),
                 stats,
                 None,
@@ -13430,7 +13503,7 @@ fn render_use_change_streams(
                     // display_problems: _display_autounmask (depgraph.py:11296),
                     // then `_missing_args` (:11306-11346), then
                     // `_unsatisfied_deps_for_display` (:11435-11436).
-                    render_missing_set_targets(&mut problems, request, &resolved.missing_targets);
+                    render_argument_problems(&mut problems, request, &resolved.argument_problems);
                     render_unsatisfied_target(
                         &mut problems,
                         request,
@@ -13449,14 +13522,14 @@ fn render_use_change_streams(
                         params,
                         cpv,
                         resolved.unsatisfied_chain.as_ref(),
-                        &resolved.missing_targets,
+                        &resolved.argument_problems,
                     );
                     return (resolution_preamble(request, stats), problems);
                 }
                 ResolveFailure::Blocked { .. } if blocked.is_some() => {}
                 _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
             }
-            render_missing_set_targets(&mut problems, request, &resolved.missing_targets);
+            render_argument_problems(&mut problems, request, &resolved.argument_problems);
             let stdout = match blocked {
                 Some(blocked) => render_blocked_merge_list(
                     request,
@@ -14918,6 +14991,76 @@ fn create_use_string(
     }
 }
 
+/// display_problems' argument reports in its order: `_missing_args`
+/// (depgraph.py:11306-11346), then `_pprovided_args` (:11348-11391).
+fn render_argument_problems(
+    out: &mut String,
+    request: &EmergeRequest,
+    problems: &crate::session_targets::ArgumentProblems,
+) {
+    render_missing_set_targets(out, request, &problems.missing);
+    render_provided_arguments(out, &problems.provided);
+}
+
+/// The `_pprovided_args` warning (depgraph.py:11348-11391): one line per
+/// distinct `(arg, atom)` key in first-seen order, each with its sorted
+/// parent names, and the world-file advice when "selected" or "world" is
+/// among them. writemsg at noiselevel -1, so --quiet keeps it.
+fn render_provided_arguments(
+    out: &mut String,
+    provided: &[crate::session_targets::ProvidedArgument],
+) {
+    if provided.is_empty() {
+        return;
+    }
+    // `arg_refs = {}` keyed by `(atom, atom)` for a SetArg and
+    // `(arg.arg, atom)` otherwise (:11349-11359), in insertion order.
+    let mut arg_refs: Vec<((&str, &str), Vec<&str>)> = Vec::new();
+    for entry in provided {
+        let key = (entry.argument.shown.as_str(), entry.atom.as_str());
+        let index = match arg_refs.iter().position(|(known, _)| *known == key) {
+            Some(index) => index,
+            None => {
+                arg_refs.push((key, Vec::new()));
+                arg_refs.len() - 1
+            }
+        };
+        let refs = &mut arg_refs[index].1;
+        if !refs.contains(&entry.argument.parent.as_str()) {
+            refs.push(entry.argument.parent.as_str());
+        }
+    }
+    out.push_str("\nWARNING: ");
+    if provided.len() > 1 {
+        out.push_str("Requested packages will not be merged because they are listed in\n");
+    } else {
+        out.push_str("A requested package will not be merged because it is listed in\n");
+    }
+    out.push_str("package.provided:\n\n");
+    let mut problems_sets: BTreeSet<&str> = BTreeSet::new();
+    for ((shown, _), mut refs) in arg_refs {
+        let mut ref_string = String::new();
+        if !refs.is_empty() {
+            problems_sets.extend(refs.iter().copied());
+            refs.sort();
+            let names: Vec<String> = refs.iter().map(|name| format!("'{name}'")).collect();
+            ref_string = format!(" pulled in by {}", names.join(", "));
+        }
+        out.push_str(&format!("  {shown}{ref_string}\n"));
+    }
+    out.push('\n');
+    if problems_sets.contains("selected") || problems_sets.contains("world") {
+        out.push_str(
+            "This problem can be solved in one of the following ways:\n\n\
+             \x20 A) Use emaint to clean offending packages from world (if not installed).\n\
+             \x20 B) Uninstall offending packages (cleans them from world).\n\
+             \x20 C) Remove offending entries from package.provided.\n\n\
+             The best course of action depends on the reason that an offending\n\
+             package.provided entry exists.\n\n",
+        );
+    }
+}
+
 fn render_missing_set_targets(
     out: &mut String,
     request: &EmergeRequest,
@@ -15545,7 +15688,7 @@ fn render_required_use_unsatisfied(
     params: &ResolveParams,
     cpv: &str,
     unsatisfied: Option<&UnsatisfiedParents>,
-    missing_targets: &[crate::session_targets::MissingSetTarget],
+    missing_targets: &crate::session_targets::ArgumentProblems,
 ) {
     let available = session.resolver_available(request);
     let installed = session.resolver_installed(request);
@@ -15557,7 +15700,7 @@ fn render_required_use_unsatisfied(
         out.push_str(&format!(
             "!!! Dependency resolution failed: {cpv}: REQUIRED_USE not satisfied\n"
         ));
-        render_missing_set_targets(out, request, missing_targets);
+        render_argument_problems(out, request, missing_targets);
         return;
     };
     // xinfo: the dependency's unevaluated atom, or the argument atom.
@@ -15583,7 +15726,7 @@ fn render_required_use_unsatisfied(
     }
     // display_problems: the missing set atoms come before the
     // _unsatisfied_deps_for_display entries.
-    render_missing_set_targets(out, request, missing_targets);
+    render_argument_problems(out, request, missing_targets);
     out.push_str(&session.show_unsatisfied_dep_output(&xinfo));
     out.push_str(&format!(
         "\n!!! The ebuild selected to satisfy \"{xinfo}\" has unmet requirements.\n"
@@ -16297,6 +16440,82 @@ mod use_string_tests {
         };
         assert_eq!(run(false), "USE=\"a9 c* -a10 -b (-aa%)\" ");
         assert_eq!(run(true), "USE=\"a9 -a10 (-aa%) -b c*\" ");
+    }
+}
+
+#[cfg(test)]
+mod provided_argument_tests {
+    use super::render_provided_arguments;
+    use crate::session_targets::{ArgumentProblems, ArgumentRef, ProvidedArgument};
+
+    fn provided(seq: usize, shown: &str, atom: &str, parent: &str) -> ProvidedArgument {
+        ProvidedArgument {
+            atom: atom.to_string(),
+            argument: ArgumentRef {
+                seq,
+                shown: shown.to_string(),
+                parent: parent.to_string(),
+            },
+        }
+    }
+
+    fn render(entries: &[ProvidedArgument]) -> String {
+        let mut out = String::new();
+        render_provided_arguments(&mut out, entries);
+        out
+    }
+
+    // depgraph.display_problems' `_pprovided_args` warning
+    // (depgraph.py:11348-11391), one atom argument: singular wording, the
+    // argument as typed, no world advice.
+    #[test]
+    fn one_atom_argument_is_singular() {
+        assert_eq!(
+            render(&[provided(0, "foo", "app-misc/foo", "args")]),
+            "\nWARNING: A requested package will not be merged because it is listed in\n\
+             package.provided:\n\n  foo pulled in by 'args'\n\n"
+        );
+        assert_eq!(render(&[]), "");
+    }
+
+    // :11361-11365 counts `_pprovided_args` entries, not keys; a SetArg
+    // keys by (atom, atom), so the typed atom and the set's atom share one
+    // line whose refs are sorted; "selected" adds the advice (:11382-11390).
+    #[test]
+    fn shared_keys_sort_refs_and_world_adds_advice() {
+        let out = render(&[
+            provided(0, "app-misc/foo", "app-misc/foo", "args"),
+            provided(1, "app-misc/foo", "app-misc/foo", "selected"),
+            provided(2, "bar", "dev-libs/bar", "args"),
+        ]);
+        assert_eq!(
+            out,
+            "\nWARNING: Requested packages will not be merged because they are listed in\n\
+             package.provided:\n\n\
+             \x20 app-misc/foo pulled in by 'args', 'selected'\n\
+             \x20 bar pulled in by 'args'\n\n\
+             This problem can be solved in one of the following ways:\n\n\
+             \x20 A) Use emaint to clean offending packages from world (if not installed).\n\
+             \x20 B) Uninstall offending packages (cleans them from world).\n\
+             \x20 C) Remove offending entries from package.provided.\n\n\
+             The best course of action depends on the reason that an offending\n\
+             package.provided entry exists.\n\n"
+        );
+    }
+
+    // `_resolve` returns at a failed argument (depgraph.py:5609-5616), so
+    // only the pairs walked before it reach `_pprovided_args`.
+    #[test]
+    fn failed_argument_stops_the_walk() {
+        let mut problems = ArgumentProblems {
+            missing: Vec::new(),
+            provided: vec![
+                provided(0, "a/b", "a/b", "args"),
+                provided(2, "c/d", "c/d", "args"),
+            ],
+        };
+        problems.stop_at(1);
+        assert_eq!(problems.provided, vec![provided(0, "a/b", "a/b", "args")]);
     }
 }
 
