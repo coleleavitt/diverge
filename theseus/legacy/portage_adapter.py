@@ -747,6 +747,10 @@ def materialize(case):
     # own cnf/. diverge refuses config paths that resolve outside the root (a
     # deliberate hardening), so the port gets copies with the same bytes.
     config = os.path.join(pg.eprefix, "usr", "share", "portage", "config")
+    # Portage run from its checkout reads cnf/binrepos.conf (bintree.py:935-
+    # 938: verify-signature = true by default); an installed Portage, as the
+    # port reads it, the same file from the global config path (:940-942).
+    shutil.copyfile(os.path.join(os.path.dirname(LIB), "cnf", "binrepos.conf"), os.path.join(config, "binrepos.conf"))
     for dirpath, _dirs, files in os.walk(config):
         for name in files:
             path = os.path.join(dirpath, name)

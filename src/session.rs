@@ -2776,7 +2776,7 @@ impl Session {
         let include_remote = request.options.getbinpkg.is_yes();
         let signature = self.binary_signature_policy();
         let mut candidates =
-            crate::session_binpkg::binary_candidates(self, include_remote, signature)?;
+            crate::session_binpkg::binary_candidates(self, include_remote, signature)?.packages;
         if request.options.nobindeps {
             let requested = self
                 .requested_cps(request)
@@ -6686,6 +6686,32 @@ impl Session {
         if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
             return (stdout, stderr, Some(status));
         }
+        let populate_warnings = self.run_action_populate_bintree(request);
+        let (stdout, stderr, status) = self.dispatch_after_prechecks(request);
+        (stdout, format!("{populate_warnings}{stderr}"), status)
+    }
+
+    /// run_action's bintree.populate (actions.py:3997-4035): for a merge or
+    /// a search with --usepkg (which --usepkgonly and --getbinpkg imply,
+    /// :3991-3995), before the action runs, so what it writes comes first.
+    /// Only its warnings are kept here; the resolution reads the packages
+    /// again and reports a failure itself.
+    fn run_action_populate_bintree(&self, request: &EmergeRequest) -> String {
+        if !matches!(request.action, EmergeAction::Merge | EmergeAction::Search)
+            || !request.options.usepkg
+        {
+            return String::new();
+        }
+        crate::session_binpkg::binary_candidates(
+            self,
+            request.options.getbinpkg.is_yes(),
+            self.binary_signature_policy(),
+        )
+        .map(|populated| populated.warnings)
+        .unwrap_or_default()
+    }
+
+    fn dispatch_after_prechecks(&self, request: &EmergeRequest) -> (String, String, Option<i32>) {
         if request.action.depclean_checks_arguments(&request.options) {
             // action_uninstall checks the arguments (ignore_missing_eq is
             // False for depclean and prune) and passes valid_atoms on to

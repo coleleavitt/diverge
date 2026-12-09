@@ -126,7 +126,16 @@ fn acquisition_uses_descending_priority_and_falls_back_after_verification_failur
     let first = acquire_package(&repos, "app-misc/hello-1", &root.path().join("first"))
         .unwrap()
         .unwrap();
-    assert_eq!(fs::read(first).unwrap(), b"preferred package\n");
+    assert_eq!(fs::read(&first).unwrap(), b"preferred package\n");
+    // Without PORTAGE_BINHOST a binrepos.conf repository keeps what it
+    // fetched in ${EPREFIX}/var/cache/binhost/<name> (binrepo/config.py:
+    // 161-168), where a later fetch would find it (bintree.download_required).
+    assert_eq!(
+        first,
+        root.path()
+            .join("var/cache/binhost/high/app-misc/hello-1.gpkg.tar")
+    );
+    fs::remove_dir_all(root.path().join("var/cache/binhost/high")).unwrap();
 
     fs::write(high.join("app-misc/hello-1.gpkg.tar"), b"corrupt\n").unwrap();
     let second = acquire_package(&repos, "app-misc/hello-1", &root.path().join("second"))

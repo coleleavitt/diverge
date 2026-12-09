@@ -572,7 +572,9 @@ fn configured_non_http_resumecommand_continues_the_identity_keyed_partial() {
     );
     let repos = load_binrepos(root.path(), root.path(), &HashMap::new()).unwrap();
     let pkgdir = root.path().join("pkgdir");
-    let partial = partial_path(&pkgdir, package);
+    // The fetch goes to the binhost's cache location (no PORTAGE_BINHOST:
+    // binrepo/config.py:161-168), where the partial download waits.
+    let partial = partial_path(repos[0].location.as_deref().unwrap(), package);
     fs::create_dir_all(partial.parent().unwrap()).unwrap();
     fs::write(&partial, &package[..13]).unwrap();
 

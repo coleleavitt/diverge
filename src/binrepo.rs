@@ -330,7 +330,19 @@ pub fn acquire_selected_package_with_refresh(
             };
         let mut effective_repo = (*repo).clone();
         effective_repo.verify_signature = effective_signature == GpkgSignaturePolicy::Require;
-        match acquire_entry(&effective_repo, &base_uri, package, pkgdir) {
+        // bintree.getname: a repository with a local location other than
+        // PKGDIR (get_local_repo_location, bintree.py:2742-2755) keeps the
+        // fetched package there, and Binpkg._verifier_exit only renames it
+        // into place (Binpkg.py:238-240); else it goes into PKGDIR.
+        let destination_dir = repo
+            .location
+            .as_deref()
+            .filter(|location| {
+                crate::util::normalize_path(&location.to_string_lossy())
+                    != crate::util::normalize_path(&pkgdir.to_string_lossy())
+            })
+            .unwrap_or(pkgdir);
+        match acquire_entry(&effective_repo, &base_uri, package, destination_dir) {
             Ok(path) => return Ok(Some(path)),
             Err(err) => {
                 first_error.get_or_insert(err);
@@ -341,6 +353,14 @@ pub fn acquire_selected_package_with_refresh(
         Some(error) => Err(error),
         None => Ok(None),
     }
+}
+
+/// One repository's `Packages` index, fetched or cached per `refresh`.
+pub fn load_repository_index(
+    repo: &BinRepo,
+    refresh: IndexRefresh,
+) -> Result<PackagesIndex, BinRepoError> {
+    load_index(repo, refresh)
 }
 
 /// Loads all indexed package instances from configured repositories. Selection
@@ -387,7 +407,14 @@ pub fn load_binrepos(
         ("EPREFIX".to_string(), eroot.display().to_string()),
     ]);
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for path in config_files(&config_root.join("etc/portage/binrepos.conf"))? {
+    // bintree.populate reads the global binrepos.conf (an installed
+    // Portage's global_config_path, whose [DEFAULT] sets verify-signature
+    // = true), then the user's (bintree.py:933-950).
+    let global = config_root.join("usr/share/portage/config/binrepos.conf");
+    let global = global.is_file().then_some(global);
+    for path in global.into_iter().chain(config_files(
+        &config_root.join("etc/portage/binrepos.conf"),
+    )?) {
         let content = std::fs::read_to_string(&path)
             .map_err(|err| BinRepoError::Io(format!("{}: {err}", path.display())))?;
         parse_ini(&content, &path, &mut defaults, &mut sections)?;
@@ -439,6 +466,24 @@ pub fn load_binrepos(
             fetch_command,
             resume_command,
         });
+    }
+
+    // BinRepoConfigLoader (binrepo/config.py:161-168): without
+    // PORTAGE_BINHOST, a binrepos.conf repository with no location keeps
+    // its packages in ${EPREFIX}/var/cache/binhost/<name>.
+    if variables
+        .get("PORTAGE_BINHOST")
+        .is_none_or(|value| value.is_empty())
+    {
+        let eprefix = &defaults["EPREFIX"];
+        for repo in &mut repos {
+            if repo.location.is_none() {
+                repo.location = Some(PathBuf::from(format!(
+                    "{eprefix}/var/cache/binhost/{}",
+                    repo.name
+                )));
+            }
+        }
     }
 
     let mut priority = 0;
@@ -1948,7 +1993,9 @@ fn acquire_entry(
     }
     let http_resumable = repo.fetch_command.is_none()
         && (base_uri.starts_with("http://") || base_uri.starts_with("https://"));
-    let custom_resumable = repo.fetch_command.is_some() && repo.resume_command.is_some();
+    let custom_resumable = repo.fetch_command.is_some()
+        && repo.resume_command.is_some()
+        && local_uri_root(base_uri)?.is_none();
     let (bytes, partial) = if http_resumable {
         let url = joined_uri(base_uri, package.path()?);
         let partial = partial_path(&destination, package);
@@ -2040,17 +2087,12 @@ fn read_uri(
     limit: u64,
 ) -> Result<Vec<u8>, BinRepoError> {
     let relative_path = safe_relative_path(relative)?;
-    if let Some(command) = &repo.fetch_command {
-        return run_custom_fetch(command, &joined_uri(base_uri, relative), limit);
-    }
-    let local_root = if base_uri.starts_with("file://") {
-        Some(file_uri_path(base_uri)?)
-    } else if uri_scheme(base_uri).is_none() {
-        Some(PathBuf::from(base_uri))
-    } else {
-        None
-    };
-    if let Some(local_root) = local_root {
+    // A local binhost (scheme "" or "file") is read directly whatever the
+    // fetch command: bintree._populate_remote_repo opens its Packages file
+    // (bintree.py:1544-1554) and BinpkgFetcher copies its packages with a
+    // FileCopier (BinpkgFetcher.py:101-121); FETCHCOMMAND only runs for
+    // other schemes.
+    if let Some(local_root) = local_uri_root(base_uri)? {
         let root = std::fs::canonicalize(&local_root)
             .map_err(|err| BinRepoError::Io(format!("{base_uri}: {err}")))?;
         let source = std::fs::canonicalize(root.join(&relative_path)).map_err(|err| {
@@ -2065,10 +2107,25 @@ fn read_uri(
         }
         return read_file_bounded(&source, limit);
     }
+    if let Some(command) = &repo.fetch_command {
+        return run_custom_fetch(command, &joined_uri(base_uri, relative), limit);
+    }
     if base_uri.starts_with("http://") || base_uri.starts_with("https://") {
         return download_http(&joined_uri(base_uri, relative), limit);
     }
     Err(BinRepoError::UnsupportedUri(base_uri.to_string()))
+}
+
+/// The directory of a binhost URI whose scheme is "" or "file"
+/// (`urlparse(uri).scheme in ("", "file")`), else None.
+fn local_uri_root(base_uri: &str) -> Result<Option<PathBuf>, BinRepoError> {
+    if base_uri.starts_with("file://") {
+        Ok(Some(file_uri_path(base_uri)?))
+    } else if uri_scheme(base_uri).is_none() {
+        Ok(Some(PathBuf::from(base_uri)))
+    } else {
+        Ok(None)
+    }
 }
 
 fn joined_uri(base_uri: &str, relative: &str) -> String {

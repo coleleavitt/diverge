@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::binrepo::{
+    BinRepoError,
     BinaryRepositoryPolicy,
     BinarySelectionInput,
     BinpkgEmitOptions,
@@ -11,8 +12,8 @@ use crate::binrepo::{
     acquire_selected_package_with_refresh,
     emit_gpkg,
     emit_tbz2,
-    indexed_package_candidates,
     load_binrepos,
+    load_repository_index,
 };
 use crate::dbapi::PackageMetadata;
 use crate::depgraph::BinaryPackageCandidate;
@@ -285,13 +286,31 @@ pub(crate) fn local_package_path_selected(
     Ok(None)
 }
 
+/// What bintree.populate found: the binary package candidates, and the
+/// warnings it wrote while reading PKGDIR's and the binhosts' indexes.
+pub(crate) struct BinaryCandidates {
+    pub(crate) packages: Vec<BinaryPackageCandidate>,
+    pub(crate) warnings: String,
+}
+
+/// bintree.populate: PKGDIR's packages (_populate_local), then with
+/// `include_remote` each binhost's (_populate_remote_repo).
+///
+/// With FEATURES binpkg-request-signature (`signature` Require) XPAK
+/// packages are left out, locally with "Local XPAK packages are ignored
+/// ..." once (bintree.py:992-998, 1023-1033, 1065-1075); a binhost also
+/// leaves them out when its binrepos.conf sets verify-signature
+/// (gpkg_only, :1395), skipping first a remote instance whose instance key
+/// a local package has (:1832-1835), then warning once per binhost
+/// (:1837-1859).
 pub(crate) fn binary_candidates(
     session: &Session,
     include_remote: bool,
     signature: GpkgSignaturePolicy,
-) -> Result<Vec<BinaryPackageCandidate>, SessionError> {
-    let mut candidates = Vec::new();
-    let packages = match std::fs::read_to_string(pkgdir_path(session).join("Packages")) {
+) -> Result<BinaryCandidates, SessionError> {
+    let request_signature = signature == GpkgSignaturePolicy::Require;
+    let mut warnings = String::new();
+    let local = match std::fs::read_to_string(pkgdir_path(session).join("Packages")) {
         Ok(text) => {
             PackagesIndex::parse(&text)
                 .map_err(|error| SessionError::Io(error.to_string()))?
@@ -300,30 +319,81 @@ pub(crate) fn binary_candidates(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(SessionError::Io(error.to_string())),
     };
-    candidates.extend(binary_candidates_from_entries(packages, false, signature));
+    let (local, ignored): (Vec<_>, Vec<_>) = local.into_iter().partition(|entry| {
+        !request_signature
+            || entry
+                .get("PATH")
+                .is_some_and(|path| path.ends_with(".gpkg.tar"))
+    });
+    if !ignored.is_empty() {
+        warnings.push_str("Local XPAK packages are ignored due to 'binpkg-request-signature'.\n");
+    }
+    let local_keys: HashSet<_> = local.iter().map(instance_key).collect();
+    let mut packages = binary_candidates_from_entries(local, false);
     if include_remote {
         let repos = load_binrepos(&session.config_root, &session.eroot, &session.variables)
             .map_err(|error| SessionError::Config(error.to_string()))?;
-        let packages = indexed_package_candidates(&repos, IndexRefresh::IfExpired)
-            .map_err(|error| SessionError::Io(error.to_string()))?;
-        candidates.extend(binary_candidates_from_entries(packages, true, signature));
+        let mut remote = Vec::new();
+        let mut first_error = None;
+        for repo in &repos {
+            let index = match load_repository_index(repo, IndexRefresh::IfExpired) {
+                Ok(index) => index,
+                Err(BinRepoError::NotFound(_)) => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let gpkg_only = request_signature || repo.verify_signature;
+            let base_uri = index.header.get("URI").unwrap_or(&repo.sync_uri);
+            let mut warned = false;
+            for entry in index.packages {
+                if local_keys.contains(&instance_key(&entry)) {
+                    continue;
+                }
+                if gpkg_only {
+                    let path = entry.get("PATH").unwrap_or_default();
+                    // get_binpkg_format(path, remote=True) (binpkg.py:13-27).
+                    if !path.ends_with(".gpkg.tar") {
+                        if !path.ends_with(".tbz2") && !path.ends_with(".xpak") {
+                            warnings.push_str(&format!(
+                                "Unsupported binary package format from '{path}'\n"
+                            ));
+                        } else if !warned {
+                            warnings.push_str(&format!(
+                                "[{}] Remote XPAK binpkgs in '{base_uri}' ignored: signatures are missing (FEATURES=binpkg-request-signature or verify-signature in binrepos.conf).\n",
+                                repo.name
+                            ));
+                            warned = true;
+                        }
+                        continue;
+                    }
+                }
+                remote.push(entry);
+            }
+        }
+        if remote.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(SessionError::Io(error.to_string()));
+        }
+        packages.extend(binary_candidates_from_entries(remote, true));
     }
-    Ok(candidates)
+    Ok(BinaryCandidates { packages, warnings })
+}
+
+/// fakedbapi._instance_key_multi_instance (dbapi/virtual.py:53-55):
+/// (cpv, build_id, file_size, build_time, mtime).
+fn instance_key(entry: &PackageEntry) -> [Option<String>; 5] {
+    ["CPV", "BUILD_ID", "SIZE", "BUILD_TIME", "MTIME"].map(|key| entry.get(key).map(str::to_string))
 }
 
 fn binary_candidates_from_entries(
     entries: Vec<PackageEntry>,
     remote: bool,
-    signature: GpkgSignaturePolicy,
 ) -> Vec<BinaryPackageCandidate> {
     entries
         .into_iter()
-        .filter(|entry| {
-            signature != GpkgSignaturePolicy::Require
-                || entry
-                    .get("PATH")
-                    .is_some_and(|path| !path.ends_with(".tbz2") && !path.ends_with(".xpak"))
-        })
         .filter_map(|entry| {
             let cpv = entry.get("CPV")?.to_string();
             Some(BinaryPackageCandidate::new(cpv, entry_metadata(&entry)).with_remote(remote))
