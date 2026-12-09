@@ -135,6 +135,71 @@ fn or_choice_retries_when_a_target_upgrade_invalidates_the_installed_branch() {
     assert_eq!(outcome.error, None);
 }
 
+/// dep_zapdeps' `installed_downgrade` (portage/dep/dep_check.py:531-541)
+/// holds when the higher package of the choice's slot is already in the
+/// graph (`highest_in_slot in graph`), not only when it is installed: the
+/// `=dev-libs/b-1` choice (the installed b-1) goes to `other` because c's
+/// `>=dev-libs/b-2` put b-2 in the graph, so the next choice is taken.
+#[test]
+fn or_choice_below_the_graph_package_of_its_slot_goes_to_other() {
+    let available = db(&[
+        (
+            "dev-libs/a-1",
+            pkg(&[("RDEPEND", "dev-libs/c || ( =dev-libs/b-1 dev-libs/e )")]),
+        ),
+        ("dev-libs/b-1", pkg(&[])),
+        ("dev-libs/b-2", pkg(&[])),
+        ("dev-libs/c-1", pkg(&[("RDEPEND", ">=dev-libs/b-2")])),
+        ("dev-libs/e-1", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-libs/b-1", pkg(&[]))]);
+
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["dev-libs/a"]);
+
+    assert_eq!(outcome.error, None);
+    assert!(
+        outcome.mergelist.iter().any(|cpv| cpv == "dev-libs/e-1"),
+        "{:?}",
+        outcome.mergelist
+    );
+    assert!(
+        outcome.mergelist.iter().any(|cpv| cpv == "dev-libs/b-2"),
+        "{:?}",
+        outcome.mergelist
+    );
+}
+
+/// `_will_replace_child` (_emerge/depgraph.py:7364-7385): a parent whose
+/// slot holds the installed child it replaces skips the downgrade checks
+/// (dep_check.py:461-466, `if not replacing`), so rust-1.47's
+/// `=dev-lang/rust-1.46*` choice keeps the installed rust-1.46 although
+/// rust-1.47 of the same slot is in the graph (test_circular_choices.py).
+#[test]
+fn or_choice_of_the_replaced_child_is_no_downgrade() {
+    let available = db(&[
+        (
+            "dev-lang/rust-1.47.0",
+            pkg_slot(
+                "stable/1.47",
+                &[(
+                    "BDEPEND",
+                    "|| ( =dev-lang/rust-1.46* =dev-lang/rust-bin-1.46* )",
+                )],
+            ),
+        ),
+        ("dev-lang/rust-1.46.0", pkg_slot("stable/1.46", &[])),
+        ("dev-lang/rust-bin-1.46.0", pkg(&[])),
+    ]);
+    let installed = db(&[("dev-lang/rust-1.46.0", pkg_slot("stable/1.46", &[]))]);
+
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["dev-lang/rust"]);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-lang/rust-1.47.0"]);
+}
+
 #[test]
 fn slot_conflict_reconsiders_the_parent_version() {
     let available = db(&[

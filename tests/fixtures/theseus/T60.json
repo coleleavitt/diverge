@@ -951,5 +951,80 @@
         "dev-libs/qa"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When an || ( ) choice was satisfied only by an installed package whose slot already held a graph ebuild that fails the atom (e.g. || ( b[x] e ) with installed b-1 USE=x, while c's b[-x] pulled the b-1 ebuild), Portage takes that choice and backtracks once on the slot conflict (backtrack: 1/20); the port excluded || installed constraints from installed_slot_conflict and quietly retried the choice inside the resolver, so it printed backtrack: 0/20.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/b[x] dev-libs/e ) dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[-x]"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "USE": "x"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When an || ( ) choice was satisfied only by an installed package whose slot already held a graph ebuild that fails the atom (e.g. || ( b[x] e ) with installed b-1 USE=x, while c's b[-x] pulled the b-1 ebuild), Portage takes that choice and backtracks once on the slot conflict (backtrack: 1/20); the port excluded || installed constraints from installed_slot_conflict and quietly retried the choice inside the resolver, so it printed backtrack: 0/20.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/b[x] dev-libs/e ) dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[-x]"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "USE": "x"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--backtrack=0",
+        "dev-libs/a"
+      ]
+    }
   }
 ]

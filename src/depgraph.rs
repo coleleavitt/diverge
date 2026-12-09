@@ -2581,9 +2581,6 @@ struct DepParent<'p> {
     unevaluated: &'p str,
     /// `Dependency.child`: the package `_minimize_children` chose.
     child: Option<&'p PackageInstance>,
-    /// The atom is an `|| ( )` member or a virtual/ atom
-    /// (`DependencyAtom::disjunctive`).
-    disjunctive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2841,11 +2838,6 @@ impl SearchTrace {
 struct InstalledConstraint {
     atom: Atom,
     stale_owner: Option<String>,
-    /// The atom is a member of an `|| ( )` choice (or a virtual/ atom),
-    /// which `_solve_non_slot_operator_slot_conflicts` re-selects when its
-    /// package conflicts; the port retries the choice instead
-    /// (`retry_or_choice`).
-    disjunctive: bool,
 }
 
 /// Internal node state during graph construction.
@@ -6389,7 +6381,6 @@ impl<'a> Resolver<'a> {
                     parent: &argument,
                     unevaluated: &unevaluated,
                     child: None,
-                    disjunctive: false,
                 },
             );
             argument_expansions.extend(
@@ -6486,7 +6477,6 @@ impl<'a> Resolver<'a> {
                             parent: &parent,
                             unevaluated: &unevaluated,
                             child: None,
-                            disjunctive: false,
                         },
                     );
                     argument_expansions.extend(
@@ -8262,7 +8252,6 @@ impl GraphBuilder<'_> {
         self.installed_constraints.push(InstalledConstraint {
             atom: atom.clone(),
             stale_owner: stale_owner.map(str::to_string),
-            disjunctive: dep.disjunctive,
         });
     }
 
@@ -8895,7 +8884,6 @@ impl GraphBuilder<'_> {
                     parent: &parent,
                     unevaluated: &dependency.unevaluated,
                     child: dependency.child.as_ref(),
-                    disjunctive: dependency.disjunctive,
                 },
             );
             self.expansion_path.pop();
@@ -9430,7 +9418,6 @@ impl GraphBuilder<'_> {
                     parent: &parent,
                     unevaluated: &dependency.unevaluated,
                     child: dependency.child.as_ref(),
-                    disjunctive: dependency.disjunctive,
                 },
             );
             pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
@@ -10259,7 +10246,7 @@ impl GraphBuilder<'_> {
         let preferred: Vec<(usize, &Vec<DependencyAtom>)> = candidates()
             .filter(|(_, b)| {
                 (self.choice_in_graph(b, committed) || self.choice_all_installed(b))
-                    && !self.branch_downgrades_unmasked(b)
+                    && !self.branch_downgrades_unmasked(owner, b)
             })
             .collect();
         if let Some((selected, branch)) = self
@@ -10279,7 +10266,7 @@ impl GraphBuilder<'_> {
         // share (e.g. `|| ( B:1 B:2 )`), or by the all_installed_slots /
         // all_in_graph rules.
         let (non_installed, downgrades): (Vec<_>, Vec<_>) =
-            candidates().partition(|(_, b)| !self.branch_downgrades_unmasked(b));
+            candidates().partition(|(_, b)| !self.branch_downgrades_unmasked(owner, b));
         if let Some((selected, branch)) = self
             .promote_preferred(minimize(non_installed), committed, owner, depth)
             .first()
@@ -10691,26 +10678,57 @@ impl GraphBuilder<'_> {
                 .any(|flag| force.contains(flag) && !mask.contains(flag))
     }
 
-    fn branch_downgrades_unmasked(&self, branch: &[DependencyAtom]) -> bool {
+    /// dep_zapdeps' `installed_downgrade` for a choice of `owner`'s `||`
+    /// group (dep_check.py:531-541), skipped for an atom whose child the
+    /// parent replaces (`replacing`, dep_check.py:461-466).
+    fn branch_downgrades_unmasked(&self, owner: &str, branch: &[DependencyAtom]) -> bool {
         branch.iter().any(|dependency| {
-            if dependency.blocker.is_some() {
+            if dependency.blocker.is_some() || self.will_replace_child(owner, &dependency.atom) {
                 return false;
             }
             let Some(candidate) = self.select_dependency(dependency) else {
                 return false;
             };
             let slot_key = package_slot_key(self.resolver.available, &candidate);
-            self.resolver
+            let higher = |cpv: &String| {
+                crate::version::cpv_cmp(cpv, &candidate) == std::cmp::Ordering::Greater
+            };
+            // dep_check.py:531-541: installed_downgrade also holds when the
+            // higher package of the slot is already in the graph
+            // (`highest_in_slot.installed or highest_in_slot in graph`); a
+            // selected package is visible, so `_downgrade_probe` (an
+            // available package >= avail_pkg exists) does not excuse it.
+            self.selected.iter().any(|selected| {
+                package_slot_key(self.resolver.available, selected) == slot_key && higher(selected)
+            }) || self
+                .resolver
                 .installed
                 .cp_list(&slot_key.0)
                 .iter()
                 .any(|installed| {
                     package_slot_key(self.resolver.installed, installed) == slot_key
-                        && crate::version::cpv_cmp(installed, &candidate)
-                            == std::cmp::Ordering::Greater
+                        && higher(installed)
                         && !self.resolver.is_masked(installed)
                 })
         })
+    }
+
+    /// `depgraph._will_replace_child(parent, root, atom)`
+    /// (depgraph.py:7364-7385): the parent has the atom's cp and an
+    /// installed package matching the atom sits in the parent's slot.
+    fn will_replace_child(&self, owner: &str, atom: &Atom) -> bool {
+        let owner_db = if self.resolver.available.metadata(owner).is_some() {
+            self.resolver.available
+        } else {
+            self.resolver.installed
+        };
+        let owner_slot = package_slot_key(owner_db, owner);
+        owner_slot.0 == atom.cp()
+            && self
+                .resolver
+                .installed_matches(atom)
+                .iter()
+                .any(|child| package_slot_key(self.resolver.installed, child) == owner_slot)
     }
 
     /// dep_zapdeps' `new_slot_count` (portage/dep/dep_check.py): the choice's
@@ -12422,11 +12440,7 @@ impl GraphBuilder<'_> {
     fn installed_slot_conflict(&self) -> Option<(SlotKey, Vec<PackageInstance>, Atom)> {
         let final_db = self.final_package_db();
         let conflicts = self.trace.tracker.slot_conflicts();
-        for constraint in self
-            .installed_constraints
-            .iter()
-            .filter(|constraint| !constraint.disjunctive)
-        {
+        for constraint in &self.installed_constraints {
             let stale_owner_replaced = constraint.stale_owner.as_ref().is_some_and(|owner| {
                 let owner_slot = package_slot_key(self.resolver.installed, owner);
                 self.selected.iter().any(|selected| {

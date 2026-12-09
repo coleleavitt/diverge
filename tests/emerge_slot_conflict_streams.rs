@@ -789,3 +789,79 @@ fn a_conflict_reached_by_backtracking_suggests_a_larger_backtrack() {
         "{stderr}"
     );
 }
+
+/// An `|| ( dev-libs/b[x] dev-libs/e )` choice satisfied only by the
+/// installed b-1 (USE=x) while c's `dev-libs/b[-x]` put the b-1 ebuild in
+/// the graph: `_dep_check_composite_db._visible` (_emerge/depgraph.py:
+/// 12123-12131) keeps the installed b-1 visible because the graph's b-1 does
+/// not match the atom, so dep_zapdeps takes the choice and `_add_pkg` puts
+/// both instances in b:0. `_solve_non_slot_operator_slot_conflicts`
+/// (:1789-2097) cannot drop either (each has a parent only it matches), so
+/// the run ends on the slot conflict: with --backtrack=0 it is reported,
+/// otherwise `_feedback_slot_conflict` masks the installed b-1 and the
+/// rerun takes dev-libs/e (backtrack: 1/20).
+#[test]
+fn an_or_choice_on_an_installed_instance_conflicts_and_backtracks() {
+    let dir = FixedRoot::new("t60-or-installed-use-conflict");
+    tree(
+        dir.path(),
+        &[
+            (
+                "dev-libs/a-1",
+                &[
+                    ("EAPI", "7"),
+                    ("RDEPEND", "|| ( dev-libs/b[x] dev-libs/e ) dev-libs/c"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "dev-libs/b-1",
+                &[("EAPI", "7"), ("IUSE", "x"), ("KEYWORDS", "x86")],
+            ),
+            (
+                "dev-libs/c-1",
+                &[
+                    ("EAPI", "7"),
+                    ("RDEPEND", "dev-libs/b[-x]"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            ("dev-libs/e-1", &[("EAPI", "7"), ("KEYWORDS", "x86")]),
+        ],
+        &[(
+            "dev-libs/b-1",
+            &[("EAPI", "7"), ("IUSE", "x"), ("USE", "x"), ("SLOT", "0")],
+        )],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/a"]);
+    assert!(
+        stdout.ends_with(
+            "Dependency resolution took ? s (backtrack: 1/20).\n\n\
+             [ebuild   R    ] dev-libs/b-1  USE=\"-x*\" \n\
+             [ebuild  N     ] dev-libs/e-1 \n\
+             [ebuild  N     ] dev-libs/c-1 \n\
+             [ebuild  N     ] dev-libs/a-1 \n"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(stderr, "");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--backtrack=0", "dev-libs/a"]);
+    assert!(
+        stdout.ends_with(
+            "Dependency resolution took ? s (backtrack: 0/0).\n\n\
+             [ebuild   R    ] dev-libs/b-1  USE=\"-x*\" \n\
+             [ebuild  N     ] dev-libs/c-1 \n\
+             [ebuild  N     ] dev-libs/a-1 \n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stderr.starts_with(
+            "\n!!! Multiple package instances within a single package slot have been pulled\n\
+             !!! into the dependency graph, resulting in a slot conflict:\n\ndev-libs/b:0\n"
+        ),
+        "{stderr}"
+    );
+}
