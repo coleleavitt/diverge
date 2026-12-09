@@ -3093,7 +3093,19 @@ struct DependencyPriority {
     slot_operator: bool,
 }
 
-type DependencyEdges = BTreeMap<String, BTreeMap<String, BTreeSet<DependencyPriority>>>;
+/// A node of the digraph `_serialize_tasks` orders. Portage's digraph keys
+/// its nodes by Package, whose `_hash_key` is (type_name, root, cpv,
+/// operation, repo) (Package.py:276-325), so the installed package and the
+/// ebuild of one cpv are two nodes. A resolution here has one root, and its
+/// available db holds one package per cpv (an ebuild of one repository, or a
+/// binary package), so the cpv and whether the package is the installed one
+/// fix the rest of the key: an installed package is a `nomerge` node, an
+/// available one a `merge` node (an `--onlydeps` argument's `nomerge`
+/// instance is `GraphBuilder::onlydeps_node`).
+type GraphNode = PackageInstance;
+
+/// owner node -> dependency node -> every relationship between the pair.
+type DependencyEdges = BTreeMap<GraphNode, BTreeMap<GraphNode, BTreeSet<DependencyPriority>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderConstraint {
@@ -3342,22 +3354,24 @@ struct GraphBuilder<'a> {
     /// depgraph._resolve adds to the graph before _create_graph expands any
     /// dependency; computed once per pass, on the first || ( ) group.
     argument_packages: Option<Rc<[String]>>,
-    /// cpv -> dependency cpv -> every relationship between the pair.
+    /// owner -> dependency -> every relationship between the pair, each
+    /// recorded against the node the dependency selected.
     edges: DependencyEdges,
     /// cpvs selected for merge (available packages chosen).
     selected: BTreeSet<String>,
     /// The packages the arguments selected, in argument order: Portage adds
     /// them to its digraph before it processes any dependency.
-    roots: Vec<String>,
+    roots: Vec<GraphNode>,
     /// owner -> every dependency edge recorded from it, in the order the
-    /// dependencies were met (with the dependency kind).
-    children: BTreeMap<String, Vec<(DependencyKind, String)>>,
+    /// dependencies were met (with the dependency kind), to the node the
+    /// dependency selected.
+    children: BTreeMap<GraphNode, Vec<(DependencyKind, GraphNode)>>,
     /// The (owner, kind, child) entries of `children` that came from a
     /// disjunctive atom (see `DependencyAtom::disjunctive`).
-    disjunctive_children: BTreeSet<(String, DependencyKind, String)>,
+    disjunctive_children: BTreeSet<(GraphNode, DependencyKind, GraphNode)>,
     /// The (owner, kind, child) edges a plain atom recorded (see
     /// `record_child_kind`).
-    plain_children: BTreeSet<(String, DependencyKind, String)>,
+    plain_children: BTreeSet<(GraphNode, DependencyKind, GraphNode)>,
     /// Shallowest depth at which each selected package's deps were expanded.
     expanded_selected: BTreeMap<String, usize>,
     /// Blockers collected as (blocker atom, owning cpv, whether the owner is
@@ -3488,9 +3502,9 @@ impl InstalledWalkDeps {
 struct CompleteWalk {
     /// The installed packages it adds to the digraph, in insertion order.
     nodes: Vec<String>,
-    /// Each (parent, child, kind, satisfied) dependency edge it records
-    /// from a traversed installed package.
-    edges: Vec<(String, String, DependencyKind, bool)>,
+    /// Each (installed parent, child node, kind, satisfied) dependency edge
+    /// it records from a traversed installed package.
+    edges: Vec<(String, GraphNode, DependencyKind, bool)>,
     /// The installed packages the walk has reached.
     seen: BTreeSet<String>,
     /// The dependencies `_select_pkg_from_graph` found nothing for, in the
@@ -3531,13 +3545,13 @@ fn dependency_kind_rank(kind: DependencyKind) -> u8 {
 
 /// `GraphBuilder::dep_stack_walk`'s replay of `_create_graph`.
 struct DepStackWalk {
-    /// The order the digraph first meets each package.
-    order: BTreeMap<String, usize>,
-    /// The order `_create_graph` pops each package off `_dep_stack`.
-    popped: BTreeMap<String, usize>,
+    /// The order the digraph first meets each node.
+    order: BTreeMap<GraphNode, usize>,
+    /// The order `_create_graph` pops each node off `_dep_stack`.
+    popped: BTreeMap<GraphNode, usize>,
     /// Every (parent, child) dependency edge, in the order `_add_pkg` adds
     /// it to the digraph.
-    edges: Vec<(String, String)>,
+    edges: Vec<(GraphNode, GraphNode)>,
 }
 
 /// The package nodes of a resolved pass's digraph as `depgraph._tree_display`
@@ -9547,17 +9561,17 @@ impl GraphBuilder<'_> {
     /// Appends `child` to `owner`'s ordering children, once per dependency
     /// kind: a package in both DEPEND and RDEPEND enters the digraph at its
     /// RDEPEND position (`_add_pkg_deps` adds RDEPEND first).
-    fn push_ordering_child(&mut self, owner: &str, kind: DependencyKind, child: &str) {
-        let children = self.children.entry(owner.to_string()).or_default();
+    fn push_ordering_child(&mut self, owner: &GraphNode, kind: DependencyKind, child: &GraphNode) {
+        let children = self.children.entry(owner.clone()).or_default();
         if !children
             .iter()
             .any(|(existing_kind, existing)| *existing_kind == kind && existing == child)
         {
-            children.push((kind, child.to_string()));
+            children.push((kind, child.clone()));
         }
     }
 
-    fn add_edge(&mut self, owner: String, dependency: String, priority: DependencyPriority) {
+    fn add_edge(&mut self, owner: GraphNode, dependency: GraphNode, priority: DependencyPriority) {
         self.push_ordering_child(&owner, priority.kind, &dependency);
         self.edges
             .entry(owner)
@@ -9572,8 +9586,13 @@ impl GraphBuilder<'_> {
     /// of the same kind also selects joins it when `_add_pkg_dep_string`
     /// adds the plain atoms, before `_queue_disjunctive_deps`' groups are
     /// popped, so its edge is a plain one.
-    fn record_child_kind(&mut self, owner: &str, dependency: &DependencyAtom, child: String) {
-        let key = (owner.to_string(), dependency.priority_kind(), child);
+    fn record_child_kind(
+        &mut self,
+        owner: &GraphNode,
+        dependency: &DependencyAtom,
+        child: GraphNode,
+    ) {
+        let key = (owner.clone(), dependency.priority_kind(), child);
         if !dependency.disjunctive {
             self.disjunctive_children.remove(&key);
             self.plain_children.insert(key);
@@ -9582,38 +9601,40 @@ impl GraphBuilder<'_> {
         }
     }
 
-    /// Records, for merge ordering only, the package an expanded dependency
-    /// ended on: the selected package that satisfies it or else the installed
-    /// one. Portage keeps such an installed (nomerge) package in its digraph
-    /// while it has a parent, so it still orders its parent after its own
-    /// dependencies.
-    fn record_ordering_child(
+    /// Records the digraph edge of `owner`'s `dependency` to `child`, the
+    /// node `_add_pkg` added or re-used for it: `dep.child = pkg`
+    /// (depgraph.py:3826) after `digraph.add(pkg, dep.parent,
+    /// priority=priority)` (:3785), so the edge goes to that exact node, an
+    /// installed one included. The priority is `satisfied` when the vardb
+    /// has a match for the atom, in the child's slot for a `:=` atom
+    /// (`mypriority.satisfied`, :4559-4584).
+    fn record_dependency_edge(
         &mut self,
-        owner: &str,
-        kind: DependencyKind,
-        atom: &Atom,
-    ) -> Option<String> {
-        let mut bare = atom.clone();
-        bare.blocker = None;
-        let child = self
-            .selected_match(&bare)
-            .or_else(|| self.resolver.installed_matches(&bare).last().cloned());
-        let child = child?;
-        if child == owner {
-            return None;
+        owner: &GraphNode,
+        dependency: &DependencyAtom,
+        child: GraphNode,
+    ) {
+        let direct_runtime_self = child == *owner
+            && !dependency.priority_kind().is_build()
+            && dependency.atom.category != "virtual";
+        if !direct_runtime_self {
+            let satisfied = self.installed_satisfies(&dependency.atom, &child);
+            self.add_edge(
+                owner.clone(),
+                child.clone(),
+                DependencyPriority {
+                    kind: dependency.priority_kind(),
+                    satisfied,
+                    // buildtime_slot_op / runtime_slot_op: `if
+                    // atom.slot_operator == "="` (depgraph.py:4553-4557).
+                    slot_operator: dependency.atom.slot_operator() == Some("="),
+                },
+            );
         }
-        self.push_ordering_child(owner, kind, &child);
-        Some(child)
-    }
-
-    /// The highest selected package matching `atom`.
-    fn selected_match(&self, atom: &Atom) -> Option<String> {
-        self.resolver
-            .available_matches(atom)
-            .iter()
-            .filter(|candidate| self.selected.contains(*candidate))
-            .max_by(|left, right| crate::version::cpv_cmp(left, right))
-            .cloned()
+        if child != *owner {
+            self.push_ordering_child(owner, dependency.priority_kind(), &child);
+            self.record_child_kind(owner, dependency, child);
+        }
     }
 
     /// Expands a single atom: select a package, record it, and recurse into its
@@ -9621,7 +9642,10 @@ impl GraphBuilder<'_> {
     /// considered for merge) from a transitive dependency (may be satisfied by
     /// an installed package).
     /// Selects (or keeps installed) a package for `atom`, whose (parent,
-    /// atom) pair `_add_pkg` records in `_parent_atoms` (`dep`).
+    /// atom) pair `_add_pkg` records in `_parent_atoms` (`dep`). Returns the
+    /// node the graph holds for this selection (`dep.child`), or None when
+    /// nothing joined the graph (package.provided, an unmet REQUIRED_USE,
+    /// or "Replace Child").
     fn expand_atom(
         &mut self,
         atom: &Atom,
@@ -9630,9 +9654,9 @@ impl GraphBuilder<'_> {
         stale_owner: Option<&str>,
         depth: usize,
         dep: DepParent<'_>,
-    ) -> Result<(), ResolveFailure> {
+    ) -> Result<Option<GraphNode>, ResolveFailure> {
         if self.resolver.package_provided_satisfies(atom) {
-            return Ok(());
+            return Ok(None);
         }
         if is_target
             && self.resolver.params.selective
@@ -9647,20 +9671,13 @@ impl GraphBuilder<'_> {
                 .iter()
                 .any(|installed| installed == &cpv)
         {
-            self.track_package(
-                PackageInstance {
-                    cpv: cpv.clone(),
-                    installed: true,
-                },
-                atom,
-                dep,
-            );
+            let node = self.track_package(PackageInstance::installed(cpv.clone()), atom, dep);
             // The installed package stays, but under --deep _add_pkg_deps
             // still traverses its (dynamic) dependencies.
             if self.resolver.within_depth(depth.saturating_add(1)) {
                 self.expand_installed_dependencies(&cpv, depth)?;
             }
-            return Ok(());
+            return Ok(node);
         }
         // `Dependency.child` set by _minimize_children (`minimize_packages`):
         // `_add_dep` takes that package instead of selecting one.
@@ -9696,9 +9713,11 @@ impl GraphBuilder<'_> {
             // _add_pkg_deps order, in argument order with the other roots.
             if is_target
                 && let Some(installed_cpv) = self.resolver.installed_matches(atom).last().cloned()
-                && !self.roots.contains(&installed_cpv)
             {
-                self.roots.push(installed_cpv);
+                let root = PackageInstance::installed(installed_cpv);
+                if !self.roots.contains(&root) {
+                    self.roots.push(root);
+                }
             }
             return self.keep_installed_with_deps(atom, stale_owner, is_target, depth, dep);
         }
@@ -9760,9 +9779,11 @@ impl GraphBuilder<'_> {
                 if is_target
                     && let Some(installed_cpv) =
                         self.resolver.installed_matches(atom).last().cloned()
-                    && !self.roots.contains(&installed_cpv)
                 {
-                    self.roots.push(installed_cpv);
+                    let root = PackageInstance::installed(installed_cpv);
+                    if !self.roots.contains(&root) {
+                        self.roots.push(root);
+                    }
                 }
                 return self.keep_installed_with_deps(atom, stale_owner, is_target, depth, dep);
             }
@@ -9792,15 +9813,12 @@ impl GraphBuilder<'_> {
             self.record_use_change(UseChangeKind::Selected, cpv.clone(), changes);
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
-        let package = PackageInstance {
-            cpv: cpv.clone(),
-            installed: false,
-        };
+        let package = PackageInstance::available(cpv.clone());
         // An --onlydeps argument's package is an onlydeps node: `_add_pkg`
         // keeps it out of the package tracker (`if not pkg.onlydeps:`,
         // depgraph.py:3675-3756), so it is in no slot conflict, and only
         // records its parent atom (:3784-3793).
-        if self.resolver.params.onlydeps && is_target && depth == 0 {
+        let node = if self.resolver.params.onlydeps && is_target && depth == 0 {
             let entry = crate::slot_conflict::ParentAtom {
                 parent: dep.parent.clone(),
                 atom: atom.clone(),
@@ -9808,9 +9826,10 @@ impl GraphBuilder<'_> {
                     .unwrap_or_else(|_| atom.clone()),
             };
             self.trace.tracker.add_parent_atom(&package, entry);
+            Some(package)
         } else {
-            self.track_package_at(package, atom, dep, before_change);
-        }
+            self.track_package_at(package, atom, dep, before_change)
+        };
         self.trace.versions.push(VersionChoice {
             atom: atom.clone(),
             required_iuse: required_iuse.clone(),
@@ -9826,7 +9845,8 @@ impl GraphBuilder<'_> {
                 required_iuse: required_iuse.clone(),
             },
         );
-        self.expand_cpv_at(&cpv, is_target, depth, before_change)
+        self.expand_cpv_at(&cpv, is_target, depth, before_change)?;
+        Ok(node)
     }
 
     /// The package a [`LateUseChange`] grandfathered for (`dep.parent`,
@@ -10267,8 +10287,8 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
         dep: DepParent<'_>,
-    ) -> Result<(), ResolveFailure> {
-        let added = self.keep_installed(atom, stale_owner, dep);
+    ) -> Result<Option<GraphNode>, ResolveFailure> {
+        let (node, added) = self.keep_installed(atom, stale_owner, dep);
         let transitive_virtual = !is_target && atom.category == "virtual";
         let child_depth = if transitive_virtual {
             depth
@@ -10278,41 +10298,42 @@ impl GraphBuilder<'_> {
         if added && (transitive_virtual || self.resolver.within_depth(child_depth)) {
             self.expand_satisfied_dependencies(atom, depth)?;
         }
-        Ok(())
+        Ok(node)
     }
 
     /// Keeps the installed package for `atom`: `_select_pkg_highest_available`
     /// returned the installed instance, which `_add_pkg` adds to the graph
     /// (`track_package`).
     ///
-    /// Returns whether the graph's node is the installed package itself. When
-    /// `_add_pkg` reuses another matching node already in the slot ("Re-used
-    /// Child", depgraph.py:3680-3684, `previously_added`) or adds nothing
-    /// because the parent replaces it ("Replace Child", :3707-3732), the
-    /// installed package's deps are never queued (`if not previously_added:
-    /// dep_stack.append(pkg)`, :3841-3842).
+    /// Returns the node the graph holds for the selection, and whether it is
+    /// the installed package itself. When `_add_pkg` reuses another matching
+    /// node already in the slot ("Re-used Child", depgraph.py:3680-3684,
+    /// `previously_added`) or adds nothing because the parent replaces it
+    /// ("Replace Child", :3707-3732), the installed package's deps are never
+    /// queued (`if not previously_added: dep_stack.append(pkg)`,
+    /// :3841-3842).
     fn keep_installed(
         &mut self,
         atom: &Atom,
         stale_owner: Option<&str>,
         dep: DepParent<'_>,
-    ) -> bool {
+    ) -> (Option<GraphNode>, bool) {
         let kept = match dep.child {
             Some(child) => Some(child.cpv.clone()),
             None => self.resolver.installed_matches(atom).last().cloned(),
         };
-        let added = kept.is_some_and(|kept| {
-            let installed = PackageInstance {
-                cpv: kept,
-                installed: true,
-            };
-            self.track_package(installed.clone(), atom, dep) == Some(installed)
+        let mut added = false;
+        let node = kept.and_then(|kept| {
+            let installed = PackageInstance::installed(kept);
+            let node = self.track_package(installed.clone(), atom, dep);
+            added = node.as_ref() == Some(&installed);
+            node
         });
         self.installed_constraints.push(InstalledConstraint {
             atom: atom.clone(),
             stale_owner: stale_owner.map(str::to_string),
         });
-        added
+        (node, added)
     }
 
     /// `depgraph._add_pkg`'s package tracker and `_parent_atoms` bookkeeping
@@ -10787,8 +10808,11 @@ impl GraphBuilder<'_> {
         depth: usize,
         before_change: bool,
     ) -> Result<(), ResolveFailure> {
-        if is_target && !self.roots.iter().any(|root| root == cpv) {
-            self.roots.push(cpv.to_string());
+        if is_target {
+            let root = PackageInstance::available(cpv);
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
         }
         if self
             .expanded_selected
@@ -10812,7 +10836,9 @@ impl GraphBuilder<'_> {
         if self.selected.insert(cpv.to_string()) {
             self.trace.record_selection(cpv, true);
         }
-        self.edges.entry(cpv.to_string()).or_default();
+        self.edges
+            .entry(PackageInstance::available(cpv))
+            .or_default();
         // depgraph._add_pkg checks an unbuilt package's REQUIRED_USE before
         // adding its dependencies; an unmet one fails the run right there.
         if let Some(failure) = self.required_use_failure_at_add(cpv, before_change) {
@@ -11048,12 +11074,17 @@ impl GraphBuilder<'_> {
     /// matches the atom; for a `:=` atom only one in the selected child's
     /// slot and sub-slot ("Do not allow slotted deps to be satisfied by wrong
     /// slots").
-    fn installed_satisfies(&self, atom: &Atom, child: &str) -> bool {
+    fn installed_satisfies(&self, atom: &Atom, child: &GraphNode) -> bool {
         let matches = self.resolver.installed_matches(atom);
         if atom.slot_operator() != Some("=") {
             return !matches.is_empty();
         }
-        let child_slot = package_slot_identity(self.resolver.available, child);
+        let db = if child.installed {
+            self.resolver.installed
+        } else {
+            self.resolver.available
+        };
+        let child_slot = package_slot_identity(db, &child.cpv);
         matches.iter().any(|installed| {
             package_slot_identity(self.resolver.installed, installed) == child_slot
         })
@@ -11101,20 +11132,6 @@ impl GraphBuilder<'_> {
             {
                 continue;
             }
-            // Record an edge: the dependency package must precede this one.
-            // A child _minimize_children chose (`Dependency.child`) is the
-            // package `_add_dep` adds the edge to (depgraph.py:4586-4594);
-            // an installed (nomerge) child orders no ebuild.
-            // Without a chosen child, the edge goes to the package
-            // `_select_pkg_highest_available` returns: a graph node of the
-            // atom's slot (`find_existing_node`, depgraph.py:8223-8260),
-            // known once the atom is expanded below, else the highest
-            // visible match.
-            let edge_child = match &dependency.child {
-                Some(child) if child.installed => None,
-                Some(child) => Some(child.cpv.clone()),
-                None => self.select_dependency(dependency),
-            };
             self.expansion_path.push((
                 cpv.to_string(),
                 dependency.atom.clone(),
@@ -11122,10 +11139,8 @@ impl GraphBuilder<'_> {
             ));
             // expand_dependency_atoms' owners are the ebuilds expand_cpv
             // selected (their plain atoms and their || ( ) choices alike).
-            let parent = ConflictParent::Package(PackageInstance {
-                cpv: cpv.to_string(),
-                installed: false,
-            });
+            let owner = PackageInstance::available(cpv);
+            let parent = ConflictParent::Package(owner.clone());
             let expanded = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
@@ -11140,40 +11155,16 @@ impl GraphBuilder<'_> {
             );
             self.expansion_path.pop();
             pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
-            if let Err(failure) = expanded {
-                self.deferred = outer;
-                self.note_dependency_failure(cpv, dependency, &failure, false);
-                return Err(failure);
-            }
-            let edge_child = match edge_child {
-                Some(target) if dependency.child.is_none() && !self.selected.contains(&target) => {
-                    self.selected_match(&dependency.atom).or(Some(target))
+            let child = match expanded {
+                Ok(child) => child,
+                Err(failure) => {
+                    self.deferred = outer;
+                    self.note_dependency_failure(cpv, dependency, &failure, false);
+                    return Err(failure);
                 }
-                edge_child => edge_child,
             };
-            if let Some(dep_cpv) = edge_child {
-                let direct_runtime_self = dep_cpv == cpv
-                    && !dependency.priority_kind().is_build()
-                    && dependency.atom.category != "virtual";
-                if !direct_runtime_self {
-                    let satisfied = self.installed_satisfies(&dependency.atom, &dep_cpv);
-                    self.add_edge(
-                        cpv.to_string(),
-                        dep_cpv,
-                        DependencyPriority {
-                            kind: dependency.priority_kind(),
-                            satisfied,
-                            // buildtime_slot_op / runtime_slot_op: `if
-                            // atom.slot_operator == "="` (depgraph.py:4553-4557).
-                            slot_operator: dependency.atom.slot_operator() == Some("="),
-                        },
-                    );
-                }
-            }
-            if let Some(child) =
-                self.record_ordering_child(cpv, dependency.priority_kind(), &dependency.atom)
-            {
-                self.record_child_kind(cpv, dependency, child);
+            if let Some(child) = child {
+                self.record_dependency_edge(&owner, dependency, child);
             }
         }
         self.deferred = outer;
@@ -11521,9 +11512,11 @@ impl GraphBuilder<'_> {
                 visible.insert((cpv, false));
             }
         }
-        let kept_roots = self.roots.iter().filter(|cpv| {
-            !self.selected.contains(*cpv) && self.resolver.installed.metadata(cpv).is_some()
-        });
+        let kept_roots = self
+            .roots
+            .iter()
+            .filter(|root| root.installed && !self.selected.contains(&root.cpv))
+            .map(|root| &root.cpv);
         for cpv in self.expanded_installed.keys().chain(kept_roots) {
             if self.resolver.package_matches_with_own_use(atom, cpv, true) {
                 visible.insert((cpv.clone(), true));
@@ -11695,10 +11688,8 @@ impl GraphBuilder<'_> {
             if dependency.blocker.is_some() {
                 continue;
             }
-            let parent = ConflictParent::Package(PackageInstance {
-                cpv: installed_cpv.clone(),
-                installed: true,
-            });
+            let owner = PackageInstance::installed(installed_cpv.clone());
+            let parent = ConflictParent::Package(owner.clone());
             let first_choice = self.trace.versions.len();
             let expanded = self.expand_atom(
                 &dependency.atom,
@@ -11728,30 +11719,29 @@ impl GraphBuilder<'_> {
             {
                 continue;
             }
-            if let Err(failure) = expanded {
-                // Portage's _add_dep records "missing dependency" backtrack
-                // info for the installed parent too (runtime_pkg_mask then
-                // masks that installed instance), and _show_unsatisfied_dep
-                // names it in the chain as `[installed]`. Its branch for a
-                // parent already in runtime_pkg_mask (`if
-                // dep.parent.installed and dep.parent in
-                // self._dynamic_config._runtime_pkg_mask and not
-                // any(self._iter_match_pkgs_any(...))`: the dependency goes to
-                // `_initially_unsatisfied_deps`, depgraph.py:3478-3486) is not
-                // reached: a runtime-masked installed package is left out of
-                // the installed db this pass selects from, so its
-                // dependencies are never walked here, and `_complete_graph`
-                // walks the ones it adds with `allow_unsatisfied=True`.
-                self.deferred = outer;
-                self.note_dependency_failure(&installed_cpv, dependency, &failure, true);
-                return Err(failure);
-            }
-            if let Some(child) = self.record_ordering_child(
-                &installed_cpv,
-                dependency.priority_kind(),
-                &dependency.atom,
-            ) {
-                self.record_child_kind(&installed_cpv, dependency, child);
+            let child = match expanded {
+                Ok(child) => child,
+                Err(failure) => {
+                    // Portage's _add_dep records "missing dependency" backtrack
+                    // info for the installed parent too (runtime_pkg_mask then
+                    // masks that installed instance), and _show_unsatisfied_dep
+                    // names it in the chain as `[installed]`. Its branch for a
+                    // parent already in runtime_pkg_mask (`if
+                    // dep.parent.installed and dep.parent in
+                    // self._dynamic_config._runtime_pkg_mask and not
+                    // any(self._iter_match_pkgs_any(...))`: the dependency goes to
+                    // `_initially_unsatisfied_deps`, depgraph.py:3478-3486) is not
+                    // reached: a runtime-masked installed package is left out of
+                    // the installed db this pass selects from, so its
+                    // dependencies are never walked here, and `_complete_graph`
+                    // walks the ones it adds with `allow_unsatisfied=True`.
+                    self.deferred = outer;
+                    self.note_dependency_failure(&installed_cpv, dependency, &failure, true);
+                    return Err(failure);
+                }
+            };
+            if let Some(child) = child {
+                self.record_dependency_edge(&owner, dependency, child);
             }
         }
         self.deferred = outer;
@@ -11872,8 +11862,8 @@ impl GraphBuilder<'_> {
         if let Some(provider) = self.selected_soname_provider(&atom)? {
             self.record_constraint(&provider, ProviderConstraint::Soname(atom));
             self.add_edge(
-                owner,
-                provider,
+                PackageInstance::available(owner),
+                PackageInstance::available(provider),
                 DependencyPriority {
                     kind: DependencyKind::Rdepend,
                     satisfied: false,
@@ -11896,8 +11886,8 @@ impl GraphBuilder<'_> {
         };
         self.record_constraint(&provider, ProviderConstraint::Soname(atom));
         self.add_edge(
-            owner,
-            provider.clone(),
+            PackageInstance::available(owner),
+            PackageInstance::available(provider.clone()),
             DependencyPriority {
                 kind: DependencyKind::Rdepend,
                 satisfied: false,
@@ -12115,8 +12105,8 @@ impl GraphBuilder<'_> {
             }
             self.expand_cpv(&rebuild_cpv, false, 0)?;
             self.add_edge(
-                rebuild_cpv,
-                trigger.clone(),
+                PackageInstance::available(rebuild_cpv),
+                PackageInstance::available(trigger.clone()),
                 DependencyPriority {
                     kind: DependencyKind::Bdepend,
                     satisfied: false,
@@ -13372,7 +13362,7 @@ impl GraphBuilder<'_> {
         tasks: &[UninstallTask],
     ) -> Result<Serialized, SerializeFailure> {
         let SerializeGraph {
-            ordering: OrderingGraph { nomerge, edges, .. },
+            ordering: OrderingGraph { edges, .. },
             insertion,
             nodes,
             built,
@@ -13387,16 +13377,9 @@ impl GraphBuilder<'_> {
                 tree_mode: self.resolver.params.tree_mode,
                 cross: self.resolver.params.cross_root,
                 built,
-                nomerge,
                 hashes,
             },
         )
-        .map(|mut serialized| {
-            serialized
-                .steps
-                .retain(|step| !matches!(step, OrderStep::Package(cpv) if nomerge.contains(cpv)));
-            serialized
-        })
     }
 
     /// The graph `_serialize_tasks` orders and what it reads about each
@@ -13412,25 +13395,25 @@ impl GraphBuilder<'_> {
         let ordering = self.ordering_graph_in(complete_mode);
         let insertion =
             self.serialization_order(&ordering.nomerge, &ordering.edges, &ordering.complete);
-        let mut nodes = self.selected.clone();
-        nodes.extend(ordering.nomerge.iter().cloned());
-        let built: BTreeSet<String> = ordering
-            .nomerge
+        let nodes: BTreeSet<GraphNode> = self.ordering_nodes(&ordering.nomerge).collect();
+        // The built packages: the nomerge nodes and the selected binary
+        // packages.
+        let built: BTreeSet<GraphNode> = nodes
             .iter()
+            .filter(|node| {
+                node.installed
+                    || self
+                        .resolver
+                        .available
+                        .metadata(&node.cpv)
+                        .is_some_and(PackageMetadata::is_binary)
+            })
             .cloned()
-            .chain(
-                self.selected
-                    .iter()
-                    .filter(|cpv| {
-                        self.resolver
-                            .available
-                            .metadata(cpv)
-                            .is_some_and(PackageMetadata::is_binary)
-                    })
-                    .cloned(),
-            )
             .collect();
-        let hashes = self.package_hashes(&nodes, &ordering.nomerge);
+        let hashes = nodes
+            .iter()
+            .map(|node| (node.clone(), self.resolver.package_hash(node)))
+            .collect();
         SerializeGraph {
             ordering,
             insertion,
@@ -13440,48 +13423,6 @@ impl GraphBuilder<'_> {
         }
     }
 
-    /// `Package.__hash__` of each node: `hash(_hash_key)`, where
-    /// Package._gen_hash_key (Package.py:276-325) builds `(type_name,
-    /// root_config.root, cpv, operation, ...)` followed by the repository
-    /// for an ebuild and the type name for an installed package. A binary
-    /// package's key ends with its build id, file size, build time and mtime
-    /// instead, which the binary db here does not carry, so its stand-in key
-    /// ends with the type name like an installed one.
-    fn package_hashes(
-        &self,
-        nodes: &BTreeSet<String>,
-        nomerge: &BTreeSet<String>,
-    ) -> BTreeMap<String, i64> {
-        use crate::pyset::{str_hash, tuple_hash};
-        let root = str_hash(&self.resolver.params.eroot);
-        nodes
-            .iter()
-            .map(|cpv| {
-                let (type_name, operation, repo) = if nomerge.contains(cpv) {
-                    ("installed", "nomerge", "installed".to_string())
-                } else {
-                    let metadata = self.resolver.available.metadata(cpv);
-                    if metadata.is_some_and(PackageMetadata::is_binary) {
-                        ("binary", "merge", "binary".to_string())
-                    } else {
-                        let repo = metadata
-                            .and_then(|metadata| metadata.repo.clone())
-                            .unwrap_or_default();
-                        ("ebuild", "merge", repo)
-                    }
-                };
-                let hash = tuple_hash(&[
-                    str_hash(type_name),
-                    root,
-                    str_hash(cpv),
-                    str_hash(operation),
-                    str_hash(&repo),
-                ]);
-                (cpv.clone(), hash)
-            })
-            .collect()
-    }
-
     /// The order in which Portage's digraph first meets each package, which
     /// is the order `digraph.leaf_nodes` (and so `_serialize_tasks`) lists
     /// ready packages in. `depgraph._resolve` adds every argument's package
@@ -13489,14 +13430,14 @@ impl GraphBuilder<'_> {
     /// stack (last in, first out) and `_add_pkg_deps` adds the popped
     /// package's dependencies in RDEPEND, PDEPEND, DEPEND, BDEPEND order,
     /// pushing each package it meets for the first time.
-    fn digraph_insertion_order(&self) -> BTreeMap<String, usize> {
+    fn digraph_insertion_order(&self) -> BTreeMap<GraphNode, usize> {
         self.dep_stack_walk().order
     }
 
     /// The order `_create_graph` pops packages off `_dep_stack` (and so
     /// runs their `_add_pkg_deps`, which records their blockers in
     /// `_blocker_parents`).
-    fn dep_stack_pop_order(&self) -> BTreeMap<String, usize> {
+    fn dep_stack_pop_order(&self) -> BTreeMap<GraphNode, usize> {
         self.dep_stack_walk().popped
     }
 
@@ -13508,12 +13449,16 @@ impl GraphBuilder<'_> {
     /// list the parents in that order. `_set_nodes` holds the packages the
     /// arguments selected: `_add_pkg` adds a package to it when
     /// `_iter_atoms_for_pkg` yields an argument atom for it.
+    ///
+    /// [`DisplayGraph`] names nodes by cpv, so the installed instance and
+    /// the merge of one cpv share an entry there.
     fn display_graph(&self, nomerge: &BTreeSet<String>) -> DisplayGraph {
         let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
         let walk = self.dep_stack_walk();
         let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (owner, child) in walk.edges {
+            let (owner, child) = (owner.cpv, child.cpv);
             if owner == child || !in_graph(&owner) || !in_graph(&child) {
                 continue;
             }
@@ -13529,10 +13474,12 @@ impl GraphBuilder<'_> {
         let mut nodes: Vec<(usize, String)> = walk
             .order
             .into_iter()
-            .filter(|(cpv, _)| in_graph(cpv))
-            .map(|(cpv, index)| (index, cpv))
+            .filter(|(node, _)| in_graph(&node.cpv))
+            .map(|(node, index)| (index, node.cpv))
             .collect();
         nodes.sort();
+        let mut listed: BTreeSet<String> = BTreeSet::new();
+        nodes.retain(|(_, cpv)| listed.insert(cpv.clone()));
         let mut upgrade_blockers: Vec<(String, String, String)> = Vec::new();
         let mut owners: Vec<&String> = Vec::new();
         for (_, owner, owner_installed) in &self.blockers {
@@ -13552,7 +13499,7 @@ impl GraphBuilder<'_> {
             children,
             nodes: nodes.into_iter().map(|(_, cpv)| cpv).collect(),
             installed: nomerge.clone(),
-            set_nodes: self.roots.iter().cloned().collect(),
+            set_nodes: self.roots.iter().map(|root| root.cpv.clone()).collect(),
             upgrade_blockers,
         }
     }
@@ -13562,8 +13509,8 @@ impl GraphBuilder<'_> {
     /// they join the digraph.
     fn dep_stack_walk(&self) -> DepStackWalk {
         let kind_rank = dependency_kind_rank;
-        let mut order: BTreeMap<String, usize> = BTreeMap::new();
-        let mut stack: Vec<String> = Vec::new();
+        let mut order: BTreeMap<GraphNode, usize> = BTreeMap::new();
+        let mut stack: Vec<GraphNode> = Vec::new();
         // Under --onlydeps an argument's package is a nomerge node of its
         // own (`Dependency(..., onlydeps=onlydeps)`, depgraph.py:5505-5516;
         // `operation = "nomerge"`, Package.py:288-291): the merge node of
@@ -13571,7 +13518,7 @@ impl GraphBuilder<'_> {
         // (see `onlydeps_node`), so the argument does not take its place in
         // the insertion order.
         let onlydeps = self.resolver.params.onlydeps;
-        let mut root_seen: BTreeSet<&String> = BTreeSet::new();
+        let mut root_seen: BTreeSet<&GraphNode> = BTreeSet::new();
         for root in &self.roots {
             if onlydeps {
                 if root_seen.insert(root) {
@@ -13589,14 +13536,14 @@ impl GraphBuilder<'_> {
         // (_queue_disjunctive_deps) instead of adding them right away, one
         // entry per dependency string (_queue_disjunction), whose chosen
         // packages _add_pkg_dep_string adds (and pushes) together.
-        let mut disjunctions: Vec<(String, Vec<&String>)> = Vec::new();
-        let mut popped: BTreeMap<String, usize> = BTreeMap::new();
-        let mut edges: Vec<(String, String)> = Vec::new();
+        let mut disjunctions: Vec<(GraphNode, Vec<&GraphNode>)> = Vec::new();
+        let mut popped: BTreeMap<GraphNode, usize> = BTreeMap::new();
+        let mut edges: Vec<(GraphNode, GraphNode)> = Vec::new();
         loop {
             while let Some(node) = stack.pop() {
                 let next = popped.len();
                 popped.entry(node.clone()).or_insert(next);
-                let mut children: Vec<&(DependencyKind, String)> =
+                let mut children: Vec<&(DependencyKind, GraphNode)> =
                     self.children.get(&node).into_iter().flatten().collect();
                 children.sort_by_key(|(kind, _)| kind_rank(*kind));
                 let mut entry_kind = None;
@@ -13635,15 +13582,16 @@ impl GraphBuilder<'_> {
         // Packages added outside dependency expansion (rebuilds and the
         // like) follow, in the order they were selected.
         for cpv in &self.trace.selected {
-            if !order.contains_key(cpv) {
-                order.insert(cpv.clone(), order.len());
+            let node = PackageInstance::available(cpv.clone());
+            if !order.contains_key(&node) {
+                order.insert(node.clone(), order.len());
             }
-            if popped.contains_key(cpv) {
+            if popped.contains_key(&node) {
                 continue;
             }
-            popped.insert(cpv.clone(), popped.len());
-            for (_, child) in self.children.get(cpv).into_iter().flatten() {
-                edges.push((cpv.clone(), child.clone()));
+            popped.insert(node.clone(), popped.len());
+            for (_, child) in self.children.get(&node).into_iter().flatten() {
+                edges.push((node.clone(), child.clone()));
             }
         }
         DepStackWalk {
@@ -13716,14 +13664,17 @@ impl GraphBuilder<'_> {
                 && self.resolver.installed.metadata(cpv).is_some()
                 && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
         };
-        let mut inserted: Vec<(String, usize)> =
-            self.digraph_insertion_order().into_iter().collect();
+        let mut inserted: Vec<(GraphNode, usize)> = self
+            .digraph_insertion_order()
+            .into_iter()
+            .filter(|(node, _)| node.installed)
+            .collect();
         inserted.sort_by_key(|(_, index)| *index);
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut nodes: Vec<String> = Vec::new();
         for cpv in inserted
             .into_iter()
-            .map(|(cpv, _)| cpv)
+            .map(|(node, _)| node.cpv)
             .chain(self.expanded_installed.keys().cloned())
         {
             let in_conflict = with_conflicts
@@ -14099,7 +14050,12 @@ impl GraphBuilder<'_> {
                                     unevaluated: unevaluated.clone(),
                                 },
                             ));
-                            walk.edges.push((cpv.clone(), child.clone(), *kind, true));
+                            walk.edges.push((
+                                cpv.clone(),
+                                PackageInstance::installed(child.clone()),
+                                *kind,
+                                true,
+                            ));
                             if seen.insert(child.clone()) {
                                 walk.nodes.push(child.clone());
                                 stack.push(child.clone());
@@ -14147,7 +14103,7 @@ impl GraphBuilder<'_> {
                     let satisfied = *satisfied
                         .get_or_init(|| !self.resolver.installed_matches(atom).is_empty());
                     walk.edges
-                        .push((cpv.clone(), child.clone(), *kind, satisfied));
+                        .push((cpv.clone(), instance(&child), *kind, satisfied));
                     if node && seen.insert(child.clone()) {
                         walk.nodes.push(child.clone());
                         stack.push(child);
@@ -14335,7 +14291,7 @@ impl GraphBuilder<'_> {
         existing: &PackageInstance,
         candidate: &str,
         replacement_parent: Option<&str>,
-        walk_edges: &[(String, String, DependencyKind, bool)],
+        walk_edges: &[(String, GraphNode, DependencyKind, bool)],
         complete: bool,
     ) -> bool {
         let built_slot_operator =
@@ -14383,15 +14339,14 @@ impl GraphBuilder<'_> {
                     // `digraph.has_edge(child, parent)` (util/digraph.py:115-122),
                     // so the edge is existing_pkg's dependency on the parent,
                     // which `_add_pkg` recorded in the parent's `_parent_atoms`.
-                    if walk_edges
+                    if walk_edges.iter().any(|(owner, child, _, _)| {
+                        existing.installed && *owner == existing.cpv && child == parent
+                    }) || self
+                        .trace
+                        .tracker
+                        .parent_atoms(parent)
                         .iter()
-                        .any(|(owner, child, _, _)| *owner == existing.cpv && *child == parent.cpv)
-                        || self
-                            .trace
-                            .tracker
-                            .parent_atoms(parent)
-                            .iter()
-                            .any(|other| other.parent == ConflictParent::Package(existing.clone()))
+                        .any(|other| other.parent == ConflictParent::Package(existing.clone()))
                     {
                         continue;
                     }
@@ -15344,17 +15299,13 @@ impl GraphBuilder<'_> {
             }
             for child in self
                 .edges
-                .get(&reinst_pkg.cpv)
+                .get(&reinst_pkg)
                 .into_iter()
                 .flat_map(|children| children.keys())
             {
-                if !self.selected.contains(child) {
+                if child.installed || !self.selected.contains(&child.cpv) {
                     continue;
                 }
-                let child = PackageInstance {
-                    cpv: child.clone(),
-                    installed: false,
-                };
                 let child_slot = package_slot_key(self.resolver.available, &child.cpv);
                 for atom in &built_slot_op_atoms {
                     // "simply use atom.cp and atom.slot for matching"
@@ -15662,8 +15613,9 @@ impl GraphBuilder<'_> {
     /// nomerge node, and `_serialize_tasks` ("Prune any root nodes that are
     /// irrelevant") removes only nomerge nodes that are root nodes, so those
     /// with a parent stay and order that parent after their own
-    /// dependencies. The edges to and from them are added here (as
-    /// satisfied, so cycle breaking may drop them).
+    /// dependencies. Each edge is the one `_add_pkg` recorded to the node the
+    /// dependency selected (`record_dependency_edge`), so an installed
+    /// package and the ebuild of the same cpv are separate nodes.
     /// `complete_mode` adds what `_complete_graph` adds in complete mode.
     fn ordering_graph_in(&self, complete_mode: bool) -> OrderingGraph {
         // An installed package a selected package replaces in its slot is
@@ -15688,23 +15640,27 @@ impl GraphBuilder<'_> {
             .map(|package| package.cpv)
             .collect();
         let keeps = |cpv: &String| {
-            !self.selected.contains(cpv)
-                && self.resolver.installed.metadata(cpv).is_some()
+            self.resolver.installed.metadata(cpv).is_some()
                 && (conflict_instances.contains(cpv)
                     || !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv)))
         };
         let mut nomerge: BTreeSet<String> = BTreeSet::new();
-        let mut stack: Vec<&String> = Vec::new();
-        for owner in &self.selected {
+        let mut stack: Vec<&GraphNode> = Vec::new();
+        let selected_nodes: Vec<GraphNode> = self
+            .selected
+            .iter()
+            .map(|cpv| PackageInstance::available(cpv.clone()))
+            .collect();
+        for owner in &selected_nodes {
             for (_, child) in self.children.get(owner).into_iter().flatten() {
-                if keeps(child) && nomerge.insert(child.clone()) {
+                if child.installed && keeps(&child.cpv) && nomerge.insert(child.cpv.clone()) {
                     stack.push(child);
                 }
             }
         }
         while let Some(node) = stack.pop() {
             for (_, child) in self.children.get(node).into_iter().flatten() {
-                if keeps(child) && nomerge.insert(child.clone()) {
+                if child.installed && keeps(&child.cpv) && nomerge.insert(child.cpv.clone()) {
                     stack.push(child);
                 }
             }
@@ -15715,28 +15671,6 @@ impl GraphBuilder<'_> {
         let main_installed = self.main_graph_installed();
         nomerge.extend(main_installed.into_iter().filter(|cpv| keeps(cpv)));
         let mut edges = self.edges.clone();
-        for (owner, children) in &self.children {
-            let owner_in_graph = self.selected.contains(owner) || nomerge.contains(owner);
-            if !owner_in_graph {
-                continue;
-            }
-            for (kind, child) in children {
-                let touches_nomerge = nomerge.contains(owner) || nomerge.contains(child);
-                if !touches_nomerge || child == owner {
-                    continue;
-                }
-                edges
-                    .entry(owner.clone())
-                    .or_default()
-                    .entry(child.clone())
-                    .or_default()
-                    .insert(DependencyPriority {
-                        kind: *kind,
-                        satisfied: true,
-                        slot_operator: false,
-                    });
-            }
-        }
         let (complete, complete_parent_atoms) = if complete_mode {
             self.add_complete_mode_nodes(&mut nomerge, &mut edges, &keeps)
         } else {
@@ -15748,6 +15682,16 @@ impl GraphBuilder<'_> {
             edges,
             complete,
             complete_parent_atoms,
+        }
+    }
+
+    /// Whether `node` is in the digraph `_serialize_tasks` orders: a
+    /// selected merge, or one of the installed `nomerge` nodes.
+    fn in_ordering_graph(&self, node: &GraphNode, nomerge: &BTreeSet<String>) -> bool {
+        if node.installed {
+            nomerge.contains(&node.cpv)
+        } else {
+            self.selected.contains(&node.cpv)
         }
     }
 
@@ -15774,7 +15718,12 @@ impl GraphBuilder<'_> {
     ) {
         let insertion = self.digraph_insertion_order();
         let mut main: Vec<String> = nomerge.iter().cloned().collect();
-        main.sort_by_key(|cpv| insertion.get(cpv).copied().unwrap_or(usize::MAX));
+        main.sort_by_key(|cpv| {
+            insertion
+                .get(&PackageInstance::installed(cpv.clone()))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
         let walk = self.complete_mode_walk(&main);
         let parent_atoms = walk.parent_atoms;
         let mut added: Vec<String> = Vec::new();
@@ -15784,8 +15733,11 @@ impl GraphBuilder<'_> {
             }
         }
         for (owner, child, kind, satisfied) in walk.edges {
-            let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
-            if owner == child || !nomerge.contains(&owner) || !in_graph(&child) {
+            let owner = PackageInstance::installed(owner);
+            if owner == child
+                || !nomerge.contains(&owner.cpv)
+                || !self.in_ordering_graph(&child, nomerge)
+            {
                 continue;
             }
             edges
@@ -15810,17 +15762,14 @@ impl GraphBuilder<'_> {
     /// root is installed. An installed package stays only while a merge or a
     /// remaining installed package (e.g. one in a cycle) depends on it.
     fn prune_installed_roots(&self, nomerge: &mut BTreeSet<String>, edges: &DependencyEdges) {
-        let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
+        let installed_child = |owner: &GraphNode, child: &GraphNode| {
+            child != owner && child.installed && nomerge.contains(&child.cpv)
+        };
         let mut parents: BTreeMap<String, usize> = BTreeMap::new();
-        for owner in self.selected.iter().chain(nomerge.iter()) {
-            for child in edges
-                .get(owner)
-                .into_iter()
-                .flatten()
-                .map(|(child, _)| child)
-            {
-                if child != owner && in_graph(child) {
-                    *parents.entry(child.clone()).or_default() += 1;
+        for owner in self.ordering_nodes(nomerge) {
+            for child in edges.get(&owner).into_iter().flat_map(BTreeMap::keys) {
+                if installed_child(&owner, child) {
+                    *parents.entry(child.cpv.clone()).or_default() += 1;
                 }
             }
         }
@@ -15834,19 +15783,15 @@ impl GraphBuilder<'_> {
             if !removed.insert(root.clone()) {
                 continue;
             }
-            for child in edges
-                .get(&root)
-                .into_iter()
-                .flatten()
-                .map(|(child, _)| child)
-            {
-                if *child == root || !nomerge.contains(child) || removed.contains(child) {
+            let owner = PackageInstance::installed(root);
+            for child in edges.get(&owner).into_iter().flat_map(BTreeMap::keys) {
+                if !installed_child(&owner, child) || removed.contains(&child.cpv) {
                     continue;
                 }
-                if let Some(count) = parents.get_mut(child) {
+                if let Some(count) = parents.get_mut(&child.cpv) {
                     *count -= 1;
                     if *count == 0 {
-                        roots.push(child.clone());
+                        roots.push(child.cpv.clone());
                     }
                 }
             }
@@ -15865,7 +15810,7 @@ impl GraphBuilder<'_> {
         &self,
         nomerge: &BTreeSet<String>,
         edges: &DependencyEdges,
-    ) -> BTreeSet<String> {
+    ) -> BTreeSet<GraphNode> {
         let atoms: Vec<Atom> = self
             .resolver
             .params
@@ -15873,23 +15818,18 @@ impl GraphBuilder<'_> {
             .iter()
             .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
             .collect();
-        let db_of = |cpv: &String| {
-            if nomerge.contains(cpv) {
-                self.resolver.installed
-            } else {
-                self.resolver.available
-            }
-        };
-        let mut stack: Vec<String> = self
-            .selected
-            .iter()
-            .chain(nomerge)
-            .filter(|cpv| {
+        let mut stack: Vec<GraphNode> = self
+            .ordering_nodes(nomerge)
+            .filter(|node| {
+                let db = if node.installed {
+                    self.resolver.installed
+                } else {
+                    self.resolver.available
+                };
                 atoms
                     .iter()
-                    .any(|atom| package_matches_atom(db_of(cpv), cpv, atom))
+                    .any(|atom| package_matches_atom(db, &node.cpv, atom))
             })
-            .cloned()
             .collect();
         let mut deep = BTreeSet::new();
         while let Some(node) = stack.pop() {
@@ -15902,13 +15842,29 @@ impl GraphBuilder<'_> {
                         priority.kind,
                         DependencyKind::Rdepend | DependencyKind::Pdepend
                     )
-                }) && (self.selected.contains(child) || nomerge.contains(child))
+                }) && self.in_ordering_graph(child, nomerge)
                 {
                     stack.push(child.clone());
                 }
             }
         }
         deep
+    }
+
+    /// The nodes of the digraph `_serialize_tasks` orders: the selected
+    /// merges, then the installed `nomerge` nodes.
+    fn ordering_nodes<'b>(
+        &'b self,
+        nomerge: &'b BTreeSet<String>,
+    ) -> impl Iterator<Item = GraphNode> + 'b {
+        self.selected
+            .iter()
+            .map(|cpv| PackageInstance::available(cpv.clone()))
+            .chain(
+                nomerge
+                    .iter()
+                    .map(|cpv| PackageInstance::installed(cpv.clone())),
+            )
     }
 
     /// The order `_serialize_tasks` lists ready packages in: before
@@ -15922,67 +15878,44 @@ impl GraphBuilder<'_> {
         nomerge: &BTreeSet<String>,
         edges: &DependencyEdges,
         complete: &[String],
-    ) -> BTreeMap<String, usize> {
-        let insertion = self.digraph_insertion_order();
-        // Parents in the graph: the selected packages that depend on it and
-        // the installed (nomerge) packages that do (argument nodes are pruned
-        // as root nodes before the count).
-        let mut parents: BTreeMap<&str, usize> = BTreeMap::new();
-        for (owner, dependencies) in &self.edges {
-            if !self.selected.contains(owner) {
-                continue;
-            }
-            for dependency in dependencies.keys() {
+    ) -> BTreeMap<GraphNode, usize> {
+        // Parents in the graph: the merges and the installed (nomerge)
+        // packages that depend on a node (argument nodes are pruned as root
+        // nodes before the count).
+        let mut parents: BTreeMap<&GraphNode, usize> = BTreeMap::new();
+        let owners: Vec<GraphNode> = self.ordering_nodes(nomerge).collect();
+        for owner in &owners {
+            for dependency in edges.get(owner).into_iter().flat_map(BTreeMap::keys) {
                 if dependency != owner {
-                    *parents.entry(dependency.as_str()).or_default() += 1;
-                }
-            }
-        }
-        // The installed parents: their traversed dependencies, and the
-        // edges complete mode records from them (`ordering_graph`).
-        for owner in nomerge {
-            let children = self
-                .children
-                .get(owner)
-                .into_iter()
-                .flatten()
-                .map(|(_, child)| child)
-                .chain(
-                    edges
-                        .get(owner)
-                        .into_iter()
-                        .flat_map(|children| children.keys()),
-                );
-            let mut counted: BTreeSet<&str> = BTreeSet::new();
-            for child in children {
-                if child != owner && counted.insert(child.as_str()) {
-                    *parents.entry(child.as_str()).or_default() += 1;
+                    *parents.entry(dependency).or_default() += 1;
                 }
             }
         }
         let deep_system = self.deep_system_runtime_deps(nomerge, edges);
         // The packages complete mode adds join the digraph after every node
         // of the main graph, in the order `complete_mode_walk` meets them.
-        let mut insertion = insertion;
+        let mut insertion = self.digraph_insertion_order();
         let next = insertion.values().max().map_or(0, |last| last + 1);
         for (offset, cpv) in complete.iter().enumerate() {
-            insertion.insert(cpv.clone(), next + offset);
+            insertion.insert(PackageInstance::installed(cpv.clone()), next + offset);
         }
-        let mut nodes: Vec<(&String, usize)> =
-            insertion.iter().map(|(cpv, index)| (cpv, *index)).collect();
+        let mut nodes: Vec<(&GraphNode, usize)> = insertion
+            .iter()
+            .map(|(node, index)| (node, *index))
+            .collect();
         // cmp_merge_preference (depgraph.py:9330-9348): deep system runtime
         // dependencies first, then more parents first.
-        nodes.sort_by_key(|(cpv, index)| {
+        nodes.sort_by_key(|(node, index)| {
             (
-                !deep_system.contains(*cpv),
-                std::cmp::Reverse(parents.get(cpv.as_str()).copied().unwrap_or(0)),
+                !deep_system.contains(*node),
+                std::cmp::Reverse(parents.get(node).copied().unwrap_or(0)),
                 *index,
             )
         });
         nodes
             .into_iter()
             .enumerate()
-            .map(|(rank, (cpv, _))| (cpv.clone(), rank))
+            .map(|(rank, (node, _))| (node.clone(), rank))
             .collect()
     }
 
@@ -16010,9 +15943,13 @@ impl GraphBuilder<'_> {
             // when _create_graph pops it off _dep_stack, and
             // _validate_blockers adds those of the other installed packages
             // after that; it creates the uninstall tasks in that order.
+            let owner_node = PackageInstance {
+                cpv: owner.clone(),
+                installed: *owner_installed,
+            };
             let blocker_order = (
                 *owner_installed,
-                popped.get(owner).copied().unwrap_or(usize::MAX),
+                popped.get(&owner_node).copied().unwrap_or(usize::MAX),
             );
             // Portage's _validate_blockers: an installed (nomerge) package
             // blocking a package selected for merge is uninstalled once the
@@ -16543,8 +16480,9 @@ impl GraphBuilder<'_> {
         essential: bool,
         blocker_owners: &[String],
     ) -> Option<Refusal> {
+        let node = PackageInstance::installed(installed);
         let in_graph = self.children.iter().any(|(owner, children)| {
-            owner != installed && children.iter().any(|(_, child)| child == installed)
+            *owner != node && children.iter().any(|(_, child)| *child == node)
         }) || self
             .argument_atoms
             .iter()
@@ -17137,6 +17075,21 @@ impl GraphBuilder<'_> {
             .collect();
 
         let final_db = self.final_package_db();
+        // `PackageTrackerDbapiWrapper.match` (package_tracker.py:230-258)
+        // also yields the installed packages `_add_pkg` put in the graph
+        // (`_cp_pkg_map`), next to the merge of their slot in a slot
+        // conflict, which `final_db` (one package per cpv) leaves out.
+        let mut tracked_installed = PackageDb::new();
+        for candidate in self.resolver.vardb.shared_candidates() {
+            if self
+                .trace
+                .tracker
+                .contains(&PackageInstance::installed(candidate.identity.cpv.as_str()))
+            {
+                tracked_installed.insert_shared(std::sync::Arc::clone(candidate));
+            }
+        }
+        let graph_dbs = [final_db.as_ref(), &tracked_installed];
 
         for dependent in retained {
             // _complete_graph reads installed packages through the
@@ -17171,11 +17124,11 @@ impl GraphBuilder<'_> {
                     .map_err(|error| ResolveFailure::InvalidDependency(error.to_string()))?;
                 let satisfied_before = dependency_nodes_satisfied(
                     &reduced,
-                    self.resolver.installed,
+                    &[self.resolver.installed],
                     BlockerTruth::AtomAbsent,
                 )?;
                 if satisfied_before
-                    && !dependency_nodes_satisfied(&reduced, &final_db, BlockerTruth::AtomAbsent)?
+                    && !dependency_nodes_satisfied(&reduced, &graph_dbs, BlockerTruth::AtomAbsent)?
                 {
                     return Err(ResolveFailure::CompleteGraphBreakage {
                         dependent,
@@ -17443,14 +17396,13 @@ impl GraphBuilder<'_> {
     fn onlydeps_node(&self, cpv: &str) -> bool {
         // Any package's dependency, an installed one's too, selects the
         // merge node (`onlydeps=dep.onlydeps`, False for a dependency).
+        let node = PackageInstance::available(cpv);
         self.resolver.params.onlydeps
-            && self.roots.iter().any(|root| root == cpv)
-            && !self.edges.iter().any(|(owner, dependencies)| {
-                owner != cpv && self.selected.contains(owner) && dependencies.contains_key(cpv)
-            })
-            && !self.children.iter().any(|(owner, children)| {
-                !self.selected.contains(owner) && children.iter().any(|(_, child)| child == cpv)
-            })
+            && self.roots.contains(&node)
+            && !self
+                .edges
+                .iter()
+                .any(|(owner, dependencies)| *owner != node && dependencies.contains_key(&node))
     }
 
     /// Portage's `_validate_blockers` takes the blockers of every installed
@@ -17674,7 +17626,7 @@ fn collect_dep_check_atoms(
                 };
                 let mut satisfied = None;
                 for choice in choices {
-                    if dependency_node_satisfied(choice, packages, BlockerTruth::Unsatisfied)? {
+                    if dependency_node_satisfied(choice, &[packages], BlockerTruth::Unsatisfied)? {
                         satisfied = Some(choice);
                         break;
                     }
@@ -17685,7 +17637,11 @@ fn collect_dep_check_atoms(
                     (None, _) => {
                         let mut chosen = choices.first();
                         for choice in choices {
-                            if dependency_node_satisfied(choice, packages, BlockerTruth::Ignored)? {
+                            if dependency_node_satisfied(
+                                choice,
+                                &[packages],
+                                BlockerTruth::Ignored,
+                            )? {
                                 chosen = Some(choice);
                                 break;
                             }
@@ -18546,9 +18502,11 @@ enum BlockerTruth {
 /// Evaluates a USE-reduced package dependency expression against a concrete
 /// package database. Sequences require every term; `||` groups require one
 /// complete branch. `blockers` says how a blocker counts.
+/// Whether `nodes` hold when an atom is satisfied by a match in any of
+/// `packages`.
 fn dependency_nodes_satisfied(
     nodes: &[Dep],
-    packages: &PackageDb,
+    packages: &[&PackageDb],
     blockers: BlockerTruth,
 ) -> Result<bool, ResolveFailure> {
     let mut iter = nodes.iter();
@@ -18581,7 +18539,7 @@ fn dependency_nodes_satisfied(
 
 fn dependency_node_satisfied(
     node: &Dep,
-    packages: &PackageDb,
+    packages: &[&PackageDb],
     blockers: BlockerTruth,
 ) -> Result<bool, ResolveFailure> {
     match node {
@@ -18594,7 +18552,9 @@ fn dependency_node_satisfied(
                     BlockerTruth::AtomAbsent => {}
                 }
             }
-            let matched = package_matches_atom_set(packages, &atom);
+            let matched = packages
+                .iter()
+                .any(|db| package_matches_atom_set(db, &atom));
             Ok(if blocker.is_some() { !matched } else { matched })
         }
         Dep::Group(inner) => dependency_nodes_satisfied(inner, packages, blockers),
@@ -18895,7 +18855,7 @@ fn ignore_levels() -> impl Iterator<Item = IgnoreLevel> {
 /// ignored), and `kept_children` counts, per node and level, the kept
 /// children still remaining, which is what `leaf_nodes` tests.
 struct OrderGraph<'a> {
-    names: Vec<&'a String>,
+    names: Vec<&'a GraphNode>,
     /// Each node's children among the nodes (a self edge included), in id
     /// order, with the mask of levels that keep the edge.
     children: Vec<Vec<(usize, u16)>>,
@@ -18915,23 +18875,25 @@ struct OrderGraph<'a> {
 
 impl<'a> OrderGraph<'a> {
     fn new(
-        nodes: &'a BTreeSet<String>,
+        nodes: &'a BTreeSet<GraphNode>,
         edges: &DependencyEdges,
         uninstalls: &'a [UninstallTask],
         inputs: &SerializeInputs<'_>,
     ) -> Self {
-        let names: Vec<&String> = nodes.iter().collect();
-        let ids: HashMap<&str, usize> = names
+        let names: Vec<&GraphNode> = nodes.iter().collect();
+        let ids: HashMap<&GraphNode, usize> = names
             .iter()
             .enumerate()
-            .map(|(id, cpv)| (cpv.as_str(), id))
+            .map(|(id, node)| (*node, id))
             .collect();
+        // The uninstall tasks' owners and replacements are merges.
+        let merge_id = |cpv: &String| ids.get(&PackageInstance::available(cpv.clone())).copied();
         let levels: Vec<IgnoreLevel> = ignore_levels().collect();
         let mut children: Vec<Vec<(usize, u16)>> = vec![Vec::new(); names.len()];
         let mut parents: Vec<Vec<(usize, u16)>> = vec![Vec::new(); names.len()];
         for (owner, owner_name) in names.iter().enumerate() {
             for (dependency, priorities) in edges.get(*owner_name).into_iter().flatten() {
-                let Some(&child) = ids.get(dependency.as_str()) else {
+                let Some(&child) = ids.get(dependency) else {
                     continue;
                 };
                 let mut mask = 0u16;
@@ -18968,20 +18930,11 @@ impl<'a> OrderGraph<'a> {
             .collect();
         let uninstall_owners = uninstalls
             .iter()
-            .map(|task| {
-                task.owners
-                    .iter()
-                    .filter_map(|owner| ids.get(owner.as_str()).copied())
-                    .collect()
-            })
+            .map(|task| task.owners.iter().filter_map(merge_id).collect())
             .collect();
         let uninstall_replacements = uninstalls
             .iter()
-            .map(|task| {
-                task.replaced_by
-                    .as_ref()
-                    .and_then(|cpv| ids.get(cpv.as_str()).copied())
-            })
+            .map(|task| task.replaced_by.as_ref().and_then(merge_id))
             .collect();
         Self {
             uninstall_replacements,
@@ -19156,8 +19109,8 @@ impl<'a> OrderGraph<'a> {
         best.map(|(index, _)| index)
     }
 
-    /// The remaining nodes, as cpvs.
-    fn remaining_names(&self) -> BTreeSet<String> {
+    /// The remaining nodes.
+    fn remaining_names(&self) -> BTreeSet<GraphNode> {
         (0..self.names.len())
             .filter(|id| self.remaining[*id])
             .map(|id| self.names[id].clone())
@@ -19167,7 +19120,7 @@ impl<'a> OrderGraph<'a> {
 
 /// The DepPriority of one of the owner's edges to a dependency.
 fn edge_priority(
-    owner: &str,
+    owner: &GraphNode,
     priority: &DependencyPriority,
     inputs: &SerializeInputs<'_>,
 ) -> EdgePriority {
@@ -19189,14 +19142,14 @@ fn edge_priority(
 struct SerializeGraph {
     ordering: OrderingGraph,
     /// See `GraphBuilder::serialization_order`.
-    insertion: BTreeMap<String, usize>,
+    insertion: BTreeMap<GraphNode, usize>,
     /// The selected packages and the nomerge nodes.
-    nodes: BTreeSet<String>,
+    nodes: BTreeSet<GraphNode>,
     /// The built packages: the nomerge nodes and the selected binary
     /// packages.
-    built: BTreeSet<String>,
-    /// See `GraphBuilder::package_hashes`.
-    hashes: BTreeMap<String, i64>,
+    built: BTreeSet<GraphNode>,
+    /// Each node's `Package.__hash__` (`Resolver::package_hash`).
+    hashes: BTreeMap<GraphNode, i64>,
 }
 
 /// What `_serialize_tasks` reads besides the graph: the order `leaf_nodes`
@@ -19204,13 +19157,11 @@ struct SerializeGraph {
 /// whether the root is cross, the built packages and each node's
 /// `Package.__hash__` (for the order Python iterates sets of nodes in).
 struct SerializeInputs<'a> {
-    insertion: &'a BTreeMap<String, usize>,
+    insertion: &'a BTreeMap<GraphNode, usize>,
     tree_mode: bool,
     cross: bool,
-    built: &'a BTreeSet<String>,
-    /// The installed (nomerge) nodes.
-    nomerge: &'a BTreeSet<String>,
-    hashes: &'a BTreeMap<String, i64>,
+    built: &'a BTreeSet<GraphNode>,
+    hashes: &'a BTreeMap<GraphNode, i64>,
 }
 
 /// Each node's place in the order `leaf_nodes` lists nodes in: by
@@ -19273,13 +19224,13 @@ impl NodeRanks {
 /// not ported: it needs sys-apps/portage installed in the running root, and
 /// diverge resolves only the configured root.
 fn topological_order(
-    nodes: &BTreeSet<String>,
+    nodes: &BTreeSet<GraphNode>,
     edges: &DependencyEdges,
     uninstalls: &[UninstallTask],
     inputs: &SerializeInputs<'_>,
 ) -> Result<Serialized, SerializeFailure> {
     if let Some(cycle) = virtual_runtime_cycle(nodes, edges) {
-        return Err(ResolveFailure::CircularDependency(cycle).into());
+        return Err(ResolveFailure::CircularDependency(cycle_cpvs(cycle)).into());
     }
     let mut graph = OrderGraph::new(nodes, edges, uninstalls, inputs);
     let ranks = NodeRanks::new(&graph, inputs);
@@ -19403,7 +19354,7 @@ fn topological_order(
                     mergeable.clone()
                 };
                 starts.sort_by(|left, right| {
-                    crate::version::cpv_cmp(graph.names[*left], graph.names[*right])
+                    crate::version::cpv_cmp(&graph.names[*left].cpv, &graph.names[*right].cpv)
                 });
                 let mut is_mergeable = vec![false; graph.names.len()];
                 for id in &mergeable {
@@ -19459,7 +19410,7 @@ fn topological_order(
         if selected.len() > 1
             && let Some(group) = &cycle_group
         {
-            selected = order_runtime_cycle(&graph, group, inputs, &ranks);
+            selected = order_runtime_cycle(&graph, group, &ranks);
         }
 
         if selected.is_empty() {
@@ -19515,7 +19466,7 @@ fn topological_order(
             let cycle = shortest_cycle(&graph.remaining_names(), edges)
                 .expect("a finite dependency graph without leaves contains a cycle");
             return Err(SerializeFailure {
-                failure: ResolveFailure::CircularDependency(cycle),
+                failure: ResolveFailure::CircularDependency(cycle_cpvs(cycle)),
                 blocked: None,
                 circular_dependency: Some(circular_dependency_feedback(&graph, inputs, &ranks)),
             });
@@ -19525,7 +19476,11 @@ fn topological_order(
         drop_satisfied = false;
         for id in selected {
             graph.remove(id);
-            let cpv = graph.names[id].clone();
+            // A nomerge node leaves the graph without a merge-list entry.
+            if graph.names[id].installed {
+                continue;
+            }
+            let cpv = graph.names[id].cpv.clone();
             emitted.push(OrderStep::Package(cpv.clone()));
             // "The package will be replaced by this one, so remove the
             // corresponding Uninstall task if necessary" (depgraph.py:
@@ -19579,11 +19534,11 @@ fn circular_dependency_feedback(
     let hashes: Vec<i64> = graph
         .names
         .iter()
-        .map(|cpv| inputs.hashes.get(*cpv).copied().unwrap_or_default())
+        .map(|node| inputs.hashes.get(*node).copied().unwrap_or_default())
         .collect();
     let node_of = |id: usize| CircularNode {
-        cpv: graph.names[id].clone(),
-        installed: inputs.nomerge.contains(graph.names[id]),
+        cpv: graph.names[id].cpv.clone(),
+        installed: graph.names[id].installed,
     };
     let mut recorded = CircularDependency::new();
     for &node in ranks.by_rank.iter().filter(|id| graph.remaining[**id]) {
@@ -19671,8 +19626,8 @@ fn find_smallest_cycle(
     ranks: &NodeRanks,
 ) -> (Option<BTreeSet<usize>>, IgnoreLevel) {
     starts.sort_by(|left, right| {
-        let (left_cp, left_version) = crate::version::split_cpv(graph.names[*left]);
-        let (right_cp, right_version) = crate::version::split_cpv(graph.names[*right]);
+        let (left_cp, left_version) = crate::version::split_cpv(&graph.names[*left].cpv);
+        let (right_cp, right_version) = crate::version::split_cpv(&graph.names[*right].cpv);
         left_cp
             .cmp(&right_cp)
             .then_with(|| match (left_version, right_version) {
@@ -19777,7 +19732,6 @@ fn medium_post_children(
 fn order_runtime_cycle(
     graph: &OrderGraph,
     group: &BTreeSet<usize>,
-    inputs: &SerializeInputs<'_>,
     ranks: &NodeRanks,
 ) -> Vec<usize> {
     let levels: Vec<IgnoreLevel> = (1..=PriorityRange::Normal.medium())
@@ -19815,7 +19769,7 @@ fn order_runtime_cycle(
         let installed: Vec<usize> = leaves
             .iter()
             .copied()
-            .filter(|id| inputs.nomerge.contains(graph.names[*id]))
+            .filter(|id| graph.names[*id].installed)
             .collect();
         if !installed.is_empty() {
             leaves = installed;
@@ -19835,11 +19789,18 @@ fn order_runtime_cycle(
 /// virtual cycle and _serialize_tasks orders it through its
 /// DepPrioritySatisfiedRange levels like any other cycle (a satisfied
 /// build-time edge is soft).
-fn virtual_runtime_cycle(nodes: &BTreeSet<String>, edges: &DependencyEdges) -> Option<Vec<String>> {
-    let is_virtual = |cpv: &String| crate::version::split_cpv(cpv).0.starts_with("virtual/");
-    let virtuals: BTreeSet<String> = nodes
+fn virtual_runtime_cycle(
+    nodes: &BTreeSet<GraphNode>,
+    edges: &DependencyEdges,
+) -> Option<Vec<GraphNode>> {
+    let is_virtual = |node: &GraphNode| {
+        crate::version::split_cpv(&node.cpv)
+            .0
+            .starts_with("virtual/")
+    };
+    let virtuals: BTreeSet<GraphNode> = nodes
         .iter()
-        .filter(|cpv| is_virtual(cpv))
+        .filter(|node| is_virtual(node))
         .cloned()
         .collect();
     if virtuals.is_empty() {
@@ -19865,10 +19826,18 @@ fn virtual_runtime_cycle(nodes: &BTreeSet<String>, edges: &DependencyEdges) -> O
     shortest_cycle(&virtuals, &runtime)
 }
 
-fn shortest_cycle(remaining: &BTreeSet<String>, edges: &DependencyEdges) -> Option<Vec<String>> {
+/// A cycle's packages as the circular-dependency failure names them.
+fn cycle_cpvs(cycle: Vec<GraphNode>) -> Vec<String> {
+    cycle.into_iter().map(|node| node.cpv).collect()
+}
+
+fn shortest_cycle(
+    remaining: &BTreeSet<GraphNode>,
+    edges: &DependencyEdges,
+) -> Option<Vec<GraphNode>> {
     // ponytail: bounded BFS keeps cycle traces exact and deterministic; use an
     // SCC pass first if very large resolver graphs make this scan measurable.
-    let mut best: Option<Vec<String>> = None;
+    let mut best: Option<Vec<GraphNode>> = None;
     for owner in remaining {
         for dependency in edges
             .get(owner)
@@ -19900,13 +19869,13 @@ fn shortest_cycle(remaining: &BTreeSet<String>, edges: &DependencyEdges) -> Opti
 }
 
 fn shortest_dependency_path(
-    start: &str,
-    end: &str,
-    remaining: &BTreeSet<String>,
+    start: &GraphNode,
+    end: &GraphNode,
+    remaining: &BTreeSet<GraphNode>,
     edges: &DependencyEdges,
-) -> Option<Vec<String>> {
-    let mut queue = VecDeque::from([(start.to_string(), vec![start.to_string()])]);
-    let mut seen = BTreeSet::from([start.to_string()]);
+) -> Option<Vec<GraphNode>> {
+    let mut queue = VecDeque::from([(start.clone(), vec![start.clone()])]);
+    let mut seen = BTreeSet::from([start.clone()]);
     while let Some((node, path)) = queue.pop_front() {
         for dependency in edges
             .get(&node)
@@ -19945,7 +19914,7 @@ fn collect_chosen_atoms(
                     ));
                 };
                 for choice in choices {
-                    if dependency_node_satisfied(choice, packages, BlockerTruth::AtomAbsent)? {
+                    if dependency_node_satisfied(choice, &[packages], BlockerTruth::AtomAbsent)? {
                         collect_chosen_atoms(std::slice::from_ref(choice), packages, out)?;
                         break;
                     }
