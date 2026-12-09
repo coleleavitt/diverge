@@ -234,6 +234,52 @@ fn onlydeps_argument_blockers_are_ignored() {
     ));
 }
 
+/// depgraph._add_pkg keeps an `--onlydeps` node out of the package tracker
+/// (`if not pkg.onlydeps:` ... `_package_tracker.add_pkg(pkg)`,
+/// depgraph.py:3675-3751), and `_validate_blockers` matches blockers against
+/// the tracker (blocked_final, :9174-9180). So a dependency's blocker against
+/// the --onlydeps argument itself blocks nothing, unless another package's
+/// dependency pulls the argument in as a merge node (`_select_package(...,
+/// onlydeps=dep.onlydeps)`, :3396-3398), and the node replaces no installed
+/// package, so an installed version of the argument stays blocked.
+#[test]
+fn onlydeps_argument_is_not_in_the_package_tracker() {
+    let none = db(&[]);
+    let available = db(&[
+        ("app-misc/A-2", pkg(&[("RDEPEND", "app-misc/D")])),
+        ("app-misc/D-1", pkg(&[("RDEPEND", "!app-misc/A")])),
+        ("app-misc/E-1", pkg(&[("RDEPEND", "app-misc/A")])),
+    ]);
+    let params = ResolveParams::default().with_onlydeps(true);
+    let outcome = Resolver::new(&available, &none, params).resolve(&["app-misc/A"]);
+    assert_eq!(outcome.error, None);
+    // The resolver's list still names the argument; Session drops it for
+    // --onlydeps. No blocker is left unsolved.
+    assert_eq!(
+        outcome.mergelist,
+        vec!["app-misc/D-1".to_string(), "app-misc/A-2".to_string()]
+    );
+
+    // E's dependency pulls A in as a merge, which D blocks.
+    let params = ResolveParams::default().with_onlydeps(true);
+    let outcome = Resolver::new(&available, &none, params).resolve(&["app-misc/E"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+
+    // The installed A-1 is not replaced by the --onlydeps A-2 node, so D's
+    // blocker hits it; the argument keeps it in the graph and it stays
+    // unsolved.
+    let installed = db(&[("app-misc/A-1", pkg(&[]))]);
+    let params = ResolveParams::default().with_onlydeps(true);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/A"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+}
+
 /// An installed package's blockers leave with it: when a slot-operator
 /// rebuild replaces it with the same version, whose ebuild no longer blocks,
 /// Portage merges the formerly blocked package.

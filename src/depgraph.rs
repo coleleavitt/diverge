@@ -11058,10 +11058,15 @@ impl GraphBuilder<'_> {
                     continue;
                 }
                 let (blocked_cp, _) = crate::version::split_cpv(&installed);
+                // An --onlydeps node is nomerge and never joins the package
+                // tracker (depgraph.py:3675-3756), so it replaces nothing.
                 let replacement = self
                     .selected
                     .iter()
-                    .filter(|selected| crate::version::split_cpv(selected).0 == blocked_cp)
+                    .filter(|selected| {
+                        crate::version::split_cpv(selected).0 == blocked_cp
+                            && !self.onlydeps_node(selected)
+                    })
                     .max_by(|left, right| crate::version::cpv_cmp(left, right))
                     .cloned();
                 let Some(replacement) = replacement else {
@@ -11624,20 +11629,33 @@ impl GraphBuilder<'_> {
     /// selected packages with their USE, built once per selection size
     /// (`selected` only grows, and nothing else it reads changes in a pass).
     fn final_package_db(&self) -> Rc<PackageDb> {
+        // The tracked set only grows (a selection, or an --onlydeps node a
+        // dependency now pulls in as a merge), so its size keys the cache.
+        let tracked = self.tracked_merges().count();
         if let Some((size, final_db)) = &*self.final_db.borrow()
-            && *size == self.selected.len()
+            && *size == tracked
         {
             return Rc::clone(final_db);
         }
         let final_db = Rc::new(self.build_final_package_db());
-        *self.final_db.borrow_mut() = Some((self.selected.len(), Rc::clone(&final_db)));
+        *self.final_db.borrow_mut() = Some((tracked, Rc::clone(&final_db)));
         final_db
     }
 
+    /// The selected packages in Portage's package tracker: every one but an
+    /// --onlydeps node, which `_add_pkg` keeps out of it (`if not
+    /// pkg.onlydeps:` ... `self._dynamic_config._package_tracker.add_pkg(pkg)`,
+    /// depgraph.py:3675-3751).
+    fn tracked_merges(&self) -> impl Iterator<Item = &String> {
+        self.selected.iter().filter(|cpv| !self.onlydeps_node(cpv))
+    }
+
+    /// Portage's final db (`PackageTrackerDbapiWrapper` over the package
+    /// tracker, depgraph.py:8977-8979): the installed packages no tracked
+    /// merge replaces, plus the tracked merges.
     fn build_final_package_db(&self) -> PackageDb {
         let replaced_slots: BTreeSet<SlotKey> = self
-            .selected
-            .iter()
+            .tracked_merges()
             .map(|cpv| package_slot_key(self.resolver.available, cpv))
             .collect();
         let mut final_db = PackageDb::new();
@@ -11649,7 +11667,7 @@ impl GraphBuilder<'_> {
                 final_db.insert_shared(std::sync::Arc::clone(candidate));
             }
         }
-        for cpv in &self.selected {
+        for cpv in self.tracked_merges() {
             let Some(metadata) = self.resolver.available.metadata(cpv) else {
                 continue;
             };
@@ -12350,22 +12368,41 @@ impl GraphBuilder<'_> {
         } else {
             package_slot_key(self.resolver.available, owner)
         };
+        // An --onlydeps node never joins the package tracker (_add_pkg's
+        // `if not pkg.onlydeps:` block, depgraph.py:3675-3756): it replaces
+        // no installed package, and blocked_final
+        // (`self._dynamic_config._package_tracker.match(myroot, atom)`,
+        // :9174-9180) never holds it.
         if owner_installed
             && self
-                .selected
-                .iter()
+                .tracked_merges()
                 .any(|cpv| package_slot_key(self.resolver.available, cpv) == owner_slot)
         {
             return Vec::new();
         }
         let weak = blocker.blocker != Some(Blocker::Strong);
-        self.selected
-            .iter()
+        self.tracked_merges()
             .filter(|cpv| {
                 self.merge_matches_blocker(cpv, blocker)
                     && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
             })
             .collect()
+    }
+
+    /// Whether the selected `cpv` is only an `--onlydeps` argument node:
+    /// depgraph._resolve adds every argument atom with
+    /// `Dependency(atom=atom, onlydeps=onlydeps, ...)` (depgraph.py:5505-5516),
+    /// so the argument's package is a `nomerge` Package (Package.py:288-291).
+    /// A dependency on the same package selects it with onlydeps=False
+    /// (`_select_package(dep.root, dep.atom, onlydeps=dep.onlydeps)`,
+    /// :3396-3398), a separate merge node, so a package another selected
+    /// package depends on is merged as usual.
+    fn onlydeps_node(&self, cpv: &str) -> bool {
+        self.resolver.params.onlydeps
+            && self.roots.iter().any(|root| root == cpv)
+            && !self.edges.iter().any(|(owner, dependencies)| {
+                owner != cpv && self.selected.contains(owner) && dependencies.contains_key(cpv)
+            })
     }
 
     /// Portage's `_validate_blockers` takes the blockers of every installed
