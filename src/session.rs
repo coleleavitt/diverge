@@ -6044,17 +6044,6 @@ impl Session {
         if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
             return (stdout, stderr, Some(status));
         }
-        // run_action sends --prune to action_depclean like --depclean, unless
-        // --nodeps is given (then action_uninstall handles it).
-        let prune = request.action == EmergeAction::Prune && !request.options.nodeps;
-        if prune
-            && request.options.pretend
-            && request.options.sync_submodule.is_empty()
-            && let Some(problem) = self.removal_set_configuration_problem()
-        {
-            // run_action's set check for prune comes before action_depclean.
-            return (String::new(), problem, Some(1));
-        }
         if request.action.depclean_checks_arguments(&request.options) {
             // action_uninstall checks the arguments (ignore_missing_eq is
             // False for depclean and prune) and passes valid_atoms on to
