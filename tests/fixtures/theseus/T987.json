@@ -1,0 +1,123 @@
+[
+  {
+    "thread": "T987",
+    "root_cause": "When emerge --pretend failed on an unsolvable blocker, the port printed only '!!! Dependency resolution failed: blocker ...' on stderr and no merge list. Portage's _serialize_tasks caches the serialized tasks with the unsolvable blockers appended (depgraph.py:10425-10445), and display_problems runs _show_unsatisfied_blockers (:11277-11281, :10652-10766), which prints that list on stdout (with -q too) and then the conflict report on stderr.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "SLOT": "0",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/B:1[foo] !dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/C"
+      ],
+      "user_config": {
+        "package.accept_keywords": [
+          "dev-libs/B ~x86"
+        ]
+      },
+      "args": [
+        "-pq",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T987",
+    "root_cause": "When emerge --pretend failed on an unsolvable blocker, the port printed only '!!! Dependency resolution failed: blocker ...' on stderr and no merge list. Portage's _serialize_tasks caches the serialized tasks with the unsolvable blockers appended (depgraph.py:10425-10445), and display_problems runs _show_unsatisfied_blockers (:11277-11281, :10652-10766), which prints that list on stdout (with -q too) and then the conflict report on stderr.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/F-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/G-1": {
+          "EAPI": "7",
+          "RDEPEND": "!!dev-libs/H"
+        },
+        "dev-libs/H-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "USE": ""
+        },
+        "dev-libs/H-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/C",
+        "dev-libs/H"
+      ],
+      "args": [
+        "-pv",
+        "dev-libs/A",
+        "dev-libs/F",
+        "dev-libs/G"
+      ]
+    }
+  },
+  {
+    "thread": "T987",
+    "root_cause": "When emerge --pretend failed on an unsolvable blocker, the port printed only '!!! Dependency resolution failed: blocker ...' on stderr and no merge list. Portage's _serialize_tasks caches the serialized tasks with the unsolvable blockers appended (depgraph.py:10425-10445), and display_problems runs _show_unsatisfied_blockers (:11277-11281, :10652-10766), which prints that list on stdout (with -q too) and then the conflict report on stderr.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B !dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/C"
+      ],
+      "args": [
+        "-pt",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

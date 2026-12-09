@@ -555,6 +555,9 @@ pub struct ResolveParams {
     /// Atoms of `@system` (`root_config.sets["system"]`): an installed
     /// package any of them matches is never uninstalled to resolve a blocker.
     pub system_atoms: Vec<String>,
+    /// Atoms of `@selected` (`root_config.sets["selected"]`), which
+    /// `_serialize_tasks`' world check reads.
+    pub selected_atoms: Vec<String>,
     /// `--onlydeps`: the argument packages are not merged, so their blockers
     /// do not apply.
     pub onlydeps: bool,
@@ -695,6 +698,7 @@ impl Default for ResolveParams {
             ],
             protected_atoms: Vec::new(),
             system_atoms: Vec::new(),
+            selected_atoms: Vec::new(),
             onlydeps: false,
             argument_atoms: Vec::new(),
             set_argument_atoms: Vec::new(),
@@ -1039,6 +1043,17 @@ impl ResolveParams {
         S: Into<String>,
     {
         self.system_atoms = atoms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the `@selected` atoms, which `_serialize_tasks`' world check
+    /// reads (`root_config.sets["selected"]`).
+    pub fn with_selected_atoms<I, S>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.selected_atoms = atoms.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1758,6 +1773,9 @@ pub struct ResolvePlanOutcome {
     /// (parent, atom) pairs and whether their dependencies were added. A USE
     /// change the session records for one of them is a [`LateUseChange`].
     pub graph_packages: Vec<GraphPackage>,
+    /// For a failure on unsolvable blockers: the tasks `_serialize_tasks`
+    /// cached and the blockers `display_problems` shows.
+    pub blocked: Option<BlockedSerialization>,
 }
 
 pub use crate::slot_conflict::{
@@ -1970,6 +1988,7 @@ impl ResolvePlanOutcome {
             conflict_graph: None,
             trigger_reinstall_steps: 0,
             graph_packages: Vec::new(),
+            blocked: None,
         }
     }
 
@@ -1996,6 +2015,7 @@ impl ResolvePlanOutcome {
             conflict_graph: None,
             trigger_reinstall_steps: 0,
             graph_packages: Vec::new(),
+            blocked: None,
         }
     }
 
@@ -2762,7 +2782,7 @@ struct SearchTrace {
     missing_atom: Option<String>,
     /// For a pass that failed on unsolvable blockers: the merge list Portage
     /// still serializes (the merges, then every unsolvable blocker).
-    blocked_mergelist: Option<Vec<String>>,
+    blocked_serialization: Option<BlockedSerialization>,
     /// Every package this pass selected, in selection order (the packages
     /// Portage's depgraph had already added when it gave up).
     selected: Vec<String>,
@@ -6042,8 +6062,12 @@ impl<'a> Resolver<'a> {
                         if recorded_autounmask_change(&trace) {
                             outcome = outcome.halted_on_config_change(&missing_dep_masks);
                         }
-                        outcome.outcome.mergelist =
-                            trace.blocked_mergelist.clone().unwrap_or_default();
+                        outcome.outcome.mergelist = trace
+                            .blocked_serialization
+                            .as_ref()
+                            .map(BlockedSerialization::mergelist)
+                            .unwrap_or_default();
+                        outcome.blocked.clone_from(&trace.blocked_serialization);
                         outcome.use_changes_recorded = carried_use_changes;
                         return outcome;
                     }
@@ -6708,7 +6732,9 @@ impl<'a> Resolver<'a> {
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
-                Err((_, blocked_mergelist)) => blocked_mergelist.unwrap_or_default(),
+                Err((_, blocked)) => blocked
+                    .map(|blocked| blocked.mergelist())
+                    .unwrap_or_default(),
             });
             return PassResult::Conflict {
                 slot_key,
@@ -6735,7 +6761,9 @@ impl<'a> Resolver<'a> {
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
-                Err((_, blocked_mergelist)) => blocked_mergelist.unwrap_or_default(),
+                Err((_, blocked)) => blocked
+                    .map(|blocked| blocked.mergelist())
+                    .unwrap_or_default(),
             });
             return PassResult::Conflict {
                 slot_key,
@@ -6760,8 +6788,11 @@ impl<'a> Resolver<'a> {
                 display_graph,
                 trace.trigger_reinstalls,
             ),
-            Err((failure, blocked_mergelist)) => {
-                trace.blocked_mergelist = blocked_mergelist;
+            Err((failure, mut blocked)) => {
+                if let Some(blocked) = &mut blocked {
+                    blocked.display_graph = display_graph;
+                }
+                trace.blocked_serialization = blocked.map(|blocked| *blocked);
                 PassResult::Failed { failure, trace }
             }
         }
@@ -10984,7 +11015,9 @@ impl GraphBuilder<'_> {
     /// A pass failing on blockers also returns the merge list Portage's
     /// `_serialize_tasks` still produces: the merges, then the unsolvable
     /// blockers.
-    fn finish(mut self) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Vec<String>>)> {
+    fn finish(
+        mut self,
+    ) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Box<BlockedSerialization>>)> {
         self.collect_installed_blockers();
         // Portage's _validate_blockers only records a blocker between two
         // merges (_unsolvable_blockers) and still plans the [uninstall] of
@@ -11056,7 +11089,7 @@ impl GraphBuilder<'_> {
                 ..
             }) = &tasks[index].item
             {
-                unsolved.push(self.unsolved_blocker(blocker.clone(), blocker_parent, cpv));
+                unsolved.push(self.unsolved_blocker(blocker.clone(), blocker_parent, cpv, true));
             }
         }
         let mut before: BTreeMap<String, Vec<ResolverPlanItem>> = BTreeMap::new();
@@ -11078,9 +11111,36 @@ impl GraphBuilder<'_> {
         }
         let failure = merge_blocked.or_else(|| unsolved.first().map(|entry| entry.failure.clone()));
         if let Some(failure) = failure {
-            let mut mergelist = plan_mergelist(&plan);
-            mergelist.extend(self.unsolvable_blocker_order(&unsolved));
-            return Err((failure, Some(mergelist)));
+            let blocked_world = tasks
+                .iter()
+                .filter_map(|task| match &task.refusal {
+                    Some((installed, Refusal::World(Some(atom)))) => {
+                        Some((installed.clone(), atom.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let blockers = self.unsolvable_blocker_order(&unsolved);
+            let mut parent_atoms = BTreeMap::new();
+            for package in blockers
+                .iter()
+                .flat_map(|blocker| blocker.blocked.iter().chain(&blocker.parents))
+            {
+                let entries = self.trace.tracker.parent_atoms(package);
+                if !entries.is_empty() {
+                    parent_atoms.insert(package.clone(), entries.to_vec());
+                }
+            }
+            return Err((
+                failure,
+                Some(Box::new(BlockedSerialization {
+                    plan,
+                    blockers,
+                    blocked_world,
+                    parent_atoms,
+                    display_graph: DisplayGraph::default(),
+                })),
+            ));
         }
         Ok(plan)
     }
@@ -11938,12 +11998,16 @@ impl GraphBuilder<'_> {
                 }
                 let essential = self.portage_essential(owner, std::slice::from_ref(owner));
                 if essential || self.installed_blocker_unsolved(blocker, owner)? {
-                    unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, first_blocked));
+                    unsolved.push(self.unsolved_blocker(
+                        blocker.to_string(),
+                        owner,
+                        first_blocked,
+                        false,
+                    ));
                     let strong = blocker.blocker == Some(Blocker::Strong);
                     self.push_refused_task(
                         owner,
-                        strong,
-                        essential,
+                        (strong, essential, std::slice::from_ref(owner)),
                         blocker_order,
                         waiting,
                         &mut refused,
@@ -11962,6 +12026,7 @@ impl GraphBuilder<'_> {
                 tasks.push(UninstallTask {
                     blocker_order,
                     owners: waiting,
+                    refusal: None,
                     item: Some(ResolverPlanItem::Uninstall {
                         cpv: owner.clone(),
                         blocker: blocker.to_string(),
@@ -11980,7 +12045,7 @@ impl GraphBuilder<'_> {
             // A blocker between two merges cannot be solved by an uninstall
             // (_validate_blockers adds it to _unsolvable_blockers).
             if let Some(blocked) = self.blocked_merge(blocker, owner, false) {
-                unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked));
+                unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked, false));
             }
             for installed in self.resolver.installed.cpv_all() {
                 if planned.contains(&installed)
@@ -12019,14 +12084,15 @@ impl GraphBuilder<'_> {
                             blocker.to_string(),
                             owner,
                             &installed,
+                            true,
                         ));
                         let strong = self.blocked_strongly(&installed);
+                        let owners = self.blocking_owners(&installed);
                         self.push_refused_task(
                             &installed,
-                            strong,
-                            essential,
+                            (strong, essential, &owners),
                             blocker_order,
-                            self.blocking_owners(&installed),
+                            owners.clone(),
                             &mut refused,
                             &mut tasks,
                         );
@@ -12036,6 +12102,7 @@ impl GraphBuilder<'_> {
                     tasks.push(UninstallTask {
                         blocker_order,
                         owners: self.blocking_owners(&installed),
+                        refusal: None,
                         item: Some(ResolverPlanItem::Uninstall {
                             cpv: installed,
                             blocker: blocker.to_string(),
@@ -12060,14 +12127,19 @@ impl GraphBuilder<'_> {
                 let essential = !same_slot
                     && self.portage_essential(&installed, &self.blocking_owners(&installed));
                 if essential || (!same_slot && self.final_graph_needs(&installed)?) {
-                    unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, &installed));
+                    unsolved.push(self.unsolved_blocker(
+                        blocker.to_string(),
+                        owner,
+                        &installed,
+                        true,
+                    ));
                     let strong = blocker.blocker == Some(Blocker::Strong);
+                    let owners = self.blocking_owners(&installed);
                     self.push_refused_task(
                         &installed,
-                        strong,
-                        essential,
+                        (strong, essential, &owners),
                         blocker_order,
-                        self.blocking_owners(&installed),
+                        owners.clone(),
                         &mut refused,
                         &mut tasks,
                     );
@@ -12086,6 +12158,7 @@ impl GraphBuilder<'_> {
                     tasks.push(UninstallTask {
                         blocker_order,
                         owners: self.blocking_owners(&installed),
+                        refusal: None,
                         item: Some(item),
                     });
                 }
@@ -12146,8 +12219,10 @@ impl GraphBuilder<'_> {
     /// A Blocker hashes and compares by `_hash_key = ("blocks", root, atom,
     /// eapi)` (root is `RootConfig.root`, i.e. EROOT), so the set drops
     /// duplicates of the same atom and EAPI and iterates in CPython's set
-    /// order, which src/pyset.rs reproduces for PYTHONHASHSEED=0.
-    fn unsolvable_blocker_order(&self, unsolved: &[UnsolvedBlocker]) -> Vec<String> {
+    /// order, which src/pyset.rs reproduces for PYTHONHASHSEED=0. Each
+    /// Blocker carries the `_blocker_parents` and `_blocked_pkgs` edges of
+    /// every entry with its key, in the order they were recorded.
+    fn unsolvable_blocker_order(&self, unsolved: &[UnsolvedBlocker]) -> Vec<UnsolvableBlocker> {
         let blocks = crate::pyset::str_hash("blocks");
         let root = crate::pyset::str_hash(&self.resolver.params.eroot);
         let mut set = crate::pyset::PySet::new();
@@ -12160,7 +12235,27 @@ impl GraphBuilder<'_> {
             ]);
             set.add(hash, (entry.text.clone(), entry.eapi.clone()));
         }
-        set.iter().map(|(text, _)| text.clone()).collect()
+        set.iter()
+            .map(|(text, eapi)| {
+                let mut blocker = UnsolvableBlocker {
+                    atom: text.clone(),
+                    parents: Vec::new(),
+                    blocked: Vec::new(),
+                };
+                for entry in unsolved
+                    .iter()
+                    .filter(|entry| entry.text == *text && entry.eapi == *eapi)
+                {
+                    if !blocker.parents.contains(&entry.owner) {
+                        blocker.parents.push(entry.owner.clone());
+                    }
+                    if !blocker.blocked.contains(&entry.blocked) {
+                        blocker.blocked.push(entry.blocked.clone());
+                    }
+                }
+                blocker
+            })
+            .collect()
     }
 
     /// `Blocker.eapi` of a blocker `owner` holds: the owner's EAPI (the
@@ -12180,9 +12275,26 @@ impl GraphBuilder<'_> {
 
     /// The unsolved-blocker entry for `blocker`, held by `owner`, blocking
     /// `blocked` (`_unsolvable_blockers`, shown as "<blocked> (from <owner>)").
-    fn unsolved_blocker(&self, blocker: String, owner: &str, blocked: &str) -> UnsolvedBlocker {
+    /// `blocked_installed` says whether `blocked` is an installed package
+    /// (the owner is installed when it is not selected, as in
+    /// [`Self::blocker_eapi`]).
+    fn unsolved_blocker(
+        &self,
+        blocker: String,
+        owner: &str,
+        blocked: &str,
+        blocked_installed: bool,
+    ) -> UnsolvedBlocker {
         UnsolvedBlocker {
             eapi: self.blocker_eapi(owner),
+            owner: PackageInstance {
+                cpv: owner.to_string(),
+                installed: !self.selected.contains(owner),
+            },
+            blocked: PackageInstance {
+                cpv: blocked.to_string(),
+                installed: blocked_installed,
+            },
             failure: ResolveFailure::Blocked {
                 blocker: blocker.clone(),
                 blocked: format!("{blocked} (from {owner})"),
@@ -12192,25 +12304,28 @@ impl GraphBuilder<'_> {
     }
 
     /// Records the uninstall task of `installed` that `_serialize_tasks`
-    /// refuses (see [`Self::serialize_refuses`]), once per package: a task
-    /// with no item whose owners wait until it is dropped.
-    #[allow(clippy::too_many_arguments)]
+    /// refuses (see [`Self::serialize_refusal`]), once per package: a task
+    /// with no item whose owners wait until it is dropped. `checks` holds
+    /// whether a strong blocker matches it, whether it is essential, and
+    /// the owners of the blockers behind the task (their EAPIs decide
+    /// heuristic_overlap).
     fn push_refused_task(
         &self,
         installed: &str,
-        strong: bool,
-        essential: bool,
+        checks: (bool, bool, &[String]),
         blocker_order: (bool, usize),
         owners: Vec<String>,
         refused: &mut BTreeSet<String>,
         tasks: &mut Vec<UninstallTask>,
     ) {
-        if self.serialize_refuses(installed, strong, essential)
+        let (strong, essential, blocker_owners) = checks;
+        if let Some(refusal) = self.serialize_refusal(installed, strong, essential, blocker_owners)
             && refused.insert(installed.to_string())
         {
             tasks.push(UninstallTask {
                 blocker_order,
                 owners,
+                refusal: Some((installed.to_string(), refusal)),
                 item: None,
             });
         }
@@ -12252,14 +12367,97 @@ impl GraphBuilder<'_> {
     /// refused those without a task). `digraph.contains(inst_pkg)` is the
     /// `in_graph` test: the installed package is in the graph when a
     /// dependency selected it or an argument matches it.
-    fn serialize_refuses(&self, installed: &str, strong: bool, essential: bool) -> bool {
+    ///
+    /// In complete mode `_complete_graph` has put the @system and @selected
+    /// packages in the digraph, so `digraph.contains(inst_pkg)` (:10061-10062)
+    /// already skips the packages the @system and world checks would refuse;
+    /// a weak blocker's task is then not refused here.
+    fn serialize_refusal(
+        &self,
+        installed: &str,
+        strong: bool,
+        essential: bool,
+        blocker_owners: &[String],
+    ) -> Option<Refusal> {
         let in_graph = self.children.iter().any(|(owner, children)| {
             owner != installed && children.iter().any(|(_, child)| child == installed)
         }) || self
             .argument_atoms
             .iter()
             .any(|atom| package_matches_atom(self.resolver.installed, installed, atom));
-        !in_graph && (strong || essential || !self.resolver.params.complete_graph)
+        if in_graph {
+            return None;
+        }
+        if strong {
+            return Some(Refusal::ForbidOverlap);
+        }
+        if essential {
+            return Some(Refusal::Essential);
+        }
+        if self.resolver.params.complete_graph {
+            return None;
+        }
+        // `if not eapi_has_strong_blocks(blocker.eapi): heuristic_overlap =
+        // True` (:10066-10068); the @system check runs only then.
+        let heuristic_overlap = blocker_owners
+            .iter()
+            .any(|owner| !eapi_has_strong_blocks(&self.blocker_eapi(owner)));
+        if heuristic_overlap && self.system_refuses_uninstall(installed) {
+            return Some(Refusal::System);
+        }
+        Some(Refusal::World(self.blocked_world_atom(installed)))
+    }
+
+    /// The world check's atom (depgraph.py:10137-10159):
+    ///
+    /// ```text
+    /// for atom in root_config.sets["selected"].iterAtomsForPackage(task):
+    ///     satisfied = False
+    ///     for pkg in self._dynamic_config._package_tracker.match(task.root, atom):
+    ///         if pkg == inst_pkg:
+    ///             continue
+    ///         satisfied = True
+    ///         break
+    ///     if not satisfied:
+    ///         skip = True
+    ///         self._dynamic_config._blocked_world_pkgs[inst_pkg] = atom
+    ///         break
+    /// ```
+    ///
+    /// `iterAtomsForPackage` walks `_atommap[cp]`, a set of atoms, so they
+    /// come in Python's set order of their strings.
+    fn blocked_world_atom(&self, installed: &str) -> Option<String> {
+        let cp = crate::version::split_cpv(installed).0;
+        let atoms: Vec<&String> = self
+            .resolver
+            .params
+            .selected_atoms
+            .iter()
+            .filter(|text| {
+                Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).is_ok_and(|atom| {
+                    atom.cp() == cp
+                        && package_matches_atom(self.resolver.installed, installed, &atom)
+                })
+            })
+            .collect();
+        crate::pyset::str_set_order(&atoms)
+            .into_iter()
+            .find(|text| {
+                let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS) else {
+                    return false;
+                };
+                !self.trace.tracker.packages_of(&cp).any(|package| {
+                    let db = if package.installed {
+                        if package.cpv == installed {
+                            return false;
+                        }
+                        self.resolver.installed
+                    } else {
+                        self.resolver.available
+                    };
+                    package_matches_atom(db, &package.cpv, &atom)
+                })
+            })
     }
 
     /// `_serialize_tasks`' heuristic_overlap refusal of an uninstall task
@@ -13431,8 +13629,77 @@ struct UnsolvedBlocker {
     /// The EAPI of the package whose dependencies hold the blocker
     /// (`Blocker.eapi`, part of its `_hash_key`).
     eapi: String,
+    /// The package whose dependencies hold the blocker (an edge of
+    /// `_blocker_parents`).
+    owner: PackageInstance,
+    /// The package it blocks (an edge of `_blocked_pkgs`).
+    blocked: PackageInstance,
     /// The failure it reports.
     failure: ResolveFailure,
+}
+
+/// One Blocker of `_serialize_tasks`' `unsolvable_blockers`
+/// (`_unsatisfied_blockers_for_display`), with the graph edges
+/// `Display._blockers` and `_show_unsatisfied_blockers` read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsolvableBlocker {
+    /// `str(blocker.atom)`, with its `!` or `!!`.
+    pub atom: String,
+    /// `_blocker_parents.parent_nodes(blocker)`: the packages whose
+    /// dependencies hold it, in edge order.
+    pub parents: Vec<PackageInstance>,
+    /// `_blocked_pkgs.child_nodes(blocker)`: the packages it blocks, in
+    /// edge order.
+    pub blocked: Vec<PackageInstance>,
+}
+
+/// The `_serialized_tasks_cache` of a run whose `_serialize_tasks` raised
+/// on unsolvable blockers (depgraph.py:10425-10445): the tasks, then the
+/// unsolvable blockers, which `display_problems` shows through
+/// `_show_unsatisfied_blockers` (:11277-11281, :10652-10766).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockedSerialization {
+    /// The serialized merges and uninstalls (with their solved blockers).
+    pub plan: Vec<ResolverPlanItem>,
+    /// `unsolvable_blockers`, in the order Python iterates that set.
+    pub blockers: Vec<UnsolvableBlocker>,
+    /// `_blocked_world_pkgs`: the installed packages whose uninstall the
+    /// world check refused, with the @selected atom it found unsatisfied
+    /// (:10137-10159).
+    pub blocked_world: BTreeMap<String, String>,
+    /// `_parent_atoms` of the packages the blockers involve.
+    pub parent_atoms: BTreeMap<PackageInstance, Vec<crate::slot_conflict::ParentAtom>>,
+    /// Under --tree: the digraph `_tree_display` walks.
+    pub display_graph: DisplayGraph,
+}
+
+impl BlockedSerialization {
+    /// The string merge list: the tasks, then the unsolvable blockers.
+    pub fn mergelist(&self) -> Vec<String> {
+        let mut mergelist = plan_mergelist(&self.plan);
+        mergelist.extend(self.blockers.iter().map(|blocker| blocker.atom.clone()));
+        mergelist
+    }
+}
+
+/// Why `_serialize_tasks` refuses an uninstall task, in the order its
+/// checks run (depgraph.py:10061-10169).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    /// `if forbid_overlap and running_root == task.root: continue`
+    /// (:10072-10073): a strong blocker.
+    ForbidOverlap,
+    /// The heuristic_overlap runtime-deps check (:10075-10106): the only
+    /// installed package satisfying an essential portage dependency.
+    Essential,
+    /// The heuristic_overlap @system check (:10108-10128).
+    System,
+    /// The world check (:10137-10169), outside complete mode. The atom is
+    /// the @selected atom no other graph package satisfies, which
+    /// `_blocked_world_pkgs[inst_pkg] = atom` records; None when no
+    /// @selected atom names the package and the final-graph walk
+    /// (`final_graph_needs`) is what keeps it.
+    World(Option<String>),
 }
 
 /// Portage's `Package._runtime_keys`: the keys `_validate_blockers` reads
@@ -14520,9 +14787,11 @@ struct UninstallTask {
     /// parents).
     owners: Vec<String>,
     /// The `[uninstall]` entry, or `None` for a task `_serialize_tasks`
-    /// refuses to schedule (see `GraphBuilder::serialize_refuses`); its
+    /// refuses to schedule (see `GraphBuilder::serialize_refusal`); its
     /// owners then wait until it is dropped.
     item: Option<ResolverPlanItem>,
+    /// For a refused task: the installed package and why it is refused.
+    refusal: Option<(String, Refusal)>,
 }
 
 /// The uninstalls the blockers need, as `GraphBuilder::blocker_uninstalls`
