@@ -2787,6 +2787,8 @@ pub struct Resolver<'a> {
     walk_deps: RefCell<HashMap<String, Option<Rc<InstalledWalkDeps>>>>,
     /// `GraphBuilder::select_pkg_from_installed` per atom.
     installed_selections: RefCell<HashMap<Atom, Option<String>>>,
+    /// `autounmask_level_needed` per available cpv.
+    unmask_levels: RefCell<HashMap<String, AutounmaskLevel>>,
     /// `GraphBuilder::dependency_parts` per (cpv, whether it is the
     /// installed package, whether argument test deps are included, whether
     /// the USE before a LateUseChange reduces it).
@@ -3505,6 +3507,7 @@ impl<'a> Resolver<'a> {
             dynamic_metadata: RefCell::default(),
             walk_deps: RefCell::default(),
             installed_selections: RefCell::default(),
+            unmask_levels: RefCell::default(),
             dependency_parts: RefCell::default(),
             equiv_visible: RefCell::default(),
             installed_satisfied: RefCell::default(),
@@ -4241,6 +4244,17 @@ impl<'a> Resolver<'a> {
     /// The first `_autounmask_levels` level whose changes make `cpv`
     /// visible on the relaxed resolver.
     fn autounmask_level_needed(&self, cpv: &str) -> AutounmaskLevel {
+        if let Some(level) = self.unmask_levels.borrow().get(cpv) {
+            return *level;
+        }
+        let level = self.compute_autounmask_level_needed(cpv);
+        self.unmask_levels
+            .borrow_mut()
+            .insert(cpv.to_string(), level);
+        level
+    }
+
+    fn compute_autounmask_level_needed(&self, cpv: &str) -> AutounmaskLevel {
         let Some(metadata) = self.available.metadata(cpv) else {
             return AutounmaskLevel::None;
         };
@@ -5626,8 +5640,10 @@ impl<'a> Resolver<'a> {
         visible: &dyn Fn(&Atom) -> Vec<(String, bool)>,
     ) -> Vec<(Atom, ArgumentParent)> {
         let cp = crate::version::split_cpv(cpv).0;
+        let cp = cp.split_once('/');
         let yielded = |atom: &Atom| {
-            atom.cp() == cp && self.atom_yielded_for_package(atom, cpv, installed, visible)
+            cp == Some((atom.category.as_str(), atom.package.as_str()))
+                && self.atom_yielded_for_package(atom, cpv, installed, visible)
         };
         let mut arguments: Vec<(Atom, ArgumentParent)> = Vec::new();
         for atom in &self.params.argument_atoms {
@@ -5713,6 +5729,20 @@ impl<'a> Resolver<'a> {
     ) -> bool {
         if installed {
             return self.vardb.cpv_matches_atom(cpv, atom);
+        }
+        // USE deps only narrow a match, so a package the atom without them
+        // does not match is no match, and its USE need not be computed.
+        let without_use;
+        let structural = if atom.use_deps.is_some() {
+            let mut bare = atom.clone();
+            bare.use_deps = None;
+            without_use = bare;
+            &without_use
+        } else {
+            atom
+        };
+        if !self.available.cpv_matches_atom(cpv, structural) {
+            return false;
         }
         let Some(metadata) = self.available.metadata(cpv) else {
             return false;
@@ -18598,36 +18628,51 @@ fn find_smallest_cycle(
             })
             .then_with(|| ranks.rank[*left].cmp(&ranks.rank[*right]))
     });
+    // `visited[node] == stamp` marks the closure being gathered.
+    let mut visited = vec![0usize; graph.names.len()];
+    let mut stamp = 0;
     for index in local_range.medium_post()..=local_range.medium_soft() {
         let ignore = local_range.level(index);
-        let closure = |start: usize| {
-            let mut group = BTreeSet::new();
+        let bit = ignore_level_bit(ignore);
+        // The closure of `start`, or None when it leaves the mergeable
+        // nodes or reaches `limit` members (it could not be smaller than
+        // the smallest one so far).
+        let mut closure = |start: usize, limit: usize| {
+            stamp += 1;
+            let mut group = Vec::new();
             let mut stack = vec![start];
             while let Some(node) = stack.pop() {
                 if !mergeable[node] {
                     return None;
                 }
-                if group.insert(node) {
-                    stack.extend(graph.children(node, ignore, |child| graph.remaining[child]));
+                if visited[node] != stamp {
+                    visited[node] = stamp;
+                    group.push(node);
+                    if group.len() >= limit {
+                        return None;
+                    }
+                    stack.extend(
+                        graph.children[node]
+                            .iter()
+                            .filter(|(child, mask)| mask >> bit & 1 == 1 && graph.remaining[*child])
+                            .map(|(child, _)| *child),
+                    );
                 }
             }
             Some(group)
         };
-        let mut smallest: Option<BTreeSet<usize>> = None;
+        let mut smallest: Option<Vec<usize>> = None;
         for &start in &starts {
             if !graph.has_parent(start, None) {
                 continue;
             }
-            if let Some(group) = closure(start)
-                && smallest
-                    .as_ref()
-                    .is_none_or(|best| group.len() < best.len())
-            {
+            let limit = smallest.as_ref().map_or(usize::MAX, Vec::len);
+            if let Some(group) = closure(start, limit) {
                 smallest = Some(group);
             }
         }
-        if smallest.is_some() {
-            return (smallest, ignore);
+        if let Some(group) = smallest {
+            return (Some(group.into_iter().collect()), ignore);
         }
     }
     (None, None)
