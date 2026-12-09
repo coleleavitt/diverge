@@ -1,0 +1,36 @@
+[
+  {
+    "thread": "T718",
+    "root_cause": "When a @world run both had world atoms with no ebuild (_missing_args) and failed on an unsatisfied dependency, the port wrote the unsatisfied-dependency report before the world-file note and the missing-atoms list, while depgraph.display_problems writes _missing_args (depgraph.py:11306-11346) before the _unsatisfied_deps_for_display entries (:11435-11436), giving a same-length stderr that differs at byte 1.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B:1[foo]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "IUSE": "bar"
+        }
+      },
+      "installed": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "IUSE": "bar",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/A",
+        "dev-libs/Z"
+      ],
+      "args": [
+        "-puD",
+        "@world"
+      ]
+    }
+  }
+]
