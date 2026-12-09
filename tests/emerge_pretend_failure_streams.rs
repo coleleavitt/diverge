@@ -336,17 +336,28 @@ fn a_root_run_failing_on_a_blocker_keeps_that_failure() {
     // _backtrack_depgraph: the root run fails on an unsolvable blocker, which
     // records no backtrack info, so there is no first missing-dependency run
     // to show and no older rival is tried: the blocker itself is reported
-    // after zero backtracks.
+    // after zero backtracks. display_problems' _show_unsatisfied_blockers
+    // shows the merge list _serialize_tasks cached, the unsatisfied blocker
+    // last (depgraph.py:10644-10650, resolver/output.py:573-591), then the
+    // conflict packages on stderr (measured with local_check).
     let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/host"]);
     assert_eq!(
         stdout,
         format!(
             "{HEADER}Calculating dependencies ... done!\n\
-             Dependency resolution took ? s (backtrack: 0/20).\n\n"
+             Dependency resolution took ? s (backtrack: 0/20).\n\n\
+             [ebuild  N     ] app-misc/guest-1 \n\
+             [ebuild  N     ] app-misc/rival-2 \n\
+             [ebuild  N     ] app-misc/host-1 \n\
+             [blocks B      ] app-misc/guest (\"app-misc/guest\" is hard blocking app-misc/rival-2)\n"
         )
     );
     assert!(
-        stderr.contains("app-misc/guest-1 (from app-misc/rival-2)"),
+        stderr.starts_with(
+            "\n * Error: The above package list contains packages which cannot be\n \
+             * installed at the same time on the same system.\n\n  \
+             (app-misc/guest-1:0/0::gentoo, ebuild scheduled for merge) pulled in by\n"
+        ),
         "{stderr}"
     );
     assert!(!stderr.contains("no ebuilds to satisfy"), "{stderr}");

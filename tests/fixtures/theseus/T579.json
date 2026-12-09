@@ -1,0 +1,26 @@
+[
+  {
+    "thread": "T579",
+    "root_cause": "With --autounmask=y (neither keep-keywords nor keep-masks), a dependency that only an ebuild keyworded for no form of the arch (e.g. KEYWORDS=\"~amd64\" on x86) satisfies is selected by Portage's allow_missing_keywords levels (depgraph.py:7517-7520, 7531-7538) and recorded in _needed_unstable_keywords, keeping the merge list, while the port had no such level, left the atom unsatisfied and reported mergelist None with no unstable_keywords.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "KEYWORDS": "~amd64"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

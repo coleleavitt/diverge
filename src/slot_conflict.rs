@@ -139,6 +139,16 @@ impl PackageTracker {
             .max_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv))
     }
 
+    /// The packages added for `cp`, in add order (what
+    /// `PackageTracker.match` filters).
+    pub fn packages_of(&self, cp: &str) -> impl Iterator<Item = &PackageInstance> {
+        self.cp_pkgs
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .map(|(package, _)| package)
+    }
+
     /// `PackageTracker.add_pkg`.
     pub fn add(&mut self, package: PackageInstance, slot: String) {
         let cp = crate::version::split_cpv(&package.cpv).0;

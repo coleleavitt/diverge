@@ -785,5 +785,67 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a blocked installed package in one slot (e.g. dev-libs/c-2:2) also matched a dependency that a merge in another slot satisfies (dev-libs/c with c-1:1 merged), the port's final-graph walk took the highest final-db version and counted the installed package as needed (resolve failed), while Portage's complete mode selects with _select_pkg_from_graph, which prefers the highest match already in the digraph, so it schedules [uninstall] and succeeds.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c:1 dev-libs/c !dev-libs/c:2"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        }
+      },
+      "installed": {
+        "dev-libs/c-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "USE": ""
+        }
+      },
+      "args": [
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "When a blocked installed package in one slot (e.g. dev-libs/c-2:2) also matched a dependency that a merge in another slot satisfies (dev-libs/c with c-1:1 merged), the port's final-graph walk took the highest final-db version and counted the installed package as needed (resolve failed), while Portage's complete mode selects with _select_pkg_from_graph, which prefers the highest match already in the digraph, so it schedules [uninstall] and succeeds.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c:1 !dev-libs/c:2"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        }
+      },
+      "installed": {
+        "dev-libs/c-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "USE": ""
+        },
+        "app-misc/w-1": {
+          "EAPI": "7",
+          "USE": "",
+          "RDEPEND": "dev-libs/c"
+        }
+      },
+      "world": [
+        "app-misc/w"
+      ],
+      "args": [
+        "app-misc/a"
+      ]
+    }
   }
 ]

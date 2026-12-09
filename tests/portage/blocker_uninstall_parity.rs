@@ -642,6 +642,83 @@ fn required_set_atom_satisfied_by_another_slot_allows_the_uninstall() {
     );
 }
 
+/// Complete mode selects each dependency with `_select_pkg_from_graph`
+/// (depgraph.py:8538-8559): the highest match already in the digraph, and
+/// only when none is, the installed one. A dependency on `dev-libs/c` that the
+/// merged `c-1:1` satisfies does not pull in the installed `c-2:2` a blocker
+/// hits, even though c-2 is the higher version, so `_validate_blockers`
+/// uninstalls c-2 (the dependency's parent or a world package alike). When
+/// no graph package matches, the installed c-2 is selected, has a parent
+/// (`digraph.parent_nodes(inst_pkg)`, depgraph.py:9262-9267) and the blocker
+/// stays unsolved.
+#[test]
+fn complete_mode_dependency_prefers_the_package_in_the_graph() {
+    let available = db(&[
+        (
+            "app-misc/a-1",
+            pkg(&[("RDEPEND", "dev-libs/c:1 dev-libs/c !dev-libs/c:2")]),
+        ),
+        (
+            "app-misc/b-1",
+            pkg(&[("RDEPEND", "dev-libs/c !dev-libs/c:2")]),
+        ),
+        ("dev-libs/c-1", pkg_slot("1", &[])),
+    ]);
+    let installed = db(&[
+        ("dev-libs/c-2", pkg_slot("2", &[])),
+        ("app-misc/w-1", pkg(&[("RDEPEND", "dev-libs/c")])),
+    ]);
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/a"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/c-1",
+            "app-misc/a-1",
+            "[uninstall]dev-libs/c-2",
+            "!dev-libs/c:2"
+        ]
+    );
+
+    let params = ResolveParams::default().with_protected_atoms(["app-misc/w"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/a"]);
+    assert_eq!(outcome.error, None);
+
+    // Only the world package's dependency reaches dev-libs/c.
+    let available = db(&[
+        (
+            "app-misc/a-1",
+            pkg(&[("RDEPEND", "dev-libs/c:1 !dev-libs/c:2")]),
+        ),
+        (
+            "app-misc/b-1",
+            pkg(&[("RDEPEND", "dev-libs/c !dev-libs/c:2")]),
+        ),
+        ("dev-libs/c-1", pkg_slot("1", &[])),
+    ]);
+    let params = ResolveParams::default().with_protected_atoms(["app-misc/w"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-misc/a"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/c-1",
+            "app-misc/a-1",
+            "[uninstall]dev-libs/c-2",
+            "!dev-libs/c:2"
+        ]
+    );
+
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/b"]);
+    assert!(matches!(
+        outcome.error,
+        Some(ResolveFailure::Blocked { .. })
+    ));
+    assert_eq!(outcome.mergelist, ["app-misc/b-1", "!dev-libs/c:2"]);
+}
+
 /// An uninstall task makes `_serialize_tasks` retry in complete mode
 /// (depgraph.py:10400-10416), and `_complete_graph` traverses the world
 /// set's installed packages through the FakeVartree, whose
