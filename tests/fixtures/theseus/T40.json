@@ -1,0 +1,113 @@
+[
+  {
+    "thread": "T40",
+    "root_cause": "A USE-dep atom (plain or an || choice) whose only adjustable ebuilds are ~arch or package.mask'ed got no merge list in the port, because use_change_candidate searched only ebuilds visible without unmasking and, on the relaxed resolver, it and use_change_preferred mixed all unmask levels; Portage's _autounmask_levels keeps allow_use_changes on at every keyword/mask level and stops at the first level that selects a package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( dev-libs/B[bar] dev-libs/C ) !dev-libs/E"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/E-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "dev-libs/C"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T40",
+    "root_cause": "A USE-dep atom (plain or an || choice) whose only adjustable ebuilds are ~arch or package.mask'ed got no merge list in the port, because use_change_candidate searched only ebuilds visible without unmasking and, on the relaxed resolver, it and use_change_preferred mixed all unmask levels; Portage's _autounmask_levels keeps allow_use_changes on at every keyword/mask level and stops at the first level that selects a package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B[bar]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "IUSE": "+bar",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/B-3": {
+          "EAPI": "7",
+          "IUSE": "bar"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/B-3"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T40",
+    "root_cause": "A USE-dep atom (plain or an || choice) whose only adjustable ebuilds are ~arch or package.mask'ed got no merge list in the port, because use_change_candidate searched only ebuilds visible without unmasking and, on the relaxed resolver, it and use_change_preferred mixed all unmask levels; Portage's _autounmask_levels keeps allow_use_changes on at every keyword/mask level and stops at the first level that selects a package.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B[bar]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "IUSE": "bar"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/B-2"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

@@ -124,6 +124,48 @@ fn a_dependency_use_change_names_its_parents() {
     );
 }
 
+/// `_display_autounmask` builds the chain from the displayed graph's
+/// `_parent_atoms` (`_get_dep_chain(pkg, unsatisfied_dependency=True)`,
+/// `_emerge/depgraph.py:6327-6356`), not from the first parent that failed:
+/// atoms the package matches without the change (d's `=dev-libs/B-1`) are
+/// dropped, and `best_match_to_list` prefers c's `>=dev-libs/B-1[foo]` over
+/// A's `dev-libs/B[foo]`, which the walk met first.
+#[test]
+fn a_use_change_chain_starts_at_the_best_matching_parent_atom() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        "dev-libs/B[foo] dev-libs/C dev-libs/D",
+    );
+    add_ebuild(dir.path(), "dev-libs/B-1", "foo", "");
+    add_ebuild(dir.path(), "dev-libs/C-1", "", ">=dev-libs/B-1[foo]");
+    add_ebuild(dir.path(), "dev-libs/D-1", "", "=dev-libs/B-1");
+
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A"]),
+        format!(
+            "{USE_HEADER}# required by dev-libs/C-1::gentoo\n\
+             # required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             >=dev-libs/B-1 foo\n"
+        )
+    );
+
+    // An argument among the parents ends the chain (`if ppkg in
+    // self._dynamic_config._initial_arg_list: break`, :6352-6356) when
+    // best_match_to_list picks its atom.
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/A", ">=dev-libs/B-1[foo]"]),
+        format!(
+            "{USE_HEADER}# required by >=dev-libs/B-1[foo] (argument)\n\
+             >=dev-libs/B-1 foo\n"
+        )
+    );
+}
+
 #[test]
 fn an_unsatisfied_dependency_shows_its_chain() {
     let dir = tempfile::tempdir().unwrap();
@@ -549,6 +591,36 @@ fn an_update_skips_the_installed_match_below_a_use_rejected_ebuild_without_autou
     assert_eq!(
         stderr(dir.path(), &["-pu", "--autounmask-use=n", "dev-libs/App"]),
         unsatisfied
+    );
+    // create_depgraph_params.py:64-68: `--binpkg-respect-use=y` makes
+    // autounmask_use "n" (autounmask_keep_use, and with --autounmask unset
+    // autounmask stays None), even under an explicit --autounmask=y.
+    assert_eq!(
+        stderr(
+            dir.path(),
+            &["-pu", "--binpkg-respect-use=y", "dev-libs/App"]
+        ),
+        unsatisfied
+    );
+    assert_eq!(
+        stderr(
+            dir.path(),
+            &[
+                "-pu",
+                "--autounmask=y",
+                "--binpkg-respect-use=y",
+                "dev-libs/App"
+            ]
+        ),
+        unsatisfied
+    );
+    // --binpkg-respect-use=n leaves autounmask_use alone.
+    assert_eq!(
+        stderr(
+            dir.path(),
+            &["-pu", "--binpkg-respect-use=n", "dev-libs/App"]
+        ),
+        ""
     );
     // The autounmask level keeps the installed package beyond the depth.
     assert_eq!(stderr(dir.path(), &["-pu", "dev-libs/App"]), "");

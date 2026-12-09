@@ -1,0 +1,65 @@
+[
+  {
+    "thread": "T572",
+    "root_cause": "When _serialize_tasks hit an unbreakable cycle the port rejected the last || choice as a mask retry and, once later masks ran out, reported the last run (e.g. a blocker at 1/20), while Portage records circular_dependency as a terminal _feedback_config node (counted, carried into every later node) so get_best_run shows that node's run (y-2's missing dep at 2/20).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "x/a-1": {
+          "EAPI": "7",
+          "DEPEND": "|| ( x/x x/y )"
+        },
+        "x/x-1": {
+          "EAPI": "7",
+          "DEPEND": "x/a"
+        },
+        "x/y-2": {
+          "EAPI": "7",
+          "DEPEND": "x/m"
+        },
+        "x/y-1": {
+          "EAPI": "7",
+          "RDEPEND": "!x/a"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "x/a"
+      ]
+    }
+  },
+  {
+    "thread": "T572",
+    "root_cause": "When _serialize_tasks hit an unbreakable cycle the port rejected the last || choice as a mask retry and, once later masks ran out, reported the last run (e.g. a blocker at 1/20), while Portage records circular_dependency as a terminal _feedback_config node (counted, carried into every later node) so get_best_run shows that node's run (y-2's missing dep at 2/20).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "x/a-1": {
+          "EAPI": "7",
+          "DEPEND": "|| ( x/x x/y )"
+        },
+        "x/x-1": {
+          "EAPI": "7",
+          "DEPEND": "x/a"
+        },
+        "x/y-2": {
+          "EAPI": "7",
+          "DEPEND": "x/m"
+        },
+        "x/y-1": {
+          "EAPI": "7",
+          "RDEPEND": "!x/a"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "x/a"
+      ]
+    }
+  }
+]
