@@ -640,3 +640,166 @@ fn a_missing_dependency_mask_that_undoes_a_slot_conflict_mask_is_dropped() {
         ]
     );
 }
+
+#[test]
+fn runtime_masked_installed_packages_keep_their_blockers() {
+    // Backtracking masks the installed bar-1 and then the installed glib-3
+    // (_feedback_missing_dep). runtime_pkg_mask only skips them in package
+    // selection (depgraph.py:7910-7912): they stay in the FakeVartree, so
+    // _validate_blockers still reads glib-3's `!!media-libs/bar` (Package
+    // ._runtime_keys) and the third run fails on it as an unsolvable blocker;
+    // get_best_run then shows the root run.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "media-libs/bar-1",
+        &[
+            ("BDEPEND", "sys-apps/qux"),
+            (
+                "DEPEND",
+                "media-libs/zlib || ( media-libs/ncurses <media-libs/ncurses-3:= ) qt? ( =media-libs/zlib-1.5:0= )",
+            ),
+            ("EAPI", "6"),
+            ("IUSE", "gtk qt"),
+            ("RDEPEND", ">=sys-apps/baz-1.5"),
+            ("SLOT", "1/1"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/bar-3",
+        &[("EAPI", "8"), ("IUSE", "+test -ipv6")],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/glib-2-r1",
+        &[("EAPI", "7"), ("IUSE", "-qt"), ("SLOT", "1")],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/glib-3",
+        &[
+            ("EAPI", "7"),
+            ("IUSE", "+X"),
+            ("KEYWORDS", "~amd64"),
+            (
+                "RDEPEND",
+                "!!media-libs/bar <media-libs/bar-1 || ( >=sys-apps/qux-3:* <media-libs/zlib-2 )",
+            ),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/ncurses-1.5",
+        &[
+            ("EAPI", "7"),
+            (
+                "RDEPEND",
+                "|| ( media-libs/glib:0= media-libs/bar:0=[test] ) sys-apps/qux !!media-libs/zlib",
+            ),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/ncurses-3",
+        &[
+            ("EAPI", "6"),
+            ("PDEPEND", "media-libs/bar:0[-X]"),
+            ("RDEPEND", "<media-libs/glib-1.5"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/zlib-2-r1",
+        &[("EAPI", "8"), ("SLOT", "1/2")],
+    );
+    ebuild(
+        dir.path(),
+        "sys-apps/baz-2",
+        &[
+            ("BDEPEND", "media-libs/bar"),
+            ("EAPI", "8"),
+            ("IUSE", "+qt"),
+            ("KEYWORDS", "~amd64"),
+            ("PDEPEND", "media-libs/ncurses:2"),
+            ("SLOT", "0/2"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "sys-apps/qux-1",
+        &[("EAPI", "8"), ("IUSE", "+doc -test"), ("SLOT", "1")],
+    );
+    ebuild(
+        dir.path(),
+        "sys-apps/qux-1.5",
+        &[
+            ("EAPI", "7"),
+            ("PDEPEND", "|| ( media-libs/glib >=media-libs/zlib-1.5 )"),
+            ("RDEPEND", "media-libs/bar"),
+            ("SLOT", "0"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "sys-apps/qux-2",
+        &[("EAPI", "7"), ("KEYWORDS", "~amd64"), ("SLOT", "0")],
+    );
+    installed(
+        dir.path(),
+        "media-libs/bar-1",
+        &[
+            ("COUNTER", "1"),
+            (
+                "DEPEND",
+                "media-libs/zlib || ( media-libs/ncurses <media-libs/ncurses-3:= ) qt? ( =media-libs/zlib-1.5:0= )",
+            ),
+            ("EAPI", "6"),
+            ("IUSE", "gtk qt"),
+            ("RDEPEND", ">=sys-apps/baz-1.5"),
+            ("SLOT", "1/1"),
+        ],
+    );
+    installed(
+        dir.path(),
+        "media-libs/glib-2-r1",
+        &[
+            ("COUNTER", "3"),
+            ("EAPI", "7"),
+            ("IUSE", "-qt"),
+            ("SLOT", "1"),
+            ("USE", ""),
+        ],
+    );
+    installed(
+        dir.path(),
+        "media-libs/glib-3",
+        &[
+            ("COUNTER", "2"),
+            ("EAPI", "7"),
+            ("IUSE", "+X"),
+            (
+                "RDEPEND",
+                "!!media-libs/bar <media-libs/bar-1 || ( >=sys-apps/qux-3:* <media-libs/zlib-2 )",
+            ),
+        ],
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "media-libs/bar\nmedia-libs/glib\n",
+    );
+    write(
+        &dir.path().join("etc/portage/package.mask"),
+        ">=sys-apps/qux-2\n",
+    );
+    write(
+        &dir.path().join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\n",
+    );
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let request =
+        EmergeRequest::parse(["--deep", "--autounmask-keep-masks=y", "sys-apps/qux"]).unwrap();
+    let (outcome, _) = session.resolve_with_mergelist_state(&request);
+    assert!(outcome.error.is_some());
+}

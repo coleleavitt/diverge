@@ -5127,7 +5127,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn compute_installed_dependency_metadata(&self, cpv: &str) -> Option<PackageMetadata> {
-        let installed = self.installed.metadata(cpv)?;
+        let installed = self.vardb.metadata(cpv)?;
         if !self.params.dynamic_deps {
             return Some(installed.clone());
         }
@@ -13430,9 +13430,9 @@ impl GraphBuilder<'_> {
             if let Some(blocked) = self.blocked_merge(blocker, owner, false) {
                 unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked, false));
             }
-            for installed in self.resolver.installed.cpv_all() {
+            for installed in self.resolver.vardb.cpv_all() {
                 if planned.contains(&installed)
-                    || !package_matches_atom(self.resolver.installed, &installed, blocker)
+                    || !package_matches_atom(self.resolver.vardb, &installed, blocker)
                 {
                     continue;
                 }
@@ -13495,7 +13495,7 @@ impl GraphBuilder<'_> {
                     });
                     continue;
                 };
-                let same_slot = package_slot_key(self.resolver.installed, &installed)
+                let same_slot = package_slot_key(self.resolver.vardb, &installed)
                     == package_slot_key(self.resolver.available, &replacement);
                 if same_slot && positions.get(replacement.as_str()) <= positions.get(owner.as_str())
                 {
@@ -13586,7 +13586,7 @@ impl GraphBuilder<'_> {
             .filter(move |(blocker, owner, owner_installed)| {
                 !*owner_installed
                     && self.selected.contains(owner)
-                    && package_matches_atom(self.resolver.installed, installed, blocker)
+                    && package_matches_atom(self.resolver.vardb, installed, blocker)
             })
             .map(|(blocker, owner, _)| (blocker, owner))
     }
@@ -13648,7 +13648,7 @@ impl GraphBuilder<'_> {
         let db = if self.selected.contains(owner) {
             self.resolver.available
         } else {
-            self.resolver.installed
+            self.resolver.vardb
         };
         db.metadata(owner)
             .and_then(|metadata| metadata.eapi.as_deref().map(|eapi| eapi.trim().to_string()))
@@ -13767,7 +13767,7 @@ impl GraphBuilder<'_> {
         }) || self
             .argument_atoms
             .iter()
-            .any(|atom| package_matches_atom(self.resolver.installed, installed, atom));
+            .any(|atom| package_matches_atom(self.resolver.vardb, installed, atom));
         if in_graph {
             return None;
         }
@@ -13818,8 +13818,7 @@ impl GraphBuilder<'_> {
             .iter()
             .filter(|text| {
                 Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).is_ok_and(|atom| {
-                    atom.cp() == cp
-                        && package_matches_atom(self.resolver.installed, installed, &atom)
+                    atom.cp() == cp && package_matches_atom(self.resolver.vardb, installed, &atom)
                 })
             })
             .collect();
@@ -13834,7 +13833,7 @@ impl GraphBuilder<'_> {
                         if package.cpv == installed {
                             return false;
                         }
-                        self.resolver.installed
+                        self.resolver.vardb
                     } else {
                         self.resolver.available
                     };
@@ -13890,7 +13889,7 @@ impl GraphBuilder<'_> {
             return false;
         };
         let mut runtime_deps = vec![portage_atom.clone()];
-        if let Some(running) = self.resolver.installed.match_atom(&portage_atom).pop() {
+        if let Some(running) = self.resolver.vardb.match_atom(&portage_atom).pop() {
             if let Some(metadata) = self.resolver.installed_dependency_metadata(&running) {
                 let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
                 let options = UseReduceOptions {
@@ -13920,7 +13919,7 @@ impl GraphBuilder<'_> {
         }
         runtime_deps
             .iter()
-            .filter(|atom| package_matches_atom(self.resolver.installed, installed, atom))
+            .filter(|atom| package_matches_atom(self.resolver.vardb, installed, atom))
             .any(|atom| {
                 !self
                     .resolver
@@ -13964,7 +13963,7 @@ impl GraphBuilder<'_> {
         for (blocker, owner, owner_installed) in &self.blockers {
             if *owner_installed
                 || !self.selected.contains(owner)
-                || !package_matches_atom(self.resolver.installed, installed, blocker)
+                || !package_matches_atom(self.resolver.vardb, installed, blocker)
             {
                 continue;
             }
@@ -14019,7 +14018,7 @@ impl GraphBuilder<'_> {
             .system_atoms
             .iter()
             .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
-            .any(|atom| package_matches_atom(self.resolver.installed, installed, &atom))
+            .any(|atom| package_matches_atom(self.resolver.vardb, installed, &atom))
     }
 
     /// Whether the final graph reaches `installed` (see
@@ -14175,9 +14174,9 @@ impl GraphBuilder<'_> {
         let mut final_db = PackageDb::new();
         // Keep the installed entries' identity: they are built packages,
         // which match USE deps on their recorded USE (valid_iuse).
-        for candidate in self.resolver.installed.shared_candidates() {
+        for candidate in self.resolver.vardb.shared_candidates() {
             let cpv = candidate.identity.cpv.as_str();
-            if !replaced_slots.contains(&package_slot_key(self.resolver.installed, cpv)) {
+            if !replaced_slots.contains(&package_slot_key(self.resolver.vardb, cpv)) {
                 final_db.insert_shared(std::sync::Arc::clone(candidate));
             }
         }
@@ -14873,7 +14872,7 @@ impl GraphBuilder<'_> {
     /// (see `blocked_merge`).
     fn blocked_merges(&self, blocker: &Atom, owner: &str, owner_installed: bool) -> Vec<&String> {
         let owner_slot = if owner_installed {
-            package_slot_key(self.resolver.installed, owner)
+            package_slot_key(self.resolver.vardb, owner)
         } else {
             package_slot_key(self.resolver.available, owner)
         };
@@ -14928,7 +14927,7 @@ impl GraphBuilder<'_> {
         self.blockers
             .retain(|(_, _, owner_installed)| !owner_installed);
         let final_db = self.final_package_db();
-        let installed_cpvs = self.resolver.installed.cpv_all();
+        let installed_cpvs = self.resolver.vardb.cpv_all();
         if self.resolver.params.dynamic_deps {
             // installed_dependency_metadata reads each installed package's
             // ebuild (dynamic deps); load those ebuilds' metadata in parallel
