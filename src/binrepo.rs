@@ -1719,9 +1719,16 @@ fn parse_transfer_command(
 
 fn load_index(repo: &BinRepo, refresh: IndexRefresh) -> Result<PackagesIndex, BinRepoError> {
     let cached = load_cached_index(&repo.index_cache)?;
-    if repo.frozen || refresh == IndexRefresh::Never {
-        return cached
-            .ok_or_else(|| BinRepoError::NotFound(repo.index_cache.display().to_string()));
+    // _populate_remote_repo: a frozen repository, or no refresh, uses the
+    // cached copy only when it has a TIMESTAMP (`if local_timestamp and
+    // (repo.frozen or not getbinpkg_refresh)`, bintree.py:1500, 1510-1513);
+    // without one the index is read from the binhost.
+    if (repo.frozen || refresh == IndexRefresh::Never)
+        && let Some(cached) = cached
+            .as_ref()
+            .filter(|index| index.header.contains_key("TIMESTAMP"))
+    {
+        return Ok(cached.clone());
     }
     if refresh == IndexRefresh::IfExpired
         && let Some(cached) = cached.as_ref().filter(|index| index_cache_fresh(index))

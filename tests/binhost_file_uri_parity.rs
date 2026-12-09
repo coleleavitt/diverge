@@ -339,3 +339,31 @@ fn image_tar() -> Vec<u8> {
     }
     image
 }
+
+// _populate_remote_repo: a frozen binhost uses its cached index only when
+// that has a TIMESTAMP (bintree.py:1500, 1510-1513); with none cached the
+// index is read from the binhost.
+#[test]
+fn a_frozen_binhost_without_a_cached_index_reads_the_binhost() {
+    let root = tempfile::tempdir().unwrap();
+    let binhost = root.path().join("binhost");
+    write_binhost(&binhost, b"package\n");
+    write(
+        &root.path().join("etc/portage/binrepos.conf"),
+        format!(
+            "[DEFAULT]\nfrozen = yes\n\n[local]\nsync-uri = {}\n",
+            binhost.display()
+        )
+        .as_bytes(),
+    );
+    let repos = load_binrepos(root.path(), root.path(), &HashMap::new()).unwrap();
+    assert!(repos[0].frozen);
+
+    let index = diverge::binrepo::load_repository_index(
+        &repos[0],
+        diverge::binrepo::IndexRefresh::IfExpired,
+    )
+    .unwrap();
+
+    assert_eq!(index.packages.len(), 1);
+}
