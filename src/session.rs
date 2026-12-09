@@ -1648,6 +1648,8 @@ impl Session {
                         error: Some(ResolveFailure::InvalidPolicy(error)),
                         unstable_keywords: Vec::new(),
                         p_mask_changes: Vec::new(),
+                        force_reinstall: BTreeSet::new(),
+                        forced_rebuilds: Vec::new(),
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
@@ -1676,6 +1678,9 @@ impl Session {
         }
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
+        // The vardb the runtime masks leave whole (Resolver::with_vardb).
+        let unmasked = self.masked_dbs(request, &[], cache);
+        let vardb = &unmasked.1;
         let mut targets = match self.resolution_targets(
             request,
             &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
@@ -1689,6 +1694,8 @@ impl Session {
                         error: Some(error),
                         unstable_keywords: Vec::new(),
                         p_mask_changes: Vec::new(),
+                        force_reinstall: BTreeSet::new(),
+                        forced_rebuilds: Vec::new(),
                     },
                     plan: Vec::new(),
                     missing_targets: Vec::new(),
@@ -1740,6 +1747,7 @@ impl Session {
                 .collect();
             let resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .with_vardb(vardb)
                     .resolve_plan(&target_refs);
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
                 break resolved;
@@ -1792,7 +1800,7 @@ impl Session {
             && self.conditional_complete_graph_required(
                 request,
                 available,
-                installed,
+                vardb,
                 &params,
                 &resolved.plan,
             )
@@ -1805,6 +1813,7 @@ impl Session {
                 .collect();
             resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
+                    .with_vardb(vardb)
                     .resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);
@@ -1819,7 +1828,7 @@ impl Session {
         let mut masked_installed = resolved.masked_installed.clone();
         let display_graph = resolved.display_graph.clone();
         if resolved.error.is_none()
-            && self.portage_complete_mode(request, available, installed, &params, &resolved.plan)
+            && self.portage_complete_mode(request, available, vardb, &params, &resolved.plan)
         {
             masked_installed.extend(resolved.masked_installed_complete.iter().cloned());
         }
@@ -3819,6 +3828,12 @@ impl Session {
             // `_masked_installed` report (depgraph.py:11414-11433).
             render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         }
+        render_abi_rebuild_info(
+            &mut stdout,
+            request,
+            self,
+            &resolved.outcome.forced_rebuilds,
+        );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
     }
@@ -8112,6 +8127,8 @@ impl Session {
                     error: None,
                     unstable_keywords: Vec::new(),
                     p_mask_changes: Vec::new(),
+                    force_reinstall: BTreeSet::new(),
+                    forced_rebuilds: Vec::new(),
                 },
                 plan,
                 HashMap::new(),
@@ -8155,6 +8172,8 @@ impl Session {
                     error: None,
                     unstable_keywords: outcome.unstable_keywords,
                     p_mask_changes: outcome.p_mask_changes,
+                    force_reinstall: outcome.force_reinstall,
+                    forced_rebuilds: outcome.forced_rebuilds,
                 },
             );
         }
@@ -8374,6 +8393,8 @@ impl Session {
                     error: None,
                     unstable_keywords: Vec::new(),
                     p_mask_changes: Vec::new(),
+                    force_reinstall: BTreeSet::new(),
+                    forced_rebuilds: Vec::new(),
                 },
             )?
         };
@@ -9151,6 +9172,8 @@ impl Session {
             error: None,
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            force_reinstall: BTreeSet::new(),
+            forced_rebuilds: Vec::new(),
         };
         let resolve_params = self.resolve_params(request);
         crate::session_fetch::fetch_only(self, &resolve_params, outcome)
@@ -9192,6 +9215,8 @@ impl Session {
             error: None,
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            force_reinstall: BTreeSet::new(),
+            forced_rebuilds: Vec::new(),
         };
         let (stdout, stderr) =
             render_plan_streams(request, &outcome, self, &[], None, stats, None, None, None);
@@ -12638,6 +12663,7 @@ fn render_plan_streams(
         .cloned()
         .unwrap_or_else(|| session.resolve_params(request));
     let mut display = MergeListDisplay::new(options);
+    display.force_reinstall.clone_from(&outcome.force_reinstall);
     // The repository copy of each package the resolution selected.
     let available = session.resolver_available(request);
     // action_build drops --tree under --nodeps.
@@ -13812,6 +13838,9 @@ struct MergeListDisplay {
     verbosity: u8,
     counters: PackageCounters,
     myfetchlist: HashSet<String>,
+    /// The merges a `force_reinstall` argument matches
+    /// (`ResolveOutcome::force_reinstall`).
+    force_reinstall: BTreeSet<String>,
 }
 
 impl MergeListDisplay {
@@ -13827,6 +13856,7 @@ impl MergeListDisplay {
             verbosity,
             counters: PackageCounters::default(),
             myfetchlist: HashSet::new(),
+            force_reinstall: BTreeSet::new(),
         }
     }
 
@@ -14182,7 +14212,13 @@ impl MergeListDisplay {
         let flag = |set: bool, symbol: char| if set { symbol } else { ' ' };
         let mut attrs = String::new();
         attrs.push(flag(interactive, 'I'));
-        attrs.push(flag(new, 'N'));
+        // `if ordered and pkg_info.merge and not pkg_info.attr_display.new:
+        // for arg, atom in depgraph._iter_atoms_for_pkg(pkg): if
+        // arg.force_reinstall: ...force_reinstall = True`, shown as "r" in
+        // the "N" column (output.py:813-817, output_helpers.py:611-615).
+        let force_reinstall =
+            position.ordered && merge && !new && self.force_reinstall.contains(cpv);
+        attrs.push(if force_reinstall { 'r' } else { flag(new, 'N') });
         attrs.push(if replace { 'R' } else { flag(new_slot, 'S') });
         attrs.push(fetch_symbol);
         attrs.push(flag(new_version, 'U'));
@@ -14729,6 +14765,34 @@ fn render_missing_set_targets(
 
 /// Portage's `Package.__str__`: `(cpv:slot/sub_slot::repo, installed)` or
 /// `(..., ebuild scheduled for merge)`.
+/// `depgraph._show_abi_rebuild_info` (depgraph.py:1146-1158), which
+/// `display_problems` runs unless --verbose-slot-rebuilds=n (:11288-11290):
+/// each child of `_forced_rebuilds` and the parents it rebuilds, on stdout.
+fn render_abi_rebuild_info(
+    out: &mut String,
+    request: &EmergeRequest,
+    session: &Session,
+    forced_rebuilds: &[crate::depgraph::ForcedRebuild],
+) {
+    if forced_rebuilds.is_empty() || request.options.verbose_slot_rebuilds == crate::cli::YesNo::No
+    {
+        return;
+    }
+    out.push_str("\nThe following packages are causing rebuilds:\n\n");
+    for rebuild in forced_rebuilds {
+        out.push_str(&format!(
+            "  {} causes rebuilds for:\n",
+            package_repr(session, &rebuild.child, false, true)
+        ));
+        for parent in &rebuild.parents {
+            out.push_str(&format!(
+                "    {}\n",
+                package_repr(session, parent, false, true)
+            ));
+        }
+    }
+}
+
 pub(crate) fn package_repr(session: &Session, cpv: &str, installed: bool, merge: bool) -> String {
     let metadata = if installed {
         session.installed.metadata(cpv)
