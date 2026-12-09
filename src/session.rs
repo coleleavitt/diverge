@@ -13841,6 +13841,7 @@ fn render_unsatisfied_blockers(
 /// parent and for the autounmask comments.
 fn dep_chain_package_name(
     session: &Session,
+    resolver: &Resolver,
     params: &ResolveParams,
     cpv: &str,
     atom: &str,
@@ -13848,12 +13849,15 @@ fn dep_chain_package_name(
 ) -> String {
     // An `[installed]` node is the installed Package, and a parent traversed
     // as an installed package with no ebuild of its version left is named
-    // from its vdb entry too: its repository and built USE.
+    // from its installed entry too: its repository and built USE. Its
+    // `node._metadata` dependency strings, which `_get_dep_chain` reads
+    // (depgraph.py:6296-6301, :6390-6401), are the FakeVartree's: with
+    // dynamic deps those of the repository ebuild (FakeVartree
+    // _apply_dynamic_deps), i.e. `Resolver::installed_dependency_metadata`.
     let from_vdb = || {
-        session
-            .installed
-            .metadata(cpv)
-            .map(|metadata| (metadata, true))
+        resolver
+            .installed_dependency_metadata(cpv)
+            .map(|metadata| (std::borrow::Cow::Owned(metadata), true))
     };
     let found = if installed {
         from_vdb()
@@ -13861,7 +13865,7 @@ fn dep_chain_package_name(
         session
             .available
             .metadata(cpv)
-            .map(|metadata| (metadata, false))
+            .map(|metadata| (std::borrow::Cow::Borrowed(metadata), false))
             .or_else(from_vdb)
     };
     let Some((metadata, built)) = found else {
@@ -13877,7 +13881,7 @@ fn dep_chain_package_name(
             );
         }
     }
-    let forced = params.forced_flags_for(cpv, metadata);
+    let forced = params.forced_flags_for(cpv, &metadata);
     flags.retain(|flag| !forced.contains(flag));
     if flags.is_empty() {
         return name;
@@ -13885,7 +13889,7 @@ fn dep_chain_package_name(
     let enabled: BTreeSet<String> = if built {
         metadata.use_enabled.iter().cloned().collect()
     } else {
-        params.effective_use_for(cpv, metadata)
+        params.effective_use_for(cpv, &metadata)
     };
     let usedep: Vec<String> = flags
         .into_iter()
@@ -13980,7 +13984,14 @@ fn render_use_change_streams(
         for parent in &chain.parents {
             comment.push(format!(
                 "required by {}",
-                dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated, false)
+                dep_chain_package_name(
+                    session,
+                    &resolver,
+                    params,
+                    &parent.cpv,
+                    &parent.unevaluated,
+                    false
+                )
             ));
         }
         // An AtomArg node is named `str(node)`, its argument as typed.
@@ -16631,6 +16642,8 @@ fn render_unsatisfied_parents(
         return;
     }
     let available = session.resolver_available(request);
+    let installed_db = session.resolver_installed(request);
+    let resolver = Resolver::new(&available, &installed_db, params.clone());
     for (index, cpv) in chain.packages.iter().enumerate() {
         let installed = chain.installed.contains(cpv);
         let metadata = if installed {
@@ -16665,7 +16678,7 @@ fn render_unsatisfied_parents(
             })
             .or_else(|| (index == 0).then_some(chain.atom.as_deref()).flatten());
         let name = match atom {
-            Some(atom) => dep_chain_package_name(session, params, cpv, atom, installed),
+            Some(atom) => dep_chain_package_name(session, &resolver, params, cpv, atom, installed),
             None => format!("{cpv}::{repo}"),
         };
         out.push_str(&format!(

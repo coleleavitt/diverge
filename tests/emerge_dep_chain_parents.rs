@@ -200,6 +200,45 @@ fn a_later_step_prefers_a_parent_in_the_merge_list() {
     assert_eq!(status, Some(1));
 }
 
+/// The installed a-1 recorded no dependency on d, but its ebuild now has
+/// `foo? ( dev-libs/d[bar] )`. With dynamic deps (the default) the
+/// FakeVartree gives the installed package the ebuild's dependency strings
+/// (FakeVartree._apply_dynamic_deps), and `_get_dep_chain` reads the
+/// affecting flags from `node._metadata` (depgraph.py:6296-6316), so the
+/// installed parent is named with its built `[foo]`.
+#[test]
+fn an_installed_parent_shows_flags_from_its_dynamic_deps() {
+    let ebuilds: &[(&str, &[(&str, &str)])] = &[
+        (
+            "app-misc/a-1",
+            &[
+                ("EAPI", "7"),
+                ("IUSE", "foo"),
+                ("RDEPEND", "foo? ( dev-libs/d[bar] )"),
+            ],
+        ),
+        ("dev-libs/d-1", &[("EAPI", "7")]),
+    ];
+    let installed: &[(&str, &[(&str, &str)])] = &[(
+        "app-misc/a-1",
+        &[("EAPI", "7"), ("IUSE", "foo"), ("USE", "foo")],
+    )];
+    let dir = tree(ebuilds, installed, &["app-misc/a"]);
+    let (_, stderr, status) = run(dir.path(), &["-p", "--update", "--deep", "@world"]);
+    assert_eq!(
+        stderr,
+        concat!(
+            "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/d[bar]\".\n",
+            "!!! One of the following packages is required to complete your request:\n",
+            "- dev-libs/d-1::test_repo (Missing IUSE: bar)\n",
+            "(dependency required by \"app-misc/a-1::test_repo[foo]\" [installed])\n",
+            "(dependency required by \"@selected\" [set])\n",
+            "(dependency required by \"@world\" [argument])\n",
+        )
+    );
+    assert_eq!(status, Some(1));
+}
+
 /// core-1 is pulled in by the argument and by qux-1, its own build-time
 /// dependency. From core-1 the walk prefers qux-1, the parent in the merge
 /// list, over the argument (:6459-6461); qux-1's only parent, core-1, was
