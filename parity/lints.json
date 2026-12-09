@@ -23,5 +23,10 @@
     "pattern": "format!\\(\\s*\"!\\{\\}\"\\s*,\\s*atom_to_request",
     "paths": "src/",
     "message": "Build blocker text with blocker.to_string(), like the other UnsolvedBlocker entries. A hand-built '!' prefix loses the '!!' of a strong blocker."
+  },
+  {
+    "pattern": "\\.lines\\(\\)\\s*\\.any\\(\\|\\s*(\\w+)\\s*\\|\\s*\\1\\.starts_with\\(\"!!!\"\\)\\)",
+    "paths": "src/",
+    "message": "Do not decide exit status by scanning rendered output for '!!!' lines; non-failure '!!!' lines exist (e.g. news). Take the status from the structured report/Result."
   }
 ]
