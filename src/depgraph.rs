@@ -1299,6 +1299,30 @@ impl ResolveParams {
         declared
     }
 
+    /// `pkg.use.enabled` of a built (installed or binary) package, which
+    /// `depgraph._pkg_use_enabled` returns as is for `pkg.built`
+    /// (depgraph.py:7707-7708): Package._init_use (Package.py:732-744) keeps
+    /// the recorded USE flags `iuse.is_valid_flag` accepts. From EAPI 5 on
+    /// (iuse_effective), dbapi._iuse_implicit_cnstr counts every recorded
+    /// flag as implicit IUSE for a built package (dbapi/__init__.py:261-278),
+    /// so all of them stay, even flags outside IUSE; before it, only IUSE and
+    /// the implicit IUSE ([`Self::valid_iuse_flags`]) do.
+    pub(crate) fn built_use_enabled(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> BTreeSet<String> {
+        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+            return metadata.use_enabled.iter().cloned().collect();
+        }
+        let valid = self.valid_iuse_flags(metadata);
+        metadata
+            .use_enabled
+            .iter()
+            .filter(|flag| valid.contains(flag.as_str()))
+            .cloned()
+            .collect()
+    }
+
     /// Portage `Package._validate_deps`, as `get_masking_status` reports it
     /// (`for msg_type, msgs in pkg.invalid.items(): for msg in msgs:
     /// "invalid: %s" % msg`): every `Package._invalid_metadata` entry, grouped
@@ -11163,8 +11187,19 @@ impl GraphBuilder<'_> {
         let key = (cpv.to_string(), installed, argument_package, before_change);
         let cached = self.resolver.dependency_parts.borrow().get(&key).cloned();
         let parts = cached.unwrap_or_else(|| {
-            let selected_use = if metadata.is_binary() {
-                Rc::new(metadata.use_enabled.iter().cloned().collect())
+            // depgraph._pkg_use_enabled (depgraph.py:7707-7708): a built
+            // package (installed or binary) is reduced with its recorded USE
+            // (`pkg.use.enabled`, see built_use_enabled), never with the
+            // configured USE or autounmask changes. An installed package's
+            // Package, and so its iuse, comes from the vdb entry; dynamic deps
+            // only replace its dependencies.
+            let built = if installed {
+                self.resolver.installed.metadata(cpv).or(Some(metadata))
+            } else {
+                metadata.is_binary().then_some(metadata)
+            };
+            let selected_use = if let Some(built) = built {
+                Rc::new(self.resolver.params.built_use_enabled(built))
             } else {
                 match before_change
                     .then(|| self.resolver.use_before_late_change(cpv))
@@ -12867,12 +12902,16 @@ impl GraphBuilder<'_> {
             let Some(metadata) = self.resolver.installed_dependency_metadata_shared(&cpv) else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
+            let parent_use = self
+                .resolver
+                .params
+                .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(&metadata));
+            let use_list: Vec<&str> = parent_use.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
-            let parent_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             // dep_check's use_reduce(..., uselist=myuse, token_class=Atom)
             // evaluates each atom's conditional USE deps with the parent's
             // USE (`_pkg_use_enabled(pkg)`, depgraph.py:4508-4515).
@@ -13845,7 +13884,14 @@ impl GraphBuilder<'_> {
         let mut runtime_deps = vec![portage_atom.clone()];
         if let Some(running) = self.resolver.installed.match_atom(&portage_atom).pop() {
             if let Some(metadata) = self.resolver.installed_dependency_metadata(&running) {
-                let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+                // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
+                let use_enabled = self.resolver.params.built_use_enabled(
+                    self.resolver
+                        .installed
+                        .metadata(&running)
+                        .unwrap_or(&metadata),
+                );
+                let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
                 let options = UseReduceOptions {
                     uselist: &use_list,
                     ..UseReduceOptions::default()
@@ -14052,12 +14098,21 @@ impl GraphBuilder<'_> {
             let Some(metadata) = metadata else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // A selected node's final_db entry carries its effective USE; an
+            // installed node uses its built USE (`_pkg_use_enabled`,
+            // depgraph.py:7707-7708).
+            let parent_use: BTreeSet<String> = if self.selected.contains(&cpv) {
+                metadata.use_enabled.iter().cloned().collect()
+            } else {
+                self.resolver
+                    .params
+                    .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(metadata))
+            };
+            let use_list: Vec<&str> = parent_use.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
-            let parent_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             for key in &self.resolver.params.dep_keys {
                 let Some(expression) = metadata.raw(key) else {
                     continue;
@@ -14697,7 +14752,14 @@ impl GraphBuilder<'_> {
             else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
+            let use_enabled = self.resolver.params.built_use_enabled(
+                self.resolver
+                    .installed
+                    .metadata(&dependent)
+                    .unwrap_or(&metadata),
+            );
+            let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
@@ -14895,7 +14957,13 @@ impl GraphBuilder<'_> {
             let Some(metadata) = self.resolver.installed_dependency_metadata(&cpv) else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // myuse=self._pkg_use_enabled(pkg): the built USE
+            // (depgraph.py:7707-7708), with the vdb entry's EAPI and IUSE.
+            let use_enabled = self
+                .resolver
+                .params
+                .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(&metadata));
+            let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
@@ -14920,7 +14988,6 @@ impl GraphBuilder<'_> {
                 // and is listed in its evaluated form.
                 let mut bound: Vec<(Atom, Option<bool>)> =
                     atoms.into_iter().map(|atom| (atom, None)).collect();
-                let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
                 if bind_parent_use_deps(&mut bound, &use_enabled).is_err() {
                     continue;
                 }
