@@ -147,6 +147,7 @@ fn backtracking_exact_and_unsat() {
 
 #[test]
 fn slot_operator_rebuild_and_weak_blocker() {
+    // test_slot_operator_rebuild.py has B in @world: `_complete_graph` reaches it.
     let available = db(&[
         ("d/A-1", pkg_slot("0/1", &[])),
         ("d/A-2", pkg_slot("0/2", &[])),
@@ -155,7 +156,14 @@ fn slot_operator_rebuild_and_weak_blocker() {
     let mut installed = PackageDb::new();
     installed.insert("d/A-1", pkg_slot("0/1", &[]));
     installed.insert("d/B-0", pkg_slot("0", &[("RDEPEND", "d/A:0/1=")]));
-    let o = Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["d/A"]);
+    let o = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_protected_atoms(["d/B"])
+            .with_argument_atoms([diverge::atom::Atom::parse("d/A").unwrap()]),
+    )
+    .resolve(&["d/A"]);
     assert!(o.is_success());
     assert!(o.mergelist.contains(&"d/B-0".to_string()));
 

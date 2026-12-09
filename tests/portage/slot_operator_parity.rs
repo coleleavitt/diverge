@@ -11,6 +11,7 @@ use crate::resolver_fixture::{db, pkg_slot};
 
 #[test]
 fn subslot_change_triggers_dependent_rebuild() {
+    // test_slot_operator_rebuild.py's world: `_complete_graph` reaches B (without it emerge merges A-2 alone).
     // app-misc/A upgrades from SLOT 0/1 to 0/2. Installed app-misc/B was built
     // against A:0/1= and must be rebuilt against the new sub-slot.
     let available = db(&[
@@ -29,7 +30,13 @@ fn subslot_change_triggers_dependent_rebuild() {
         pkg_slot("0", &[("RDEPEND", "app-misc/A:0/1=")]),
     );
 
-    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    let resolver = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_protected_atoms(["app-misc/B"])
+            .with_argument_atoms([diverge::atom::Atom::parse("app-misc/A").unwrap()]),
+    );
     let outcome = resolver.resolve(&["app-misc/A"]);
     assert!(outcome.is_success(), "{:?}", outcome.error);
 

@@ -16,7 +16,7 @@
 use diverge::dbapi::{PackageDb, PackageMetadata};
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
 
-use crate::resolver_fixture::{db, pkg, pkg_slot};
+use crate::resolver_fixture::{db, pkg, pkg_slot, playground_resolve};
 
 fn unstable(mut metadata: PackageMetadata) -> PackageMetadata {
     metadata.keywords = vec!["~x86".to_string()];
@@ -62,7 +62,12 @@ fn slot_abi_downgrade_rebuilds_the_recorded_consumer() {
     ]);
 
     let outcome =
-        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["dev-libs/icu"]);
+    // test_slot_abi_downgrade.py's world: `_complete_graph` reaches the consumer.
+        Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_protected_atoms(["dev-libs/libxml2"]).with_argument_atoms([diverge::atom::Atom::parse("dev-libs/icu").unwrap()]),
+    ).resolve(&["dev-libs/icu"]);
 
     assert_eq!(
         outcome.mergelist,
@@ -166,10 +171,16 @@ fn blocked_downgrade_prunes_only_the_invalid_rebuild_branch() {
         ),
         ("dev-libs/openssl-3.1.1", unstable(pkg_slot("0/3", &[]))),
     ]);
-    let params = ResolveParams::default().with_update(true).with_deep(true);
-
-    let outcome = Resolver::new(&available, &installed, params)
-        .resolve(&["x11-base/xwayland", "dev-util/rustup"]);
+    // test_slot_conflict_blocked_prune.py resolves @world through
+    // `_backtrack_depgraph`: the trigger-reinstalls restart (1), then the
+    // openssl slot conflict's `_feedback_slot_conflict` node masking
+    // openssl-1.1.1u (2), as emerge 3.0.83 does (backtrack: 2/20).
+    let outcome = playground_resolve(
+        available,
+        installed,
+        &["x11-base/xwayland", "dev-util/rustup"],
+        &["--update", "--deep", "@world"],
+    );
 
     assert_eq!(outcome.mergelist, ["x11-base/xwayland-23.1.1"]);
     assert_eq!(outcome.error, None);
@@ -190,7 +201,12 @@ fn recorded_slot_operator_consumers_are_all_forced_rebuilds() {
     ]);
 
     let outcome =
-        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/A"]);
+    // test_slot_conflict_force_rebuild.py's world: `_complete_graph` reaches the consumers.
+        Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_protected_atoms(["app-misc/B", "app-misc/C"]).with_argument_atoms([diverge::atom::Atom::parse("app-misc/A").unwrap()]),
+    ).resolve(&["app-misc/A"]);
 
     assert_eq!(
         outcome.mergelist,
@@ -221,8 +237,15 @@ fn forced_rebuild_stays_in_the_installed_consumer_slot() {
         ),
     ]);
 
-    let outcome = Resolver::new(&available, &installed, ResolveParams::default())
-        .resolve(&["dev-libs/provider"]);
+    // In @world, so `_complete_graph` reaches the installed consumer (without it emerge 3.0.83 merges provider-2 alone).
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_protected_atoms(["app-misc/consumer"])
+            .with_argument_atoms([diverge::atom::Atom::parse("dev-libs/provider").unwrap()]),
+    )
+    .resolve(&["dev-libs/provider"]);
 
     assert_eq!(
         outcome.mergelist,
@@ -276,7 +299,12 @@ fn changed_child_rebuilds_parent_even_when_its_ebuild_dropped_slot_operator() {
     ]);
 
     let outcome =
-        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/B"]);
+    // In @world, so `_complete_graph` reaches the installed parent.
+        Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default().with_protected_atoms(["app-misc/A"]).with_argument_atoms([diverge::atom::Atom::parse("app-misc/B").unwrap()]),
+    ).resolve(&["app-misc/B"]);
 
     assert_eq!(outcome.mergelist, ["app-misc/B-2", "app-misc/A-1"]);
     assert_eq!(outcome.error, None);
@@ -382,7 +410,15 @@ fn slot_operator_rebuild_reports_unstable_parent_for_autounmask() {
     ]);
     let params = ResolveParams::default().with_autounmask(true);
 
-    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/icu"]);
+    // test_slot_operator_autounmask.py's world.
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        params
+            .with_protected_atoms(["dev-libs/libxml2"])
+            .with_argument_atoms([diverge::atom::Atom::parse("dev-libs/icu").unwrap()]),
+    )
+    .resolve(&["dev-libs/icu"]);
 
     assert_eq!(outcome.error, Some(ResolveFailure::AutounmaskRequired));
     assert_eq!(outcome.unstable_keywords, ["dev-libs/libxml2-2.7.8"]);

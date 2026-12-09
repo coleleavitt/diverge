@@ -213,6 +213,10 @@ fn slot_abi_rebuild_records_the_provider_subslot_selected_by_the_resolver() {
         ),
     );
     let installed = diverge::vardb::load(diverge::vardb::vdb_path(root.path())).unwrap();
+    // test_slot_abi.py's world: `_complete_graph` reaches dbus-glib.
+    let world = root.path().join("var/lib/portage/world");
+    fs::create_dir_all(world.parent().unwrap()).unwrap();
+    fs::write(&world, "dev-libs/glib:1\ndev-libs/dbus-glib\n").unwrap();
     let session = session(root.path(), available, installed, HashMap::new());
     for cpv in ["dev-libs/glib-2.32.3", "dev-libs/dbus-glib-0.98"] {
         fs::create_dir_all(root.path().join("images").join(cpv)).unwrap();

@@ -298,7 +298,17 @@ fn slot_operator_rebuild_basic() {
         pkg_slot("0", &[("RDEPEND", "app-misc/A:0/1=")]),
     );
 
-    let resolver = Resolver::new(&available, &installed, ResolveParams::default());
+    // The upstream test's world file: `_complete_graph` reaches the
+    // installed B-0 through it, finds its `app-misc/A:0/1=` broken by A-2
+    // and `_slot_operator_update_probe` schedules the rebuild
+    // (depgraph.py:8799-8832).
+    let resolver = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_protected_atoms(["app-misc/B"])
+            .with_argument_atoms([diverge::atom::Atom::parse("app-misc/A").unwrap()]),
+    );
     let outcome = resolver.resolve(&["app-misc/A"]);
     assert!(outcome.is_success(), "{:?}", outcome.error);
 

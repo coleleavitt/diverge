@@ -15,7 +15,7 @@
 use diverge::dbapi::{PackageDb, PackageMetadata};
 use diverge::depgraph::{ResolveFailure, ResolveParams, Resolver};
 
-use crate::resolver_fixture::{db, pkg, pkg_slot};
+use crate::resolver_fixture::{db, pkg, pkg_slot, playground_resolve};
 
 fn soname_params() -> ResolveParams {
     ResolveParams::default().with_soname_deps(true)
@@ -498,6 +498,7 @@ fn initially_unsatisfied_soname_does_not_force_an_unrelated_rebuild() {
 // research/portage/lib/portage/tests/resolver/test_complete_if_new_subslot_without_revbump.py
 // CompeteIfNewSubSlotWithoutRevBumpTestCase::testCompeteIfNewSubSlotWithoutRevBump.
 fn same_cpv_new_subslot_rebuilds_but_unchanged_subslot_does_not() {
+    // test_complete_if_new_subslot_without_revbump.py's world.
     let available = db(&[
         ("media-libs/libpng-1.5.14", pkg_slot("0", &[])),
         (
@@ -513,8 +514,14 @@ fn same_cpv_new_subslot_rebuilds_but_unchanged_subslot_does_not() {
         ),
     ]);
 
-    let changed = Resolver::new(&available, &installed, ResolveParams::default())
-        .resolve(&["media-libs/libpng"]);
+    // `emerge media-libs/libpng` with world x11-libs/gdk-pixbuf, through
+    // `_backtrack_depgraph` as emerge runs it.
+    let changed = playground_resolve(
+        available,
+        installed.clone(),
+        &["x11-libs/gdk-pixbuf"],
+        &["media-libs/libpng"],
+    );
     assert_eq!(changed.error, None);
     assert_eq!(
         changed.mergelist,
@@ -528,8 +535,12 @@ fn same_cpv_new_subslot_rebuilds_but_unchanged_subslot_does_not() {
             pkg(&[("RDEPEND", ">=media-libs/libpng-1.4:=")]),
         ),
     ]);
-    let unchanged = Resolver::new(&unchanged_available, &installed, ResolveParams::default())
-        .resolve(&["media-libs/libpng"]);
+    let unchanged = playground_resolve(
+        unchanged_available,
+        installed,
+        &["x11-libs/gdk-pixbuf"],
+        &["media-libs/libpng"],
+    );
     assert_eq!(unchanged.error, None);
     assert_eq!(unchanged.mergelist, ["media-libs/libpng-1.5.14"]);
 }

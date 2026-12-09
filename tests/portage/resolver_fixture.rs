@@ -52,3 +52,44 @@ pub fn db(entries: &[(&str, PackageMetadata)]) -> PackageDb {
     }
     db
 }
+
+/// Resolves `args` (emerge arguments, options included) the way upstream's
+/// `ResolverPlayground.run_TestCase` does: through emerge's whole depgraph
+/// run, `_backtrack_depgraph` and its `Backtracker` included
+/// (`Session::resolve`), with `world` as the @selected set, ARCH and
+/// ACCEPT_KEYWORDS x86.
+#[allow(dead_code)]
+pub fn playground_resolve(
+    available: PackageDb,
+    installed: PackageDb,
+    world: &[&str],
+    args: &[&str],
+) -> diverge::depgraph::ResolveOutcome {
+    let root = tempfile::tempdir().unwrap();
+    let world_file = root.path().join("var/lib/portage/world");
+    std::fs::create_dir_all(world_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &world_file,
+        world
+            .iter()
+            .map(|atom| format!("{atom}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let session = diverge::session::Session {
+        config_root: root.path().to_path_buf(),
+        eroot: root.path().to_path_buf(),
+        eprefix: String::new(),
+        calling_environment: Default::default(),
+        variables: std::collections::HashMap::from([
+            ("ARCH".to_string(), "x86".to_string()),
+            ("ACCEPT_KEYWORDS".to_string(), "x86".to_string()),
+        ]),
+        available,
+        installed,
+        profile: None,
+        repos: Vec::new(),
+    };
+    let request = diverge::cli::EmergeRequest::parse(args.iter().copied()).unwrap();
+    session.resolve(&request)
+}
