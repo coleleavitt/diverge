@@ -12,7 +12,9 @@ packages, slots and sub-slots, keywords, IUSE defaults, USE-conditional and
 || deps, slot operators, USE deps, blockers, and emerge's update options.
 Merge cases install for real: plain merges, --jobs on a dependency chain,
 --resume after a broken build, emerge --sync from a local git repository,
-and real ::gentoo ebuilds copied from the host snapshot.
+and real ::gentoo ebuilds copied from the host snapshot. Binary package
+cases resolve with binary packages present, install Portage-built ones
+(-k, -K, -g, -G) or build them (--buildpkg, --buildpkgonly).
 """
 
 import json
@@ -396,6 +398,7 @@ def merge_case(r):
             "user_config": {}, "args": ["--quiet-build=y", *head, *([atom] if atom else [])]}
     if head == ["--buildpkg"]:
         case["user_config"] = NO_SIGNING
+        case["binpkg_state"] = True
     # Source tarballs (fetch from DISTDIR, unpack ${A}) and config
     # protection (an edited /etc file the merge must not overwrite).
     variant = r.random()
@@ -519,6 +522,191 @@ def sync_case(r):
         feats["sync_then_merge"] = True
         case["before"] = [["--sync"]]
         case["args"] = ["--quiet-build=y", pkg]
+    return case, feats
+
+
+# Binary packages. Resolution: the binary packages of a case are written by
+# ResolverPlayground (binpkgs= for PKGDIR, binrepos= for a binhost whose
+# binrepos.conf sync-uri is a local path), from metadata only, as upstream's
+# resolver tests do (tests/resolver/test_binary_pkg_ebuild_visibility.py,
+# test_useflags.py, test_changed_deps.py, binpkg_multi_instance/). They differ
+# from their ebuilds on purpose: USE, IUSE, deps, SLOT, no ebuild at all, a
+# mask, several build ids.
+BINPKG_RESOLVE_OPTIONS = [
+    ["--usepkg"], ["-k"], ["--usepkgonly"], ["-K"], ["--usepkg", "--update", "--deep"],
+    ["--usepkgonly", "--update", "--deep"], ["-k", "--newuse"], ["-K", "--changed-use"],
+]
+
+
+def binpkg_meta(r, ebuild, feats):
+    """A binary package of an ebuild, built some while ago: usually the same,
+    sometimes with other USE, IUSE, deps or SLOT."""
+    meta = {k: v for k, v in ebuild.items() if k in ("EAPI", "SLOT", "IUSE", "DEPEND", "RDEPEND", "BDEPEND", "KEYWORDS")}
+    iuse = [f.lstrip("+-") for f in meta.get("IUSE", "").split()]
+    defaults = [f[1:] for f in meta.get("IUSE", "").split() if f.startswith("+")]
+    meta["USE"] = " ".join(defaults)
+    change = r.random()
+    if change < 0.15 and iuse:
+        meta["USE"] = " ".join(f for f in iuse if r.random() < 0.5)
+        feats["binpkg_other_use"] = True
+    elif change < 0.25:
+        extra = r.choice([f for f in FLAGS if f not in iuse])
+        meta["IUSE"] = (meta.get("IUSE", "") + " " + extra).strip()
+        if r.random() < 0.5:
+            meta["USE"] = (meta["USE"] + " " + extra).strip()
+        feats["binpkg_other_iuse"] = True
+    elif change < 0.4:
+        var = r.choice(["RDEPEND", "DEPEND"])
+        if meta.get(var):
+            del meta[var]
+        else:
+            meta[var] = r.choice(["app-misc/foo", "dev-libs/bar", ">=sys-apps/baz-2"])
+        feats["binpkg_changed_deps"] = True
+    elif change < 0.47:
+        meta["SLOT"] = r.choice(["1", "2", "0/1"])
+        feats["binpkg_other_slot"] = True
+    return meta
+
+
+def binpkg_resolve_case(r):
+    """A resolution with binary packages present (resolve or emerge -p)."""
+    case, feats = resolve_case(r)
+    feats = {k: v for k, v in feats.items() if not k.startswith("opt_") and k != "kind_resolve"}
+    feats["kind_binpkg"] = True
+    ebuilds, user_config = case["ebuilds"], case["user_config"]
+    multi = r.random() < 0.2
+    binpkgs = []
+    for cpv in sorted(ebuilds):
+        if r.random() < 0.6:
+            for build_id in range(1, (r.choice([2, 3]) if multi else 1) + 1):
+                meta = binpkg_meta(r, ebuilds[cpv], feats)
+                if multi:
+                    meta["BUILD_ID"], meta["BUILD_TIME"] = str(build_id), str(build_id)
+                binpkgs.append([cpv, meta])
+    if multi:
+        feats["binpkg_build_id"] = True
+        user_config.setdefault("make.conf", []).append('FEATURES="${FEATURES} binpkg-multi-instance"')
+        # Installed with an older build id (test_rebuilt_binaries.py).
+        for cpv, meta in binpkgs:
+            if cpv in case["installed"]:
+                case["installed"][cpv].update(BUILD_ID="1", BUILD_TIME="1")
+    if r.random() < 0.25:
+        # A binary package newer than every ebuild (no ebuild for it).
+        cpv = sorted(ebuilds)[-1]
+        cp = cp_of(cpv)
+        binpkgs.append([cp + "-9", {"EAPI": "8"}])
+        feats["binpkg_no_ebuild"] = True
+    if binpkgs and r.random() < 0.15:
+        cpv = r.choice(binpkgs)[0]
+        user_config.setdefault("package.mask", []).append("=" + cpv)
+        feats["binpkg_masked"] = True
+    if binpkgs and r.random() < 0.1:
+        r.choice(binpkgs)[1]["KEYWORDS"] = "~x86"
+        feats["binpkg_unstable"] = True
+    if r.random() < 0.3:
+        user_config.setdefault("make.conf", []).append('BINPKG_FORMAT="xpak"')
+        feats["binpkg_xpak"] = True
+    args = list(r.choice(BINPKG_RESOLVE_OPTIONS))
+    if binpkgs and r.random() < 0.3:
+        # Some of them on a binhost instead of PKGDIR.
+        remote = [b for b in binpkgs if r.random() < 0.6] or binpkgs[:1]
+        binpkgs = [b for b in binpkgs if b not in remote]
+        case["binrepos"] = {"test_binhost": remote}
+        args = [r.choice(["--getbinpkg", "-g", "--getbinpkgonly", "-G"])] + [a for a in args[1:]]
+        feats["binpkg_binhost"] = True
+    case["binpkgs"] = binpkgs
+    for opt, values, p in [("--binpkg-respect-use", ["y", "n"], 0.3), ("--binpkg-changed-deps", ["y", "n"], 0.25),
+                           ("--with-bdeps", ["y", "n"], 0.2), ("--use-ebuild-visibility", ["y"], 0.15),
+                           ("--changed-deps", ["y"], 0.1), ("--dynamic-deps", ["n"], 0.1)]:
+        if r.random() < p:
+            args.append(f"{opt}={r.choice(values)}")
+            feats["opt_" + opt.lstrip("-").replace("-", "_")] = True
+    if multi and r.random() < 0.5:
+        args.append("--rebuilt-binaries")
+        feats["opt_rebuilt_binaries"] = True
+    for a in args:
+        feats["opt_" + a.lstrip("-").split("=")[0].replace("-", "_")] = True
+    targets = [t for t in case["args"] if not t.startswith("-")]
+    if r.random() < 0.35:
+        case["kind"] = "emerge"
+        args = [r.choice(["-p", "-pv"])] + args
+    case["args"] = args + targets
+    return case, feats
+
+
+# Real merges from binary packages: Portage's own emerge builds them in the
+# case's tree when it is written (the adapters' "binpkg_builds"), so both
+# sides start from the very same files; then emerge -k/-K/-g/-G installs them.
+# Or no packages yet, and --buildpkg/--buildpkgonly makes them. Every one
+# compares PKGDIR afterwards: its Packages index and what each package holds
+# ("binpkg_state").
+def binpkg_merge_case(r):
+    feats = {"kind_merge": True, "kind_binpkg_merge": True}
+    names = r.sample(["app-misc/alpha", "app-misc/beta", "dev-libs/gamma"], r.randint(1, 3))
+    ebuilds = {}
+    for i, cp in enumerate(names):
+        for v in sorted(r.sample(["1", "2"], r.randint(1, 2))):
+            body = r.choices(range(4), weights=[4, 3, 3, 2])[0]
+            meta = {"EAPI": r.choice(["7", "8"]), "MISC_CONTENT": MERGE_BODIES[body]}
+            if r.random() < 0.3:
+                meta["IUSE"] = r.choice(["ssl", "+ssl", "doc +X"])
+                feats["binpkg_iuse"] = True
+            if i + 1 < len(names) and r.random() < 0.5:
+                meta["RDEPEND"] = names[i + 1]
+                feats["deps"] = True
+            ebuilds[f"{cp}-{v}"] = meta
+    fmt = r.choice(["gpkg", "gpkg", "xpak"])
+    feats["binpkg_" + fmt] = True
+    make_conf = list(NO_SIGNING["make.conf"]) + [f'BINPKG_FORMAT="{fmt}"']
+    target = names[0]
+    case = {"kind": "merge", "ebuilds": ebuilds, "installed": {}, "world": [], "user_config": {"make.conf": make_conf},
+            "binpkg_state": True}
+    shape = r.choices(["usepkg", "use", "binhost", "no_ebuild", "build_id", "buildpkg"], weights=[4, 2, 2, 1, 1, 3])[0]
+    feats["binpkg_merge_" + shape] = True
+    if shape == "buildpkg":
+        head = r.choice([["--buildpkg"], ["-b"], ["--buildpkgonly"], ["-B"], ["--buildpkgonly", "--nodeps"],
+                         ["--buildpkg", "--oneshot"]])
+        feats["cmd_" + "_".join(a.lstrip("-") for a in head)] = True
+        case["args"] = ["--quiet-build=y", *head, target]
+        return case, feats
+    # What is built first: every version, or only the oldest (so -k sees a
+    # newer ebuild than its binary package).
+    built = sorted(ebuilds) if r.random() < 0.6 else [min(c for c in ebuilds if c.startswith(cp + "-")) for cp in names]
+    build = {"args": ["--buildpkgonly", "--nodeps", "--oneshot", *("=" + c for c in built)]}
+    head = r.choice([["--usepkgonly"], ["-K"], ["--usepkg"], ["-k"]])
+    if shape == "use":
+        # Built with other USE than the case's config.
+        build["env"] = {"USE": r.choice(["ssl", "-ssl", "doc", "-X"])}
+        head = [*head, f"--binpkg-respect-use={r.choice(['y', 'n'])}"]
+    builds = [build]
+    if shape == "build_id":
+        builds.append(dict(build))  # a second build: a second build id
+    if shape == "binhost":
+        build["binrepo"] = "test_binhost"
+        # A real fetch runs the trust helper first (bintree.py:1376-1384),
+        # /usr/bin/getuto by default (make.globals:156), which refuses to run
+        # as a user; upstream's emerge tests use one that does nothing
+        # (tests/emerge/test_baseline.py:134, 168).
+        make_conf.append('PORTAGE_TRUST_HELPER="true"')
+        if fmt == "gpkg":
+            # A binhost's gpkg must be signed (verify-signature, on for gpkg):
+            # signed with the playground's test key, or the check turned off,
+            # or neither (the merge fails verifying it).
+            trust = r.choices(["signed", "unverified", "unsigned"], weights=[2, 2, 1])[0]
+            feats["binpkg_binhost_" + trust] = True
+            if trust == "signed":
+                make_conf.remove(NO_SIGNING["make.conf"][0])
+            elif trust == "unverified":
+                build["binrepo_conf"] = {"verify-signature": "false"}
+        head = r.choice([["--getbinpkg"], ["-g"], ["--getbinpkgonly"], ["-G"]])
+    if shape == "no_ebuild":
+        case["drop_ebuilds"] = [built[-1]]
+        head = r.choice([["--usepkgonly"], ["-K"]])
+    case["binpkg_builds"] = builds
+    if r.random() < 0.2:
+        head = [*head, "--update"]
+    feats["cmd_" + "_".join(a.lstrip("-").split("=")[0] for a in head)] = True
+    case["args"] = ["--quiet-build=y", *head, target]
     return case, feats
 
 
@@ -683,6 +871,13 @@ def make_case(r):
         gentoo = gentoo_alternatives()
         if gentoo:
             return gentoo_case(r, gentoo)
+    # Binary packages: a resolution with them present, or a real merge of
+    # Portage-built ones (or building them).
+    pick, weight = r.random(), BOOST.get("binpkg", 1.0)
+    if pick < 0.035 * weight:
+        return binpkg_resolve_case(r)
+    if pick < 0.06 * weight:
+        return binpkg_merge_case(r)
     shares = [("merge", 0.05 * BOOST.get("merge", 1.0)), ("jobs", 0.02 * BOOST.get("merge", 1.0)),
               ("resume", 0.02 * BOOST.get("merge", 1.0)), ("sync", 0.02 * BOOST.get("sync", 1.0)), ("emerge", 0.35 * BOOST.get("emerge", 1.0)), ("vercmp", 0.1 * BOOST.get("vercmp", 1.0)),
               ("atom", 0.1 * BOOST.get("atom", 1.0)), ("resolve", 0.45 * BOOST.get("resolve", 1.0))]
