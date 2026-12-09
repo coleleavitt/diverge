@@ -1587,4 +1587,31 @@ fn an_uninstall_task_of_the_first_serialization_goes_away_in_complete_mode() {
             "!media-libs/bar"
         ]
     );
+
+    // With `!!media-libs/core` between two merges unsolvable, there is no
+    // retry (`not unsolvable_blockers`), so the first serialization stands:
+    // the world check refuses nothing (zlib is in no world atom), the
+    // uninstall is scheduled after the bar merge it waits for, and its
+    // blocker is listed as solved.
+    let available = db(&[
+        (
+            "media-libs/bar-2-r1",
+            pkg(&[("RDEPEND", "!!media-libs/core")]),
+        ),
+        ("media-libs/core-1", pkg(&[])),
+    ]);
+    let params = ResolveParams::default().with_protected_atoms(["media-libs/baz"]);
+    let outcome = Resolver::new(&available, &installed, params)
+        .resolve(&["media-libs/bar", "media-libs/core"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "media-libs/core-1",
+            "media-libs/bar-2-r1",
+            "[uninstall]media-libs/zlib-3",
+            "!media-libs/bar",
+            "!!media-libs/core",
+        ]
+    );
 }

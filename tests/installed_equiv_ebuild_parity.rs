@@ -657,3 +657,36 @@ fn a_missing_dependency_masks_its_parent_before_any_keyword_change() {
         ["dev-libs/glib-2-r1", "dev-libs/foo-1.5"]
     );
 }
+
+/// The FakeVartree's dynamic deps read the repository ebuild
+/// (FakeVartree._apply_dynamic_deps), and runtime_pkg_mask only skips a
+/// package at selection (depgraph.py:7910): after the baz-1.5 ebuild is
+/// masked for its missing PDEPEND, the installed baz-1.5 still carries that
+/// PDEPEND, fails the same way and is masked too; ncurses-1 then has no
+/// baz and is masked, and only the keyword-masked ncurses-1.5 is left.
+#[test]
+fn a_runtime_masked_ebuild_still_gives_its_installed_package_dynamic_deps() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "app-misc/baz-1.5",
+        "KEYWORDS=\"amd64\"\nPDEPEND=\"=sys-apps/bar-3\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "app-misc/ncurses-1",
+        "KEYWORDS=\"amd64\"\nIUSE=\"-ipv6\"\nRDEPEND=\"!ipv6? ( app-misc/baz[ssl(+)] )\"\n",
+    );
+    ebuild(dir.path(), "app-misc/ncurses-1.5", "KEYWORDS=\"~amd64\"\n");
+    add_installed(dir.path(), "app-misc/baz-1.5", "0", "");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "app-misc/baz\napp-misc/ncurses\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--deep", "--autounmask=y", "@world"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.unstable_keywords, ["app-misc/ncurses-1.5"]);
+    assert_eq!(outcome.mergelist, ["app-misc/ncurses-1.5"]);
+}

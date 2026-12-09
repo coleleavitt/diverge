@@ -2805,6 +2805,11 @@ pub struct Resolver<'a> {
     /// over the package tracker, which holds every installed package
     /// (:8538-8603), see masked ones too.
     vardb: &'a PackageDb,
+    /// The whole repository db, runtime-masked ebuilds included: the
+    /// FakeVartree's dynamic deps read `portdb.aux_get`
+    /// (FakeVartree._apply_dynamic_deps), which runtime_pkg_mask never
+    /// touches; it only skips a package at selection (depgraph.py:7910).
+    portdb: &'a PackageDb,
     params: ResolveParams,
     /// The atoms of this pass's `@__auto_slot_operator_replace_installed__`
     /// SetArg (`_gen_reinstall_sets`, depgraph.py:5473-5498): the
@@ -3310,6 +3315,9 @@ struct GraphBuilder<'a> {
     /// The (owner, kind, child) entries of `children` that came from a
     /// disjunctive atom (see `DependencyAtom::disjunctive`).
     disjunctive_children: BTreeSet<(String, DependencyKind, String)>,
+    /// The (owner, kind, child) edges a plain atom recorded (see
+    /// `record_child_kind`).
+    plain_children: BTreeSet<(String, DependencyKind, String)>,
     /// Shallowest depth at which each selected package's deps were expanded.
     expanded_selected: BTreeMap<String, usize>,
     /// Blockers collected as (blocker atom, owning cpv, whether the owner is
@@ -3599,6 +3607,7 @@ impl<'a> Resolver<'a> {
             available,
             installed,
             vardb: installed,
+            portdb: available,
             auto_replace_atoms: RefCell::default(),
             params_masks: PreparedMasks::new(&params.masks, &params.unmasks),
             params,
@@ -3628,6 +3637,14 @@ impl<'a> Resolver<'a> {
     #[must_use]
     pub fn with_vardb(mut self, vardb: &'a PackageDb) -> Self {
         self.vardb = vardb;
+        self
+    }
+
+    /// This resolver with `portdb` as the whole repository db, of which
+    /// `available` is the part runtime_pkg_mask leaves selectable.
+    #[must_use]
+    pub fn with_portdb(mut self, portdb: &'a PackageDb) -> Self {
+        self.portdb = portdb;
         self
     }
 
@@ -3737,7 +3754,8 @@ impl<'a> Resolver<'a> {
         let prepared = self.prepare_candidate_resolution(targets);
         let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
         let resolver = Resolver::new(&prepared.available, self.installed, prepared.params)
-            .with_vardb(self.vardb);
+            .with_vardb(self.vardb)
+            .with_portdb(self.portdb);
         let resolved = resolver.resolve_core(&target_refs);
         let mergelist = resolved
             .plan
@@ -5561,7 +5579,7 @@ impl<'a> Resolver<'a> {
             .params
             .candidate_sources
             .get(cpv)
-            .or_else(|| self.available.metadata(cpv))
+            .or_else(|| self.portdb.metadata(cpv))
             .filter(|live| !live.is_binary())
             .filter(|live| match (&installed.repo, &live.repo) {
                 (Some(installed_repo), Some(live_repo)) => installed_repo == live_repo,
@@ -6433,6 +6451,7 @@ impl<'a> Resolver<'a> {
             let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
             return Resolver::new(&prepared.available, self.installed, prepared.params)
                 .with_vardb(self.vardb)
+                .with_portdb(self.portdb)
                 .resolve_core(&target_refs);
         }
         self.resolve_core(targets)
@@ -6487,8 +6506,9 @@ impl<'a> Resolver<'a> {
                         .insert(flag.clone(), enabled);
                 }
 
-                let trial =
-                    Resolver::new(self.available, self.installed, params).with_vardb(self.vardb);
+                let trial = Resolver::new(self.available, self.installed, params)
+                    .with_vardb(self.vardb)
+                    .with_portdb(self.portdb);
                 let mut resolved = trial.resolve_candidates(targets);
                 if !resolved.is_success() {
                     continue;
@@ -7459,7 +7479,8 @@ impl<'a> Resolver<'a> {
                 },
                 self.cache.with_own_visibility(),
             )
-            .with_vardb(self.vardb),
+            .with_vardb(self.vardb)
+            .with_portdb(self.portdb),
         )
     }
 
@@ -7658,6 +7679,7 @@ impl<'a> Resolver<'a> {
             roots: Vec::new(),
             children: BTreeMap::new(),
             disjunctive_children: BTreeSet::new(),
+            plain_children: BTreeSet::new(),
             expanded_selected: BTreeMap::new(),
             blockers: Vec::new(),
             pins: pins.clone(),
@@ -9507,6 +9529,21 @@ impl GraphBuilder<'_> {
             .insert(priority);
     }
 
+    /// Records whether `owner`'s edge to `child` joins the digraph with a
+    /// queued `|| ( )` group (`disjunctive_children`). A package a plain atom
+    /// of the same kind also selects joins it when `_add_pkg_dep_string`
+    /// adds the plain atoms, before `_queue_disjunctive_deps`' groups are
+    /// popped, so its edge is a plain one.
+    fn record_child_kind(&mut self, owner: &str, dependency: &DependencyAtom, child: String) {
+        let key = (owner.to_string(), dependency.priority_kind(), child);
+        if !dependency.disjunctive {
+            self.disjunctive_children.remove(&key);
+            self.plain_children.insert(key);
+        } else if !self.plain_children.contains(&key) {
+            self.disjunctive_children.insert(key);
+        }
+    }
+
     /// Records, for merge ordering only, the package an expanded dependency
     /// ended on: the selected package that satisfies it or else the installed
     /// one. Portage keeps such an installed (nomerge) package in its digraph
@@ -10278,8 +10315,10 @@ impl GraphBuilder<'_> {
         // `nomerge` instance out of the package tracker (`if not
         // pkg.onlydeps:`, :3675-3756); a dependency on the same package
         // adds the merge instance.
+        // The node is in the digraph all the same, and `_add_pkg` queues its
+        // dependencies (:3841-3842).
         if self.resolver.params.onlydeps && matches!(dep.parent, ConflictParent::Argument(_)) {
-            return None;
+            return Some(package);
         }
         let db = if package.installed {
             self.resolver.vardb
@@ -11079,13 +11118,8 @@ impl GraphBuilder<'_> {
             }
             if let Some(child) =
                 self.record_ordering_child(cpv, dependency.priority_kind(), &dependency.atom)
-                && dependency.disjunctive
             {
-                self.disjunctive_children.insert((
-                    cpv.to_string(),
-                    dependency.priority_kind(),
-                    child,
-                ));
+                self.record_child_kind(cpv, dependency, child);
             }
         }
         self.deferred = outer;
@@ -11662,13 +11696,8 @@ impl GraphBuilder<'_> {
                 &installed_cpv,
                 dependency.priority_kind(),
                 &dependency.atom,
-            ) && dependency.disjunctive
-            {
-                self.disjunctive_children.insert((
-                    installed_cpv.clone(),
-                    dependency.priority_kind(),
-                    child,
-                ));
+            ) {
+                self.record_child_kind(&installed_cpv, dependency, child);
             }
         }
         self.deferred = outer;
@@ -13016,8 +13045,27 @@ impl GraphBuilder<'_> {
                     package_slot_key(self.resolver.installed, installed) == slot_key
                         && higher(installed)
                         && !self.resolver.is_masked(installed)
+                        && self.installed_selected_for_slot(installed)
                 })
         })
+    }
+
+    /// Whether `highest_in_slot = mydbapi_match_pkgs(avail_slot)[-1]`
+    /// (dep_check.py:532-533) can be the installed package: the composite
+    /// db returns what `_select_package` picks for the slot atom
+    /// (depgraph.py:11964-11977). Under --update an ebuild matches the slot
+    /// atom (the choice's avail_pkg), so the installed package is checked
+    /// (`matched_packages and not avoid_update`, :8024): it needs
+    /// `_pkg_visibility_check` and `_equiv_ebuild_visible` (:8035-8076),
+    /// else the ebuild is selected and there is no downgrade.
+    fn installed_selected_for_slot(&self, installed: &str) -> bool {
+        !self.resolver.params.update
+            || (self
+                .resolver
+                .installed
+                .metadata(installed)
+                .is_some_and(|metadata| self.resolver.installed_visible(installed, metadata))
+                && self.resolver.equiv_ebuild_visible(installed))
     }
 
     /// `depgraph._will_replace_child(parent, root, atom)`
@@ -13140,17 +13188,9 @@ impl GraphBuilder<'_> {
         if !resolution.tasks.is_empty() {
             let order = self.merge_steps(&graph, &resolution.tasks)?.packages();
             resolution = self.blocker_uninstalls(&order)?;
-            // After `_serialize_tasks_retry` (see `retried_complete`) the
-            // graph is serialized again in complete mode: the installed
-            // packages only that mode keeps have no uninstall task, so
-            // nothing waits for one.
-            retried_complete = self.retried_complete(
-                merge_blocked.is_some(),
-                &resolution.tasks,
-                &resolution.unsolved,
-            );
+            retried_complete =
+                self.settle_first_pass_tasks(merge_blocked.is_some(), &mut resolution);
             if retried_complete {
-                resolution.tasks.retain(|task| !task.retried_away());
                 graph = self.serialize_graph_in(true);
             }
             serialized = Some(self.merge_steps(&graph, &resolution.tasks)?);
@@ -15829,6 +15869,7 @@ impl GraphBuilder<'_> {
                     blocker_order,
                     owners: task.blocked,
                     refusal: refusal.map(|refusal| (owner.clone(), refusal)),
+                    first_pass_item: None,
                     replaced_by: Some(task.replacement.clone()),
                     item: Some(ResolverPlanItem::Uninstall {
                         cpv: owner.clone(),
@@ -15869,11 +15910,21 @@ impl GraphBuilder<'_> {
                         false,
                     ));
                     let strong = blocker.blocker == Some(Blocker::Strong);
+                    let first_pass_item = blocked
+                        .iter()
+                        .max_by_key(|cpv| positions.get(cpv.as_str()).copied())
+                        .map(|anchor| ResolverPlanItem::Uninstall {
+                            cpv: owner.clone(),
+                            blocker: blocker.to_string(),
+                            blocker_parent: owner.clone(),
+                            replacement: (*anchor).clone(),
+                        });
                     self.push_refused_task(
                         owner,
                         (strong, essential, std::slice::from_ref(owner)),
                         blocker_order,
                         waiting,
+                        first_pass_item,
                         &mut refused,
                         &mut tasks,
                     );
@@ -15891,6 +15942,7 @@ impl GraphBuilder<'_> {
                     blocker_order,
                     owners: waiting,
                     refusal: None,
+                    first_pass_item: None,
                     replaced_by: None,
                     item: Some(ResolverPlanItem::Uninstall {
                         cpv: owner.clone(),
@@ -15962,6 +16014,7 @@ impl GraphBuilder<'_> {
                             (strong, essential, &owners),
                             blocker_order,
                             owners.clone(),
+                            None,
                             &mut refused,
                             &mut tasks,
                         );
@@ -15972,6 +16025,7 @@ impl GraphBuilder<'_> {
                         blocker_order,
                         owners: self.blocking_owners(&installed),
                         refusal: None,
+                        first_pass_item: None,
                         replaced_by: None,
                         item: Some(ResolverPlanItem::Uninstall {
                             cpv: installed,
@@ -16010,11 +16064,18 @@ impl GraphBuilder<'_> {
                     ));
                     let strong = blocker.blocker == Some(Blocker::Strong);
                     let owners = self.blocking_owners(&installed);
+                    let first_pass_item = ResolverPlanItem::Uninstall {
+                        cpv: installed.clone(),
+                        blocker: blocker.to_string(),
+                        blocker_parent: owner.clone(),
+                        replacement: replacement.clone(),
+                    };
                     self.push_refused_task(
                         &installed,
                         (strong, essential, &owners),
                         blocker_order,
                         owners.clone(),
+                        Some(first_pass_item),
                         &mut refused,
                         &mut tasks,
                     );
@@ -16037,6 +16098,7 @@ impl GraphBuilder<'_> {
                     blocker_order,
                     owners: self.blocking_owners(&installed),
                     refusal: refusal.map(|refusal| (installed.clone(), refusal)),
+                    first_pass_item: None,
                     replaced_by: same_slot.then(|| replacement.clone()),
                     item: Some(ResolverPlanItem::Uninstall {
                         cpv: installed,
@@ -16200,12 +16262,15 @@ impl GraphBuilder<'_> {
     /// whether a strong blocker matches it, whether it is essential, and
     /// the owners of the blockers behind the task (their EAPIs decide
     /// heuristic_overlap).
+    /// `first_pass_item` is the task's `[uninstall]` entry where the caller
+    /// knows it (see [`UninstallTask::first_pass_item`]).
     fn push_refused_task(
         &self,
         installed: &str,
         checks: (bool, bool, &[String]),
         blocker_order: (bool, usize),
         owners: Vec<String>,
+        first_pass_item: Option<ResolverPlanItem>,
         refused: &mut BTreeSet<String>,
         tasks: &mut Vec<UninstallTask>,
     ) {
@@ -16213,11 +16278,15 @@ impl GraphBuilder<'_> {
         if let Some(refusal) = self.serialize_refusal(installed, strong, essential, blocker_owners)
             && refused.insert(installed.to_string())
         {
+            let first_pass_item = matches!(refusal, Refusal::World(None))
+                .then_some(first_pass_item)
+                .flatten();
             tasks.push(UninstallTask {
                 blocker_order,
                 owners,
                 refusal: Some((installed.to_string(), refusal)),
                 item: None,
+                first_pass_item,
                 replaced_by: None,
             });
         }
@@ -17077,6 +17146,48 @@ impl GraphBuilder<'_> {
             strong,
             replacement,
         })
+    }
+
+    /// Settles the tasks refused as `World(None)` (an installed package only
+    /// the completed graph keeps) the way `_serialize_tasks` does, and
+    /// returns whether it retried in complete mode (see `retried_complete`):
+    /// - after the retry the graph is serialized again in complete mode, the
+    ///   package has no uninstall task (:9259-9267) and its blocker stays
+    ///   unsolved, so the task leaves and nothing waits for it;
+    /// - without it (another blocker is unsolvable), the first serialization
+    ///   stands: the world check (:10137-10169) did not refuse the task, so
+    ///   it is scheduled like any other and its blocker is solved by it.
+    fn settle_first_pass_tasks(
+        &self,
+        between_merges: bool,
+        resolution: &mut BlockerUninstalls,
+    ) -> bool {
+        let retried =
+            self.retried_complete(between_merges, &resolution.tasks, &resolution.unsolved);
+        if retried {
+            resolution.tasks.retain(|task| !task.retried_away());
+            return true;
+        }
+        for task in &mut resolution.tasks {
+            if !task.retried_away() {
+                continue;
+            }
+            let Some(item) = task.first_pass_item.take() else {
+                continue;
+            };
+            if let Some((installed, _)) = task.refusal.take() {
+                resolution.unsolved.retain(|entry| {
+                    let side = if entry.blocked.installed {
+                        &entry.blocked
+                    } else {
+                        &entry.owner
+                    };
+                    !(side.installed && side.cpv == installed)
+                });
+            }
+            task.item = Some(item);
+        }
+        false
     }
 
     /// Whether `_serialize_tasks` turned complete mode on and serialized
@@ -18421,6 +18532,10 @@ struct UninstallTask {
     item: Option<ResolverPlanItem>,
     /// For a refused task: the installed package and why it is refused.
     refusal: Option<(String, Refusal)>,
+    /// For a task refused as `World(None)`: the `[uninstall]` entry the
+    /// first, incomplete serialization schedules when `_serialize_tasks`
+    /// does not retry in complete mode (see `settle_first_pass_tasks`).
+    first_pass_item: Option<ResolverPlanItem>,
     /// The merge in the uninstalled package's slot. When `_serialize_tasks`
     /// pops it, "The package will be replaced by this one, so remove the
     /// corresponding Uninstall task if necessary" (depgraph.py:10345-10377):
@@ -19076,13 +19191,17 @@ fn topological_order(
                 if mergeable.is_empty() {
                     continue;
                 }
-                let starts = if prefer_asap && !asap_nodes.is_empty() {
+                // "Sort nodes for deterministic results": `nodes =
+                // sorted(nodes)` (depgraph.py:9879-9880) for the asap nodes
+                // too, with Package.__lt__ (cp, then vercmp).
+                let mut starts = if prefer_asap && !asap_nodes.is_empty() {
                     asap_nodes.clone()
                 } else {
-                    let mut starts = mergeable.clone();
-                    starts.sort_unstable();
-                    starts
+                    mergeable.clone()
                 };
+                starts.sort_by(|left, right| {
+                    crate::version::cpv_cmp(graph.names[*left], graph.names[*right])
+                });
                 let mut is_mergeable = vec![false; graph.names.len()];
                 for id in &mergeable {
                     is_mergeable[*id] = true;

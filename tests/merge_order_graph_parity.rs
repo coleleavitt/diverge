@@ -247,3 +247,96 @@ fn a_dependency_on_the_onlydeps_argument_merges_it() {
         ["sys-apps/baz-3", "sys-apps/bar-2", "dev-libs/util-1.5"]
     );
 }
+
+/// dep_zapdeps' installed_downgrade (dep_check.py:531-541) compares the
+/// choice's package with `mydbapi_match_pkgs(avail_slot)[-1]`, what
+/// `_select_package` picks for the slot (depgraph.py:11964-11977). Under
+/// --update the installed ncurses-3, whose ebuild is gone, fails
+/// `_equiv_ebuild_visible` (:8059-8076), so ncurses-1 is that pick: no
+/// downgrade, and the ncurses choice (installed cp, preferred_installed)
+/// wins over foo.
+#[test]
+fn an_installed_package_without_an_ebuild_is_no_downgrade_bar_under_update() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "app-misc/core-3",
+        "BDEPEND=\"|| ( dev-libs/foo <dev-libs/ncurses-3 )\"\n",
+    );
+    ebuild(dir.path(), "dev-libs/foo-1.5", "");
+    ebuild(dir.path(), "dev-libs/ncurses-1", "");
+    installed(dir.path(), "dev-libs/ncurses-3", &[]);
+
+    let outcome = resolve(dir.path(), &["--update", "app-misc/core"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/ncurses-1", "app-misc/core-3"]);
+}
+
+/// A package a plain atom of a dependency string selects joins the digraph
+/// when `_add_pkg_dep_string` adds the plain atoms, before the string's
+/// queued `|| ( )` groups (`_queue_disjunctive_deps`), even when a group
+/// selects it too: bar-1 joins before zlib-1.5, so the bar/zlib runtime
+/// cycle is ordered bar first (depgraph.py:9990-10026, `cycle_digraph.order`).
+#[test]
+fn a_plain_atom_also_in_an_any_of_group_joins_the_digraph_first() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "media-libs/bar-1",
+        "RDEPEND=\"media-libs/zlib\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/qux-2",
+        "PDEPEND=\"media-libs/bar || ( media-libs/bar:* media-libs/zlib ) media-libs/zlib\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/zlib-1.5",
+        "RDEPEND=\"media-libs/bar\"\n",
+    );
+
+    let outcome = resolve(dir.path(), &["media-libs/qux"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "media-libs/qux-2",
+            "media-libs/bar-1",
+            "media-libs/zlib-1.5"
+        ]
+    );
+}
+
+/// An --onlydeps argument's installed package is a nomerge node outside the
+/// package tracker, but its dependencies are walked all the same
+/// (`_add_pkg` queues them, depgraph.py:3841-3842): with --deep, bar-1's
+/// missing `=app-misc/libpng-2` masks it, and the rerun takes bar-3, whose
+/// dependencies are merged.
+#[test]
+fn an_onlydeps_argument_kept_installed_still_has_its_deps_walked() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "app-misc/bar-3",
+        "RDEPEND=\"dev-libs/zlib dev-libs/foo:0=\"\n",
+    );
+    ebuild(dir.path(), "dev-libs/foo-2", "");
+    ebuild(dir.path(), "dev-libs/zlib-3", "");
+    installed(
+        dir.path(),
+        "app-misc/bar-1",
+        &[("RDEPEND", "dev-libs/zlib =app-misc/libpng-2 dev-libs/foo")],
+    );
+    write(&dir.path().join("var/lib/portage/world"), "app-misc/bar\n");
+
+    let outcome = resolve(
+        dir.path(),
+        &["--deep", "--onlydeps", "--changed-use", "@world"],
+    );
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/zlib-3", "dev-libs/foo-2"]);
+}

@@ -1856,7 +1856,8 @@ impl Session {
         let mut targets = match self.resolution_targets(
             request,
             &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
-                .with_vardb(&unmasked.1),
+                .with_vardb(&unmasked.1)
+                .with_portdb(&unmasked.0),
             &unmasked.0,
         ) {
             Ok(targets) => targets,
@@ -1927,6 +1928,7 @@ impl Session {
             let resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
                     .with_vardb(vardb)
+                    .with_portdb(&unmasked.0)
                     .resolve_plan(&target_refs);
             let Some(ResolveFailure::Unsatisfied(atom)) = resolved.error.as_ref() else {
                 break resolved;
@@ -1993,6 +1995,7 @@ impl Session {
             resolved =
                 Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone())
                     .with_vardb(vardb)
+                    .with_portdb(&unmasked.0)
                     .resolve_plan(&target_refs);
         }
         let set_atoms = set_target_atoms(&targets.targets);
