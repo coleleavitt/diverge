@@ -16690,12 +16690,7 @@ impl GraphBuilder<'_> {
     /// defaults.
     /// Tests `cpv` alone, the answer matching_available would give for it,
     /// without reading the other versions of the blocked package.
-    fn merge_matches_blocker(&self, cpv: &str, blocker: &Atom) -> bool {
-        self.merge_matches_blocker_atoms(cpv, &BlockerAtoms::new(blocker))
-    }
-
-    /// [`Self::merge_matches_blocker`] with the blocker's atoms prepared.
-    fn merge_matches_blocker_atoms(&self, cpv: &str, blocker: &BlockerAtoms) -> bool {
+    fn merge_matches_blocker(&self, cpv: &str, blocker: &BlockerAtoms) -> bool {
         if !self
             .resolver
             .available
@@ -16735,7 +16730,7 @@ impl GraphBuilder<'_> {
         let atoms = BlockerAtoms::new(blocker);
         self.tracked_merges()
             .filter(|cpv| {
-                self.merge_matches_blocker_atoms(cpv, &atoms)
+                self.merge_matches_blocker(cpv, &atoms)
                     && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
             })
             .collect()
