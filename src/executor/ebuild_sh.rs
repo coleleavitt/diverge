@@ -1643,11 +1643,61 @@ __diverge_phase_with_hooks() {
 		src_compile) __vecho ">>> Source compiled." ;;
 		src_test) __vecho ">>> Completed testing ${CATEGORY}/${PF}" ;;
 		src_install)
-			__vecho ">>> Completed installing ${PF} into ${D}"
+			__vecho ">>> Completed installing ${CATEGORY}/${PF} into ${D}"
 			__vecho
 			;;
 	esac
-	__diverge_phase_call "post_${phase}"
+	__diverge_phase_call "post_${phase}" || return $?
+	# phase-functions.sh:673-729: __dyn_install records the sizes of
+	# WORKDIR and D after post_src_install.
+	[[ ${phase} != src_install ]] || __diverge_install_sizes
+}
+# phase-functions.sh:676-729, as written.
+__diverge_install_sizes() {
+	(
+		hash du 2>/dev/null || exit 0
+		local nsz isz
+		nsz=$(du -ks "${WORKDIR}")
+		isz=$(du -ks "${D}")
+		nsz=${nsz%%[[:blank:]]*}
+		isz=${isz%%[[:blank:]]*}
+		padl() {
+			local s1=$1
+			local s2=$2
+			local width=${#s1}
+			[[ ${#s2} -gt ${width} ]] && width=${#s2}
+			printf "%*s" ${width} "${s1}"
+		}
+		human() {
+			local s1=$1
+			local units=( KiB MiB GiB TiB )
+			s1=$((s1 * 10))
+			while [[ ${s1} -gt 10240 && ${#units[@]} -gt 1 ]] ; do
+				s1=$((s1 / 1024 ))
+				units=( ${units[@]:1} )
+			done
+			local r=${s1: -1}
+			s1=$((s1 / 10))
+			printf "%s.%s %s" "${s1}" "${r}" "${units[0]}"
+		}
+		size() {
+			local s1=$1
+			local s2=$2
+			local out="$(padl "${s1}" "${s2}") KiB"
+			if [[ ${s1} -gt 1024 ]] ; then
+				s1=$(human ${s1})
+				if [[ ${s2} -gt 1024 ]] ; then
+					s2=$(human ${s2})
+					s1=$(padl "${s1}" "${s2}")
+				fi
+				out+=" (${s1})"
+			fi
+			echo "${out}"
+		}
+		einfo "Final size of build directory: $(size "${nsz}" "${isz}")"
+		einfo "Final size of installed tree:  $(size "${isz}" "${nsz}")"
+	)
+	__vecho
 }
 __diverge_install_qa_hooks() {
 	local repo directory hook name existing duplicate index minimum

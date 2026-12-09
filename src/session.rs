@@ -187,6 +187,22 @@ pub struct MergeReport {
     /// Each package the Scheduler built and installed or failed, in the
     /// order it finished.
     pub attempts: Vec<MergeAttempt>,
+    /// What each built package's phases wrote, by cpv: the build phases
+    /// (setup..install, shown after "Emerging") and the install task's
+    /// output (shown after "Installing"). Outside background mode the
+    /// phases write to emerge's stdout as they run (SpawnProcess with
+    /// PORTAGE_BACKGROUND unset copies the output to stdout and the log).
+    pub console: BTreeMap<String, PackageConsole>,
+}
+
+/// One package's phase output as a foreground emerge shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageConsole {
+    /// The build phases' output (EbuildBuild, before "Installing").
+    pub build: String,
+    /// The install task's output (EbuildMerge: pkg_preinst, the merge,
+    /// pkg_postinst), before "Completed".
+    pub install: String,
 }
 
 /// One package the Scheduler finished: merged, or failed with its build
@@ -5494,24 +5510,77 @@ impl Session {
     /// The Scheduler's "Emerging", "Installing" and "Completed" lines of each
     /// merged package ("(i of total) cpv::repo"), with the world file update
     /// between the last two.
-    fn merged_progress_lines(&self, report: &MergeReport, total: usize) -> String {
+    fn merged_progress_lines(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+        total: usize,
+    ) -> String {
         let mut out = String::new();
         for (index, cpv) in report.merged.iter().enumerate() {
-            let repo = self.package_repo(cpv);
-            let n = index + 1;
-            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
-            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
-            for (_, atom) in report
-                .world_recorded
-                .iter()
-                .filter(|(merged, _)| merged == cpv)
-            {
-                out.push_str(&format!(
-                    ">>> Recording {atom} in \"world\" favorites file...\n"
-                ));
-            }
-            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
+            out.push_str(&self.emerging_lines(request, report, cpv, index + 1, total));
+            out.push_str(&self.installed_lines(request, report, cpv, index + 1, total));
         }
+        out
+    }
+
+    /// MergeListItem's "Emerging (n of total) cpv::repo" status message
+    /// (MergeListItem.py:60-81), then what the build phases wrote, which
+    /// reaches stdout outside background mode.
+    fn emerging_lines(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+        cpv: &str,
+        n: usize,
+        total: usize,
+    ) -> String {
+        let repo = self.package_repo(cpv);
+        let mut out = status_msg(request, &format!("Emerging ({n} of {total}) {cpv}::{repo}"));
+        if !scheduler_background(&request.options)
+            && let Some(console) = report.console.get(cpv)
+        {
+            out.push_str(&console.build);
+        }
+        out
+    }
+
+    /// PackageMerge's "Installing" status message (PackageMerge.py:32-51),
+    /// the install task's output outside background mode, the world file
+    /// update (Scheduler._world_atom, Scheduler.py:2820-2825) and
+    /// "Completed" (PackageMerge.py:56-76).
+    fn installed_lines(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+        cpv: &str,
+        n: usize,
+        total: usize,
+    ) -> String {
+        let repo = self.package_repo(cpv);
+        let mut out = status_msg(
+            request,
+            &format!("Installing ({n} of {total}) {cpv}::{repo}"),
+        );
+        if !scheduler_background(&request.options)
+            && let Some(console) = report.console.get(cpv)
+        {
+            out.push_str(&console.install);
+        }
+        for (_, atom) in report
+            .world_recorded
+            .iter()
+            .filter(|(merged, _)| merged == cpv)
+        {
+            out.push_str(&status_msg(
+                request,
+                &format!("Recording {atom} in \"world\" favorites file..."),
+            ));
+        }
+        out.push_str(&status_msg(
+            request,
+            &format!("Completed ({n} of {total}) {cpv}::{repo}"),
+        ));
         out
     }
 
@@ -5544,9 +5613,8 @@ impl Session {
         out.push_str(&status_msg(request, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
-        out.push_str(&self.merged_progress_lines(report, total));
-        // The job status display ends with a newline.
-        out.push('\n');
+        out.push_str(&self.merged_progress_lines(request, report, total));
+        out.push_str(status_display_newline(&request.options));
         out.push_str(&self.render_post_emerge(report));
         out
     }
@@ -5608,12 +5676,6 @@ impl Session {
         let mut out = merge_preamble(request, report);
         out.push_str(&status_msg(request, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
-        let repo_of = |cpv: &str| {
-            self.available
-                .metadata(cpv)
-                .and_then(|metadata| metadata.repo.clone())
-                .unwrap_or_default()
-        };
         let params = self.resolve_params(request);
         let mut remaining = report.merge_order.clone();
         let mut total = remaining.len();
@@ -5626,40 +5688,26 @@ impl Session {
             index += 1;
             pass_open = true;
             remaining.retain(|cpv| *cpv != attempt.cpv);
-            let repo = repo_of(&attempt.cpv);
             let cpv = &attempt.cpv;
-            out.push_str(&format!(
-                ">>> Emerging ({index} of {total}) {cpv}::{repo}\n"
-            ));
+            out.push_str(&self.emerging_lines(request, report, cpv, index, total));
             let Some(build_log) = &attempt.failed else {
-                out.push_str(&format!(
-                    ">>> Installing ({index} of {total}) {cpv}::{repo}\n"
-                ));
-                for (_, atom) in report
-                    .world_recorded
-                    .iter()
-                    .filter(|(merged, _)| merged == cpv)
-                {
-                    out.push_str(&format!(
-                        ">>> Recording {atom} in \"world\" favorites file...\n"
-                    ));
-                }
-                out.push_str(&format!(
-                    ">>> Completed ({index} of {total}) {cpv}::{repo}\n"
-                ));
+                out.push_str(&self.installed_lines(request, report, cpv, index, total));
                 continue;
             };
             let log_path = locate_failure_log(build_log.as_deref());
-            out.push_str(&failed_pkg_msg(
+            let message = failed_pkg_msg(
                 cpv,
                 &crate::cli::program_name(),
                 "for",
                 &self.target_root(),
                 log_path,
-            ));
+            );
+            for line in message.lines() {
+                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+            }
             failed_all.push((cpv.clone(), log_path.map(Path::to_path_buf)));
             // The job status display ends the pass with a newline.
-            out.push('\n');
+            out.push_str(status_display_newline(&request.options));
             pass_open = false;
             // "if not mergelist: break"
             if remaining.is_empty() {
@@ -5719,7 +5767,7 @@ impl Session {
             }
         }
         if pass_open {
-            out.push('\n');
+            out.push_str(status_display_newline(&request.options));
         }
         // Scheduler.merge: with one failed package in background mode, its
         // whole log (:1541-1578).
@@ -5795,24 +5843,25 @@ impl Session {
         out.push_str(&status_msg(request, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
-        out.push_str(&self.merged_progress_lines(report, total));
+        out.push_str(&self.merged_progress_lines(request, report, total));
         if let Some(failed) = &report.failed {
             let n = report.merged.len() + 1;
-            let repo = self.package_repo(failed);
-            out.push_str(&format!(">>> Emerging ({n} of {total}) {failed}::{repo}\n"));
+            out.push_str(&self.emerging_lines(request, report, failed, n, total));
             let log_path = locate_failure_log(report.failed_log.as_deref());
             // Scheduler._build_exit: self._failed_pkg_msg(failed_pkg,
             // "emerge", "for"). The action is emerge's own name, which
             // program_name() reads from the usage banner.
-            out.push_str(&failed_pkg_msg(
+            let message = failed_pkg_msg(
                 failed,
                 &crate::cli::program_name(),
                 "for",
                 &self.target_root(),
                 log_path,
-            ));
-            // The job status display ends with a newline.
-            out.push('\n');
+            );
+            for line in message.lines() {
+                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+            }
+            out.push_str(status_display_newline(&request.options));
             // Scheduler.merge, with one failed package in background mode:
             //
             //     log_path = self._locate_failure_log(failed_pkg)
@@ -8357,6 +8406,9 @@ impl Session {
                         let mut scheduler = Scheduler::new(RunMode::BuildOnly, spawner);
                         scheduler.run(&build_mergelist, &plan)
                     };
+                    let ctx = crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
+                    report.console.entry(cpv.clone()).or_default().build =
+                        phase_console(&ctx, &crate::executor::phase::build_phases(&ctx.eapi));
                     if !schedule.is_complete() {
                         self.record_failed_build(
                             request,
@@ -8899,6 +8951,13 @@ impl Session {
                     continue;
                 }
                 pending.remove(&cpv);
+                if !binary_images.contains_key(&cpv) {
+                    let context = plan.phase_context(&cpv);
+                    report.console.entry(cpv.clone()).or_default().build = phase_console(
+                        &context,
+                        &crate::executor::phase::build_phases(&context.eapi),
+                    );
+                }
                 if !build_succeeded {
                     self.record_failed_build(request, report, unavailable_cpvs, &cpv, plan);
                     if !keep_going {
@@ -9466,11 +9525,21 @@ impl Session {
             crate::executor::Phase::PkgPreinst,
             &context.environment(crate::executor::Phase::PkgPreinst),
         );
+        report
+            .console
+            .entry(cpv.to_string())
+            .or_default()
+            .install
+            .push_str(&phase_console(
+                context,
+                &[crate::executor::Phase::PkgPreinst],
+            ));
         if !preinst.success {
             return Ok(false);
         }
         let cp = crate::version::split_cpv(cpv).0;
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
+        let symlinks = crate::executor::merge::image_symlinks_in_merge_order(image, &self.eprefix);
         // The image holds the files under ${D}${EPREFIX} (ED), which
         // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
@@ -9480,6 +9549,27 @@ impl Session {
             noconfmem,
             Some(&context.use_flags),
         )?;
+        // dblink.mergeme, once it merged a symlink (vartree.py:5676-5691):
+        //
+        //     if not (os.path.lexists(myrealto)
+        //             or os.path.lexists(join(srcroot, myabsto))):
+        //         self._eqawarn("preinst", [_("QA Notice: Symbolic link /%s "
+        //             "points to /%s which does not exist.") % (relative_path, myabsto)])
+        //
+        // myrealto is myabsto under destroot (ROOT). Every file of the image
+        // is merged (moved out of srcroot) before the symlinks whose target
+        // was missing, so after the merge only ROOT is left to look at.
+        // _elog writes the eqawarn line (" * <msg>") to the merge output.
+        let root = self.target_root();
+        let console = &mut report.console.entry(cpv.to_string()).or_default().install;
+        for symlink in symlinks {
+            if std::fs::symlink_metadata(root.join(&symlink.absto)).is_err() {
+                console.push_str(&format!(
+                    " * QA Notice: Symbolic link /{} points to /{} which does not exist.\n",
+                    symlink.relative_path, symlink.absto
+                ));
+            }
+        }
         report.merged.push(cpv.to_string());
         report.attempts.push(MergeAttempt {
             cpv: cpv.to_string(),
@@ -9492,6 +9582,15 @@ impl Session {
             crate::executor::Phase::PkgPostinst,
             &context.environment(crate::executor::Phase::PkgPostinst),
         );
+        report
+            .console
+            .entry(cpv.to_string())
+            .or_default()
+            .install
+            .push_str(&phase_console(
+                context,
+                &[crate::executor::Phase::PkgPostinst],
+            ));
         // elog_process after the merge: the messages the phases logged.
         if let Some(environment) = self.package_phase_environment(context, self.phase_environment())
         {
@@ -11290,6 +11389,18 @@ fn scheduler_background(options: &EmergeOptions) -> bool {
         && !(options.pretend || options.fetchonly || options.fetch_all_uri)
 }
 
+/// The newline JobStatusDisplay.reset writes when the Scheduler ends
+/// (Scheduler._main_loop_cleanup, Scheduler.py:1990), only after the
+/// display showed its job status line (`if self._displayed:`,
+/// JobStatusDisplay.py:180-182). display() returns at once while the
+/// display is quiet (:218-219), and Scheduler._background_mode makes it
+/// quiet outside background mode or under --quiet without --verbose
+/// (Scheduler.py:551-553).
+fn status_display_newline(options: &EmergeOptions) -> &'static str {
+    let quiet = !scheduler_background(options) || (options.quiet.is_yes() && !options.verbose);
+    if quiet { "" } else { "\n" }
+}
+
 /// Scheduler._locate_failure_log: the failed package's build log when it
 /// exists and is not empty.
 ///
@@ -11323,6 +11434,28 @@ fn status_msg(request: &EmergeRequest, msg: &str) -> String {
         "\n"
     };
     format!("{newline}>>> {msg}\n")
+}
+
+/// What `phases` of a package wrote, in order: each phase's combined
+/// stdout and stderr, which the spawner keeps in `${T}/<phase func>.log`.
+/// A phase that did not run left no log.
+fn phase_console(
+    context: &crate::executor::PhaseContext,
+    phases: &[crate::executor::Phase],
+) -> String {
+    phases
+        .iter()
+        .filter_map(|phase| {
+            std::fs::read(
+                context
+                    .dirs
+                    .temp_dir
+                    .join(format!("{}.log", phase.func_name())),
+            )
+            .ok()
+        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect()
 }
 
 /// Scheduler._failed_pkg_msg, as the status display prints each message
