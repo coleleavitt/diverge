@@ -313,3 +313,86 @@ fn buildpkgonly_shows_only_the_build() {
     assert!(!header.contains("FEATURES"), "{header}");
     assert!(!header.contains("ACCEPT_KEYWORDS"), "{header}");
 }
+
+/// A root with app-misc/top-1 whose `key` names app-misc/dep (not
+/// installed).
+fn buildpkgonly_root(root: &Path, key: &str) -> Session {
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    package(&repo, "dep", "");
+    let metadata = format!("EAPI=8\nSLOT=0\nKEYWORDS=amd64\n{key}=app-misc/dep\n");
+    write(
+        &repo.join("app-misc/top/top-1.ebuild"),
+        &format!("{metadata}S=\"${{WORKDIR}}\"\n"),
+    );
+    write(
+        &repo.join("metadata/md5-cache/app-misc/top-1"),
+        &format!("{metadata}DEFINED_PHASES=-\n"),
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\nFEATURES=\"-binpkg-signing\"\n",
+    );
+    Session::load(root, root).unwrap()
+}
+
+// _add_pkg_deps under --buildpkgonly without "deep": an ebuild's RDEPEND,
+// PDEPEND and IDEPEND become "" (depgraph.py:4191-4198), so only the
+// target is built and packed.
+#[cfg(unix)]
+#[test]
+fn buildpkgonly_leaves_runtime_dependencies_out() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _allow = UnsafeEbuild::enable();
+    let session = buildpkgonly_root(root, "RDEPEND");
+
+    let (stdout, _, _) = session.dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "--buildpkgonly", "app-misc/top"]).unwrap(),
+    );
+
+    assert!(
+        stdout.contains(">>> Emerging (1 of 1) app-misc/top-1::gentoo\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("app-misc/dep"), "{stdout}");
+
+    // With --deep the runtime dependencies stay.
+    let (stdout, _, _) = session.dispatch_streams_status(
+        &diverge::parse(["-p", "--deep", "--buildpkgonly", "app-misc/top"]).unwrap(),
+    );
+    assert!(stdout.contains("app-misc/dep-1"), "{stdout}");
+}
+
+// _resolve's --buildpkgonly check (depgraph.py:5731-5746): a package to
+// merge that a build-time dependency ties to another package to merge
+// fails the run, which display_problems reports after the merge list
+// (:11438-11447).
+#[test]
+fn buildpkgonly_refuses_build_dependencies_still_to_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let session = buildpkgonly_root(root, "DEPEND");
+
+    let (stdout, stderr, status) = session.dispatch_streams_status(
+        &diverge::parse(["-p", "--buildpkgonly", "app-misc/top"]).unwrap(),
+    );
+
+    assert!(
+        stdout.contains("[ebuild  N     ] app-misc/dep-1 \n[ebuild  N     ] app-misc/top-1 \n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        stderr,
+        "\n!!! --buildpkgonly requires all dependencies to be merged.\n\
+         !!! Cannot merge requested packages. Merge deps and try again.\n\n"
+    );
+    assert_eq!(status, Some(1));
+}

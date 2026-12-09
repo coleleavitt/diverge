@@ -1403,6 +1403,12 @@ impl Session {
         } else if self.has_configured_value("ACCEPT_RESTRICT") {
             params = params.with_accept_restrict(self.configured_tokens("ACCEPT_RESTRICT"));
         }
+        // create_depgraph_params: "deep" is --deep other than 0, or
+        // --emptytree (create_depgraph_params.py:157-159, 176-178).
+        let deep_param = (request.options.deep && request.options.deep_depth != Some(0))
+            || request.options.emptytree;
+        params.buildpkgonly_shallow = request.options.buildpkgonly && !deep_param;
+        params.buildpkgonly_check = request.options.buildpkgonly && !request.options.fetchonly;
         if request.options.nodeps {
             params.dep_keys.clear();
             params.recurse = false;
@@ -4200,11 +4206,20 @@ impl Session {
             stdout.push_str(&self.changed_deps_report(request));
             return (stdout, stderr, true);
         }
-        let success = resolved.outcome.error.is_none();
+        // `_buildpkgonly_deps_unsatisfied` fails a run whose merge list was
+        // serialized: display_problems shows it like a resolved one, then
+        // its two lines (depgraph.py:11438-11447).
+        let buildpkgonly_failed =
+            resolved.outcome.error == Some(ResolveFailure::BuildpkgonlyDepsUnsatisfied);
+        let success = resolved.outcome.error.is_none() || buildpkgonly_failed;
         let no_problems = crate::session_targets::ArgumentProblems::default();
+        let mut shown = resolved.outcome.clone();
+        if buildpkgonly_failed {
+            shown.error = None;
+        }
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
-            &resolved.outcome,
+            &shown,
             self,
             // A successful run's display_problems is written below, the
             // argument problems at their own place in it.
@@ -4221,6 +4236,12 @@ impl Session {
         );
         if success {
             stderr.push_str(&self.resolved_display_problems(request, &resolved).0);
+            if buildpkgonly_failed {
+                stderr.push_str(
+                    "\n!!! --buildpkgonly requires all dependencies to be merged.\n\
+                     !!! Cannot merge requested packages. Merge deps and try again.\n\n",
+                );
+            }
         } else if resolved.outcome.error == Some(ResolveFailure::SlotConflict) {
             // display_problems after _show_slot_collision_notice: the
             // `_masked_installed` report (depgraph.py:11414-11433).
