@@ -9844,15 +9844,21 @@ impl GraphBuilder<'_> {
         packages
     }
 
-    /// Resolves every collected `|| ( ... )` choice, preferring (in order):
-    /// 1. a branch already in the graph (dep_zapdeps' preferred_in_graph);
-    /// 2. a branch installed packages satisfy (preferred_installed);
-    /// 3. a branch already chosen by, or overlapping, another choice;
-    /// 4. the first available branch (after upgrade promotion), avoiding
-    ///    downgrades;
+    /// Resolves every collected `|| ( ... )` choice of one dependency string,
+    /// after `overlap_dnf`, preferring (in order):
+    /// 1. a branch already in the graph or installed (dep_zapdeps'
+    ///    preferred_in_graph, aliased by preferred_installed);
+    /// 2. the first available branch that pulls in no downgrade (after
+    ///    upgrade promotion; preferred_non_installed);
+    /// 3. the unsat_use bins;
+    /// 4. an available branch of `other` (a downgrade, or a USE change
+    ///    use.mask/use.force forbid);
     /// 5. with nothing available, the first branch of the first non-empty
     ///    dep_zapdeps bin: other_installed, other_installed_some,
     ///    other_installed_any_slot, other.
+    ///
+    /// With `minimize_slots` each bin is first sorted (stably) by
+    /// `new_slot_count`.
     fn resolve_or_choices(
         &mut self,
         owner: &str,
@@ -9880,14 +9886,23 @@ impl GraphBuilder<'_> {
                 .cloned()
                 .collect(),
         };
-        for (index, branches) in or_choices.iter().enumerate() {
+        // dep_check runs `_overlap_dnf` on the dependency string and passes
+        // `minimize_slots=dnf` (dnf: the string was rewritten) to dep_zapdeps.
+        let (groups, minimize_slots) = overlap_dnf(or_choices);
+        for (index, branches) in &groups {
             // The group's place among all of the owner's groups (see
-            // `dependency_parts`), so a rejected choice keeps its key from one
-            // pass to the next.
+            // `dependency_parts`; a DNF group takes its first group's), so a
+            // rejected choice keeps its key from one pass to the next.
             let key = (owner.to_string(), first_index + index);
             let viable = self.viable_branch_indices(branches);
             let (selected, chosen) = self.pick_branch(
-                &key, owner, depth, branches, &viable, &committed, or_choices, index,
+                &key,
+                owner,
+                depth,
+                branches,
+                &viable,
+                &committed,
+                minimize_slots,
             );
             self.trace.choices.push(ChoicePoint {
                 key,
@@ -9908,16 +9923,15 @@ impl GraphBuilder<'_> {
     /// Picks the best branch of one `|| ( ... )` choice given the providers
     /// already committed by earlier choices and the remaining choices.
     #[allow(clippy::too_many_arguments)]
-    fn pick_branch(
+    fn pick_branch<'b>(
         &self,
         key: &ChoiceKey,
         owner: &str,
         depth: usize,
-        branches: &[Vec<DependencyAtom>],
+        branches: &'b [Vec<DependencyAtom>],
         viable: &BTreeSet<usize>,
         committed: &Committed<'_>,
-        all_choices: &[Vec<Vec<DependencyAtom>>],
-        index: usize,
+        minimize_slots: bool,
     ) -> (usize, Vec<DependencyAtom>) {
         let candidates = || {
             branches
@@ -9925,16 +9939,23 @@ impl GraphBuilder<'_> {
                 .enumerate()
                 .filter(|(branch, _)| viable.contains(branch) && !self.is_rejected(key, *branch))
         };
-        // Identical choices share the first viable provider. This preserves
-        // dependency order without pulling one slot for each repeated group.
-        if all_choices
-            .iter()
-            .skip(index + 1)
-            .any(|choice| choice == branches)
-            && let Some((selected, branch)) = candidates().next()
-        {
-            return (selected, branch.clone());
-        }
+        // dep_zapdeps (portage/dep/dep_check.py), before its promotion loop:
+        // `if minimize_slots: ... choices.sort(key=operator.attrgetter(
+        // "new_slot_count"))` for every bin with two or more choices. The
+        // sort is stable.
+        let slot_count = |branch: &[DependencyAtom]| {
+            if minimize_slots {
+                self.new_slot_count(branch, committed)
+            } else {
+                0
+            }
+        };
+        let minimize = |mut bin: Vec<(usize, &'b Vec<DependencyAtom>)>| {
+            if minimize_slots {
+                bin.sort_by_cached_key(|(_, branch)| self.new_slot_count(branch, committed));
+            }
+            bin
+        };
         // 1. dep_zapdeps' first bin. In portage/dep/dep_check.py,
         // `preferred_installed = preferred_in_graph` and
         // `preferred_any_slot = preferred_in_graph` alias one list, so a
@@ -9953,63 +9974,78 @@ impl GraphBuilder<'_> {
             })
             .collect();
         if let Some((selected, branch)) = self
-            .promote_preferred(preferred, committed, owner, depth)
+            .promote_preferred(minimize(preferred), committed, owner, depth)
             .first()
         {
             return (*selected, (*branch).clone());
         }
-        // 3. A branch whose provider also satisfies a later, not-yet-resolved
-        //    choice (so one package covers both) — minimize children.
-        if let Some((selected, branch)) = candidates().find(|(_, b)| {
-            b.iter().any(|dependency| {
-                dependency.blocker.is_none()
-                    && self
-                        .select_dependency(dependency)
-                        .is_some_and(|cpv| self.satisfies_other_choice(&cpv, all_choices, index))
-            })
-        }) {
-            return (selected, branch.clone());
-        }
-        // dep_zapdeps runs the same promotion loop over every bin
-        // (dep_check.py:744-810): a choice moves in front of an earlier one
-        // when it upgrades a package they share (e.g. `|| ( B:1 B:2 )`), or
-        // by the all_installed_slots / all_in_graph rules.
-        let ordered = self.promote_preferred(candidates().collect(), committed, owner, depth);
-        // 4. Avoid replacing an unmasked installed package with an older one
-        // when another available branch does not require a downgrade.
-        if let Some((selected, branch)) = ordered
-            .iter()
-            .find(|(_, b)| !self.branch_downgrades_unmasked(b))
+        // 2. dep_zapdeps' preferred_non_installed bin: the remaining
+        // all_available, all_use_satisfied choices, except those that pull
+        // in a lower version than the installed or graph package of their
+        // slot (`installed_downgrade`, portage/dep/dep_check.py:531-541),
+        // which `elif conflict_downgrade or installed_downgrade:
+        // other.append(this_choice)` (:634-635) bins in `other`. dep_zapdeps
+        // runs the same promotion loop over every bin (:745-810): a choice
+        // moves in front of an earlier one when it upgrades a package they
+        // share (e.g. `|| ( B:1 B:2 )`), or by the all_installed_slots /
+        // all_in_graph rules.
+        let (non_installed, downgrades): (Vec<_>, Vec<_>) =
+            candidates().partition(|(_, b)| !self.branch_downgrades_unmasked(b));
+        if let Some((selected, branch)) = self
+            .promote_preferred(minimize(non_installed), committed, owner, depth)
+            .first()
         {
             return (*selected, (*branch).clone());
         }
-        // 5. The first branch whose atoms are all available.
-        if let Some((selected, branch)) = ordered.first() {
-            return (*selected, (*branch).clone());
-        }
-        // dep_zapdeps' unsat_use bins (unsat_use_in_graph, unsat_use_installed,
-        // unsat_use_non_installed) come after every all_use_satisfied bin and
-        // before the bins of choices that are not all_available.
-        if let Some((selected, branch, _)) = branches
+        // 3. dep_zapdeps' unsat_use bins (unsat_use_in_graph,
+        // unsat_use_installed, unsat_use_non_installed) come after
+        // preferred_non_installed and before `other` in choice_bins
+        // (dep_check.py:392-402), and the first `for allow_masked in (False,
+        // True)` pass (:812-816) returns their all_available choices.
+        let unsat_use: Vec<(usize, &'b Vec<DependencyAtom>, ChoiceBin)> = branches
             .iter()
             .enumerate()
             .filter(|(branch, _)| !viable.contains(branch) && !self.is_rejected(key, *branch))
             .filter_map(|(index, atoms)| {
-                self.unsat_use_bin(atoms, committed)
+                self.unsat_use_choice_bin(atoms, committed)
                     .map(|bin| (index, atoms, bin))
             })
-            .min_by_key(|(_, _, bin)| *bin)
+            .collect();
+        if let Some((selected, branch, _)) = unsat_use
+            .iter()
+            .filter(|(_, _, bin)| *bin < ChoiceBin::OtherAvailable)
+            .min_by_key(|(_, atoms, bin)| (*bin, slot_count(atoms)))
         {
-            return (selected, branch.clone());
+            return (*selected, (*branch).clone());
         }
-        // 6. Reuse a previously tried viable branch before selecting an
+        // 4. The all_available choices of `other`, which the first pass
+        // returns before any choice that is not all_available: the
+        // installed_downgrade choices and the unsat-USE choices whose change
+        // use.mask/use.force forbid (`if not all_use_unmasked:
+        // other.append(this_choice)`, :705-706), in ebuild order, then
+        // promoted (:765-810).
+        let mut other_available: Vec<(usize, &'b Vec<DependencyAtom>)> = downgrades;
+        other_available.extend(
+            unsat_use
+                .iter()
+                .filter(|(_, _, bin)| *bin == ChoiceBin::OtherAvailable)
+                .map(|(index, atoms, _)| (*index, *atoms)),
+        );
+        other_available.sort_by_key(|(index, _)| *index);
+        if let Some((selected, branch)) = self
+            .promote_preferred(minimize(other_available), committed, owner, depth)
+            .first()
+        {
+            return (*selected, (*branch).clone());
+        }
+        // 5. Reuse a previously tried viable branch before selecting an
         // unavailable branch merely to manufacture a different failure.
         viable
             .iter()
             .next()
             .and_then(|selected| branches.get(*selected).map(|branch| (*selected, branch)))
             .or_else(|| {
-                // 7. With nothing selectable as it is, dep_zapdeps
+                // 6. With nothing selectable as it is, dep_zapdeps
                 // (portage/dep/dep_check.py) walks its remaining choice_bins
                 // in order: unsat_use_in_graph, unsat_use_installed and
                 // unsat_use_non_installed (choices available once USE deps
@@ -10028,8 +10064,11 @@ impl GraphBuilder<'_> {
                     .enumerate()
                     .filter(|(branch, _)| !self.is_rejected(key, *branch))
                     .min_by_key(|(_, atoms)| {
-                        self.unsat_use_choice_bin(atoms, committed)
-                            .unwrap_or_else(|| self.unavailable_choice_bin(atoms))
+                        (
+                            self.unsat_use_choice_bin(atoms, committed)
+                                .unwrap_or_else(|| self.unavailable_choice_bin(atoms)),
+                            slot_count(atoms),
+                        )
                     })
             })
             .map(|(selected, branch)| (selected, branch.clone()))
@@ -10050,63 +10089,6 @@ impl GraphBuilder<'_> {
                 .filter(|dependency| dependency.blocker.is_none())
                 .map(|dependency| &dependency.atom),
         )
-    }
-
-    /// The dep_zapdeps unsat_use bin of a choice that is all_available only
-    /// with its USE deps ignored: 0 unsat_use_in_graph, 1 unsat_use_installed,
-    /// 2 unsat_use_non_installed. dep_zapdeps (portage/dep/dep_check.py)
-    /// judges availability with `mydbapi_match_pkgs(atom.without_use)`
-    /// ("we don't want USE settings to adversely affect || preference
-    /// evaluation"), then clears all_use_satisfied when
-    /// `mydbapi_match_pkgs(atom)` finds nothing. A choice whose unmet USE
-    /// dep needs a flag the highest match has in use.mask enabled (or in
-    /// use.force, and not masked, disabled) clears all_use_unmasked and goes
-    /// to `other` (None here, like a choice that is not all_available).
-    fn unsat_use_bin(&self, atoms: &[DependencyAtom], committed: &Committed<'_>) -> Option<u8> {
-        let mut all_use_satisfied = true;
-        let mut all_installed_slots = true;
-        for dependency in atoms
-            .iter()
-            .filter(|dependency| dependency.blocker.is_none())
-        {
-            let mut without_use = dependency.clone();
-            without_use.atom.use_deps = None;
-            without_use.required_iuse.clear();
-            let (avail, installed) = self.choice_package(&without_use)?;
-            let installed_db = self.resolver.installed;
-            let avail_slot = package_slot_key(
-                if installed {
-                    installed_db
-                } else {
-                    self.resolver.available
-                },
-                &avail,
-            );
-            if !installed_db
-                .cpv_all()
-                .iter()
-                .any(|cpv| package_slot_key(installed_db, cpv) == avail_slot)
-            {
-                all_installed_slots = false;
-            }
-            if dependency.atom.use_deps.is_none() || self.choice_package(dependency).is_some() {
-                continue;
-            }
-            all_use_satisfied = false;
-            if self.use_change_masked(&avail, installed, &dependency.atom) {
-                return None;
-            }
-        }
-        if all_use_satisfied {
-            return None;
-        }
-        Some(if self.choice_in_graph(atoms, committed) {
-            0
-        } else if all_installed_slots {
-            1
-        } else {
-            2
-        })
     }
 
     /// Installed packages `_dep_check_composite_db.match_pkgs` can return for
@@ -10442,27 +10424,64 @@ impl GraphBuilder<'_> {
         })
     }
 
-    /// True when `cpv` satisfies at least one branch-atom of some choice other
-    /// than `index` (used to favor providers shared across `|| ( ... )` groups).
-    fn satisfies_other_choice(
-        &self,
-        cpv: &str,
-        all_choices: &[Vec<Vec<DependencyAtom>>],
-        index: usize,
-    ) -> bool {
-        all_choices.iter().enumerate().any(|(other, branches)| {
-            other != index
-                && branches.iter().any(|b| {
-                    b.iter().any(|dependency| {
-                        dependency.blocker.is_none()
-                            && self
-                                .resolver
-                                .matching_available_for(&dependency.atom, &dependency.required_iuse)
-                                .iter()
-                                .any(|candidate| candidate == cpv)
+    /// dep_zapdeps' `new_slot_count` (portage/dep/dep_check.py): the choice's
+    /// slot_map holds `cp:slot` of each non-blocker atom's avail_pkg
+    /// (`mydbapi_match_pkgs(atom.without_use)`, the loop breaking at the
+    /// first atom with none), and the count is
+    /// `sum(not graph_db.match_pkgs(slot_atom) for slot_atom in slot_map if
+    /// not slot_atom.cp.startswith("virtual/"))`. graph_db is the depgraph's
+    /// fakedb: the installed packages (_load_vdb's cpv_inject) plus the
+    /// packages already in the graph. When the atom's USE deps select a
+    /// package, its slot is the one counted: `avail_pkg_use =
+    /// mydbapi_match_pkgs(atom)` ... `if avail_pkg_use != avail_pkg:
+    /// avail_pkg = avail_pkg_use` / `avail_slot = Atom(f"{atom.cp}:
+    /// {avail_pkg.slot}")` (:524-529), before `slot_map[avail_slot] =
+    /// avail_pkg` (:543).
+    ///
+    /// The other branch, `if graph_interface is None or
+    /// graph_interface.removal_action: new_slot_count = len(slot_map)`
+    /// (:575-576), does not run here: depgraph always sets graph_interface
+    /// (_emerge/depgraph.py:738-770) with `removal_action="remove" in
+    /// myparams` (:740), and "remove" is set only by
+    /// `create_depgraph_params(myopts, "remove")` (create_depgraph_params.py
+    /// :122-123) in _calc_depclean (actions.py:1266), which this resolver
+    /// does not serve.
+    fn new_slot_count(&self, branch: &[DependencyAtom], committed: &Committed<'_>) -> usize {
+        let mut slot_map: BTreeSet<SlotKey> = BTreeSet::new();
+        for dependency in branch
+            .iter()
+            .filter(|dependency| dependency.blocker.is_none())
+        {
+            let mut without_use = dependency.clone();
+            without_use.atom.use_deps = None;
+            without_use.required_iuse.clear();
+            let Some(avail) = self.choice_package(&without_use) else {
+                break;
+            };
+            let (cpv, installed) = if dependency.atom.use_deps.is_some() {
+                self.choice_package(dependency).unwrap_or(avail)
+            } else {
+                avail
+            };
+            let db = if installed {
+                self.resolver.installed
+            } else {
+                self.resolver.available
+            };
+            slot_map.insert(package_slot_key(db, &cpv));
+        }
+        let installed_slots = self.resolver.installed_slot_keys();
+        slot_map
+            .iter()
+            .filter(|(cp, _)| !cp.starts_with("virtual/"))
+            .filter(|slot| {
+                !installed_slots.contains(*slot)
+                    && !self.resolver.available.cp_list(&slot.0).iter().any(|cpv| {
+                        committed.contains(cpv)
+                            && package_slot_key(self.resolver.available, cpv) == **slot
                     })
-                })
-        })
+            })
+            .count()
     }
 
     /// Finalizes the graph: triggers slot-operator rebuilds, checks blockers,
@@ -13319,6 +13338,122 @@ pub(crate) fn unavailable_choice_bin<'a>(
         ChoiceBin::OtherInstalledAnySlot
     } else {
         ChoiceBin::Other
+    }
+}
+
+/// Portage `_overlap_dnf` (portage/dep/dep_check.py) over one dependency
+/// string's `|| ( )` groups, each paired with its index in `groups`.
+/// "Combine overlapping || groups using disjunctive normal form (DNF), in
+/// order to minimize the number of packages chosen to satisfy cases like
+/// '|| ( foo bar ) || ( bar baz )' as in bug #632026": groups connected
+/// through a shared non-blocker cp form one component (`cp_map`,
+/// `overlap_graph`); a component of several groups is deduplicated by its
+/// text (`paren_enclose`) and, if more than one group remains, replaced by
+/// `_dnf_convert`'s product of their choices (itertools.product order, the
+/// last group varying fastest). Groups of only blockers come first, then the
+/// components in `overlap_graph` order (their first group's). When no
+/// component has two groups the string is returned unchanged, and the bool
+/// (dep_check's `dnf = mysplit is not orig_split`, passed to dep_zapdeps as
+/// `minimize_slots`) is false.
+fn overlap_dnf(
+    groups: &[Vec<Vec<DependencyAtom>>],
+) -> (Vec<(usize, Vec<Vec<DependencyAtom>>)>, bool) {
+    let unchanged = || groups.iter().cloned().enumerate().collect::<Vec<_>>();
+    let group_cps: Vec<Vec<String>> = groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .flatten()
+                .filter(|dependency| dependency.blocker.is_none())
+                .map(|dependency| dependency.atom.cp())
+                .collect()
+        })
+        .collect();
+    let mut result: Vec<(usize, Vec<Vec<DependencyAtom>>)> = Vec::new();
+    let mut cp_order: Vec<&str> = Vec::new();
+    let mut cp_groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, cps) in group_cps.iter().enumerate() {
+        if cps.is_empty() {
+            result.push((index, groups[index].clone()));
+            continue;
+        }
+        for cp in cps {
+            let entry = cp_groups.entry(cp.as_str()).or_insert_with(|| {
+                cp_order.push(cp.as_str());
+                Vec::new()
+            });
+            entry.push(index);
+        }
+    }
+    let text = |index: usize| -> Vec<Vec<(Option<bool>, String)>> {
+        groups[index]
+            .iter()
+            .map(|branch| {
+                branch
+                    .iter()
+                    .map(|dependency| (dependency.blocker, atom_to_request(&dependency.atom)))
+                    .collect()
+            })
+            .collect()
+    };
+    let mut traversed: BTreeSet<&str> = BTreeSet::new();
+    let mut overlap = false;
+    for cp in &cp_order {
+        if traversed.contains(cp) {
+            continue;
+        }
+        let mut component: BTreeSet<usize> = BTreeSet::new();
+        let mut stack = vec![*cp];
+        while let Some(cp) = stack.pop() {
+            traversed.insert(cp);
+            for index in &cp_groups[cp] {
+                component.insert(*index);
+                for other in &group_cps[*index] {
+                    if !traversed.contains(other.as_str()) {
+                        stack.push(other.as_str());
+                    }
+                }
+            }
+        }
+        if component.len() < 2 {
+            let index = *component.first().expect("a cp belongs to a group");
+            result.push((index, groups[index].clone()));
+            continue;
+        }
+        overlap = true;
+        let mut seen = Vec::new();
+        let mut unique: Vec<usize> = Vec::new();
+        for index in component {
+            let repr = text(index);
+            if !seen.contains(&repr) {
+                seen.push(repr);
+                unique.push(index);
+            }
+        }
+        if unique.len() == 1 {
+            result.push((unique[0], groups[unique[0]].clone()));
+            continue;
+        }
+        let mut product: Vec<Vec<DependencyAtom>> = vec![Vec::new()];
+        for index in &unique {
+            product = product
+                .iter()
+                .flat_map(|prefix| {
+                    groups[*index].iter().map(move |branch| {
+                        let mut combined = prefix.clone();
+                        combined.extend(branch.iter().cloned());
+                        combined
+                    })
+                })
+                .collect();
+        }
+        result.push((unique[0], product));
+    }
+    if overlap {
+        (result, true)
+    } else {
+        (unchanged(), false)
     }
 }
 

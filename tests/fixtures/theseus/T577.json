@@ -1,0 +1,62 @@
+[
+  {
+    "thread": "T577",
+    "root_cause": "For || ( ) groups, the port put downgrade and use.mask-forbidden USE-change choices ahead of the unsat_use bins (so `|| ( <lib-2 other[beta] )` with lib-2 installed pulled lib-1 where dep_zapdeps takes other[beta] with a USE change), and it never ran dep_check's _overlap_dnf/minimize_slots, using its own 'satisfies another group' and 'identical groups share a provider' shortcuts instead (so `|| ( p q ) || ( r q )` with r installed pulled q where Portage pulls p).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-b/top-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( <app-b/lib-2 app-b/other[beta] )"
+        },
+        "app-b/lib-1": {
+          "EAPI": "7"
+        },
+        "app-b/lib-2": {
+          "EAPI": "7"
+        },
+        "app-b/other-1": {
+          "EAPI": "7",
+          "IUSE": "beta"
+        }
+      },
+      "installed": {
+        "app-b/lib-2": {
+          "EAPI": "7",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-b/top"
+      ]
+    }
+  },
+  {
+    "thread": "T577",
+    "root_cause": "For || ( ) groups, the port put downgrade and use.mask-forbidden USE-change choices ahead of the unsat_use bins (so `|| ( <lib-2 other[beta] )` with lib-2 installed pulled lib-1 where dep_zapdeps takes other[beta] with a USE change), and it never ran dep_check's _overlap_dnf/minimize_slots, using its own 'satisfies another group' and 'identical groups share a provider' shortcuts instead (so `|| ( p q ) || ( r q )` with r installed pulled q where Portage pulls p).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-b/top-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( app-b/p app-b/q ) || ( app-b/r app-b/q )"
+        },
+        "app-b/p-1": {},
+        "app-b/q-1": {},
+        "app-b/r-1": {}
+      },
+      "installed": {
+        "app-b/r-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-b/top"
+      ]
+    }
+  }
+]

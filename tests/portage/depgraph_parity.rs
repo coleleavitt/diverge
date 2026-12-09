@@ -793,3 +793,107 @@ fn or_choice_needing_masked_flag_ranks_last() {
         Some("app-b/other[beta]")
     );
 }
+
+// dep_check (portage/dep/dep_check.py:914-935) only rewrites a string whose
+// || groups share a cp (_overlap_dnf, :940-1020); groups that share none
+// pass through, and dep_zapdeps picks each one on its own. No branch is
+// preferred because the package it pulls in satisfies another group: here
+// b's RDEPEND on c does not make dep_zapdeps take b, nor c in the second
+// group.
+#[test]
+fn or_groups_sharing_no_cp_are_chosen_independently() {
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( app-b/a app-b/b ) || ( app-b/d app-b/c )")]),
+        ),
+        ("app-b/a-1", pkg(&[])),
+        ("app-b/b-1", pkg(&[("RDEPEND", "app-b/c")])),
+        ("app-b/c-1", pkg(&[])),
+        ("app-b/d-1", pkg(&[])),
+    ]);
+    let installed = PackageDb::new();
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-b/top"]);
+    assert_eq!(outcome.error, None);
+    let mut merged = outcome.mergelist.clone();
+    merged.sort();
+    assert_eq!(merged, ["app-b/a-1", "app-b/d-1", "app-b/top-1"]);
+}
+
+// dep_zapdeps' new_slot_count (portage/dep/dep_check.py:574-587) counts the
+// slot of the package the atom's USE deps select (`avail_pkg =
+// avail_pkg_use`, :524-529), not the USE-less match. q[foo] selects q-1
+// (SLOT 1, already in the graph through DEPEND), while q without USE deps
+// selects q-2 (SLOT 2). The DNF of the overlapping groups is ( q p ) ( q r )
+// ( r p ) ( r r ); ( q p ) has one new slot, like ( r r ), and comes first.
+#[test]
+fn new_slot_count_uses_the_use_satisfying_slot() {
+    let mut q1 = pkg_iuse(&["foo"], &[]);
+    q1.slot = Some("1".to_string());
+    let mut q2 = pkg(&[]);
+    q2.slot = Some("2".to_string());
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[
+                ("DEPEND", "app-b/q:1"),
+                (
+                    "RDEPEND",
+                    "|| ( app-b/q[foo] app-b/r ) || ( app-b/p app-b/r )",
+                ),
+            ]),
+        ),
+        ("app-b/q-1", q1),
+        ("app-b/q-2", q2),
+        ("app-b/p-1", pkg(&[])),
+        ("app-b/r-1", pkg(&[])),
+    ]);
+    let installed = PackageDb::new();
+    let params = ResolveParams::default().with_use(["foo"]);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-b/top"]);
+    assert_eq!(outcome.error, None);
+    let mut merged = outcome.mergelist.clone();
+    merged.sort();
+    assert_eq!(merged, ["app-b/p-1", "app-b/q-1", "app-b/top-1"]);
+}
+
+// dep_zapdeps (portage/dep/dep_check.py:531-541, :634-635): a choice that
+// pulls in a lower version than the installed package of its slot
+// (installed_downgrade) goes to `other`, which choice_bins (:392-402) puts
+// after the unsat_use bins, so the USE-change choice wins. With no other
+// choice available as it is, the first pass (:812-816) still returns the
+// all_available downgrade before an unavailable choice.
+#[test]
+fn or_choice_downgrade_ranks_after_unsat_use() {
+    let installed = db(&[("app-b/lib-2", pkg(&[]))]);
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( <app-b/lib-2 app-b/other[beta] )")]),
+        ),
+        ("app-b/lib-1", pkg(&[])),
+        ("app-b/lib-2", pkg(&[])),
+        ("app-b/other-1", pkg_iuse(&["beta"], &[])),
+    ]);
+    // --backtrack=0 shows the first run's choice by itself.
+    let params = ResolveParams::default().with_backtrack_limit(0);
+    let outcome = Resolver::new(&available, &installed, params).resolve(&["app-b/top"]);
+    assert_eq!(
+        unsatisfied_atom(&outcome).as_deref(),
+        Some("app-b/other[beta]")
+    );
+
+    let available = db(&[
+        (
+            "app-b/top-1",
+            pkg(&[("RDEPEND", "|| ( app-b/missing <app-b/lib-2 )")]),
+        ),
+        ("app-b/lib-1", pkg(&[])),
+        ("app-b/lib-2", pkg(&[])),
+    ]);
+    let outcome =
+        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-b/top"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["app-b/lib-1", "app-b/top-1"]);
+}
