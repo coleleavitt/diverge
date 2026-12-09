@@ -2779,10 +2779,14 @@ pub struct Resolver<'a> {
     /// `match_atom` of the available and installed dbs per atom.
     available_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
     installed_atom_matches: RefCell<HashMap<Atom, Rc<[String]>>>,
-    /// `installed_slot_op_bindings` per dependency cp.
-    slot_op_bindings: RefCell<HashMap<String, Rc<[SlotOpBinding]>>>,
+    /// `installed_slot_op_bindings`: every cp's bindings.
+    slot_op_bindings: std::cell::OnceCell<HashMap<String, Rc<[SlotOpBinding]>>>,
     /// `installed_dependency_metadata` per installed cpv.
     dynamic_metadata: RefCell<HashMap<String, Option<Rc<PackageMetadata>>>>,
+    /// `installed_walk_deps` per installed cpv.
+    walk_deps: RefCell<HashMap<String, Option<Rc<InstalledWalkDeps>>>>,
+    /// `GraphBuilder::select_pkg_from_installed` per atom.
+    installed_selections: RefCell<HashMap<Atom, Option<String>>>,
     /// `GraphBuilder::dependency_parts` per (cpv, whether it is the
     /// installed package, whether argument test deps are included, whether
     /// the USE before a LateUseChange reduces it).
@@ -3224,6 +3228,9 @@ struct GraphBuilder<'a> {
     graph_needs: RefCell<HashMap<String, (usize, bool)>>,
     /// `final_package_db` with the selection size it was built for.
     final_db: RefCell<Option<(usize, Rc<PackageDb>)>>,
+    /// `final_db_matches`: the final db they were matched in, and the
+    /// matches per atom.
+    final_matches: RefCell<Option<(Rc<PackageDb>, HashMap<Atom, Rc<[String]>>)>>,
     /// `wants_reinstall` under the same pins and rejected versions, per
     /// (atom, whether it is an argument, depth): `_want_update_pkg` depends
     /// on the last two.
@@ -3285,6 +3292,40 @@ struct GraphBuilder<'a> {
 struct GraphInstalled {
     main: Vec<String>,
     complete: Vec<String>,
+}
+
+/// An installed package's dependencies as `GraphBuilder::continue_complete_walk`
+/// walks them (see `Resolver::installed_walk_deps`).
+struct InstalledWalkDeps {
+    /// The kind and reduced tree of each dependency key, in `_add_pkg_deps`
+    /// order.
+    deps: Vec<(DependencyKind, Vec<Dep>)>,
+    /// The built USE the trees were reduced with.
+    parent_use: BTreeSet<String>,
+    /// Each token's atom with its conditional USE deps evaluated against
+    /// `parent_use`, and as written; `None` when it is no atom.
+    atoms: RefCell<HashMap<String, Option<Rc<(Atom, Atom)>>>>,
+}
+
+impl InstalledWalkDeps {
+    /// dep_check's use_reduce(..., uselist=myuse, token_class=Atom)
+    /// evaluates each atom's conditional USE deps with the parent's USE
+    /// (`_pkg_use_enabled(pkg)`, depgraph.py:4508-4515).
+    fn atom(&self, token: &str) -> Option<Rc<(Atom, Atom)>> {
+        if let Some(atom) = self.atoms.borrow().get(token) {
+            return atom.clone();
+        }
+        let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
+            .ok()
+            .and_then(|written| {
+                let evaluated = evaluate_use_conditionals(&written, &self.parent_use)?;
+                Some(Rc::new((evaluated, written)))
+            });
+        self.atoms
+            .borrow_mut()
+            .insert(token.to_string(), atom.clone());
+        atom
+    }
 }
 
 /// What `GraphBuilder::complete_mode_walk` finds `_complete_graph` adding.
@@ -3460,8 +3501,10 @@ impl<'a> Resolver<'a> {
             available_matches_for: RefCell::default(),
             available_atom_matches: RefCell::default(),
             installed_atom_matches: RefCell::default(),
-            slot_op_bindings: RefCell::default(),
+            slot_op_bindings: std::cell::OnceCell::new(),
             dynamic_metadata: RefCell::default(),
+            walk_deps: RefCell::default(),
+            installed_selections: RefCell::default(),
             dependency_parts: RefCell::default(),
             equiv_visible: RefCell::default(),
             installed_satisfied: RefCell::default(),
@@ -5292,6 +5335,62 @@ impl<'a> Resolver<'a> {
             .map(|metadata| (*metadata).clone())
     }
 
+    /// What `GraphBuilder::continue_complete_walk` reads of an installed
+    /// package, computed once per cpv: `_add_pkg_deps`' `deps` tuple
+    /// (depgraph.py:4268-4306), RDEPEND, IDEPEND, PDEPEND, DEPEND, BDEPEND,
+    /// each reduced with the built USE (`_pkg_use_enabled`,
+    /// depgraph.py:7707-7708). IDEPEND's priority is `installtime=True,
+    /// runtime=True`; no ignore_priority filter of DepPriorityNormalRange or
+    /// DepPrioritySatisfiedRange reads installtime, so it orders like a
+    /// runtime dependency. `_add_pkg_deps` ignores a built package's
+    /// build-time deps unless the "bdeps" param is "y" or "auto".
+    fn installed_walk_deps(&self, cpv: &str) -> Option<Rc<InstalledWalkDeps>> {
+        if let Some(deps) = self.walk_deps.borrow().get(cpv) {
+            return deps.clone();
+        }
+        let deps = self.compute_installed_walk_deps(cpv).map(Rc::new);
+        self.walk_deps
+            .borrow_mut()
+            .insert(cpv.to_string(), deps.clone());
+        deps
+    }
+
+    fn compute_installed_walk_deps(&self, cpv: &str) -> Option<InstalledWalkDeps> {
+        const ADD_PKG_DEPS_ORDER: [(&str, DependencyKind); 5] = [
+            ("RDEPEND", DependencyKind::Rdepend),
+            ("IDEPEND", DependencyKind::Rdepend),
+            ("PDEPEND", DependencyKind::Pdepend),
+            ("DEPEND", DependencyKind::Depend),
+            ("BDEPEND", DependencyKind::Bdepend),
+        ];
+        let metadata = self.installed_dependency_metadata_shared(cpv)?;
+        let parent_use = self
+            .params
+            .built_use_enabled(self.installed.metadata(cpv).unwrap_or(&metadata));
+        let use_list: Vec<&str> = parent_use.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        let deps = ADD_PKG_DEPS_ORDER
+            .into_iter()
+            .filter(|(key, kind)| {
+                self.params.dep_keys.iter().any(|dep_key| dep_key == key)
+                    && (self.params.built_build_deps
+                        || !matches!(kind, DependencyKind::Depend | DependencyKind::Bdepend))
+            })
+            .filter_map(|(key, kind)| {
+                let reduced = use_reduce(metadata.raw(key)?, &options).ok()?;
+                Some((kind, reduced))
+            })
+            .collect();
+        Some(InstalledWalkDeps {
+            deps,
+            parent_use,
+            atoms: RefCell::default(),
+        })
+    }
+
     /// [`Self::installed_dependency_metadata`], computed once per cpv.
     fn installed_dependency_metadata_shared(&self, cpv: &str) -> Option<Rc<PackageMetadata>> {
         if let Some(metadata) = self.dynamic_metadata.borrow().get(cpv) {
@@ -6163,39 +6262,40 @@ impl<'a> Resolver<'a> {
     /// `app-misc/A:0/1=`. This scans the installed packages' dependency strings
     /// for such tokens.
     fn installed_slot_op_bindings(&self, dep_cp: &str) -> Rc<[SlotOpBinding]> {
-        if let Some(bindings) = self.slot_op_bindings.borrow().get(dep_cp) {
-            return Rc::clone(bindings);
-        }
-        let bindings: Rc<[SlotOpBinding]> = self.scan_installed_slot_op_bindings(dep_cp).into();
         self.slot_op_bindings
-            .borrow_mut()
-            .insert(dep_cp.to_string(), Rc::clone(&bindings));
-        bindings
+            .get_or_init(|| self.scan_installed_slot_op_bindings())
+            .get(dep_cp)
+            .cloned()
+            .unwrap_or_else(|| Rc::from([]))
     }
 
-    fn scan_installed_slot_op_bindings(&self, dep_cp: &str) -> Vec<(String, String, String)> {
-        let mut bindings = Vec::new();
+    /// Every installed package's slot-operator bindings, by the bound cp,
+    /// each cp's in installed-package, dependency-key and token order.
+    fn scan_installed_slot_op_bindings(&self) -> HashMap<String, Rc<[SlotOpBinding]>> {
+        let mut bindings: HashMap<String, Vec<SlotOpBinding>> = HashMap::new();
         for inst_cpv in self.installed.cpv_all() {
             let Some(meta) = self.installed.metadata(&inst_cpv) else {
                 continue;
             };
             for dep_str in meta.deps.values() {
-                // An atom's text holds its cp verbatim, so a token (or a
-                // whole dependency string) without `dep_cp` binds nothing.
-                if !dep_str.contains(dep_cp) {
-                    continue;
-                }
-                for token in dep_str.split_whitespace() {
-                    if !token.contains(dep_cp) {
-                        continue;
-                    }
-                    if let Some((slot, sub_slot)) = slot_op_binding(token, dep_cp) {
-                        bindings.push((inst_cpv.clone(), slot, sub_slot));
+                // A binding names its slot (`cat/pkg:slot/sub=`).
+                for token in dep_str
+                    .split_whitespace()
+                    .filter(|token| token.contains(':'))
+                {
+                    if let Some((cp, slot, sub_slot)) = slot_op_binding(token) {
+                        bindings
+                            .entry(cp)
+                            .or_default()
+                            .push((inst_cpv.clone(), slot, sub_slot));
                     }
                 }
             }
         }
         bindings
+            .into_iter()
+            .map(|(cp, bindings)| (cp, bindings.into()))
+            .collect()
     }
 
     /// Resolves target atoms into a merge plan with bounded OR-branch and
@@ -7298,6 +7398,7 @@ impl<'a> Resolver<'a> {
             selections: RefCell::default(),
             reinstalls: RefCell::default(),
             final_db: RefCell::default(),
+            final_matches: RefCell::default(),
             graph_needs: RefCell::default(),
             replace_installed: replace_installed.clone(),
             constraints_by_slot: BTreeMap::new(),
@@ -13069,19 +13170,38 @@ impl GraphBuilder<'_> {
     /// when an installed package of a higher slot matches it too.
     fn select_pkg_from_graph(
         &self,
-        final_db: &PackageDb,
+        final_db: &Rc<PackageDb>,
         atom: &Atom,
         in_digraph: impl Fn(&str) -> bool,
     ) -> Option<String> {
-        let mut matches = final_db.match_atom(atom);
+        // Sorted by version ascending (`match_atom`).
+        let matches = self.final_db_matches(final_db, atom);
         if matches.is_empty() {
             return None;
         }
-        matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
         if let Some(pkg) = matches.iter().rev().find(|cpv| in_digraph(cpv)) {
             return Some(pkg.clone());
         }
         self.select_pkg_from_installed(atom)
+    }
+
+    /// `final_db.match_atom(atom)`, once per atom for each final db.
+    fn final_db_matches(&self, final_db: &Rc<PackageDb>, atom: &Atom) -> Rc<[String]> {
+        let mut memo = self.final_matches.borrow_mut();
+        if !memo
+            .as_ref()
+            .is_some_and(|(db, _)| Rc::ptr_eq(db, final_db))
+        {
+            *memo = Some((Rc::clone(final_db), HashMap::new()));
+        }
+        let Some((_, matches)) = memo.as_mut() else {
+            unreachable!("the memo was set above");
+        };
+        Rc::clone(
+            matches
+                .entry(atom.clone())
+                .or_insert_with(|| final_db.match_atom(atom).into()),
+        )
     }
 
     /// `depgraph._select_pkg_from_installed` (depgraph.py:8561-8603): the
@@ -13092,6 +13212,18 @@ impl GraphBuilder<'_> {
     /// even for an installed package), then to those whose ebuild is
     /// visible (`_equiv_ebuild_visible`), each step only when it keeps some.
     fn select_pkg_from_installed(&self, atom: &Atom) -> Option<String> {
+        if let Some(selected) = self.resolver.installed_selections.borrow().get(atom) {
+            return selected.clone();
+        }
+        let selected = self.compute_select_pkg_from_installed(atom);
+        self.resolver
+            .installed_selections
+            .borrow_mut()
+            .insert(atom.clone(), selected.clone());
+        selected
+    }
+
+    fn compute_select_pkg_from_installed(&self, atom: &Atom) -> Option<String> {
         let installed = self.resolver.vardb;
         let mut matches = installed.match_atom(atom);
         matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
@@ -13287,84 +13419,33 @@ impl GraphBuilder<'_> {
                 self.selected.contains(cpv) || seen.contains(cpv)
             })
         };
-        // _add_pkg_deps' `deps` tuple (depgraph.py:4268-4306): RDEPEND,
-        // IDEPEND, PDEPEND, DEPEND, BDEPEND. IDEPEND's priority is
-        // `installtime=True, runtime=True`; no ignore_priority filter of
-        // DepPriorityNormalRange or DepPrioritySatisfiedRange reads
-        // installtime, so it orders like a runtime dependency.
-        const ADD_PKG_DEPS_ORDER: [(&str, DependencyKind); 5] = [
-            ("RDEPEND", DependencyKind::Rdepend),
-            ("IDEPEND", DependencyKind::Rdepend),
-            ("PDEPEND", DependencyKind::Pdepend),
-            ("DEPEND", DependencyKind::Depend),
-            ("BDEPEND", DependencyKind::Bdepend),
-        ];
-        let keys: Vec<(&str, DependencyKind)> = ADD_PKG_DEPS_ORDER
-            .into_iter()
-            .filter(|(key, _)| {
-                self.resolver
-                    .params
-                    .dep_keys
-                    .iter()
-                    .any(|dep_key| dep_key == key)
-            })
-            .collect();
         let mut seen = std::mem::take(&mut walk.seen);
         while let Some(cpv) = stack.pop() {
-            let Some(metadata) = self.resolver.installed_dependency_metadata_shared(&cpv) else {
+            let Some(deps) = self.resolver.installed_walk_deps(&cpv) else {
                 continue;
             };
-            // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
-            let parent_use = self
-                .resolver
-                .params
-                .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(&metadata));
-            let use_list: Vec<&str> = parent_use.iter().map(String::as_str).collect();
-            let options = UseReduceOptions {
-                uselist: &use_list,
-                ..UseReduceOptions::default()
-            };
-            // dep_check's use_reduce(..., uselist=myuse, token_class=Atom)
-            // evaluates each atom's conditional USE deps with the parent's
-            // USE (`_pkg_use_enabled(pkg)`, depgraph.py:4508-4515).
-            let parse = |token: &str| {
-                Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS)
-                    .ok()
-                    .and_then(|atom| evaluate_use_conditionals(&atom, &parent_use))
-            };
-            for (key, kind) in &keys {
-                // _add_pkg_deps ignores a built package's build-time deps
-                // unless the "bdeps" param is "y" or "auto".
-                if matches!(kind, DependencyKind::Depend | DependencyKind::Bdepend)
-                    && !self.resolver.params.built_build_deps
-                {
-                    continue;
-                }
-                let Some(Ok(reduced)) = metadata.raw(key).map(|value| use_reduce(value, &options))
-                else {
-                    continue;
-                };
+            for (kind, reduced) in &deps.deps {
                 let mut tokens = Vec::new();
-                select_depclean_choice_atoms(
-                    &reduced,
-                    &mut tokens,
-                    &|token, in_graph| match parse(token) {
-                        Some(atom) if atom.blocker.is_none() => {
-                            best(&atom, &seen).is_some_and(|child| {
-                                !in_graph || self.selected.contains(&child) || seen.contains(&child)
-                            })
-                        }
-                        _ => true,
-                    },
-                );
+                select_depclean_choice_atoms(reduced, &mut tokens, &|token, in_graph| match deps
+                    .atom(token)
+                    .as_deref()
+                {
+                    Some((atom, _)) if atom.blocker.is_none() => {
+                        best(atom, &seen).is_some_and(|child| {
+                            !in_graph || self.selected.contains(&child) || seen.contains(&child)
+                        })
+                    }
+                    _ => true,
+                });
                 for token in tokens {
-                    let Some(atom) = parse(&token) else {
+                    let Some(parsed) = deps.atom(&token) else {
                         continue;
                     };
+                    let (atom, unevaluated) = &*parsed;
                     if atom.blocker.is_some() {
                         continue;
                     }
-                    let Some(child) = best(&atom, &seen) else {
+                    let Some(child) = best(atom, &seen) else {
                         // graph_db is `PackageTrackerDbapiWrapper` over the
                         // package tracker, whose `match` also yields the
                         // installed packages `_add_pkg` put in the graph
@@ -13372,7 +13453,7 @@ impl GraphBuilder<'_> {
                         let mut in_graph: Vec<String> = self
                             .resolver
                             .vardb
-                            .match_atom(&atom)
+                            .match_atom(atom)
                             .into_iter()
                             .filter(|cpv| {
                                 self.trace.tracker.contains(&PackageInstance {
@@ -13397,11 +13478,7 @@ impl GraphBuilder<'_> {
                                         installed: true,
                                     }),
                                     atom: atom.clone(),
-                                    unevaluated: Atom::parse_with_options(
-                                        &token,
-                                        DEPENDENCY_ATOM_OPTIONS,
-                                    )
-                                    .unwrap_or_else(|_| atom.clone()),
+                                    unevaluated: unevaluated.clone(),
                                 },
                             ));
                         }
@@ -13415,31 +13492,27 @@ impl GraphBuilder<'_> {
                         if !in_graph
                             && !matches!(kind, DependencyKind::Depend | DependencyKind::Bdepend)
                         {
-                            walk.unsatisfied.push((cpv.clone(), atom, token));
+                            walk.unsatisfied.push((cpv.clone(), atom.clone(), token));
                         }
                         continue;
                     };
                     if !self.selected.contains(&child) && !installed_node(&child) {
                         continue;
                     }
-                    if let Ok(unevaluated) =
-                        Atom::parse_with_options(&token, DEPENDENCY_ATOM_OPTIONS)
-                    {
-                        walk.parent_atoms.push((
-                            instance(&child),
-                            crate::slot_conflict::ParentAtom {
-                                parent: ConflictParent::Package(PackageInstance {
-                                    cpv: cpv.clone(),
-                                    installed: true,
-                                }),
-                                atom: atom.clone(),
-                                unevaluated,
-                            },
-                        ));
-                    }
+                    walk.parent_atoms.push((
+                        instance(&child),
+                        crate::slot_conflict::ParentAtom {
+                            parent: ConflictParent::Package(PackageInstance {
+                                cpv: cpv.clone(),
+                                installed: true,
+                            }),
+                            atom: atom.clone(),
+                            unevaluated: unevaluated.clone(),
+                        },
+                    ));
                     // _add_pkg_dep_string: `mypriority.satisfied` is set
                     // when the vardb has a match for the atom.
-                    let satisfied = !self.resolver.installed.match_atom(&atom).is_empty();
+                    let satisfied = !self.resolver.installed_matches(atom).is_empty();
                     walk.edges
                         .push((cpv.clone(), child.clone(), *kind, satisfied));
                     if installed_node(&child) && seen.insert(child.clone()) {
@@ -14426,19 +14499,25 @@ impl GraphBuilder<'_> {
             .filter(|package| package.installed)
             .map(|package| package.cpv)
             .collect();
+        // The installed packages a selected package's blocker matches.
+        let blocked: HashSet<String> = self
+            .blockers
+            .iter()
+            .filter(|(_, owner, owner_installed)| {
+                !*owner_installed && self.selected.contains(owner)
+            })
+            .flat_map(|(blocker, _, _)| {
+                let mut bare = blocker.clone();
+                bare.blocker = None;
+                self.resolver.installed_matches(&bare).to_vec()
+            })
+            .collect();
         let keeps = |cpv: &String| {
             !self.selected.contains(cpv)
                 && self.resolver.installed.metadata(cpv).is_some()
                 && (!selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
                     || conflict_instances.contains(cpv))
-                && !self
-                    .blockers
-                    .iter()
-                    .any(|(blocker, owner, owner_installed)| {
-                        !*owner_installed
-                            && self.selected.contains(owner)
-                            && package_matches_atom(self.resolver.installed, cpv, blocker)
-                    })
+                && !blocked.contains(cpv)
         };
         let mut nomerge: BTreeSet<String> = BTreeSet::new();
         let mut stack: Vec<&String> = Vec::new();
@@ -14826,10 +14905,10 @@ impl GraphBuilder<'_> {
             if let Some(blocked) = self.blocked_merge(blocker, owner, false) {
                 unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked, false));
             }
-            for installed in self.resolver.installed.cpv_all() {
-                if planned.contains(&installed)
-                    || !package_matches_atom(self.resolver.installed, &installed, blocker)
-                {
+            let mut bare = blocker.clone();
+            bare.blocker = None;
+            for installed in self.resolver.installed_matches(&bare).iter().cloned() {
+                if planned.contains(&installed) {
                     continue;
                 }
                 let (blocked_cp, _) = crate::version::split_cpv(&installed);
@@ -18837,12 +18916,18 @@ fn atom_to_request(atom: &Atom) -> String {
 /// If `token` is a slot-operator dependency on `dep_cp` that records a bound
 /// slot/sub-slot pair (e.g. `cat/pkg:0/1=` for `dep_cp == "cat/pkg"`).
 /// A bare `cat/pkg:=` has no recorded binding and returns `None`.
-fn slot_op_binding(token: &str, dep_cp: &str) -> Option<(String, String)> {
+/// The (cp, slot, sub-slot) an installed dependency token binds
+/// (`cat/pkg:slot/sub=`).
+fn slot_op_binding(token: &str) -> Option<(String, String, String)> {
     let atom = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()?;
-    if atom.cp() != dep_cp || atom.slot_operator() != Some("=") {
+    if atom.slot_operator() != Some("=") {
         return None;
     }
-    Some((atom.slot()?.to_string(), atom.sub_slot()?.to_string()))
+    Some((
+        atom.cp(),
+        atom.slot()?.to_string(),
+        atom.sub_slot()?.to_string(),
+    ))
 }
 
 #[cfg(test)]
