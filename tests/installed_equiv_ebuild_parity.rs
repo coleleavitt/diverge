@@ -232,3 +232,122 @@ fn a_child_masked_by_a_missing_dependency_does_not_rebuild_a_parent_no_probe_cho
     assert_eq!(outcome.error, None);
     assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
 }
+
+#[test]
+fn update_skips_a_masked_installed_version_and_compares_the_next_lower_one() {
+    // _wrapped_select_pkg_highest_available_imp (depgraph.py:8024-8076)
+    // rejects the installed server-2-r1 (its ebuild is keyword-masked, so
+    // _equiv_ebuild_visible fails) and tries the next installed version,
+    // server-1 in slot 0. portage.best(server-2, server-1) (:8518-8536)
+    // selects the visible ebuild server-2.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "net-misc/server-1", "0", "");
+    add_ebuild(dir.path(), "net-misc/server-2", "1", "");
+    add_installed(dir.path(), "net-misc/server-1", "0", "");
+    add_installed(dir.path(), "net-misc/server-2-r1", "1", "");
+    write(
+        &dir.path()
+            .join("var/db/repos/gentoo/net-misc/server/server-2-r1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"1\"\nKEYWORDS=\"~amd64\"\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--update", "net-misc/server"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["net-misc/server-2"]);
+
+    // Without --update (avoid_update) the installed package is not
+    // visibility-checked and is kept (:8503-8508).
+    let outcome = resolve(dir.path(), &["--noreplace", "net-misc/server"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+}
+
+#[test]
+fn an_installed_package_replaced_by_a_graph_node_in_its_slot_adds_no_dependencies() {
+    // _add_pkg's _check_slot_conflict reuses the matching node already in
+    // the slot ("Re-used Child", depgraph.py:3680-3684): previously_added,
+    // so the installed bar-3 that baz's BDEPEND keeps never queues its own
+    // deps (`if not previously_added: dep_stack.append(pkg)`, :3841-3842),
+    // and its PDEPEND on the missing util-3 never fails the resolution. The
+    // only failure is the keyword change util-2-r1 needs, with a merge list.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    let repo = dir.path().join("var/db/repos/gentoo/app-misc");
+    add_ebuild(dir.path(), "app-misc/bar-1.5", "0", "");
+    write(
+        &repo.join("bar/bar-3.ebuild"),
+        "EAPI=\"8\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nPDEPEND=\">=app-misc/util-3:*\"\n",
+    );
+    write(
+        &repo.join("baz/baz-3.ebuild"),
+        "EAPI=\"8\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nBDEPEND=\"app-misc/bar\"\nPDEPEND=\"=app-misc/bar-1.5\"\n",
+    );
+    write(
+        &repo.join("util/util-2-r1.ebuild"),
+        "EAPI=\"8\"\nSLOT=\"0\"\nKEYWORDS=\"~amd64\"\n",
+    );
+    add_installed(dir.path(), "app-misc/bar-3", "0", "");
+    write(
+        &dir.path().join("var/db/pkg/app-misc/bar-3/PDEPEND"),
+        ">=app-misc/util-3:*\n",
+    );
+
+    let outcome = resolve(
+        dir.path(),
+        &["--deep", "--autounmask=y", "app-misc/baz", "app-misc/util"],
+    );
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.unstable_keywords, ["app-misc/util-2-r1"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["app-misc/bar-1.5", "app-misc/util-2-r1", "app-misc/baz-3"]
+    );
+}
+
+#[test]
+fn greedy_slot_atoms_are_added_for_atom_arguments_only() {
+    // select_files calls _greedy_slots only for AtomArg arguments
+    // (depgraph.py:5419-5421, 5434-5436): `emerge -u dev-libs/foo` updates
+    // the other installed slot, `emerge -u @world` (a SetArg) does not.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "dev-libs/foo-1.5", "1", "");
+    add_ebuild(dir.path(), "dev-libs/foo-2", "2", "");
+    add_installed(dir.path(), "dev-libs/foo-1", "1", "");
+    add_installed(dir.path(), "dev-libs/foo-2", "2", "");
+    write(&dir.path().join("var/lib/portage/world"), "dev-libs/foo\n");
+
+    let outcome = resolve(dir.path(), &["--update", "dev-libs/foo"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/foo-1.5"]);
+
+    let outcome = resolve(dir.path(), &["--update", "@world"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+}
+
+#[test]
+fn a_masked_installed_argument_still_has_its_dependencies_walked_under_deep() {
+    // With no visible ebuild, _select_pkg_highest_available_imp returns
+    // the installed package (installed visibility is enforced only when
+    // another package matched, depgraph.py:8024), and _add_pkg_deps walks
+    // its dependencies like any package's under --deep.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "sys-apps/baz-1", "0", "");
+    add_installed(dir.path(), "sys-apps/foo-2", "0", "<sys-apps/baz-2");
+    // The user package.mask applies on top of a profile.
+    write(
+        &dir.path().join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\n",
+    );
+    write(
+        &dir.path().join("etc/portage/package.mask"),
+        ">=sys-apps/foo-2\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--deep", "--selective", "sys-apps/foo"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["sys-apps/baz-1"]);
+}

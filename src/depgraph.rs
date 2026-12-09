@@ -5256,22 +5256,6 @@ impl<'a> Resolver<'a> {
             return false;
         }
 
-        if self.params.update {
-            let (_, avail_ver) = crate::version::split_cpv(&available_cpv);
-            let higher = installed.iter().all(|inst| {
-                let (_, inst_ver) = crate::version::split_cpv(inst);
-                match (&avail_ver, inst_ver) {
-                    (Some(a), Some(i)) => {
-                        crate::version::vercmp(a, &i) == std::cmp::Ordering::Greater
-                    }
-                    _ => false,
-                }
-            });
-            if higher && !installed.is_empty() {
-                return true;
-            }
-        }
-
         // _select_pkg_highest_available_imp compares flags at two points, and
         // nowhere else (depgraph.py):
         // 1. The selected ebuild against the installed package of the same
@@ -5302,7 +5286,20 @@ impl<'a> Resolver<'a> {
             {
                 return true;
             }
-            InstalledWalkEnd::Compared(_) | InstalledWalkEnd::Excluded => {}
+            // Under --update `portage.best` of myeb and the package that
+            // ended the walk decides (:8518-8536); on a tie
+            // `matched_packages[-1]`, the installed package, is kept. The
+            // walk passed over higher installed versions the checks
+            // rejected, so the comparison is with that package, not the
+            // highest installed one.
+            InstalledWalkEnd::Compared(inst) | InstalledWalkEnd::Excluded(inst)
+                if self.params.update
+                    && crate::version::cpv_cmp(&available_cpv, &inst)
+                        == std::cmp::Ordering::Greater =>
+            {
+                return true;
+            }
+            InstalledWalkEnd::Compared(_) | InstalledWalkEnd::Excluded(_) => {}
         }
 
         // --deep alone recurses but only reinstalls when update/newuse fire.
@@ -5394,7 +5391,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             if self.params.excluded_installed.contains(inst) {
-                return InstalledWalkEnd::Excluded;
+                return InstalledWalkEnd::Excluded(inst.clone());
             }
             return InstalledWalkEnd::Compared(inst.clone());
         }
@@ -6531,7 +6528,18 @@ impl<'a> Resolver<'a> {
                     trace: builder.take_trace(false),
                 };
             }
+            // select_files calls _greedy_slots only for AtomArg arguments
+            // (`if not isinstance(arg, AtomArg): continue`,
+            // depgraph.py:5419-5421 and :5434-5436): an atom that only a set
+            // argument such as @world holds gets no greedy slot atoms.
+            let command_line = self.params.argument_atoms.contains(atom);
+            let set_member = self
+                .params
+                .set_argument_atoms
+                .iter()
+                .any(|(member, _)| member == atom);
             if self.params.update
+                && (command_line || !set_member)
                 && atom.operator.is_none()
                 && atom.version.is_none()
                 && atom.slot.is_none()
@@ -6580,7 +6588,6 @@ impl<'a> Resolver<'a> {
                         })
                     })
                     .collect();
-                let command_line = self.params.argument_atoms.contains(atom);
                 // select_files wraps each greedy atom in its own AtomArg with
                 // the argument's `arg`.
                 let argument = self.argument_parent(atom);
@@ -7190,9 +7197,9 @@ enum InstalledWalkEnd {
     /// This installed package ends the walk and its flags are compared with
     /// myeb (depgraph.py:8276-8331).
     Compared(String),
-    /// An --exclude'd installed package ends the walk uncompared
-    /// (:8280-8285).
-    Excluded,
+    /// An --exclude'd installed package ends the walk without the flag
+    /// comparisons (:8280-8285).
+    Excluded(String),
     /// Every installed match was passed over (`continue`).
     Exhausted,
 }
@@ -7916,19 +7923,7 @@ impl GraphBuilder<'_> {
             {
                 self.roots.push(installed_cpv);
             }
-            // _add_pkg adds the installed package before _add_pkg_deps
-            // walks its dependencies.
-            self.keep_installed(atom, stale_owner, dep);
-            let transitive_virtual = !is_target && atom.category == "virtual";
-            let child_depth = if transitive_virtual {
-                depth
-            } else {
-                depth.saturating_add(1)
-            };
-            if transitive_virtual || self.resolver.within_depth(child_depth) {
-                self.expand_satisfied_dependencies(atom, depth)?;
-            }
-            return Ok(());
+            return self.keep_installed_with_deps(atom, stale_owner, is_target, depth, dep);
         }
 
         // A built `:slot/subslot=` edge can be stale. In update mode the
@@ -7974,8 +7969,7 @@ impl GraphBuilder<'_> {
                     &self.rejected_versions,
                 )
             {
-                self.keep_installed(atom, stale_owner, dep);
-                return Ok(());
+                return self.keep_installed_with_deps(atom, stale_owner, is_target, depth, dep);
             }
             // rejected_candidate skips invalid metadata (a mask, not a policy
             // failure), so only other policy rejections fail here.
@@ -8383,28 +8377,63 @@ impl GraphBuilder<'_> {
             })
     }
 
+    /// Keeps the installed package (see [`Self::keep_installed`]); like any
+    /// package `_add_pkg` adds, `_add_pkg_deps` then walks its dependencies
+    /// within --deep's depth. A virtual dependency stays at its parent's
+    /// depth.
+    fn keep_installed_with_deps(
+        &mut self,
+        atom: &Atom,
+        stale_owner: Option<&str>,
+        is_target: bool,
+        depth: usize,
+        dep: DepParent<'_>,
+    ) -> Result<(), ResolveFailure> {
+        let added = self.keep_installed(atom, stale_owner, dep);
+        let transitive_virtual = !is_target && atom.category == "virtual";
+        let child_depth = if transitive_virtual {
+            depth
+        } else {
+            depth.saturating_add(1)
+        };
+        if added && (transitive_virtual || self.resolver.within_depth(child_depth)) {
+            self.expand_satisfied_dependencies(atom, depth)?;
+        }
+        Ok(())
+    }
+
     /// Keeps the installed package for `atom`: `_select_pkg_highest_available`
     /// returned the installed instance, which `_add_pkg` adds to the graph
     /// (`track_package`).
-    fn keep_installed(&mut self, atom: &Atom, stale_owner: Option<&str>, dep: DepParent<'_>) {
+    ///
+    /// Returns whether the graph's node is the installed package itself. When
+    /// `_add_pkg` reuses another matching node already in the slot ("Re-used
+    /// Child", depgraph.py:3680-3684, `previously_added`) or adds nothing
+    /// because the parent replaces it ("Replace Child", :3707-3732), the
+    /// installed package's deps are never queued (`if not previously_added:
+    /// dep_stack.append(pkg)`, :3841-3842).
+    fn keep_installed(
+        &mut self,
+        atom: &Atom,
+        stale_owner: Option<&str>,
+        dep: DepParent<'_>,
+    ) -> bool {
         let kept = match dep.child {
             Some(child) => Some(child.cpv.clone()),
             None => self.resolver.installed_matches(atom).last().cloned(),
         };
-        if let Some(kept) = kept {
-            self.track_package(
-                PackageInstance {
-                    cpv: kept,
-                    installed: true,
-                },
-                atom,
-                dep,
-            );
-        }
+        let added = kept.is_some_and(|kept| {
+            let installed = PackageInstance {
+                cpv: kept,
+                installed: true,
+            };
+            self.track_package(installed.clone(), atom, dep) == Some(installed)
+        });
         self.installed_constraints.push(InstalledConstraint {
             atom: atom.clone(),
             stale_owner: stale_owner.map(str::to_string),
         });
+        added
     }
 
     /// `depgraph._add_pkg`'s package tracker and `_parent_atoms` bookkeeping
@@ -8425,19 +8454,26 @@ impl GraphBuilder<'_> {
     ///   unless the package is its own parent. The `(arg, atom)` pairs of
     ///   `_iter_atoms_for_pkg(pkg)` it adds too are only read for a
     ///   conflicting package, so `record_conflict_graph` adds them there.
-    fn track_package(&mut self, package: PackageInstance, atom: &Atom, dep: DepParent<'_>) {
-        self.track_package_at(package, atom, dep, false);
+    fn track_package(
+        &mut self,
+        package: PackageInstance,
+        atom: &Atom,
+        dep: DepParent<'_>,
+    ) -> Option<PackageInstance> {
+        self.track_package_at(package, atom, dep, false)
     }
 
     /// [`Self::track_package`], whose REQUIRED_USE check sees the USE of
-    /// [`Self::required_use_failure_at_add`].
+    /// [`Self::required_use_failure_at_add`]. Returns the package the graph
+    /// holds for this selection (the reused node), or None when nothing was
+    /// added (REQUIRED_USE failed, or "Replace Child").
     fn track_package_at(
         &mut self,
         package: PackageInstance,
         atom: &Atom,
         dep: DepParent<'_>,
         before_change: bool,
-    ) {
+    ) -> Option<PackageInstance> {
         let db = if package.installed {
             self.resolver.installed
         } else {
@@ -8471,7 +8507,7 @@ impl GraphBuilder<'_> {
                     && package_slot_key(self.resolver.available, &parent.cpv)
                         == (cp.clone(), slot.clone())
                 {
-                    return;
+                    return None;
                 }
             }
             if !previously_added {
@@ -8481,6 +8517,7 @@ impl GraphBuilder<'_> {
         if *dep.parent != ConflictParent::Package(package.clone()) {
             self.trace.tracker.add_parent_atom(&package, entry);
         }
+        (!required_use_failed).then_some(package)
     }
 
     /// The pass's trace, with the slot conflicts its graph holds
