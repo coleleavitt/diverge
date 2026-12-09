@@ -1851,6 +1851,14 @@ impl Session {
                 &params,
                 &mut outcome,
             );
+            // The resolver knows its --onlydeps argument nodes; a dependency
+            // the target walk re-matches against one does not keep it.
+            outcome.mergelist.retain(|cpv| {
+                !plan.iter().any(|item| {
+                    matches!(item, ResolverPlanItem::Merge(merge)
+                        if merge.onlydeps_argument && merge.cpv == *cpv)
+                })
+            });
         }
         reconcile_resolver_plan(&mut plan, &outcome.mergelist);
         outcome.mergelist = resolver_plan_legacy_mergelist(&plan);
@@ -8066,6 +8074,7 @@ impl Session {
                     ResolverPlanItem::Merge(crate::depgraph::MergeItem {
                         cpv: cpv.clone(),
                         already_installed: false,
+                        onlydeps_argument: false,
                     })
                 })
                 .collect();
@@ -12426,6 +12435,7 @@ fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String
                 ResolverPlanItem::Merge(crate::depgraph::MergeItem {
                     cpv: cpv.clone(),
                     already_installed: false,
+                    onlydeps_argument: false,
                 })
             })
             .collect();
@@ -12443,6 +12453,7 @@ fn reconcile_resolver_plan(plan: &mut Vec<ResolverPlanItem>, mergelist: &[String
             plan.push(ResolverPlanItem::Merge(crate::depgraph::MergeItem {
                 cpv: cpv.clone(),
                 already_installed: false,
+                onlydeps_argument: false,
             }));
         }
     }

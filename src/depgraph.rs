@@ -1747,6 +1747,11 @@ pub struct MergeItem {
     /// True when the package is already installed and merely pulled in as a
     /// satisfied dependency (not re-merged).
     pub already_installed: bool,
+    /// True for an --onlydeps argument node: `depgraph._resolve` adds the
+    /// argument with `onlydeps=True`, a `nomerge` Package that no selected
+    /// package depends on (`GraphBuilder::onlydeps_node`), so it is never
+    /// merged.
+    pub onlydeps_argument: bool,
 }
 
 /// One typed resolver operation. String mergelists are retained as a
@@ -2687,11 +2692,17 @@ struct Committed<'s> {
     selected: &'s BTreeSet<String>,
     owner: &'s str,
     added: BTreeSet<String>,
+    /// The --onlydeps argument nodes: dep_zapdeps reads the graph through
+    /// the package tracker (`_graph_trees`' PackageTrackerDbapiWrapper),
+    /// which `_add_pkg` keeps them out of (`if not pkg.onlydeps:`,
+    /// depgraph.py:3675-3756).
+    onlydeps_nodes: BTreeSet<String>,
 }
 
 impl Committed<'_> {
     fn contains(&self, cpv: &str) -> bool {
-        self.added.contains(cpv) || (cpv != self.owner && self.selected.contains(cpv))
+        !self.onlydeps_nodes.contains(cpv)
+            && (self.added.contains(cpv) || (cpv != self.owner && self.selected.contains(cpv)))
     }
 }
 
@@ -8798,7 +8809,25 @@ impl GraphBuilder<'_> {
             .map(|child| child.cpv.clone())
             .or_else(|| grandfathered.clone())
             .or(existing_node);
-        let Some(cpv) = forced.or_else(|| self.select_with_iuse(atom, required_iuse)) else {
+        // `_resolve` selects every argument before `_create_graph` adds any
+        // dependency, so no slot is taken yet; an --onlydeps argument's
+        // package then never joins the package tracker (`_add_pkg`'s `if
+        // not pkg.onlydeps:` block, depgraph.py:3675-3756), so the slot
+        // pins standing for tracker nodes never apply to it.
+        let onlydeps_argument = is_target && depth == 0 && self.resolver.params.onlydeps;
+        let select = |this: &Self| {
+            if onlydeps_argument {
+                this.resolver.select_available_search_for(
+                    atom,
+                    required_iuse,
+                    &BTreeMap::new(),
+                    &this.rejected_versions,
+                )
+            } else {
+                this.select_with_iuse(atom, required_iuse)
+            }
+        };
+        let Some(cpv) = forced.or_else(|| select(self)) else {
             // If an installed package satisfies it, accept that silently,
             // unless Portage's autounmask pass would select a higher ebuild
             // with a USE change instead. An argument outside selective mode
@@ -10146,7 +10175,14 @@ impl GraphBuilder<'_> {
                 continue;
             }
             // Record an edge: the dependency package must precede this one.
-            if let Some(dep_cpv) = self.select_dependency(dependency) {
+            // `_minimize_children`'s child (`Dependency.child`) is the
+            // package `_add_dep` adds for the atom.
+            let child_ebuild = dependency
+                .child
+                .as_ref()
+                .filter(|child| !child.installed)
+                .map(|child| child.cpv.clone());
+            if let Some(dep_cpv) = child_ebuild.or_else(|| self.select_dependency(dependency)) {
                 let direct_runtime_self = dep_cpv == cpv
                     && !dependency.priority_kind().is_build()
                     && dependency.atom.category != "virtual";
@@ -11470,6 +11506,12 @@ impl GraphBuilder<'_> {
                 .filter(|cpv| cpv.as_str() != owner)
                 .cloned()
                 .collect(),
+            onlydeps_nodes: self
+                .selected
+                .iter()
+                .filter(|cpv| self.onlydeps_node(cpv))
+                .cloned()
+                .collect(),
         };
         // dep_check runs `_overlap_dnf` on the dependency string and passes
         // `minimize_slots=dnf` (dnf: the string was rewritten) to dep_zapdeps.
@@ -12054,9 +12096,14 @@ impl GraphBuilder<'_> {
             // higher package of the slot is already in the graph
             // (`highest_in_slot.installed or highest_in_slot in graph`); a
             // selected package is visible, so `_downgrade_probe` (an
-            // available package >= avail_pkg exists) does not excuse it.
+            // available package >= avail_pkg exists) does not excuse it. An
+            // --onlydeps argument node is a `nomerge` Package, not the
+            // `merge` one `mydbapi_match_pkgs` returns, so `in graph` never
+            // holds for it.
             self.selected.iter().any(|selected| {
-                package_slot_key(self.resolver.available, selected) == slot_key && higher(selected)
+                package_slot_key(self.resolver.available, selected) == slot_key
+                    && higher(selected)
+                    && !self.onlydeps_node(selected)
             }) || self
                 .resolver
                 .installed
@@ -12241,9 +12288,11 @@ impl GraphBuilder<'_> {
             match step {
                 OrderStep::Package(cpv) => {
                     plan.append(&mut before.remove(&cpv).unwrap_or_default());
+                    let onlydeps_argument = self.onlydeps_node(&cpv);
                     plan.push(ResolverPlanItem::Merge(MergeItem {
                         cpv,
                         already_installed: false,
+                        onlydeps_argument,
                     }));
                 }
                 OrderStep::Uninstall(index) => plan.extend(tasks[index].item.clone()),
@@ -14763,7 +14812,10 @@ impl GraphBuilder<'_> {
     fn first_conflicting_slot(&self) -> Option<(SlotKey, Vec<PackageInstance>)> {
         let mut by_cp_slot: BTreeMap<SlotKey, Vec<PackageInstance>> = BTreeMap::new();
         for cpv in &self.trace.selected {
-            if !self.selected.contains(cpv) {
+            // An --onlydeps node never joins the package tracker (`_add_pkg`'s
+            // `if not pkg.onlydeps:` block, depgraph.py:3675-3756), whose
+            // slots `_add_pkg` checks for a conflict.
+            if !self.selected.contains(cpv) || self.onlydeps_node(cpv) {
                 continue;
             }
             let instances = by_cp_slot
