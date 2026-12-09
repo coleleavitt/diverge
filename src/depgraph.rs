@@ -1240,6 +1240,28 @@ impl ResolveParams {
         metadata: &crate::dbapi::PackageMetadata,
         built: bool,
     ) -> Vec<InvalidMetadata> {
+        self.validate_metadata(metadata, built, false)
+    }
+
+    /// [`Self::invalid_metadata`] for an installed package.
+    /// `Package._validate_deps` (`_emerge/Package.py:336-342`): "Ignore
+    /// EAPI.incompatible and conditionals missing from IUSE for installed
+    /// packages", so the dependency keys are reduced with `dep_eapi = None`
+    /// (every EAPI feature, `_get_eapi_attrs(None)`) and
+    /// `dep_valid_flag = None`.
+    pub(crate) fn installed_invalid_metadata(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Vec<InvalidMetadata> {
+        self.validate_metadata(metadata, true, true)
+    }
+
+    fn validate_metadata(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+        built: bool,
+        installed: bool,
+    ) -> Vec<InvalidMetadata> {
         let declared = self.valid_iuse_flags(metadata);
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         // Portage versions._pkg_str: a SLOT that fails _get_slot_re for the
@@ -1273,10 +1295,17 @@ impl ResolveParams {
             return init_invalid;
         }
         let is_valid_flag = |flag: &str| declared.contains(flag);
-        let token_class = |token: &str| portage_atom_check(eapi, token, &is_valid_flag);
+        let dep_eapi = if installed { PORTAGE_EAPI } else { eapi };
+        // Atom(..., is_valid_flag=None) checks no USE dep flag against IUSE.
+        let any_flag = |_: &str| true;
+        let token_class = |token: &str| {
+            let atom_valid_flag: &dyn Fn(&str) -> bool =
+                if installed { &any_flag } else { &is_valid_flag };
+            portage_atom_check(dep_eapi, token, atom_valid_flag)
+        };
         let options = UseReduceOptions {
             matchall: true,
-            is_valid_flag: Some(&is_valid_flag),
+            is_valid_flag: (!installed).then_some(&is_valid_flag as &dyn Fn(&str) -> bool),
             token_class: Some(&token_class),
             ..UseReduceOptions::default()
         };
@@ -4579,7 +4608,7 @@ impl<'a> Resolver<'a> {
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         let use_flags: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
         SUPPORTED_EAPIS.contains(&eapi)
-            && self.params.invalid_metadata_for(metadata, true).is_empty()
+            && self.params.installed_invalid_metadata(metadata).is_empty()
             && !self.metadata_is_masked(cpv, metadata)
             && license_policy_rejection(
                 metadata,
