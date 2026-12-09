@@ -14160,11 +14160,19 @@ fn render_unsatisfied_target(
     };
     // `_show_unsatisfied_dep`'s `show_missing_use` branch lists the packages
     // a USE change or IUSE would let satisfy the atom.
+    // The dependency's `atom.unevaluated_atom` (an argument's atom is its
+    // own unevaluated form).
+    let unevaluated = unsatisfied
+        .and_then(|chain| chain.atom.as_deref())
+        .unwrap_or(target);
     let missing_use = unsatisfied.and_then(|_| {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params.clone())
-            .missing_use_report(target, parent)
+        Resolver::new(&available, &installed, report_params.clone()).missing_use_report(
+            target,
+            unevaluated,
+            parent,
+        )
     });
     let requested = target;
     // It names a package's dependency by `atom.unevaluated_atom`, its USE
@@ -14197,7 +14205,7 @@ fn render_unsatisfied_target(
     let masked = {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params).masked_report(requested)
+        Resolver::new(&available, &installed, report_params).masked_report(requested, unevaluated)
     };
     if let Some(candidates) = masked {
         out.truncate(message_start);

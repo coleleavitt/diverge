@@ -4112,19 +4112,31 @@ impl<'a> Resolver<'a> {
     /// USE change win: the newest one besides the parent, then the parent.
     /// Otherwise the unmasked ones missing IUSE are listed, unless a masked
     /// version has all the IUSE.
+    ///
+    /// `unevaluated` is `atom.unevaluated_atom`: the branch needs it to have
+    /// a USE dependency (`if atom.package and atom.unevaluated_atom.use`),
+    /// and a flag it requires that the package's IUSE lacks is "Missing
+    /// IUSE" ("Use the unevaluated atom here, because some flags might have
+    /// gone lost during evaluation", depgraph.py:6623-6649, 6738-6749).
     pub fn missing_use_report(
         &self,
         atom: &str,
+        unevaluated: &str,
         parent: Option<&str>,
     ) -> Option<Vec<MissingUseCandidate>> {
         let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
+        let unevaluated = Atom::parse_with_options(unevaluated, DEPENDENCY_ATOM_OPTIONS).ok()?;
         if atom.blocker.is_some() {
             return None;
         }
-        let tokens = atom.parsed_use_deps()?.tokens;
-        if tokens.is_empty() {
+        let unevaluated_tokens = unevaluated.parsed_use_deps()?.tokens;
+        if unevaluated_tokens.is_empty() {
             return None;
         }
+        let tokens = atom
+            .parsed_use_deps()
+            .map(|deps| deps.tokens)
+            .unwrap_or_default();
         let mut structural = atom.clone();
         structural.use_deps = None;
         let mut cpvs = self.available.match_atom(&structural);
@@ -4148,8 +4160,9 @@ impl<'a> Resolver<'a> {
             // show_missing_use: `pkg.iuse.get_missing_iuse(...)`, judged by
             // Package._iuse.is_valid_flag (IUSE plus implicit IUSE).
             let valid_iuse = self.params.valid_iuse_flags(metadata);
-            let missing_iuse: Vec<&str> = tokens
+            let missing_iuse: Vec<&str> = unevaluated_tokens
                 .iter()
+                .filter(|token| token.default.is_none())
                 .map(|token| token.name.as_str())
                 .filter(|flag| !valid_iuse.contains(flag))
                 .collect();
@@ -4226,8 +4239,11 @@ impl<'a> Resolver<'a> {
     /// Every ebuild matching the atom without its USE deps, newest first,
     /// with its `get_masking_status` reasons in Portage's order:
     /// `package.mask`, the KEYWORDS reason, then `invalid: ...` metadata.
-    pub fn masked_report(&self, atom: &str) -> Option<Vec<MaskedCandidate>> {
+    /// `unevaluated` is `atom.unevaluated_atom`, whose required flags an
+    /// unmasked match must have as IUSE (depgraph.py:6623-6638).
+    pub fn masked_report(&self, atom: &str, unevaluated: &str) -> Option<Vec<MaskedCandidate>> {
         let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
+        let unevaluated = Atom::parse_with_options(unevaluated, DEPENDENCY_ATOM_OPTIONS).ok()?;
         if atom.blocker.is_some() {
             return None;
         }
@@ -4326,12 +4342,12 @@ impl<'a> Resolver<'a> {
                 // default that Package._iuse.is_valid_flag rejects (neither
                 // IUSE nor implicit IUSE) counts too.
                 let valid_iuse = self.params.valid_iuse_flags(metadata);
-                let missing_required_iuse = atom.parsed_use_deps().is_some_and(|deps| {
+                let missing_required_iuse = unevaluated.parsed_use_deps().is_some_and(|deps| {
                     deps.tokens.iter().any(|token| {
                         token.default.is_none() && !valid_iuse.contains(token.name.as_str())
                     })
                 });
-                let fails_use = atom.use_deps.is_some()
+                let fails_use = unevaluated.use_deps.is_some()
                     && (missing_required_iuse
                         || self.selected_use(&cpv).is_some_and(|use_enabled| {
                             !self.matches_with_use(&cpv, &atom, &use_enabled)
