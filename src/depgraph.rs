@@ -11427,7 +11427,10 @@ impl GraphBuilder<'_> {
     /// _select_pkg_highest_available passes over the installed matches for
     /// a higher ebuild that fails the atom's USE deps
     /// (`update_passes_over_installed`), the composite db gets no installed
-    /// package for the atom. It selects with no parent
+    /// package for the atom. An installed package with masks (an installed
+    /// ~arch one, say) also needs _equiv_ebuild_visible under --update
+    /// (`_visible`), so with its ebuild gone the choice is not available
+    /// through it. It selects with no parent
     /// ([`SelectionCaller::DepCheckDb`]), so the depth limit never keeps the
     /// installed match, and its match_pkgs (`_visible`, `_pkg_use_enabled`
     /// without an autounmask level) never takes the ebuild with a USE
@@ -11447,7 +11450,27 @@ impl GraphBuilder<'_> {
             .resolver
             .installed_matches_for(&dependency.atom, &dependency.required_iuse);
         if self.resolver.params.update {
+            let binary = &self.resolver.params.binary;
+            let usepkgonly = binary.mode == BinarySelectionMode::Only;
+            let use_ebuild_visibility = binary.ebuild_visibility == EbuildVisibility::Enforce;
             matches.retain(|cpv| {
+                // _dep_check_composite_db._visible (depgraph.py:12054-12072):
+                // an installed package with masks (`pkg.masks`, e.g. the
+                // KEYWORDS its visibility ignores, or failing
+                // _pkg_visibility_check) is visible under --update only when
+                // `not (not use_ebuild_visibility and usepkgonly)` and
+                // _equiv_ebuild_visible(pkg) holds.
+                let masked = self
+                    .resolver
+                    .installed
+                    .metadata(cpv)
+                    .is_some_and(|metadata| self.resolver.installed_has_masks(cpv, metadata));
+                if masked
+                    && ((!use_ebuild_visibility && usepkgonly)
+                        || !self.resolver.equiv_ebuild_visible(cpv))
+                {
+                    return false;
+                }
                 self.resolver.equiv_ebuild_visible(cpv)
                     || self
                         .resolver
