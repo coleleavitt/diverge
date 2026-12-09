@@ -17,7 +17,7 @@ use crate::binrepo::{
 };
 use crate::dbapi::PackageMetadata;
 use crate::depgraph::BinaryPackageCandidate;
-use crate::gpkg::{Gpkg, GpkgCompression, GpkgSignaturePolicy, GpkgSigningConfig};
+use crate::gpkg::{Gpkg, GpkgCompression, GpkgError, GpkgSignaturePolicy, GpkgSigningConfig};
 use crate::session::{Session, SessionError};
 use crate::session_binpkg_archive::{
     image_archive,
@@ -117,7 +117,7 @@ pub(crate) fn extract_selected_binary_package(
     input: BinarySelectionInput<'_>,
     policy: BinaryRepositoryPolicy,
     allow_remote: bool,
-) -> Result<Option<PathBuf>, SessionError> {
+) -> Result<Option<ExtractedBinary>, SessionError> {
     let local = local_package_path_selected(session, input, policy)?;
     let (path, signature_policy) = if let Some(local) = local {
         (local, policy.signature)
@@ -184,10 +184,25 @@ pub(crate) fn extract_selected_binary_package(
             .get("BINPKG_GPG_VERIFY_GPG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| session.config_root.join("etc/portage/gnupg"));
-        Gpkg::verify_openpgp_with_policy(&bytes, command, &home, signature_policy)
-            .map_err(|err| SessionError::Io(err.to_string()))?;
-        let gpkg = Gpkg::decode(&bytes).map_err(|err| SessionError::Io(err.to_string()))?;
-        (gpkg.image, false)
+        // Binpkg._unpack_metadata's bintree.dbapi.unpack_metadata verifies
+        // the gpkg (gpkg._verify_binpkg); an exception there makes the
+        // package unusable (Binpkg.py:458-470).
+        let verified = Gpkg::verify_openpgp_with_policy(&bytes, command, &home, signature_policy)
+            .and_then(|()| Gpkg::decode(&bytes));
+        match verified {
+            Ok(gpkg) => (gpkg.image, false),
+            Err(error) => {
+                let stderr = match &error {
+                    GpkgError::GpgRejected(lines) => show_gpg_error(session, lines),
+                    _ => String::new(),
+                };
+                return Ok(Some(ExtractedBinary::Unusable(BinpkgUnusable {
+                    path,
+                    error: error.to_string(),
+                    stderr,
+                })));
+            }
+        }
     };
     let image = extracted_image_path(session, input.cpv)?;
     match std::fs::remove_dir_all(&image) {
@@ -214,7 +229,67 @@ pub(crate) fn extract_selected_binary_package(
         let _ = std::fs::remove_dir_all(&image);
         return Err(error);
     }
-    Ok(Some(image))
+    Ok(Some(ExtractedBinary::Image(image)))
+}
+
+/// What Binpkg got from a selected binary package.
+pub(crate) enum ExtractedBinary {
+    /// Its image, unpacked.
+    Image(PathBuf),
+    /// It failed verification.
+    Unusable(BinpkgUnusable),
+}
+
+/// A binary package Binpkg._unpack_metadata could not use: the task
+/// fails with "!!! Error extracting '<path>', <error>" in its log
+/// (Binpkg.py:458-470), after what gpkg's checksum_helper wrote to stderr.
+pub(crate) struct BinpkgUnusable {
+    pub(crate) path: PathBuf,
+    pub(crate) error: String,
+    pub(crate) stderr: String,
+}
+
+/// checksum_helper.show_gpg_error for a verification (gpkg.py:540-588):
+/// a summary when exactly one known status explains the failure, then
+/// GnuPG's raw output, each line through EOutput.eerror (" * " on stderr).
+fn show_gpg_error(session: &Session, gpg_error_lines: &[String]) -> String {
+    let trust_helper = session
+        .variables
+        .get("PORTAGE_TRUST_HELPER")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let trust_helper_msg = [
+        "\tPossible fix:".to_string(),
+        format!("\tTry running '{trust_helper}', i.e., $PORTAGE_TRUST_HELPER, as root"),
+    ];
+    // `re.match` anchors at the start of each line.
+    let matches = |prefix: &str| gpg_error_lines.iter().any(|line| line.starts_with(prefix));
+    let mut errors = 0;
+    let mut error_summaries = Vec::new();
+    if matches("[GNUPG:] NODATA") {
+        errors += 1;
+        error_summaries.push("binpkg appears unsigned (missing any signature)".to_string());
+    }
+    if matches("[GNUPG:] NO_PUBKEY") {
+        errors += 1;
+        error_summaries.push("binpkg signed with at least one unknown key.".to_string());
+        error_summaries.extend(trust_helper_msg.clone());
+    }
+    if matches("[GNUPG:] TRUST_UNDEFINED") {
+        errors += 1;
+        error_summaries.push("binpkg signed with a known key of undefined trust.".to_string());
+        error_summaries.extend(trust_helper_msg);
+    }
+    if errors != 1 {
+        error_summaries = vec!["(none available)".to_string()];
+    }
+    let mut msg = vec!["Binary package is not usable (verification failed):".to_string()];
+    msg.push(" Summary:".to_string());
+    msg.extend(error_summaries.iter().map(|line| format!("\t{line}")));
+    msg.push(String::new());
+    msg.push(" Raw GnuPG output:".to_string());
+    msg.extend(gpg_error_lines.iter().map(|line| format!("\t{line}")));
+    msg.iter().map(|line| format!(" * {line}\n")).collect()
 }
 
 fn repository_signature_policy(
@@ -788,9 +863,11 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let extracted = extract_selected_binary_package(&session, input, policy, true)
-            .unwrap()
-            .unwrap();
+        let Some(ExtractedBinary::Image(extracted)) =
+            extract_selected_binary_package(&session, input, policy, true).unwrap()
+        else {
+            panic!("the package was not extracted");
+        };
         assert_eq!(
             std::fs::read(extracted.join("usr/bin/hello")).unwrap(),
             b"hello\n"
@@ -832,17 +909,16 @@ mod tests {
             BinaryPackageRole::Argument,
             EbuildAvailability::Visible,
         );
-        let error = extract_selected_binary_package(
-            &session,
-            input,
-            BinaryRepositoryPolicy::default(),
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("signature missing for 'Manifest'")
+        // Any `.sig` member makes _verify_binpkg hand the Manifest to GnuPG
+        // (gpkg.py:1717-1761), and an unsigned one fails there.
+        assert_eq!(
+            unusable_error(extract_selected_binary_package(
+                &session,
+                input,
+                BinaryRepositoryPolicy::default(),
+                false,
+            )),
+            "GnuPG verification failed"
         );
 
         let extracted = extract_selected_binary_package(
@@ -854,28 +930,36 @@ mod tests {
             },
             false,
         )
-        .unwrap()
         .unwrap();
+        let Some(ExtractedBinary::Image(extracted)) = extracted else {
+            panic!("the package was not extracted");
+        };
         assert_eq!(
             std::fs::read(extracted.join("usr/bin/hello")).unwrap(),
             b"hello\n"
         );
 
-        let error = extract_selected_binary_package(
-            &session,
-            input,
-            BinaryRepositoryPolicy {
-                signature: GpkgSignaturePolicy::Require,
-                ..BinaryRepositoryPolicy::default()
-            },
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("signature missing for 'Manifest'")
+        assert_eq!(
+            unusable_error(extract_selected_binary_package(
+                &session,
+                input,
+                BinaryRepositoryPolicy {
+                    signature: GpkgSignaturePolicy::Require,
+                    ..BinaryRepositoryPolicy::default()
+                },
+                false,
+            )),
+            "GnuPG verification failed"
         );
+    }
+
+    fn unusable_error(extracted: Result<Option<ExtractedBinary>, SessionError>) -> String {
+        match extracted {
+            Ok(Some(ExtractedBinary::Unusable(unusable))) => unusable.error,
+            Ok(Some(ExtractedBinary::Image(image))) => panic!("extracted {}", image.display()),
+            Ok(None) => panic!("no package"),
+            Err(error) => panic!("{error}"),
+        }
     }
 
     #[test]
@@ -900,7 +984,7 @@ mod tests {
         assert!(
             strict_default
                 .to_string()
-                .contains("signature missing for 'Manifest'")
+                .contains("GnuPG verification failed")
         );
         assert_eq!(
             extract_remote_package(&untrusted, true, GpkgSignaturePolicy::Ignore).unwrap(),
@@ -910,18 +994,10 @@ mod tests {
         let required =
             extract_remote_package(&unsigned, true, GpkgSignaturePolicy::VerifyIfPresent)
                 .unwrap_err();
-        assert!(
-            required
-                .to_string()
-                .contains("signature missing for 'Manifest'")
-        );
+        assert!(required.to_string().contains("GnuPG verification failed"));
         let overridden =
             extract_remote_package(&unsigned, false, GpkgSignaturePolicy::Require).unwrap_err();
-        assert!(
-            overridden
-                .to_string()
-                .contains("signature missing for 'Manifest'")
-        );
+        assert!(overridden.to_string().contains("GnuPG verification failed"));
     }
 
     fn extract_remote_package(
@@ -983,6 +1059,10 @@ mod tests {
             true,
         )?
         .ok_or_else(|| SessionError::Io("remote package was not selected".to_string()))?;
+        let image = match image {
+            ExtractedBinary::Image(image) => image,
+            ExtractedBinary::Unusable(unusable) => return Err(SessionError::Io(unusable.error)),
+        };
         std::fs::read(image.join("usr/bin/hello"))
             .map_err(|error| SessionError::Io(error.to_string()))
     }

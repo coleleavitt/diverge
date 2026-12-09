@@ -227,3 +227,115 @@ fn a_binhost_without_signature_checks_keeps_its_xpak_packages() {
 
     assert!(!stderr.contains("Remote XPAK binpkgs"), "{stderr}");
 }
+
+// Binpkg._unpack_metadata verifies the package after it is fetched: an
+// unsigned gpkg from a binhost that verifies signatures fails there, with
+// gpkg's checksum_helper.show_gpg_error report on stderr (gpkg.py:540-588)
+// and ">>> Extracting info" / "!!! Error extracting '<path>', GnuPG
+// verification failed" in the package's build log (Binpkg.py:345-349,
+// 458-470), which Scheduler.merge shows for the one failed package in
+// background mode.
+#[cfg(unix)]
+#[test]
+fn an_unsigned_package_from_a_verifying_binhost_fails_to_extract() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), b"gentoo\n");
+    write(
+        &repo.join("app-misc/hello/hello-1.ebuild"),
+        b"EAPI=8\nSLOT=0\nKEYWORDS=amd64\n",
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        format!("[gentoo]\nlocation = {}\n", repo.display()).as_bytes(),
+    );
+    let gpg_home = root.join("gnupg");
+    fs::create_dir_all(&gpg_home).unwrap();
+    fs::set_permissions(
+        &gpg_home,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    write(
+        &root.join("etc/portage/make.conf"),
+        format!(
+            "ARCH=amd64\nACCEPT_KEYWORDS=amd64\nFEATURES=\"-binpkg-signing\"\nBINPKG_GPG_VERIFY_GPG_HOME={}\n",
+            gpg_home.display()
+        )
+        .as_bytes(),
+    );
+    let binhost = root.join("binhost");
+    diverge::binrepo::emit_gpkg(
+        &binhost,
+        diverge::gpkg::Gpkg::new(
+            std::collections::BTreeMap::from([
+                ("CATEGORY".to_string(), b"app-misc\n".to_vec()),
+                ("PF".to_string(), b"hello-1\n".to_vec()),
+                ("SLOT".to_string(), b"0\n".to_vec()),
+                ("EAPI".to_string(), b"8\n".to_vec()),
+                ("KEYWORDS".to_string(), b"amd64\n".to_vec()),
+            ]),
+            image_tar(),
+        ),
+        &diverge::binrepo::BinpkgEmitOptions::default(),
+    )
+    .unwrap();
+    write(
+        &root.join("usr/share/portage/config/binrepos.conf"),
+        b"[DEFAULT]\nverify-signature = true\n",
+    );
+    write(
+        &root.join("etc/portage/binrepos.conf"),
+        format!("[test_binhost]\nsync-uri = file://{}\n", binhost.display()).as_bytes(),
+    );
+    let session = Session::load(root, root).unwrap();
+
+    let (stdout, stderr, status) = session.dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "-G", "app-misc/hello"]).unwrap(),
+    );
+
+    let package = root.join("var/cache/binhost/test_binhost/app-misc/hello-1.gpkg.tar");
+    assert!(
+        stdout.contains(&format!(
+            ">>> Emerging binary (1 of 1) app-misc/hello-1::gentoo\n\
+             >>> Failed to emerge app-misc/hello-1 for {}/, Log file:\n",
+            root.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with(&format!(
+            ">>> Extracting info\n!!! Error extracting '{}', GnuPG verification failed\n",
+            package.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stderr.starts_with(
+            " * Binary package is not usable (verification failed):\n * \x20Summary:\n\
+             \x20* \tbinpkg appears unsigned (missing any signature)\n * \n * \x20Raw GnuPG output:\n"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" * \t[GNUPG:] NODATA"), "{stderr}");
+    assert_eq!(status, Some(1));
+    assert!(!root.join("var/db/pkg/app-misc/hello-1").exists());
+}
+
+fn image_tar() -> Vec<u8> {
+    let mut image = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut image);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "image", std::io::empty())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    image
+}

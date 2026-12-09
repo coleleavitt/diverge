@@ -37,6 +37,7 @@ use crate::depgraph::{
 };
 use crate::profile::{ProfileStack, StackedProfile};
 use crate::repository::Repository;
+use crate::session_binpkg::ExtractedBinary;
 use crate::session_resume::{ResumePlan, render_dropped_resume_tasks, render_unsatisfied_resume};
 use crate::vardb;
 
@@ -202,6 +203,9 @@ pub struct MergeReport {
     /// Each package the Scheduler built and installed or failed, in the
     /// order it finished.
     pub attempts: Vec<MergeAttempt>,
+    /// What the Scheduler's tasks wrote to stderr outside their logs, in
+    /// order (gpkg's GnuPG error report for an unusable binary package).
+    pub stderr: String,
     /// What each built package's phases wrote, by cpv: the build phases
     /// (setup..install, shown after "Emerging") and the install task's
     /// output (shown after "Installing"). Outside background mode the
@@ -219,6 +223,14 @@ impl MergeReport {
         } else {
             &self.merged
         }
+    }
+}
+
+/// The unpacked image of a usable binary package.
+fn binary_image(binary: Option<&ExtractedBinary>) -> Option<PathBuf> {
+    match binary? {
+        ExtractedBinary::Image(image) => Some(image.clone()),
+        ExtractedBinary::Unusable(_) => None,
     }
 }
 
@@ -6025,6 +6037,9 @@ impl Session {
         let failed = result
             .as_ref()
             .map_or(true, |report| report.failed.is_some());
+        if let Ok(report) = &result {
+            stderr.push_str(&report.stderr);
+        }
         let mut output = match &result {
             Ok(report)
                 if report.failed.is_none()
@@ -9104,16 +9119,27 @@ impl Session {
                     unavailable_cpvs.insert(cpv.clone());
                     continue;
                 }
-                if !binary_images.contains_key(cpv) {
-                    let build_mergelist = vec![cpv.clone()];
-                    let schedule = {
-                        let mut scheduler = Scheduler::new(RunMode::BuildOnly, spawner);
-                        scheduler.run(&build_mergelist, &plan)
-                    };
-                    let ctx = crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
-                    report.console.entry(cpv.clone()).or_default().build =
-                        phase_console(&ctx, &crate::executor::phase::build_phases(&ctx.eapi));
-                    if !schedule.is_complete() {
+                let built = match binary_images.get(cpv) {
+                    Some(ExtractedBinary::Image(_)) => true,
+                    Some(ExtractedBinary::Unusable(unusable)) => {
+                        self.record_unusable_binary(request, &mut report, cpv, &plan, unusable)?;
+                        false
+                    }
+                    None => {
+                        let build_mergelist = vec![cpv.clone()];
+                        let schedule = {
+                            let mut scheduler = Scheduler::new(RunMode::BuildOnly, spawner);
+                            scheduler.run(&build_mergelist, &plan)
+                        };
+                        let ctx =
+                            crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
+                        report.console.entry(cpv.clone()).or_default().build =
+                            phase_console(&ctx, &crate::executor::phase::build_phases(&ctx.eapi));
+                        schedule.is_complete()
+                    }
+                };
+                {
+                    if !built {
                         self.record_failed_build(
                             request,
                             &mut report,
@@ -9135,9 +9161,7 @@ impl Session {
                     }
                 }
                 let ctx = crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
-                let image = binary_images
-                    .get(cpv)
-                    .cloned()
+                let image = binary_image(binary_images.get(cpv))
                     .or_else(|| image_for(cpv))
                     .unwrap_or_else(|| build_dirs(cpv).image_dir.clone());
                 if !self.complete_built_package(
@@ -9446,6 +9470,50 @@ impl Session {
         });
     }
 
+    /// Binpkg._unpack_metadata for a package that failed verification
+    /// (Binpkg.py:345-349, 458-470): ">>> Extracting info", then "!!! Error
+    /// extracting '<path>', <error>" go to the package's build log (the
+    /// task is in background mode under the Scheduler's, and they are
+    /// what Scheduler.merge shows of the failed package's log), and what
+    /// gpkg wrote to stderr goes there. The caller records the failed build.
+    fn record_unusable_binary(
+        &self,
+        request: &EmergeRequest,
+        report: &mut MergeReport,
+        cpv: &str,
+        plan: &dyn crate::executor::scheduler::PackagePlan,
+        unusable: &crate::session_binpkg::BinpkgUnusable,
+    ) -> Result<(), SessionError> {
+        report.stderr.push_str(&unusable.stderr);
+        let Some(log) = self
+            .failed_package_environment(request, cpv, plan)
+            .as_ref()
+            .and_then(crate::executor::ebuild_sh::build_log_file)
+        else {
+            return Ok(());
+        };
+        let io_error =
+            |error: std::io::Error| SessionError::Io(format!("{}: {error}", log.display()));
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent).map_err(io_error)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map_err(io_error)?;
+        std::io::Write::write_all(
+            &mut file,
+            format!(
+                ">>> Extracting info\n!!! Error extracting '{}', {}\n",
+                unusable.path.display(),
+                unusable.error
+            )
+            .as_bytes(),
+        )
+        .map_err(io_error)
+    }
+
     /// A package whose image failed to install (Scheduler._merge_exit's
     /// failure), with its build log as for a failed build.
     fn record_failed_install(
@@ -9539,7 +9607,7 @@ impl Session {
         request: &EmergeRequest,
         mergelist: &[String],
         plan: &dyn crate::executor::scheduler::PackagePlan,
-        binary_images: &HashMap<String, PathBuf>,
+        binary_images: &HashMap<String, ExtractedBinary>,
         build_root: &Path,
         requested_cps: &HashSet<String>,
         buildpkg: bool,
@@ -9649,12 +9717,18 @@ impl Session {
                 if !pending.contains(&cpv) {
                     continue;
                 }
-                let build_succeeded = binary_images.contains_key(&cpv)
-                    || build_results.get(&cpv).copied().unwrap_or(false);
                 if !binary_images.contains_key(&cpv) && !build_results.contains_key(&cpv) {
                     continue;
                 }
                 pending.remove(&cpv);
+                let build_succeeded = match binary_images.get(&cpv) {
+                    Some(ExtractedBinary::Image(_)) => true,
+                    Some(ExtractedBinary::Unusable(unusable)) => {
+                        self.record_unusable_binary(request, report, &cpv, plan, unusable)?;
+                        false
+                    }
+                    None => build_results.get(&cpv).copied().unwrap_or(false),
+                };
                 if !binary_images.contains_key(&cpv) {
                     let context = plan.phase_context(&cpv);
                     report.console.entry(cpv.clone()).or_default().build = phase_console(
@@ -9679,9 +9753,7 @@ impl Session {
                 }
 
                 let context = plan.phase_context(&cpv);
-                let image = binary_images
-                    .get(&cpv)
-                    .cloned()
+                let image = binary_image(binary_images.get(&cpv))
                     .or_else(|| image_for(&cpv))
                     .unwrap_or_else(|| {
                         crate::executor::phase::BuildDirs::new(

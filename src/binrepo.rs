@@ -2099,9 +2099,7 @@ fn acquire_entry(
     let relative = safe_relative_path(package.path()?)?;
     let destination = destination_path(pkgdir, &relative, package.path()?)?;
     match read_optional_regular_file_bounded(&destination, package.size()?) {
-        Ok(Some(existing))
-            if package.verify(&existing).is_ok() && verify_signature(repo, &existing).is_ok() =>
-        {
+        Ok(Some(existing)) if package.verify(&existing).is_ok() => {
             return Ok(destination);
         }
         Err(error @ BinRepoError::UnsafePath(_)) => return Err(error),
@@ -2138,10 +2136,10 @@ fn acquire_entry(
             None,
         )
     };
-    if let Err(err) = package
-        .verify(&bytes)
-        .and_then(|()| verify_signature(repo, &bytes))
-    {
+    // BinpkgFetcher then BinpkgVerifier check the file against the index
+    // (size and digests); its signature is Binpkg._unpack_metadata's to
+    // check (gpkg._verify_binpkg), after the fetched file is in place.
+    if let Err(err) = package.verify(&bytes) {
         if let Some(partial) = &partial {
             let keep_partial = matches!(
                 &err,
@@ -2162,19 +2160,6 @@ fn acquire_entry(
         write_atomic(&destination, &bytes)?;
     }
     Ok(destination)
-}
-
-fn verify_signature(repo: &BinRepo, bytes: &[u8]) -> Result<(), BinRepoError> {
-    if !repo.verify_signature {
-        return Ok(());
-    }
-    if Tbz2::is_format(bytes) {
-        return Err(BinRepoError::SignatureVerification(
-            "XPAK packages do not support signatures".to_string(),
-        ));
-    }
-    crate::gpkg::Gpkg::verify_openpgp(bytes, &repo.gpg_verify_command, &repo.gpg_home)
-        .map_err(|err| BinRepoError::SignatureVerification(err.to_string()))
 }
 
 fn destination_path(
