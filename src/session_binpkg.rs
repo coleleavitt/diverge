@@ -347,6 +347,8 @@ fn entry_metadata(entry: &PackageEntry) -> PackageMetadata {
     };
     let mut deps = BTreeMap::new();
     for key in [
+        // Raw IUSE keeps the `+` defaults config.setcpv(pkg) reads.
+        "IUSE",
         "DEPEND",
         "RDEPEND",
         "PDEPEND",
@@ -361,6 +363,9 @@ fn entry_metadata(entry: &PackageEntry) -> PackageMetadata {
         "REQUIRES",
         "BUILD_ID",
         "BUILD_TIME",
+        // A binhost package's file and size (bindbapi.getfetchsizes).
+        "PATH",
+        "SIZE",
     ] {
         if let Some(value) = entry.get(key) {
             deps.insert(key.to_string(), value.to_string());

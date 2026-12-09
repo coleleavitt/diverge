@@ -1180,6 +1180,18 @@ impl PackageDb {
         self.entries.iter().filter_map(Entry::shared)
     }
 
+    /// The candidates stored for `cpv`, shared for [`Self::insert_shared`],
+    /// in insertion order.
+    pub fn shared_candidates_for_cpv(&self, cpv: &str) -> Vec<Arc<PackageCandidate>> {
+        self.index
+            .by_cpv
+            .get(cpv)
+            .into_iter()
+            .flatten()
+            .filter_map(|index| self.entries[*index].shared().cloned())
+            .collect()
+    }
+
     /// Returns all identities for `cpv` in ascending configured preference.
     pub fn candidates_for_cpv(&self, cpv: &str) -> Vec<&PackageCandidate> {
         let mut candidates = self

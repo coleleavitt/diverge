@@ -393,6 +393,43 @@ pub(crate) struct DisplayFetchInfo {
     pub sizes: BTreeMap<String, u64>,
     pub fetch_restrict: bool,
     pub interactive: bool,
+    /// A binary package from a binhost (`pkg.remote`).
+    pub remote_binary: bool,
+}
+
+/// `Display.set_pkg_info` and `verbose_size` for a binary package
+/// (output.py:303-332, 633-648): `bindbapi.getfetchsizes` lists the
+/// package file under its basename with the binhost's SIZE only when it
+/// must be downloaded (bintree.py:460-490); a built package is never
+/// fetch-restricted; `interactive` comes from its PROPERTIES reduced with
+/// the built USE.
+pub(crate) fn binary_display_fetch_info(
+    metadata: &crate::dbapi::PackageMetadata,
+) -> DisplayFetchInfo {
+    let mut info = DisplayFetchInfo {
+        remote_binary: crate::depgraph::is_remote_binary(metadata),
+        ..DisplayFetchInfo::default()
+    };
+    let enabled_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+    info.interactive = metadata
+        .deps
+        .get("PROPERTIES")
+        .and_then(|value| reduced_tokens(value, &enabled_use, &metadata.iuse, "PROPERTIES").ok())
+        .unwrap_or_default()
+        .iter()
+        .any(|token| token == "interactive");
+    if info.remote_binary
+        && let (Some(size), Some(path)) = (
+            metadata
+                .raw("SIZE")
+                .and_then(|size| size.trim().parse::<u64>().ok()),
+            metadata.raw("PATH"),
+        )
+    {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        info.sizes.insert(name.to_string(), size);
+    }
+    info
 }
 
 /// `portdbapi.getfetchsizes(cpv, useflags=...)` and the RESTRICT/PROPERTIES

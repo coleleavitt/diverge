@@ -243,6 +243,25 @@ impl Drop for Tree {
     }
 }
 
+/// ResolverPlayground's `_mergelist_str` for one merge list entry
+/// (ResolverPlayground.py:1338-1362): a binary package merge is
+/// `[binary]` (`[binary,remote]` from a binhost), with `-<build id>`.
+fn mergelist_str(
+    entry: &str,
+    sources: &std::collections::HashMap<String, diverge::depgraph::ResolvedPackageSource>,
+) -> String {
+    match sources.get(entry) {
+        Some(diverge::depgraph::ResolvedPackageSource::Binary {
+            build_id, remote, ..
+        }) => {
+            let desc = if *remote { "binary,remote" } else { "binary" };
+            let build_id = build_id.map(|id| format!("-{id}")).unwrap_or_default();
+            format!("[{desc}]{entry}{build_id}")
+        }
+        _ => entry.to_string(),
+    }
+}
+
 fn lines(items: &[String]) -> String {
     items.join("\n")
 }
@@ -283,7 +302,13 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
     let mergelist = if !success && outcome.mergelist.is_empty() && !has_mergelist {
         "None".to_string()
     } else {
-        lines(&outcome.mergelist)
+        lines(
+            &outcome
+                .mergelist
+                .iter()
+                .map(|entry| mergelist_str(entry, &state.merge_sources))
+                .collect::<Vec<_>>(),
+        )
     };
     steps.push(step("mergelist", vec![piece("mergelist", mergelist)]));
     let mut unstable = outcome.unstable_keywords.clone();
