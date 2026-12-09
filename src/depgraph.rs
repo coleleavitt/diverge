@@ -8529,15 +8529,25 @@ impl GraphBuilder<'_> {
             self.record_use_change(UseChangeKind::Selected, cpv.clone(), changes);
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
-        self.track_package_at(
-            PackageInstance {
-                cpv: cpv.clone(),
-                installed: false,
-            },
-            atom,
-            dep,
-            before_change,
-        );
+        let package = PackageInstance {
+            cpv: cpv.clone(),
+            installed: false,
+        };
+        // An --onlydeps argument's package is an onlydeps node: `_add_pkg`
+        // keeps it out of the package tracker (`if not pkg.onlydeps:`,
+        // depgraph.py:3675-3756), so it is in no slot conflict, and only
+        // records its parent atom (:3784-3793).
+        if self.resolver.params.onlydeps && is_target && depth == 0 {
+            let entry = crate::slot_conflict::ParentAtom {
+                parent: dep.parent.clone(),
+                atom: atom.clone(),
+                unevaluated: Atom::parse_with_options(dep.unevaluated, DEPENDENCY_ATOM_OPTIONS)
+                    .unwrap_or_else(|_| atom.clone()),
+            };
+            self.trace.tracker.add_parent_atom(&package, entry);
+        } else {
+            self.track_package_at(package, atom, dep, before_change);
+        }
         self.trace.versions.push(VersionChoice {
             atom: atom.clone(),
             required_iuse: required_iuse.clone(),
@@ -11921,8 +11931,20 @@ impl GraphBuilder<'_> {
         let kind_rank = dependency_kind_rank;
         let mut order: BTreeMap<String, usize> = BTreeMap::new();
         let mut stack: Vec<String> = Vec::new();
+        // Under --onlydeps an argument's package is a nomerge node of its
+        // own (`Dependency(..., onlydeps=onlydeps)`, depgraph.py:5505-5516;
+        // `operation = "nomerge"`, Package.py:288-291): the merge node of
+        // the same package joins the digraph only when a dependency adds it
+        // (see `onlydeps_node`), so the argument does not take its place in
+        // the insertion order.
+        let onlydeps = self.resolver.params.onlydeps;
+        let mut root_seen: BTreeSet<&String> = BTreeSet::new();
         for root in &self.roots {
-            if !order.contains_key(root) {
+            if onlydeps {
+                if root_seen.insert(root) {
+                    stack.push(root.clone());
+                }
+            } else if !order.contains_key(root) {
                 order.insert(root.clone(), order.len());
                 stack.push(root.clone());
             }
@@ -12389,6 +12411,11 @@ impl GraphBuilder<'_> {
                 }
             }
         }
+        // The installed nodes nothing merged reaches (an installed argument,
+        // the installed dependencies --deep walks from it) are in the digraph
+        // too; the root pruning below keeps those in a cycle.
+        let main_installed = self.main_graph_installed();
+        nomerge.extend(main_installed.into_iter().filter(|cpv| keeps(cpv)));
         let mut edges = self.edges.clone();
         for (owner, children) in &self.children {
             let owner_in_graph = self.selected.contains(owner) || nomerge.contains(owner);
@@ -12415,6 +12442,7 @@ impl GraphBuilder<'_> {
         let complete = if self.complete_mode() {
             self.add_complete_mode_nodes(&mut nomerge, &mut edges, &keeps)
         } else {
+            self.prune_installed_roots(&mut nomerge, &edges);
             Vec::new()
         };
         OrderingGraph {
@@ -12466,7 +12494,17 @@ impl GraphBuilder<'_> {
                     slot_operator: false,
                 });
         }
-        // Prune the installed root nodes, repeatedly.
+        self.prune_installed_roots(nomerge, edges);
+        added.retain(|cpv| nomerge.contains(cpv));
+        added
+    }
+
+    /// `_serialize_tasks`' "Prune "nomerge" root nodes if nothing depends on
+    /// them" (depgraph.py:9535-9548): `for node in mygraph.root_nodes(): if
+    /// ... node.installed ...: removed_nodes.add(node)`, repeated until no
+    /// root is installed. An installed package stays only while a merge or a
+    /// remaining installed package (e.g. one in a cycle) depends on it.
+    fn prune_installed_roots(&self, nomerge: &mut BTreeSet<String>, edges: &DependencyEdges) {
         let in_graph = |cpv: &String| self.selected.contains(cpv) || nomerge.contains(cpv);
         let mut parents: BTreeMap<String, usize> = BTreeMap::new();
         for owner in self.selected.iter().chain(nomerge.iter()) {
@@ -12509,8 +12547,6 @@ impl GraphBuilder<'_> {
             }
         }
         nomerge.retain(|cpv| !removed.contains(cpv));
-        added.retain(|cpv| nomerge.contains(cpv));
-        added
     }
 
     /// `_find_deep_system_runtime_deps(mygraph)` with the default "deep"
@@ -13169,7 +13205,9 @@ impl GraphBuilder<'_> {
         if essential {
             return Some(Refusal::Essential);
         }
-        if self.resolver.params.complete_graph {
+        // Complete mode is decided at run time (`_complete_graph`, see
+        // `complete_mode`), not only by --complete-graph.
+        if self.complete_mode() {
             return None;
         }
         // `if not eapi_has_strong_blocks(blocker.eapi): heuristic_overlap =
@@ -14204,11 +14242,12 @@ impl GraphBuilder<'_> {
     /// The instances are the ebuilds this pass selected for merge
     /// (`selected`): an installed package kept for an atom stays out of the
     /// slot here, and one a selected ebuild breaks fails the pass in
-    /// `check_installed_constraints` instead.
+    /// `check_installed_constraints` instead. An --onlydeps argument node is
+    /// in no slot (`_add_pkg`: `if not pkg.onlydeps:`, depgraph.py:3675).
     fn first_conflicting_slot(&self) -> Option<(SlotKey, Vec<PackageInstance>)> {
         let mut by_cp_slot: BTreeMap<SlotKey, Vec<PackageInstance>> = BTreeMap::new();
         for cpv in &self.trace.selected {
-            if !self.selected.contains(cpv) {
+            if !self.selected.contains(cpv) || self.onlydeps_node(cpv) {
                 continue;
             }
             let instances = by_cp_slot

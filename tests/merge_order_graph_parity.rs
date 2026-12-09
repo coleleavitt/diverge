@@ -1,0 +1,194 @@
+//! Merge-order and slot rules of Portage's depgraph that the port used to
+//! miss: the digraph node an --onlydeps argument adds, the installed nodes
+//! `_serialize_tasks` keeps for `_merge_order_bias`, complete mode decided
+//! at run time, and --onlydeps nodes kept out of the package tracker.
+//! Every merge list below is emerge's, checked with the theseus resolve
+//! adapter.
+
+use std::fs;
+use std::path::Path;
+
+use diverge::cli::EmergeRequest;
+use diverge::session::Session;
+
+fn write(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+fn base(root: &Path) {
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
+    write(
+        &root.join("var/db/repos/gentoo/profiles/repo_name"),
+        "gentoo\n",
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!(
+            "[gentoo]\nlocation = {}\n",
+            root.join("var/db/repos/gentoo").display()
+        ),
+    );
+}
+
+/// An ebuild `cpv` (no revision) with SLOT 0 unless `body` sets one.
+fn ebuild(root: &Path, cpv: &str, body: &str) {
+    let (cp, ver) = cpv.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    let slot = if body.contains("SLOT=") {
+        ""
+    } else {
+        "SLOT=\"0\"\n"
+    };
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!("EAPI=\"8\"\nKEYWORDS=\"amd64\"\n{slot}{body}"),
+    );
+}
+
+/// An installed `cpv` with the given vdb `files` (SLOT 0 unless given).
+fn installed(root: &Path, cpv: &str, files: &[(&str, &str)]) {
+    let pkg = root.join("var/db/pkg").join(cpv);
+    for (name, value) in [
+        ("SLOT", "0"),
+        ("EAPI", "8"),
+        ("KEYWORDS", "amd64"),
+        ("repository", "gentoo"),
+    ] {
+        write(&pkg.join(name), &format!("{value}\n"));
+    }
+    for (name, value) in files {
+        write(&pkg.join(name), &format!("{value}\n"));
+    }
+}
+
+fn resolve(root: &Path, args: &[&str]) -> diverge::depgraph::ResolveOutcome {
+    let session = Session::load(root, root).unwrap();
+    session.resolve(&EmergeRequest::parse(args.iter().copied()).unwrap())
+}
+
+/// Under --onlydeps an argument's package is a nomerge node of its own
+/// (`Dependency(..., onlydeps=onlydeps)`, depgraph.py:5505-5516; Package.py
+/// :288-291). glib-1's merge node joins the digraph only when ncurses-2's
+/// `|| ( )` group is popped, after foo-2 (PDEPEND, added at once), so
+/// foo-2 is the first leaf, whichever order the arguments come in.
+#[test]
+fn an_onlydeps_argument_does_not_take_its_merge_nodes_place() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "dev-libs/ncurses-2",
+        "PDEPEND=\"sys-apps/foo:=\"\nRDEPEND=\"|| ( sys-apps/glib =sys-apps/glib-3 )\"\n",
+    );
+    ebuild(dir.path(), "sys-apps/foo-2", "");
+    ebuild(dir.path(), "sys-apps/glib-1", "");
+
+    for args in [
+        ["--onlydeps", "dev-libs/ncurses", "sys-apps/glib"],
+        ["--onlydeps", "sys-apps/glib", "dev-libs/ncurses"],
+    ] {
+        let outcome = resolve(dir.path(), &args);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.mergelist, ["sys-apps/foo-2", "sys-apps/glib-1"]);
+    }
+    // Without --onlydeps the argument glib-1 is the merge node.
+    let outcome = resolve(dir.path(), &["dev-libs/ncurses", "sys-apps/glib"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["sys-apps/glib-1", "sys-apps/foo-2", "dev-libs/ncurses-2"]
+    );
+}
+
+/// `_serialize_tasks` prunes installed root nodes repeatedly
+/// (depgraph.py:9535-9548); installed nodes in a cycle (qux-3's BDEPEND on
+/// glib-1, glib-1's RDEPEND on qux) are never roots and stay, so glib-1
+/// counts as foo-1's parent in `_merge_order_bias` (:9317-9350) and foo-1
+/// merges before bar-3, although bar-3 joined the digraph first.
+#[test]
+fn installed_nodes_in_a_cycle_count_as_parents_for_merge_order() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "dev-libs/foo-1", "");
+    ebuild(dir.path(), "sys-apps/bar-3", "");
+    ebuild(
+        dir.path(),
+        "sys-apps/qux-3",
+        "BDEPEND=\"=sys-apps/glib-1\"\n",
+    );
+    installed(dir.path(), "sys-apps/qux-3", &[]);
+    installed(
+        dir.path(),
+        "sys-apps/glib-1",
+        &[("RDEPEND", "sys-apps/qux dev-libs/foo")],
+    );
+
+    let outcome = resolve(
+        dir.path(),
+        &["--deep", "--selective", "sys-apps/qux", "sys-apps/bar"],
+    );
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["dev-libs/foo-1", "sys-apps/bar-3"]);
+}
+
+/// zlib-3 in slot 0 next to the installed zlib-3 in slot 1 turns on
+/// complete mode at run time (`_complete_graph`), which puts the @selected
+/// foo-2 in the digraph with a parent. Its blocker on zlib-3 is then
+/// unresolved without an uninstall task ("Make sure we don't unmerge any
+/// package that have been pulled into the graph", depgraph.py:9259-9267),
+/// so zlib-3 waits for nothing and merges in digraph order.
+#[test]
+fn runtime_complete_mode_leaves_no_uninstall_task_for_a_selected_package() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "dev-libs/bar-3", "");
+    ebuild(
+        dir.path(),
+        "dev-libs/foo-2",
+        "PDEPEND=\"ssl? ( dev-libs/qux ) !ssl? ( dev-libs/bar:* ) !dev-libs/zlib\"\n",
+    );
+    ebuild(dir.path(), "dev-libs/zlib-3", "");
+    installed(dir.path(), "dev-libs/foo-2", &[]);
+    installed(dir.path(), "dev-libs/zlib-3", &[("SLOT", "1")]);
+    write(&dir.path().join("var/lib/portage/world"), "dev-libs/foo\n");
+
+    let outcome = resolve(dir.path(), &["dev-libs/zlib", "dev-libs/bar"]);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/zlib-3", "dev-libs/bar-3", "!dev-libs/zlib"]
+    );
+}
+
+/// An --onlydeps argument node never joins the package tracker
+/// (`_add_pkg`: `if not pkg.onlydeps:`, depgraph.py:3675-3756): bar-3's
+/// BDEPEND on `<app-misc/core-1.5` merges core-1 without a slot conflict
+/// with the argument's core-1.5.
+#[test]
+fn an_onlydeps_argument_is_in_no_slot_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "app-misc/bar-3",
+        "BDEPEND=\"<app-misc/core-1.5\"\n",
+    );
+    ebuild(dir.path(), "app-misc/core-1", "");
+    ebuild(
+        dir.path(),
+        "app-misc/core-1.5",
+        "RDEPEND=\"!!>=app-misc/util-3 app-misc/bar\"\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--onlydeps", "app-misc/core"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["app-misc/core-1", "app-misc/bar-3"]);
+}
