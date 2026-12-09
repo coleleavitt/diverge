@@ -61,6 +61,9 @@ pub enum SessionError {
     Vardb(String),
     /// An I/O error.
     Io(String),
+    /// The merge's dependency resolution failed (backtrack_depgraph was
+    /// not a success), so nothing merged.
+    Resolution(String),
 }
 
 impl fmt::Display for SessionError {
@@ -70,6 +73,7 @@ impl fmt::Display for SessionError {
             Self::Repository(m) => write!(f, "repository error: {m}"),
             Self::Vardb(m) => write!(f, "installed-db error: {m}"),
             Self::Io(m) => write!(f, "io error: {m}"),
+            Self::Resolution(m) => write!(f, "{m}"),
         }
     }
 }
@@ -5959,6 +5963,13 @@ impl Session {
             &mut |_| {},
             |_| None,
         );
+        // _resolve_in_process: `if not success: mydepgraph.display_problems();
+        // resolution.exit_code = 1` (actions.py:342-345), after the same
+        // spinner and timing lines a --pretend run prints.
+        if let Err(SessionError::Resolution(_)) = &result {
+            let (stdout, stderr, _) = self.pretend_streams_resolved(request);
+            return (format!("{cfg_notice}{stdout}"), stderr, true);
+        }
         let vdb_changed = result
             .as_ref()
             .is_ok_and(|report| !report.merged.is_empty() || !report.unmerged.is_empty());
@@ -8655,12 +8666,14 @@ impl Session {
         if let Some(ResolveFailure::Unsatisfied(atom)) = &outcome.error
             && request.options.usepkgonly
         {
-            return Err(SessionError::Config(format!(
+            return Err(SessionError::Resolution(format!(
                 "no binary package for {atom}"
             )));
         }
         if let Some(err) = &outcome.error {
-            return Err(SessionError::Config(format!("resolution failed: {err}")));
+            return Err(SessionError::Resolution(format!(
+                "resolution failed: {err}"
+            )));
         }
         let mergelist = resolver_plan_merges(&resolver_plan);
         // Scheduler's _mergelist holds the uninstall tasks too.

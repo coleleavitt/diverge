@@ -154,3 +154,44 @@ fn manifest_check_needs_features_strict() {
         "{stdout}"
     );
 }
+
+// _resolve_in_process: `if not success: mydepgraph.display_problems();
+// resolution.exit_code = 1` (actions.py:342-345): a real merge whose
+// resolution fails prints what --pretend prints for it, and merges nothing.
+#[test]
+fn a_real_merge_that_fails_to_resolve_reports_like_pretend() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    package(&repo, "top", "app-misc/missing");
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\n",
+    );
+    let session = Session::load(root, root).unwrap();
+
+    let merged = session
+        .dispatch_streams_status(&diverge::parse(["--quiet-build=y", "app-misc/top"]).unwrap());
+    let pretended =
+        session.dispatch_streams_status(&diverge::parse(["-p", "app-misc/top"]).unwrap());
+
+    assert!(
+        merged
+            .1
+            .contains("emerge: there are no ebuilds to satisfy \"app-misc/missing\""),
+        "{merged:?}"
+    );
+    assert!(
+        merged
+            .0
+            .starts_with("Calculating dependencies ... done!\nDependency resolution took "),
+        "{merged:?}"
+    );
+    assert_eq!(merged.1, pretended.1);
+    assert!(!root.join("var/db/pkg/app-misc/top-1").exists());
+}
