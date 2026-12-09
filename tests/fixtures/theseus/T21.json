@@ -161,5 +161,59 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "With an EPREFIX (EAPI 3+, the case tree), Portage's install post phase (misc-functions.sh install_qa_check sourcing bin/install-qa-check.d/05prefix) dies when ${D} holds files outside ${ED}. The merge then fails with exit 1 and prints \"!!! post install failed; exiting.\" on stderr. The port had no prefix check, so it merged the package and exited 0.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=${WORKDIR}\nsrc_install() { mkdir -p \"${D}\"/usr/share/c; echo c > \"${D}\"/usr/share/c/f; }"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--oneshot",
+        "dev-libs/c"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "With an EPREFIX (EAPI 3+, the case tree), Portage's install post phase (misc-functions.sh install_qa_check sourcing bin/install-qa-check.d/05prefix) dies when ${D} holds files outside ${ED}. The merge then fails with exit 1 and prints \"!!! post install failed; exiting.\" on stderr. The port had no prefix check, so it merged the package and exited 0.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/a-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c",
+          "MISC_CONTENT": "S=${WORKDIR}\nsrc_install() { mkdir -p \"${D}\"/usr/share/a; echo a > \"${D}\"/usr/share/a/f; }"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=${WORKDIR}\nsrc_install() { mkdir -p \"${D}\"/usr/share/c; echo c > \"${D}\"/usr/share/c/f; }"
+        }
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "user_config": {},
+      "args": [
+        "--quiet-build=y",
+        "--jobs=2",
+        "--oneshot",
+        "--update",
+        "dev-libs/a"
+      ]
+    }
   }
 ]

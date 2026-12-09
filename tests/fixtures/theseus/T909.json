@@ -46,5 +46,27 @@
         "app-alternatives/sh"
       ]
     }
+  },
+  {
+    "thread": "T909",
+    "root_cause": "When a real merge's image overwrote a file in ROOT that no installed package owns (e.g. app-alternatives/awk's dosym over the playground's /usr/bin/awk), emerge's dblink.treewalk writes the collision report ('This package will overwrite...', 'Detected file collision(s)', the owners search, 'merged despite file collisions') through _elog. Outside background mode that goes to the merge output, and in every mode it goes to the elog summary ('Messages for package'), so with --quiet-build=y the port printed only the status lines and the info line (247 B vs 1655 B).",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-alternatives/awk-4": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "IUSE": "+gawk",
+          "MISC_CONTENT": "S=${WORKDIR}\nsrc_install() {\n\tdosym gawk /usr/bin/awk\n}\n"
+        }
+      },
+      "args": [
+        "--quiet-build=y",
+        "--nodeps",
+        "--oneshot",
+        "app-alternatives/awk"
+      ]
+    }
   }
 ]

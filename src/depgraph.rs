@@ -10032,21 +10032,81 @@ impl GraphBuilder<'_> {
     }
 
     /// `_minimize_children`'s first loop (depgraph.py:4776-4786) calls
-    /// `_select_package` for every atom of the string, in order, before any
+    /// `_select_package` for the atoms of the string, in order, before any
     /// is added: the keyword and package.mask changes each selection
     /// records (`record_autounmask_candidates`) are in place for the next
     /// atom's selection.
+    ///
+    /// `_minimize_children` is a generator: an atom `_select_package` finds
+    /// nothing for is yielded at once (`yield (atom, None)`, :4783-4785),
+    /// before the atoms after it are selected. When `_add_dep` returns 0 for
+    /// it (`add_dep_fails`), `_add_pkg_dep_string` returns 0 (:4630-4631)
+    /// and `_add_pkg_deps` returns before reading the later strings
+    /// (:4415-4418), so `_select_package` never runs for those atoms and
+    /// their changes are never recorded. A blocker is yielded without a
+    /// selection (:4777-4779).
+    ///
+    /// `_add_pkg_dep_string` turns `_autounmask` off for an optional or
+    /// ignored string (:4426-4436). The owners here are the unbuilt ebuilds
+    /// `add_package_dependencies` walks in the main pass, whose DEPEND and
+    /// BDEPEND priority is `optional=(pkg.built or ignore_depend_deps)`
+    /// (:4286-4305); for an unbuilt ebuild outside a removal action,
+    /// `ignore_depend_deps` is set only by `--root-deps=rdeps` on an EAPI
+    /// without BDEPEND (:4238-4243), and then, outside rebuild mode, that
+    /// DEPEND is emptied before any string is added (:4258-4262).
+    /// `Session::resolver_available` drops that DEPEND only under a target
+    /// root, so without one the port still resolves it as a required string
+    /// (an open divergence in the resolve success step, not in what this
+    /// function records).
     fn record_selection_changes(&self, dep_atoms: &[DependencyAtom]) {
-        for dependency in dep_atoms {
-            if dependency.blocker.is_none() {
+        for dep_string in dependency_strings(dep_atoms) {
+            for dependency in dep_atoms
+                .iter()
+                .filter(|dependency| dependency.string() == dep_string)
+            {
+                if dependency.blocker.is_some() {
+                    continue;
+                }
                 self.resolver.record_autounmask_candidates(
                     &dependency.atom,
                     &dependency.required_iuse,
                     &self.pins,
                     &self.rejected_versions,
                 );
+                if self.add_dep_fails(dependency) {
+                    return;
+                }
             }
         }
+    }
+
+    /// Whether `_add_dep` returns 0 for a dependency of an ebuild that
+    /// `add_package_dependencies` walks, given `_minimize_children`'s child
+    /// for it (depgraph.py:3364-3535): a non-blocker atom (a blocker returns
+    /// 1, :3367-3393) that `_select_package` finds no package for
+    /// (`dependency_selectable`, :3395-3410). Every branch that returns 1
+    /// for a child-less dep is unreachable for these dependencies:
+    /// - `dep.collapsed_priority.optional or ...ignored` (:3411-3413), and
+    ///   the ignored deps :4620-4628 never hands to `_add_dep`: the port
+    ///   gives an unbuilt ebuild's strings no optional or ignored priority
+    ///   (see record_selection_changes for Portage's one case,
+    ///   `--root-deps=rdeps`).
+    /// - `allow_unsatisfied` (:3419-3421) and the `_complete_mode` installed
+    ///   parent (:3438-3453): `_create_graph(allow_unsatisfied=True)` runs
+    ///   only in `_complete_graph` (:8797, :8836) and `_serialize_tasks`
+    ///   (:11687), after `self._dynamic_config._complete_mode = True`
+    ///   (:8704) and `self._select_package = self._select_pkg_from_graph`
+    ///   (:8707-8709, :11649). The port walks those passes in
+    ///   `continue_complete_walk`, not here. Their selectors never call
+    ///   `_pkg_visibility_check` with an autounmask_level, so they record no
+    ///   change.
+    /// - The `_slot_operator_unsatisfied_probe` backtrack (:3462-3470) needs
+    ///   `dep.atom.slot_operator_built`, an atom `Package._validate_deps`
+    ///   masks an unbuilt ebuild for.
+    /// - `dep.parent.installed and dep.parent in _runtime_pkg_mask`
+    ///   (:3478-3486): the parent is an ebuild.
+    fn add_dep_fails(&self, dependency: &DependencyAtom) -> bool {
+        dependency.blocker.is_none() && !self.dependency_selectable(dependency)
     }
 
     fn select_dependency(&self, dependency: &DependencyAtom) -> Option<String> {
@@ -11889,9 +11949,7 @@ impl GraphBuilder<'_> {
             }
             let selectable: Vec<bool> = string
                 .iter()
-                .map(|dependency| {
-                    dependency.blocker.is_some() || self.dependency_selectable(dependency)
-                })
+                .map(|dependency| !self.add_dep_fails(dependency))
                 .collect();
             let string_fails = selectable.iter().any(|selectable| !selectable);
             let mut missing_in_string = false;

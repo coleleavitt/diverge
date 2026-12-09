@@ -197,6 +197,10 @@ pub struct MergeReport {
     /// phases write to emerge's stdout as they run (SpawnProcess with
     /// PORTAGE_BACKGROUND unset copies the output to stdout and the log).
     pub console: BTreeMap<String, PackageConsole>,
+    /// The post phases (e.g. "install") whose commands failed, in the order
+    /// the builds failed; each was reported on stderr as
+    /// `!!! post <phase> failed; exiting.` (EbuildPhase._post_phase_exit).
+    pub failed_post_phases: Vec<String>,
 }
 
 /// One package's phase output as a foreground emerge shows it.
@@ -4513,29 +4517,9 @@ impl Session {
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
         self.realize_slot_operator_dependencies(cpv, &fresh_installed, &mut metadata)?;
         self.inject_libc_dependency(cpv, image, &fresh_installed, &mut metadata)?;
-        let cp = crate::version::split_cpv(cpv).0;
         let slot = metadata.slot.as_deref().unwrap_or("0");
         let vdb = crate::vardb::vdb_path(&self.eroot);
-        let blocked = self.installed_blockers(cpv, &metadata, &fresh_installed)?;
-        let replaced: Vec<(
-            String,
-            crate::dbapi::PackageMetadata,
-            Vec<crate::executor::ContentEntry>,
-        )> = fresh_installed
-            .iter()
-            .filter(|(installed_cpv, installed)| {
-                (crate::version::split_cpv(installed_cpv).0 == cp
-                    && installed.slot.as_deref().unwrap_or("0") == slot)
-                    || blocked.contains(*installed_cpv)
-            })
-            .map(|(installed_cpv, installed)| {
-                (
-                    installed_cpv.to_string(),
-                    installed.clone(),
-                    crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, installed_cpv),
-                )
-            })
-            .collect();
+        let replaced = self.replaced_instances(cpv, &metadata, &fresh_installed)?;
         let replaced_cpvs: HashSet<&str> =
             replaced.iter().map(|(cpv, _, _)| cpv.as_str()).collect();
         let existing_owners: Vec<(String, Vec<String>)> = fresh_installed
@@ -4630,10 +4614,7 @@ impl Session {
             let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
             transaction = transaction.with_existing_owner(owner, &paths);
         }
-        transaction = transaction.with_protect_owned(
-            features.iter().any(|feature| feature == "protect-owned")
-                || !self.has_configured_value("FEATURES"),
-        );
+        transaction = transaction.with_protect_owned(self.protect_owned_enabled());
         if noconfmem {
             transaction = transaction.without_config_memory();
         }
@@ -4730,6 +4711,194 @@ impl Session {
             self.add_to_world(cpv)?;
         }
         Ok(result)
+    }
+
+    /// The installed instances a merge of `cpv` replaces, with their
+    /// CONTENTS: the ones in its slot (treewalk's `others_in_slot`) and the
+    /// installed packages it blocks, which is _collision_protect's
+    /// `mypkglist` (`others_in_slot + blockers`, vartree.py:4713-4721).
+    fn replaced_instances(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+        fresh_installed: &PackageDb,
+    ) -> Result<Vec<ReplacedInstance>, SessionError> {
+        let cp = crate::version::split_cpv(cpv).0;
+        let slot = metadata.slot.as_deref().unwrap_or("0");
+        let vdb = crate::vardb::vdb_path(&self.eroot);
+        let blocked = self.installed_blockers(cpv, metadata, fresh_installed)?;
+        Ok(fresh_installed
+            .iter()
+            .filter(|(installed_cpv, installed)| {
+                (crate::version::split_cpv(installed_cpv).0 == cp
+                    && installed.slot.as_deref().unwrap_or("0") == slot)
+                    || blocked.contains(*installed_cpv)
+            })
+            .map(|(installed_cpv, installed)| {
+                (
+                    installed_cpv.to_string(),
+                    installed.clone(),
+                    crate::vardb::read_contents_with_prefix(&vdb, &self.eprefix, installed_cpv),
+                )
+            })
+            .collect())
+    }
+
+    /// FEATURES=protect-owned as the merge reads it.
+    fn protect_owned_enabled(&self) -> bool {
+        self.configured_tokens("FEATURES")
+            .iter()
+            .any(|feature| feature == "protect-owned")
+            || !self.has_configured_value("FEATURES")
+    }
+
+    /// `portage.util.noiselimit` after run_action: -1 under --quiet
+    /// (_emerge/actions.py:4178-4180), back to 0 with PORTAGE_DEBUG=1
+    /// (:4200-4203).
+    fn noise_limit(&self, options: &EmergeOptions) -> NoiseLimit {
+        NoiseLimit::from_quiet(
+            options.quiet.is_yes() && self.configured_value("PORTAGE_DEBUG") != Some("1"),
+        )
+    }
+
+    /// `settings["PORTAGE_QUIET"] == "1"`: make.conf's, or the one
+    /// adjust_config sets for --quiet (_emerge/actions.py:3053-3055).
+    fn portage_quiet(&self, options: &EmergeOptions) -> bool {
+        options.quiet.is_yes() || self.configured_value("PORTAGE_QUIET") == Some("1")
+    }
+
+    /// dblink.treewalk's file collision check (vartree.py:4704-4944) for the
+    /// image `image` (`${D}`) of `cpv` built with `built_use`: the
+    /// collisions _collision_protect finds against ROOT, and what treewalk
+    /// does about them. It runs before pkg_preinst (:4983), on the root as
+    /// the merge will find it.
+    fn file_collision_outcome(
+        &self,
+        cpv: &str,
+        image: &Path,
+        built_use: &[String],
+        portage_quiet: bool,
+    ) -> Result<crate::executor::collision::CollisionOutcome, SessionError> {
+        use crate::executor::collision::{
+            CollisionFeatures,
+            CollisionScanSettings,
+            InstalledContents,
+            collision_outcome,
+            contents_full_path,
+            image_file_lists,
+            preserved_inodes,
+            scan_collisions,
+        };
+        let io_error =
+            |error: std::io::Error| SessionError::Io(format!("{}: {error}", image.display()));
+        let mut metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
+        let mut enabled = built_use.to_vec();
+        enabled.sort();
+        metadata.use_enabled = enabled;
+        let fresh_installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
+            .map_err(|error| SessionError::Vardb(error.to_string()))?;
+        let replaced = self.replaced_instances(cpv, &metadata, &fresh_installed)?;
+        let contents_of = |contents: &[crate::executor::ContentEntry]| {
+            InstalledContents::new(
+                contents
+                    .iter()
+                    .map(|entry| contents_full_path(&self.eroot, entry.path())),
+            )
+        };
+        let mypkglist: Vec<InstalledContents> = replaced
+            .iter()
+            .map(|(_, _, contents)| contents_of(contents))
+            .collect();
+        let protect = self.config_protect();
+        let eroot = self
+            .eroot
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
+        // isowned: ver.isowner(f) for ver in mypkglist, then
+        // self.isprotected(full_path) (vartree.py:4078-4085); ConfigProtect
+        // holds its paths under EROOT.
+        let owned = |full_path: &str| {
+            mypkglist.iter().any(|contents| contents.owns(full_path))
+                || full_path
+                    .strip_prefix(&eroot)
+                    .filter(|rel| rel.starts_with('/'))
+                    .is_some_and(|rel| protect.is_protected(rel))
+        };
+        // vartree.py:3953-3966: no registry without preserve-libs.
+        let preserved = if self.preserve_libs_enabled() {
+            let registry = crate::preserved_libs::PreservedLibsRegistry::load(&self.eroot)
+                .map_err(preserved_libs_error)?;
+            let paths = registry.preserved_paths();
+            preserved_inodes(
+                &self.target_root(),
+                paths
+                    .iter()
+                    .map(crate::preserved_libs::PreservedLibPath::as_str),
+            )
+        } else {
+            HashSet::new()
+        };
+        // shlex.split(COLLISION_IGNORE) (vartree.py:3936)
+        let ignore_value = self
+            .configured_value("COLLISION_IGNORE")
+            .unwrap_or_default();
+        let collision_ignore = shell_words::split(ignore_value).unwrap_or_else(|_| {
+            ignore_value
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        });
+        let destroot = self.target_root();
+        let (file_list, symlink_list) = image_file_lists(image).map_err(io_error)?;
+        let scan = scan_collisions(
+            &CollisionScanSettings {
+                srcroot: image,
+                destroot: &destroot,
+                eroot: &self.eroot,
+                collision_ignore: &collision_ignore,
+                preserved_inodes: &preserved,
+            },
+            &file_list,
+            &symlink_list,
+            &owned,
+        )
+        .map_err(io_error)?;
+        let features = CollisionFeatures {
+            collision_protect: self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "collision-protect"),
+            protect_owned: self.protect_owned_enabled(),
+        };
+        // The owners search (vartree.py:4872-4890): get_owners over the
+        // first 20 collisions and every installed package.
+        let owners_found = !scan.collisions.is_empty() && {
+            let vdb = crate::vardb::vdb_path(&self.eroot);
+            let destroot = destroot.to_string_lossy().trim_end_matches('/').to_string();
+            let paths: Vec<String> = scan
+                .collisions
+                .iter()
+                .take(20)
+                .map(|f| format!("{destroot}{f}"))
+                .collect();
+            fresh_installed.iter().any(|(installed_cpv, _)| {
+                let contents = contents_of(&crate::vardb::read_contents_with_prefix(
+                    &vdb,
+                    &self.eprefix,
+                    installed_cpv,
+                ));
+                paths.iter().any(|path| contents.owns(path))
+            })
+        };
+        Ok(collision_outcome(
+            cpv,
+            &scan,
+            &destroot,
+            features,
+            portage_quiet,
+            owners_found,
+        ))
     }
 
     fn add_image_soname_metadata(
@@ -5227,7 +5396,11 @@ impl Session {
     /// wrote ("CLASS message" lines), phases in `EBUILD_PHASES` order, the
     /// classes `PORTAGE_ELOG_CLASSES` names (default "log warn error"). Empty
     /// when `PORTAGE_ELOG_SYSTEM` has no `echo` module.
-    fn collected_elog(&self, env: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    fn collected_elog(
+        &self,
+        env: &BTreeMap<String, String>,
+        merge_messages: &[crate::executor::collision::ElogLine],
+    ) -> Vec<(String, String)> {
         const EBUILD_PHASES: [&str; 18] = [
             "pretend",
             "setup",
@@ -5278,6 +5451,18 @@ impl Session {
         let logging = Path::new(temp).join("logging");
         let mut messages = Vec::new();
         for phase in EBUILD_PHASES {
+            // dblink._elog_process: _merge_logentries(py_logentries,
+            // ebuild_logentries) puts the merge's own messages (all of
+            // phase "preinst") before the ebuild's of that phase
+            // (portage/elog/__init__.py:15-26).
+            if phase == "preinst" {
+                messages.extend(
+                    merge_messages
+                        .iter()
+                        .filter(|(class, _)| classes.iter().any(|wanted| wanted == class))
+                        .map(|(class, message)| (class.to_string(), message.clone())),
+                );
+            }
             let Ok(text) = std::fs::read_to_string(logging.join(phase)) else {
                 continue;
             };
@@ -6073,6 +6258,13 @@ impl Session {
             }) => render_dropped_resume_tasks(self, dropped),
             _ => String::new(),
         };
+        // EbuildPhase._post_phase_exit's writemsg (EbuildPhase.py:485), as
+        // each build fails.
+        if let Ok(report) = &result {
+            for phase in &report.failed_post_phases {
+                stderr.push_str(&format!("!!! post {phase} failed; exiting.\n"));
+            }
+        }
         let failed = result
             .as_ref()
             .map_or(true, |report| report.failed.is_some());
@@ -6260,7 +6452,7 @@ impl Session {
         let total = report.total.max(report.merged.len());
         out.push_str(&self.merged_progress_lines(request, report, total));
         out.push_str(status_display_newline(&request.options, report));
-        out.push_str(&self.render_post_emerge(report));
+        out.push_str(&self.render_post_emerge(request, report));
         out
     }
 
@@ -6270,7 +6462,7 @@ impl Session {
     /// /usr/bin/install-info exists and FEATURES has no noinfo (an info dir
     /// that did not change needs no regeneration), and
     /// chk_updated_cfg_files(EROOT, CONFIG_PROTECT).
-    fn render_post_emerge(&self, report: &MergeReport) -> String {
+    fn render_post_emerge(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = String::new();
         // mod_echo._finalize: print(), "Messages for package ...", then
         // "Log file: ..." when the entry has one, print(), the messages.
@@ -6292,7 +6484,12 @@ impl Session {
             .iter()
             .any(|feature| feature == "noinfo");
         if !noinfo && Path::new("/usr/bin/install-info").exists() && !self.info_dirs_changed() {
-            out.push_str("\n * GNU info directory index is up-to-date.\n");
+            // portage/util/_info_files.py:29-32: writemsg_stdout("\n") and
+            // `if portage.util.noiselimit >= 0: out.einfo(...)`, both hidden
+            // under --quiet.
+            let noise = self.noise_limit(&request.options);
+            noise.writemsg(&mut out, "\n", 0);
+            noise.writemsg(&mut out, " * GNU info directory index is up-to-date.\n", 0);
         }
         out.push_str(&crate::executor::config_protect::updated_config_notice(
             &self.eroot,
@@ -6443,7 +6640,7 @@ impl Session {
                 summary.elog.push(dropped.clone());
             }
         }
-        out.push_str(&self.render_post_emerge(&summary));
+        out.push_str(&self.render_post_emerge(request, &summary));
         // `if len(self._failed_pkgs_all) > 1 or (self._failed_pkgs_all and
         // keep_going)`: the list, on stderr (EOutput.eerror).
         let mut err = String::new();
@@ -6533,7 +6730,7 @@ impl Session {
                 out.push_str(&read_failure_log(log_path));
             }
         }
-        out.push_str(&self.render_post_emerge(report));
+        out.push_str(&self.render_post_emerge(request, report));
         out
     }
 
@@ -6593,7 +6790,7 @@ impl Session {
         {
             out.push_str(&read_failure_log(log_path));
         }
-        out.push_str(&self.render_post_emerge(report));
+        out.push_str(&self.render_post_emerge(request, report));
         out
     }
 
@@ -7413,13 +7610,11 @@ impl Session {
         }
         // adjust_config sets PORTAGE_QUIET=1 for --quiet
         // (_emerge/actions.py:3053-3055); make.conf can set it too.
-        let portage_quiet =
-            request.options.quiet.is_yes() || self.configured_value("PORTAGE_QUIET") == Some("1");
+        let portage_quiet = self.portage_quiet(&request.options);
         // run_action: --quiet sets portage.util.noiselimit = -1 unless
         // PORTAGE_DEBUG=1 resets it (_emerge/actions.py:4178-4203), which
         // hides writemsg_level's default-level messages.
-        let silent =
-            request.options.quiet.is_yes() && self.configured_value("PORTAGE_DEBUG") != Some("1");
+        let silent = self.noise_limit(&request.options).0 < 0;
         let mut finished = Vec::new();
         let mut jobs = Vec::new();
         for (index, repo) in selected.iter().copied().enumerate() {
@@ -9133,8 +9328,7 @@ impl Session {
                             .package_matches_option_atoms(cpv, &request.options.buildpkg_exclude),
                     buildpkgonly,
                     oneshot,
-                    request.options.noconfmem,
-                    request.options.pkg_format.as_deref(),
+                    &request.options,
                     spawner,
                     command_runner,
                     &mut report,
@@ -9311,7 +9505,7 @@ impl Session {
             };
             // portage.elog.elog_process(x.cpv, settings)
             if let Some(environment) = &package_environment {
-                self.record_elog(report, cpv, environment);
+                self.record_elog(report, cpv, environment, &[]);
             }
             if outcome.success {
                 spawner.run_phase(Phase::Clean, &context.environment(Phase::Clean));
@@ -9384,6 +9578,14 @@ impl Session {
         cpv: &str,
         plan: &dyn crate::executor::scheduler::PackagePlan,
     ) {
+        // EbuildPhase._post_phase_exit (EbuildPhase.py:484-487) writes
+        // "!!! post <phase> failed; exiting." when the phase's post-phase
+        // commands fail, before the build's failure is handled.
+        if let Some(phase) =
+            crate::executor::ebuild_sh::failed_post_phase(&plan.phase_context(cpv).dirs.build_dir)
+        {
+            report.failed_post_phases.push(phase);
+        }
         let environment = self.failed_package_environment(request, cpv, plan);
         record_failed_package(
             report,
@@ -9393,7 +9595,7 @@ impl Session {
             environment.as_ref(),
         );
         if let Some(environment) = environment {
-            self.record_elog(report, cpv, &environment);
+            self.record_elog(report, cpv, &environment, &[]);
         }
     }
 
@@ -9412,8 +9614,9 @@ impl Session {
         report: &mut MergeReport,
         cpv: &str,
         environment: &BTreeMap<String, String>,
+        merge_messages: &[crate::executor::collision::ElogLine],
     ) {
-        let messages = self.collected_elog(environment);
+        let messages = self.collected_elog(environment, merge_messages);
         if messages.is_empty() {
             return;
         }
@@ -9683,8 +9886,7 @@ impl Session {
                             .package_matches_option_atoms(&cpv, &request.options.buildpkg_exclude),
                     buildpkgonly,
                     oneshot,
-                    request.options.noconfmem,
-                    request.options.pkg_format.as_deref(),
+                    &request.options,
                     merge_spawner,
                     command_runner,
                     report,
@@ -10196,8 +10398,7 @@ impl Session {
         buildpkg: bool,
         buildpkgonly: bool,
         oneshot: bool,
-        noconfmem: bool,
-        pkg_format: Option<&str>,
+        options: &EmergeOptions,
         spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
         report: &mut MergeReport,
@@ -10205,6 +10406,8 @@ impl Session {
         if !image.is_dir() {
             return Ok(false);
         }
+        let noconfmem = options.noconfmem;
+        let pkg_format = options.pkg_format.as_deref();
         if buildpkg {
             if let Some(format) = pkg_format {
                 crate::session_binpkg::write_binary_package_with_format(
@@ -10220,6 +10423,25 @@ impl Session {
         }
         if buildpkgonly {
             return Ok(true);
+        }
+        // treewalk checks for file collisions before pkg_preinst
+        // (vartree.py:4704-4944, then :4983). Its eerror/ewarn lines go
+        // through _elog: the merge output (" * <line>", shown outside
+        // background mode) and the elog messages of phase "preinst".
+        let merge_messages = match self.file_collision_outcome(
+            cpv,
+            image,
+            &context.use_flags,
+            self.portage_quiet(options),
+        )? {
+            crate::executor::collision::CollisionOutcome::MergedDespite(lines) => lines,
+            // The merge transaction refuses an aborted merge itself.
+            crate::executor::collision::CollisionOutcome::Clean
+            | crate::executor::collision::CollisionOutcome::Abort => Vec::new(),
+        };
+        let console = &mut report.console.entry(cpv.to_string()).or_default().install;
+        for (_, line) in &merge_messages {
+            console.push_str(&format!(" * {line}\n"));
         }
         let preinst = spawner.run_phase(
             crate::executor::Phase::PkgPreinst,
@@ -10291,10 +10513,11 @@ impl Session {
                 context,
                 &[crate::executor::Phase::PkgPostinst],
             ));
-        // elog_process after the merge: the messages the phases logged.
+        // elog_process after the merge: the messages the phases logged,
+        // with treewalk's own.
         if let Some(environment) = self.package_phase_environment(context, self.phase_environment())
         {
-            self.record_elog(report, cpv, &environment);
+            self.record_elog(report, cpv, &environment, &merge_messages);
         }
         if !merged.contents.is_empty()
             && let Err(error) = self.run_post_transaction_hooks(command_runner)
@@ -12130,6 +12353,13 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
     }
     unsupported
 }
+
+/// An installed instance a merge replaces: its cpv, metadata and CONTENTS.
+type ReplacedInstance = (
+    String,
+    crate::dbapi::PackageMetadata,
+    Vec<crate::executor::ContentEntry>,
+);
 
 /// Scheduler._background_mode: builds run in the background (their output
 /// only in the build log) with more than one job (`--jobs` without a count

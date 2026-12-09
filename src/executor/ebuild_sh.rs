@@ -42,6 +42,24 @@ const FAKEROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_BASH_SYNTAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_BASH_SYNTAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
+/// The install QA checks the driver sources from install-qa-check.d, as
+/// Portage ships them in bin/install-qa-check.d (verbatim, so die reports the
+/// check's own file and lines).
+const INSTALL_QA_CHECKS: &[(&str, &str)] =
+    &[("05prefix", include_str!("install-qa-check.d/05prefix"))];
+/// The control file naming a phase whose post-phase commands are running.
+const POST_PHASE_FILE: &str = ".diverge_post_phase";
+
+/// The phase whose post-phase commands (doebuild.py `_post_phase_cmds`, run
+/// by EbuildPhase._ebuild_exit through MiscFunctionsProcess) failed in the
+/// last phase run under `build_dir`, e.g. "install": EbuildPhase._post_phase_exit
+/// (EbuildPhase.py:484-487) then writes `!!! post <phase> failed; exiting.`.
+pub fn failed_post_phase(build_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(build_dir.join(POST_PHASE_FILE)).ok()?;
+    let phase = text.trim();
+    (!phase.is_empty()).then(|| phase.to_string())
+}
+
 /// phase-functions.sh:17-37 `portage_readonly_vars`.
 const PORTAGE_READONLY_VARS: &[&str] = &[
     "D",
@@ -999,35 +1017,78 @@ __diverge_death_hooks() {
 }
 # isolated-functions.sh's __dump_trace: the frames after __qa_call (the
 # ebuild's own calls), each as "<file>, line <n>:  Called <function> <args>".
+# The call stack die reports: bash's FUNCNAME, BASH_SOURCE, BASH_LINENO,
+# BASH_ARGC and BASH_ARGV as die sees them (index 0 is die), into die's local
+# __df, __ds, __dl, __dc and __dv. Inside an install QA check the frames above
+# the check's `source` are misc-functions.sh's, as Portage runs the checks:
+# its main loop runs `${x}` for each of its arguments (MISC_FUNCTIONS_ARGS,
+# the _post_phase_cmds "install_qa_check install_symlink_html_docs
+# install_hooks", misc-functions.sh:16, :756-758), and install_qa_check
+# sources the check at :129. extdebug (isolated-functions.sh:34) keeps the
+# script's arguments as the main frame's BASH_ARGV, last one first.
+__diverge_die_frames() {
+	local n s=-1 count=0
+	__df=( "${FUNCNAME[@]:1}" )
+	__ds=( "${BASH_SOURCE[@]:1}" )
+	__dl=( "${BASH_LINENO[@]:1}" )
+	__dc=( "${BASH_ARGC[@]:1}" )
+	__dv=( "${BASH_ARGV[@]}" )
+	[[ ${__DIVERGE_POST_PHASE:-} == install && -n ${__DIVERGE_QA_CHECK_DIR:-} ]] || return 0
+	for (( n = 0; n < ${#__df[@]}; n++ )); do
+		if [[ ${__df[n]} == source && ${__ds[n]} == "${__DIVERGE_QA_CHECK_DIR}"/* ]]; then
+			s=${n}
+			break
+		fi
+	done
+	(( s >= 0 )) || return 0
+	for (( n = 0; n <= s; n++ )); do
+		(( count += ${__dc[n]:-0} ))
+	done
+	__df=( "${__df[@]:0:s+1}" install_qa_check main )
+	__ds=( "${__ds[@]:0:s+1}" misc-functions.sh misc-functions.sh )
+	__dl=( "${__dl[@]:0:s}" 129 757 0 )
+	__dc=( "${__dc[@]:0:s+1}" 0 3 )
+	__dv=( "${__dv[@]:0:count}" install_hooks install_symlink_html_docs install_qa_check )
+}
+# It reads the frames die collected (__diverge_die_frames) with its own frame
+# and three arguments on top, as bash's arrays show them inside __dump_trace.
 __dump_trace() {
 	local strip=${1:-1} filespacing=$2 linespacing=$3
 	local sourcefile funcname lineno n p j args newarg
+	local -a FUNCNAME_=( "${FUNCNAME[0]}" "${__df[@]}" )
+	local -a BASH_SOURCE_=( "${BASH_SOURCE[0]}" "${__ds[@]}" )
+	local -a BASH_LINENO_=( "${BASH_LINENO[0]}" "${__dl[@]}" )
+	local -a BASH_ARGC_=() BASH_ARGV_=()
+	if (( ${#__dc[@]} )); then
+		BASH_ARGC_=( 3 "${__dc[@]}" )
+		BASH_ARGV_=( "$3" "$2" "$1" "${__dv[@]}" )
+	fi
 
-	(( n = ${#FUNCNAME[@]} - 1 ))
-	(( p = ${#BASH_ARGV[@]} ))
+	(( n = ${#FUNCNAME_[@]} - 1 ))
+	(( p = ${#BASH_ARGV_[@]} ))
 	while (( n > 0 )) ; do
-		[[ "${FUNCNAME[${n}]}" == "__qa_call" ]] && break
-		(( p -= ${BASH_ARGC[${n}]:-0} ))
+		[[ "${FUNCNAME_[${n}]}" == "__qa_call" ]] && break
+		(( p -= ${BASH_ARGC_[${n}]:-0} ))
 		(( n-- ))
 	done
 	if (( n == 0 )) ; then
-		(( n = ${#FUNCNAME[@]} - 1 ))
-		(( p = ${#BASH_ARGV[@]} ))
+		(( n = ${#FUNCNAME_[@]} - 1 ))
+		(( p = ${#BASH_ARGV_[@]} ))
 	fi
 
 	eerror "Call stack:"
 	while (( n > strip )) ; do
-		funcname=${FUNCNAME[${n} - 1]}
-		sourcefile=${BASH_SOURCE[${n}]##*/}
-		lineno=${BASH_LINENO[${n} - 1]}
+		funcname=${FUNCNAME_[${n} - 1]}
+		sourcefile=${BASH_SOURCE_[${n}]##*/}
+		lineno=${BASH_LINENO_[${n} - 1]}
 		# Display function arguments
 		args=
-		if [[ ${#BASH_ARGV[@]} -gt 0 ]]; then
-			for (( j = 1 ; j <= ${BASH_ARGC[${n} - 1]:-0} ; ++j )); do
-				newarg=${BASH_ARGV[$(( p - j - 1 ))]}
+		if [[ ${#BASH_ARGV_[@]} -gt 0 ]]; then
+			for (( j = 1 ; j <= ${BASH_ARGC_[${n} - 1]:-0} ; ++j )); do
+				newarg=${BASH_ARGV_[$(( p - j - 1 ))]}
 				args="${args:+${args} }'${newarg}'"
 			done
-			(( p -= ${BASH_ARGC[${n} - 1]:-0} ))
+			(( p -= ${BASH_ARGC_[${n} - 1]:-0} ))
 		fi
 		eerror "  $(printf "%${filespacing}s" "${sourcefile}"), line $(printf "%${linespacing}s" "${lineno}"):  Called ${funcname}${args:+ ${args}}"
 		(( n-- ))
@@ -1050,15 +1111,17 @@ die() {
 	local IFS=$' \t\n'
 	set +e
 	local n filespacing=0 linespacing=0 sourcefile lineno main_index
-	(( n = ${#FUNCNAME[@]} - 1 ))
+	local -a __df __ds __dl __dc __dv
+	__diverge_die_frames
+	(( n = ${#__df[@]} - 1 ))
 	while (( n > 0 )) ; do
-		[[ "${FUNCNAME[${n}]}" == "__qa_call" ]] && break
+		[[ "${__df[${n}]}" == "__qa_call" ]] && break
 		(( n-- ))
 	done
-	(( n == 0 )) && (( n = ${#FUNCNAME[@]} - 1 ))
+	(( n == 0 )) && (( n = ${#__df[@]} - 1 ))
 	while (( n > 0 )); do
-		sourcefile=${BASH_SOURCE[${n}]} sourcefile=${sourcefile##*/}
-		lineno=${BASH_LINENO[${n}]}
+		sourcefile=${__ds[${n}]} sourcefile=${sourcefile##*/}
+		lineno=${__dl[${n}]}
 		((filespacing < ${#sourcefile})) && filespacing=${#sourcefile}
 		((linespacing < ${#lineno}))     && linespacing=${#lineno}
 		(( n-- ))
@@ -1068,17 +1131,17 @@ die() {
 	eerror "ERROR: ${CATEGORY:-}/${PF:-}::${PORTAGE_REPO_NAME:-} failed${phase_str}:"
 	eerror "  ${*:-(no error message)}"
 	eerror
-	(( main_index = ${#BASH_SOURCE[@]} - 1 ))
-	if [[ ${BASH_SOURCE[main_index]##*/} == ebuild.sh ]]; then
+	(( main_index = ${#__ds[@]} - 1 ))
+	if [[ ${__ds[main_index]##*/} == @(ebuild|misc-functions).sh ]]; then
 		__dump_trace 2 "${filespacing}" "${linespacing}"
-		eerror "  $(printf "%${filespacing}s" "${BASH_SOURCE[1]##*/}"), line $(printf "%${linespacing}s" "${BASH_LINENO[0]}"):  Called die"
+		eerror "  $(printf "%${filespacing}s" "${__ds[1]##*/}"), line $(printf "%${linespacing}s" "${__dl[0]}"):  Called die"
 		eerror "The specific snippet of code:"
 		# The line that called die, with the lines continued into it.
 		sed -n \
-			-e "${BASH_LINENO[0]}{H;g;p;q}" \
+			-e "${__dl[0]}{H;g;p;q}" \
 			-e '/\\$/H' \
 			-e '/[^\]$/{s:^.*$::;h}' \
-			"${BASH_SOURCE[1]}" \
+			"${__ds[1]}" \
 			| sed -e '1d' -e 's:^:RETAIN-LEADING-SPACE:' \
 			| while read -r n ; do eerror "  ${n#RETAIN-LEADING-SPACE}" ; done
 		eerror
@@ -1543,10 +1606,12 @@ __diverge_enable_unprivileged_ownership() {
 __elog_base() {
 	local kind=$1 line log
 	shift
-	[[ -n ${T:-} && -n ${EBUILD_PHASE:-} ]] || return 0
+	# A post phase (misc-functions.sh) runs without EBUILD_PHASE and logs to
+	# ${T}/logging/other (isolated-functions.sh:250).
+	[[ -n ${T:-} && ( -n ${EBUILD_PHASE:-} || -n ${__DIVERGE_POST_PHASE:-} ) ]] || return 0
 	[[ ! -L ${T}/logging ]] || die "ebuild message log directory is a symlink"
 	mkdir -p "${T}/logging" || die "could not create ebuild message log"
-	log=${T}/logging/${EBUILD_PHASE}
+	log=${T}/logging/${EBUILD_PHASE:-other}
 	[[ ! -L ${log} && ! -d ${log} ]] || die "unsafe ebuild message log path"
 	# isolated-functions.sh __elog_base: `IFS=$'\n'; for line in $* ; do`,
 	# so word splitting drops empty lines (a bare `eerror` logs nothing).
@@ -1560,7 +1625,14 @@ elog() { __elog_base LOG "$*"; printf ' * %s\n' "$*" >&2; }
 einfo() { __elog_base INFO "$*"; printf ' * %s\n' "$*" >&2; }
 ewarn() { __elog_base WARN "$*"; printf ' * %s\n' "$*" >&2; }
 eerror() { __elog_base ERROR "$*"; printf ' * %s\n' "$*" >&2; }
-eqawarn() { __elog_base QA "$*"; printf ' * %s\n' "$*" >&2; }
+# isolated-functions.sh:254-262: each line of the message gets its own " * ".
+eqawarn() {
+	__elog_base QA "$*"
+	echo -e "$@" | while read -r ; do
+		echo " * ${REPLY}"
+	done >&2
+	return 0
+}
 declare -i __EBEGIN_EEND_COUNT=0
 ebegin() {
 	__EBEGIN_EEND_COUNT=$((__EBEGIN_EEND_COUNT + 1))
@@ -1731,12 +1803,35 @@ __diverge_install_qa_hooks() {
 		names=( "${names[@]}" ); paths=( "${paths[@]}" )
 	done
 }
+# install_qa_check (misc-functions.sh:77-131) sources each check file from a
+# subshell, with `EPREFIX= ED=${D}` for EAPIs without prefix variables
+# (:79-81); the port bundles the checks it runs as Portage's own files in
+# install-qa-check.d next to this driver (src/executor/install-qa-check.d).
+# isolated-functions.sh:34 runs every phase with `shopt -s extdebug`, so die's
+# call stack carries the frames' arguments; the port turns it on for the
+# check's own frames.
+__diverge_source_install_qa_check() {
+	local name=$1
+	(
+		# bin/eapi.sh ___eapi_has_prefix_variables: every EAPI but 0, 1, 2.
+		if [[ ${EAPI-0} =~ ^(0|1|2)$ ]]; then
+			EPREFIX= ED=${D}
+		fi
+		_IN_INSTALL_QA_CHECK=1
+		set +e
+		shopt -s extdebug
+		source "${__DIVERGE_QA_CHECK_DIR}/${name}" || eerror "Post-install QA check ${name} failed to run"
+	)
+}
 __diverge_builtin_install_qa() {
 	local directory file
 	if [[ -d ${D%/}${D} ]]; then
 		eqawarn "QA Notice: files installed in \${D}/\${D}"
 		die "Aborting due to QA concerns: files installed in \${D}/\${D}"
 	fi
+	# install_qa_check sorts the check names (misc-functions.sh:115-131), so
+	# 05prefix runs right after 05double-D.
+	__diverge_source_install_qa_check 05prefix
 	for directory in etc/app-defaults usr/man usr/info usr/X11R6 usr/doc usr/locale; do
 		[[ ! -d ${__DIVERGE_ED}/${directory} ]] || \
 			eqawarn "QA Notice: deprecated directories: /${directory}"
@@ -1932,6 +2027,56 @@ __diverge_strip_image() {
 		fi
 		[[ -n ${was_writable} ]] || chmod u-w "${file}"
 	done < <(find "${__DIVERGE_ED}" -type f -print0 | LC_ALL=C sort -z)
+}
+# EbuildPhase._ebuild_exit (EbuildPhase.py:442-461) runs a phase's
+# _post_phase_cmds (doebuild.py:2458-2459; for install: install_qa_check,
+# install_symlink_html_docs, install_hooks) as misc-functions.sh through
+# MiscFunctionsProcess, which leaves EBUILD_PHASE unset (MiscFunctionsProcess.py:
+# 51-53), and install_qa_check enters ${D} (misc-functions.sh:83). The port runs
+# them here, with the phase's name in ${DIVERGE_POST_PHASE_FILE} until they
+# succeed, so a failure is reported as _post_phase_exit's.
+__diverge_post_phase() {
+	local __DIVERGE_POST_PHASE=$1 EBUILD_PHASE cwd=${PWD}
+	unset EBUILD_PHASE
+	shift
+	if [[ -n ${DIVERGE_POST_PHASE_FILE:-} ]]; then
+		printf '%s\n' "${__DIVERGE_POST_PHASE}" > "${DIVERGE_POST_PHASE_FILE}" || \
+			die "could not record the post phase"
+	fi
+	# misc-functions.sh:50-75.
+	if [[ $(readlink -f /../ 2>/dev/null) == / ]]; then
+		canonicalize() {
+			readlink -f -- "$@"
+		}
+	else
+		# replacement for "readlink -f" or "realpath"
+		canonicalize() {
+			local f=$1 b n=10 wd=$(pwd)
+			while (( n-- > 0 )); do
+				while [[ ${f: -1} = / && ${#f} -gt 1 ]]; do
+					f=${f%/}
+				done
+				b=${f##*/}
+				cd "${f%"${b}"}" 2>/dev/null || break
+				if [[ ! -L ${b} ]]; then
+					f=$(pwd -P)
+					echo "${f%/}/${b}"
+					cd "${wd}"
+					return 0
+				fi
+				f=$(readlink "${b}")
+			done
+			cd "${wd}"
+			return 1
+		}
+	fi
+	cd "${D}" || die "cd failed"
+	"$@"
+	unset -f canonicalize
+	cd "${cwd}" || die "cd failed"
+	if [[ -n ${DIVERGE_POST_PHASE_FILE:-} ]]; then
+		: > "${DIVERGE_POST_PHASE_FILE}" || die "could not record the post phase"
+	fi
 }
 __diverge_install_postprocess() {
 	if [[ -e ${PORTAGE_BUILDDIR}/.instprepped ]]; then
@@ -3255,6 +3400,100 @@ impl EbuildSpawner {
                 )?;
             }
         }
+        Self::write_install_qa_checks(&directory)?;
+        Ok(path)
+    }
+
+    /// Writes [`INSTALL_QA_CHECKS`] to `<driver directory>/install-qa-check.d`
+    /// (world-readable), where the driver's install_qa_check sources them.
+    fn write_install_qa_checks(driver_directory: &Path) -> Result<(), String> {
+        let directory = driver_directory.join("install-qa-check.d");
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "install QA check directory is not a directory: {}",
+                    directory.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&directory).map_err(|error| {
+                    format!(
+                        "could not create install QA check directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect install QA check directory {}: {error}",
+                    directory.display()
+                ));
+            }
+        }
+        for (name, text) in INSTALL_QA_CHECKS {
+            let path = directory.join(name);
+            Self::remove_control_file(&path, "install QA check")?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| {
+                    format!(
+                        "could not create install QA check {}: {error}",
+                        path.display()
+                    )
+                })?;
+            file.write_all(text.as_bytes()).map_err(|error| {
+                format!(
+                    "could not write install QA check {}: {error}",
+                    path.display()
+                )
+            })?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).map_err(
+                    |error| format!("could not set permissions on {}: {error}", path.display()),
+                )?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).map_err(
+                |error| {
+                    format!(
+                        "could not set permissions on {}: {error}",
+                        directory.display()
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Creates the empty `<PORTAGE_BUILDDIR>/.diverge_post_phase` file. The
+    /// driver writes a phase's name into it while that phase's post-phase
+    /// commands run and empties it when they succeed, so after a failed phase
+    /// it names the post phase that failed (see [`failed_post_phase`]).
+    fn prepare_post_phase_file(
+        build_dir: &Path,
+        privilege: Option<PrivilegeDrop>,
+    ) -> Result<PathBuf, String> {
+        let path = build_dir.join(POST_PHASE_FILE);
+        Self::initialize_control_file(&path, privilege, "post-phase")?;
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| {
+                format!(
+                    "could not reset post-phase file {}: {error}",
+                    path.display()
+                )
+            })?;
         Ok(path)
     }
 
@@ -4444,6 +4683,20 @@ impl EbuildSpawner {
             "DIVERGE_DEATH_HOOK_FILE".to_string(),
             death_hook_file.to_string_lossy().into_owned(),
         );
+        let post_phase_file = match Self::prepare_post_phase_file(&build_dir, execution.privilege) {
+            Ok(path) => path,
+            Err(error) => {
+                return PhaseOutcome {
+                    phase,
+                    success: false,
+                    message: Some(error),
+                };
+            }
+        };
+        phase_env.insert(
+            "DIVERGE_POST_PHASE_FILE".to_string(),
+            post_phase_file.to_string_lossy().into_owned(),
+        );
         let fakeroot = if execution.fakeroot {
             match self.prepare_fakeroot(phase, &phase_env) {
                 Ok(fakeroot) => Some(fakeroot),
@@ -4533,6 +4786,10 @@ while IFS=$' \t\n' read -r _ _ ___diverge_name; do
 	___diverge_helper_functions[${___diverge_name}]=1
 done < <(declare -F)
 __DIVERGE_RUNNING_PHASE=$1
+# The bundled install QA checks live next to this driver.
+__DIVERGE_QA_CHECK_DIR=${BASH_SOURCE[0]%/*}
+[[ ${__DIVERGE_QA_CHECK_DIR} == /* ]] || __DIVERGE_QA_CHECK_DIR=${PWD}/${__DIVERGE_QA_CHECK_DIR}
+__DIVERGE_QA_CHECK_DIR+=/install-qa-check.d
 __diverge_phase_funcs "$EAPI" "$1"
 # The install helpers write under ${ED} (doebuild.py:557-561), which is
 # ${D} before EAPI 3 (bin/ebuild-helpers: ED=${D} without prefix support).
@@ -4671,7 +4928,7 @@ if [[ $1 == src_prepare ]] && (( EAPI >= 6 )) \
 	die "eapply_user (or default) must be called in src_prepare"
 fi
 if [[ $1 == src_install ]]; then
-	__diverge_install_postprocess
+	__diverge_post_phase install __diverge_install_postprocess
 fi
 # phase-functions.sh's __ebuild_main saves the environment after each phase
 # but clean, help, info and nofetch; the spawner filters this dump into
