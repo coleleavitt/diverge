@@ -547,3 +547,96 @@ fn use_change_of_a_sibling_never_added_does_not_stop_backtracking() {
     let (stdout, _) = streams(dir.path(), &args);
     assert_eq!(backtracks(&stdout), "1", "{stdout}");
 }
+
+#[test]
+fn a_missing_dependency_masks_the_parent_not_the_any_of_choice() {
+    // baz-1.5's `=dev-libs/nc-2` is missing: _feedback_missing_dep masks
+    // baz-1.5 (backtracking.py), and the rerun's dep_zapdeps takes
+    // `dev-libs/baz` again, now baz-1, not the || ( ) alternative util.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "dev-libs/foo-1",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", "|| ( dev-libs/baz dev-libs/util )"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/baz-1.5",
+        &[("EAPI", "8"), ("RDEPEND", "=dev-libs/nc-2")],
+    );
+    ebuild(dir.path(), "dev-libs/baz-1", &[("EAPI", "8")]);
+    ebuild(dir.path(), "dev-libs/util-1", &[("EAPI", "8")]);
+
+    let (stdout, _) = streams(dir.path(), &["-p", "dev-libs/foo"]);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+    assert!(stdout.contains("dev-libs/baz-1 "), "{stdout}");
+    assert!(!stdout.contains("dev-libs/util"), "{stdout}");
+}
+
+#[test]
+fn a_missing_dependency_mask_that_undoes_a_slot_conflict_mask_is_dropped() {
+    // The first run's slot conflict on sys-apps/util gives a node masking
+    // util-1 (ebuild and installed) for libpng-3's atoms. Its rerun fails on
+    // libpng-3's `<sys-apps/util-3`; masking libpng-3 there would leave
+    // util-1's slot-conflict entry with every conflict parent masked, so
+    // Backtracker._check_runtime_pkg_mask (backtracking.py) drops that node
+    // and the other conflict node (masking util-3) runs. It fails too, and
+    // get_best_run's root run is shown: no libpng-2 fallback.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "media-libs/libpng-2",
+        &[
+            ("EAPI", "7"),
+            ("IUSE", "ssl"),
+            ("DEPEND", "!>=sys-apps/util-1[X(+)]"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/libpng-3",
+        &[
+            ("EAPI", "7"),
+            (
+                "BDEPEND",
+                ">=sys-apps/util-3 || ( <sys-apps/util-3 <sys-apps/util-1 )",
+            ),
+            ("RDEPEND", ">=sys-apps/util-2:*[doc(+)]"),
+        ],
+    );
+    ebuild(dir.path(), "sys-apps/util-1", &[("EAPI", "8")]);
+    ebuild(dir.path(), "sys-apps/util-3", &[("EAPI", "8")]);
+    installed(
+        dir.path(),
+        "media-libs/libpng-2",
+        &[
+            ("EAPI", "7"),
+            ("IUSE", "ssl"),
+            ("USE", ""),
+            ("DEPEND", "!>=sys-apps/util-1[X(+)]"),
+            ("COUNTER", "2"),
+        ],
+    );
+    installed(
+        dir.path(),
+        "sys-apps/util-1",
+        &[("EAPI", "8"), ("COUNTER", "1")],
+    );
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let request = EmergeRequest::parse(["--oneshot", "media-libs/libpng"]).unwrap();
+    let (outcome, _) = session.resolve_with_mergelist_state(&request);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        vec![
+            "sys-apps/util-3".to_string(),
+            "media-libs/libpng-3".to_string()
+        ]
+    );
+}

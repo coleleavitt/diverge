@@ -587,6 +587,12 @@ pub struct ResolveParams {
     /// (`_autounmask_levels` with allow_use_changes): off for
     /// --autounmask=n or --autounmask-use=n.
     pub autounmask_use_changes: bool,
+    /// Set by the session, whose Backtracker (`Session::portage_backtrack`)
+    /// masks the parent of a missing dependency (`_feedback_missing_dep`)
+    /// and checks each node with `_check_runtime_pkg_mask`: the resolver
+    /// then returns such a failure with its parent instead of masking that
+    /// parent in a pass of its own.
+    pub session_backtracks_missing_deps: bool,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
     /// The `use_overrides` entries recorded while their package was already
     /// in the graph (see [`LateUseChange`]), per cpv.
@@ -698,6 +704,7 @@ impl Default for ResolveParams {
             autounmask_halts_backtrack: false,
             autounmask_backtrack: false,
             autounmask_use_changes: true,
+            session_backtracks_missing_deps: false,
             use_overrides: BTreeMap::new(),
             late_use_changes: BTreeMap::new(),
         }
@@ -767,6 +774,12 @@ impl ResolveParams {
 
     pub fn with_autounmask_use_changes(mut self, enabled: bool) -> Self {
         self.autounmask_use_changes = enabled;
+        self
+    }
+
+    /// Sets [`Self::session_backtracks_missing_deps`].
+    pub fn with_session_backtracks_missing_deps(mut self, enabled: bool) -> Self {
+        self.session_backtracks_missing_deps = enabled;
         self
     }
 
@@ -5978,7 +5991,14 @@ impl<'a> Resolver<'a> {
                     // no backtrack info at all (_add_dep: "Do not backtrack
                     // if only USE have to be changed", depgraph.py:3495-3522),
                     // so no run masks the package an || ( ) choice selected.
+                    //
+                    // A dependency _add_dep recorded with its parent gets
+                    // that parent masked (`_feedback_missing_dep`, below),
+                    // never a retry of the || ( ) choice that selected it:
+                    // the next run's dep_zapdeps picks again without the
+                    // masked version.
                     if may_backtrack(attempt, &trace)
+                        && trace.missing_parent.is_none()
                         && !self.fails_only_on_use_deps(&failure)
                         && retry_or_choice(&trace, &mut rejected_choices)
                     {
@@ -6006,10 +6026,12 @@ impl<'a> Resolver<'a> {
                     // (backtracking.py): it masks exactly `dep.parent`,
                     // whether or not another version can replace it, and the
                     // next run's own failure decides the next step. An
-                    // installed parent's instance is masked by the session
-                    // (`Session::portage_backtrack`).
+                    // installed parent's instance, and every parent under
+                    // `session_backtracks_missing_deps`, is masked by the
+                    // session (`Session::portage_backtrack`).
                     let masked = match &trace.missing_parent {
                         Some(parent) => (!parent.installed
+                            && !self.params.session_backtracks_missing_deps
                             && self.records_missing_dep_mask(&failure)
                             && may_backtrack(attempt, &trace))
                         .then(|| {

@@ -1113,6 +1113,7 @@ impl Session {
                 request.options.autounmask != crate::cli::YesNo::No
                     && request.options.autounmask_use != crate::cli::YesNo::No,
             )
+            .with_session_backtracks_missing_deps(true)
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
             .with_unmasks(unmasks)
