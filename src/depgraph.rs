@@ -1893,6 +1893,10 @@ pub enum ResolverPlanItem {
         blocker: String,
         /// The package whose dependencies hold `blocker`.
         blocker_parent: String,
+        /// The installed package of the uninstall task.
+        uninstalled: String,
+        /// The merge in its slot that replaced the task.
+        replacement: String,
     },
 }
 
@@ -11101,30 +11105,16 @@ impl GraphBuilder<'_> {
             // A child _minimize_children chose (`Dependency.child`) is the
             // package `_add_dep` adds the edge to (depgraph.py:4586-4594);
             // an installed (nomerge) child orders no ebuild.
+            // Without a chosen child, the edge goes to the package
+            // `_select_pkg_highest_available` returns: a graph node of the
+            // atom's slot (`find_existing_node`, depgraph.py:8223-8260),
+            // known once the atom is expanded below, else the highest
+            // visible match.
             let edge_child = match &dependency.child {
                 Some(child) if child.installed => None,
                 Some(child) => Some(child.cpv.clone()),
                 None => self.select_dependency(dependency),
             };
-            if let Some(dep_cpv) = edge_child {
-                let direct_runtime_self = dep_cpv == cpv
-                    && !dependency.priority_kind().is_build()
-                    && dependency.atom.category != "virtual";
-                if !direct_runtime_self {
-                    let satisfied = self.installed_satisfies(&dependency.atom, &dep_cpv);
-                    self.add_edge(
-                        cpv.to_string(),
-                        dep_cpv,
-                        DependencyPriority {
-                            kind: dependency.priority_kind(),
-                            satisfied,
-                            // buildtime_slot_op / runtime_slot_op: `if
-                            // atom.slot_operator == "="` (depgraph.py:4553-4557).
-                            slot_operator: dependency.atom.slot_operator() == Some("="),
-                        },
-                    );
-                }
-            }
             self.expansion_path.push((
                 cpv.to_string(),
                 dependency.atom.clone(),
@@ -11154,6 +11144,31 @@ impl GraphBuilder<'_> {
                 self.deferred = outer;
                 self.note_dependency_failure(cpv, dependency, &failure, false);
                 return Err(failure);
+            }
+            let edge_child = match edge_child {
+                Some(target) if dependency.child.is_none() && !self.selected.contains(&target) => {
+                    self.selected_match(&dependency.atom).or(Some(target))
+                }
+                edge_child => edge_child,
+            };
+            if let Some(dep_cpv) = edge_child {
+                let direct_runtime_self = dep_cpv == cpv
+                    && !dependency.priority_kind().is_build()
+                    && dependency.atom.category != "virtual";
+                if !direct_runtime_self {
+                    let satisfied = self.installed_satisfies(&dependency.atom, &dep_cpv);
+                    self.add_edge(
+                        cpv.to_string(),
+                        dep_cpv,
+                        DependencyPriority {
+                            kind: dependency.priority_kind(),
+                            satisfied,
+                            // buildtime_slot_op / runtime_slot_op: `if
+                            // atom.slot_operator == "="` (depgraph.py:4553-4557).
+                            slot_operator: dependency.atom.slot_operator() == Some("="),
+                        },
+                    );
+                }
             }
             if let Some(child) =
                 self.record_ordering_child(cpv, dependency.priority_kind(), &dependency.atom)
@@ -13274,10 +13289,12 @@ impl GraphBuilder<'_> {
                     // another parent left it in `_unsolvable_blockers`, it is
                     // not a solved blocker (depgraph.py:10376-10377).
                     if let Some(ResolverPlanItem::Uninstall {
+                        cpv,
                         blocker,
                         blocker_parent,
                         ..
                     }) = &tasks[index].item
+                        && let Some(replacement) = &tasks[index].replaced_by
                         && !unsolved.iter().any(|entry| {
                             entry.text == *blocker
                                 && entry.eapi == self.blocker_eapi(blocker_parent)
@@ -13286,6 +13303,8 @@ impl GraphBuilder<'_> {
                         plan.push(ResolverPlanItem::SolvedBlocker {
                             blocker: blocker.clone(),
                             blocker_parent: blocker_parent.clone(),
+                            uninstalled: cpv.clone(),
+                            replacement: replacement.clone(),
                         });
                     }
                 }

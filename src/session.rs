@@ -14012,6 +14012,7 @@ fn tree_blocker_parents(plan: &[ResolverPlanItem], blocker: &str) -> Vec<String>
         | ResolverPlanItem::SolvedBlocker {
             blocker: other,
             blocker_parent,
+            ..
         }) = item
         else {
             continue;
@@ -14110,7 +14111,38 @@ impl TreeGraph {
                 }
             }
         }
-        for (blocker, uninstalled, upgrade) in &graph.upgrade_blockers {
+        // A blocker whose uninstall task the merge in its slot replaced: the
+        // task did not run, so "display Blocker -> Upgrade edges" hangs that
+        // merge under the blocker (output_helpers.py:389-398), which hangs
+        // under its parents like any task's blocker (:381-388).
+        let solved: Vec<(String, String, String)> = plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::SolvedBlocker {
+                    blocker,
+                    uninstalled,
+                    replacement,
+                    ..
+                } => Some((blocker.clone(), uninstalled.clone(), replacement.clone())),
+                _ => None,
+            })
+            .collect();
+        for (blocker, uninstalled, _) in &solved {
+            let blocker_node = TreeNode::Blocker(blocker.clone());
+            for parent in tree_blocker_parents(plan, blocker) {
+                if parent != *uninstalled {
+                    add(
+                        &mut parents,
+                        &mut order,
+                        blocker_node.clone(),
+                        TreeNode::Package(parent),
+                    );
+                }
+            }
+        }
+        let upgrade_blockers: Vec<&(String, String, String)> =
+            graph.upgrade_blockers.iter().chain(&solved).collect();
+        for &(blocker, uninstalled, upgrade) in &upgrade_blockers {
             let blocker = TreeNode::Blocker(blocker.clone());
             parents.entry(blocker.clone()).or_insert_with(|| {
                 order.push(blocker.clone());
@@ -14157,7 +14189,7 @@ impl TreeGraph {
                     .push(node.clone());
             }
         }
-        for (blocker, _, upgrade) in &graph.upgrade_blockers {
+        for (blocker, _, upgrade) in upgrade_blockers {
             let list = children
                 .entry(TreeNode::Blocker(blocker.clone()))
                 .or_default();
@@ -14576,6 +14608,7 @@ impl MergeListDisplay {
                 ResolverPlanItem::SolvedBlocker {
                     blocker,
                     blocker_parent,
+                    ..
                 } => {
                     self.satisfied_blocker_line(out, blocker, blocker_parent, options, 0);
                 }
