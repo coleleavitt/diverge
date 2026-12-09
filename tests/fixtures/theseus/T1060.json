@@ -1,0 +1,26 @@
+[
+  {
+    "thread": "T1060",
+    "root_cause": "When an argument atom (typed or from a set) matched a package.provided entry, the port treated it as satisfied but never printed the warning that display_problems builds from _pprovided_args. So its stderr was missing the \"WARNING: A requested package will not be merged because it is listed in package.provided\" block (depgraph.py:11348-11391).",
+    "case": {
+      "kind": "host",
+      "args": [
+        "-p",
+        "--oneshot",
+        "llvm-core/llvm"
+      ]
+    }
+  },
+  {
+    "thread": "T1060",
+    "root_cause": "When an argument atom (typed or from a set) matched a package.provided entry, the port treated it as satisfied but never printed the warning that display_problems builds from _pprovided_args. So its stderr was missing the \"WARNING: A requested package will not be merged because it is listed in package.provided\" block (depgraph.py:11348-11391).",
+    "case": {
+      "kind": "host",
+      "args": [
+        "-p",
+        "--oneshot",
+        "dev-lang/rust"
+      ]
+    }
+  }
+]

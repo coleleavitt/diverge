@@ -4542,7 +4542,7 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
-    fn package_provided_satisfies(&self, atom: &Atom) -> bool {
+    pub(crate) fn package_provided_satisfies(&self, atom: &Atom) -> bool {
         if atom.blocker.is_some() || self.params.package_provided.is_empty() {
             return false;
         }
