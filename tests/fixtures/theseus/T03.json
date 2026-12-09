@@ -215,5 +215,131 @@
         "net-misc/top"
       ]
     }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --with-test-deps the port merged a key's test? ( ) reduction into that key's plain string with the key's own priority, so an installed (built) argument's missing test dependency in DEPEND was dropped as an optional build-time dep (the run resolved, or failed later on a blocker with a merge list), while Portage's _add_pkg_deps adds the test reduction as its own string before the plain one with runtime_post priority (depgraph.py:4328-4365), which is not optional, so the run fails with no merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/T )"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "RDEPEND": "!dev-libs/X"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "USE": "",
+          "DEPEND": "test? ( dev-libs/T )"
+        },
+        "dev-libs/X-1": {
+          "EAPI": "5"
+        }
+      },
+      "world": [
+        "dev-libs/A",
+        "dev-libs/X"
+      ],
+      "user_config": {},
+      "args": [
+        "--with-test-deps",
+        "-uD",
+        "dev-libs/B",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --with-test-deps the port merged a key's test? ( ) reduction into that key's plain string with the key's own priority, so an installed (built) argument's missing test dependency in DEPEND was dropped as an optional build-time dep (the run resolved, or failed later on a blocker with a merge list), while Portage's _add_pkg_deps adds the test reduction as its own string before the plain one with runtime_post priority (depgraph.py:4328-4365), which is not optional, so the run fails with no merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/T )"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "USE": "",
+          "DEPEND": "test? ( dev-libs/T )"
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--with-test-deps",
+        "-uD",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --with-test-deps the port merged a key's test? ( ) reduction into that key's plain string with the key's own priority, so an installed (built) argument's missing test dependency in DEPEND was dropped as an optional build-time dep (the run resolved, or failed later on a blocker with a merge list), while Portage's _add_pkg_deps adds the test reduction as its own string before the plain one with runtime_post priority (depgraph.py:4328-4365), which is not optional, so the run fails with no merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/T ) dev-libs/M"
+        },
+        "dev-libs/T-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/A"
+        },
+        "dev-libs/M-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--with-test-deps",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "With --with-test-deps the port merged a key's test? ( ) reduction into that key's plain string with the key's own priority, so an installed (built) argument's missing test dependency in DEPEND was dropped as an optional build-time dep (the run resolved, or failed later on a blocker with a merge list), while Portage's _add_pkg_deps adds the test reduction as its own string before the plain one with runtime_post priority (depgraph.py:4328-4365), which is not optional, so the run fails with no merge list.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/T ) dev-libs/missing"
+        },
+        "dev-libs/A-0": {
+          "EAPI": "5"
+        },
+        "dev-libs/T-1": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "--with-test-deps",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

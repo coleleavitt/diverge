@@ -2527,7 +2527,7 @@ type DependencyParts = (Vec<DependencyAtom>, Vec<StringDisjunctions>);
 /// collects them.
 #[derive(Debug, Clone)]
 struct StringDisjunctions {
-    kind: DependencyKind,
+    string: DepString,
     /// The index of the string's first group among all of the package's
     /// groups (the `ChoiceKey` index of `resolve_or_choices`).
     first_choice: usize,
@@ -2601,6 +2601,51 @@ struct DependencyAtom {
     disjunctive: bool,
     /// The package `_minimize_children` chose (`minimize_packages`).
     child: Option<PackageInstance>,
+    /// The atom came from the `--with-test-deps` reduction of its string
+    /// (the `use_reduce` call that adds the test flag to `uselist` and takes
+    /// it as `subset`, depgraph.py:4334-4342), which `_add_pkg_deps` adds as a dependency
+    /// string of its own, just before the plain string of the same key, with
+    /// `self._priority(cross=..., runtime_post=True)` (depgraph.py:4344-4365).
+    test: bool,
+}
+
+/// One dependency string `_add_pkg_deps` hands to `_add_pkg_dep_string`:
+/// the key it was read from and whether it is that key's `--with-test-deps`
+/// string (depgraph.py:4310-4418).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DepString {
+    kind: DependencyKind,
+    test: bool,
+}
+
+impl DepString {
+    /// Position in `_add_pkg_deps`: the keys in RDEPEND, PDEPEND, DEPEND,
+    /// BDEPEND order, and within a key the test string first (it is added
+    /// before `dep_string` is reduced, depgraph.py:4328-4374).
+    fn add_order(self) -> (u8, bool) {
+        (self.kind.portage_add_order(), !self.test)
+    }
+}
+
+impl DependencyAtom {
+    fn string(&self) -> DepString {
+        DepString {
+            kind: self.kind,
+            test: self.test,
+        }
+    }
+
+    /// The kind whose `DepPriority` the atom's edge gets. A test string's
+    /// priority is `runtime_post` only (depgraph.py:4349-4351, 4359-4361),
+    /// neither buildtime nor optional, the priority a PDEPEND atom gets
+    /// (depgraph.py:4281-4285).
+    fn priority_kind(&self) -> DependencyKind {
+        if self.test {
+            DependencyKind::Pdepend
+        } else {
+            self.kind
+        }
+    }
 }
 
 /// The dep_zapdeps (portage/dep/dep_check.py) bins of an `|| ( )` choice
@@ -7437,15 +7482,16 @@ fn token_accepted(token: &str, policy: &[String]) -> Result<bool, String> {
     Ok(accepted)
 }
 
-/// The dependency strings (kinds) of `dep_atoms`, in first-seen order.
-fn dependency_kinds(dep_atoms: &[DependencyAtom]) -> Vec<DependencyKind> {
-    let mut kinds: Vec<DependencyKind> = Vec::new();
+/// The dependency strings of `dep_atoms`, in `_add_pkg_deps` order.
+fn dependency_strings(dep_atoms: &[DependencyAtom]) -> Vec<DepString> {
+    let mut strings: Vec<DepString> = Vec::new();
     for dependency in dep_atoms {
-        if !kinds.contains(&dependency.kind) {
-            kinds.push(dependency.kind);
+        if !strings.contains(&dependency.string()) {
+            strings.push(dependency.string());
         }
     }
-    kinds
+    strings.sort_by_key(|string| string.add_order());
+    strings
 }
 
 fn dependency_depth(cpv: &str, depth: usize) -> usize {
@@ -7982,10 +8028,10 @@ impl GraphBuilder<'_> {
         dependencies: Vec<DependencyAtom>,
         depth: usize,
     ) -> Vec<DependencyAtom> {
-        let mut kinds: Vec<DependencyKind> = Vec::new();
+        let mut strings: Vec<DepString> = Vec::new();
         for dependency in &dependencies {
-            if !kinds.contains(&dependency.kind) {
-                kinds.push(dependency.kind);
+            if !strings.contains(&dependency.string()) {
+                strings.push(dependency.string());
             }
         }
         let mut dependencies = dependencies;
@@ -7994,11 +8040,11 @@ impl GraphBuilder<'_> {
         if parent.installed && self.replace_installed.contains(&parent.cpv) {
             return dependencies;
         }
-        for kind in kinds {
+        for string in strings {
             let indices: Vec<usize> = (0..dependencies.len())
                 .filter(|index| {
                     let dependency = &dependencies[*index];
-                    dependency.kind == kind && dependency.blocker.is_none()
+                    dependency.string() == string && dependency.blocker.is_none()
                 })
                 .collect();
             if indices.len() < 2 {
@@ -8646,27 +8692,31 @@ impl GraphBuilder<'_> {
         // pops one entry (_pop_disjunction: _dep_disjunctive_stack.pop()) and
         // then drains _dep_stack, so the BDEPEND groups are chosen, and the
         // packages they pull in walked, before the RDEPEND groups are chosen.
+        // A key's --with-test-deps string is queued on its own, before the
+        // key's plain string (depgraph.py:4344-4354, 4397-4402).
         let group_count: usize = disjunctions.iter().map(|string| string.choices.len()).sum();
-        let mut kinds: Vec<DependencyKind> = disjunctions
+        let mut strings: Vec<DepString> = disjunctions
             .iter()
-            .map(|string| string.kind)
-            .chain(virtual_atoms.iter().map(|dependency| dependency.kind))
+            .map(|string| string.string)
+            .chain(virtual_atoms.iter().map(DependencyAtom::string))
             .collect();
-        kinds.sort_by_key(|kind| kind.portage_add_order());
-        kinds.dedup();
-        for kind in kinds {
-            let (choices, first_choice) =
-                match disjunctions.iter().position(|string| string.kind == kind) {
-                    Some(index) => {
-                        let string = disjunctions.swap_remove(index);
-                        (string.choices, string.first_choice)
-                    }
-                    None => (Vec::new(), group_count),
-                };
+        strings.sort_by_key(|string| string.add_order());
+        strings.dedup();
+        for dep_string in strings {
+            let (choices, first_choice) = match disjunctions
+                .iter()
+                .position(|string| string.string == dep_string)
+            {
+                Some(index) => {
+                    let string = disjunctions.swap_remove(index);
+                    (string.choices, string.first_choice)
+                }
+                None => (Vec::new(), group_count),
+            };
             let string_virtual_atoms;
             (string_virtual_atoms, virtual_atoms) = virtual_atoms
                 .into_iter()
-                .partition(|dependency| dependency.kind == kind);
+                .partition(|dependency| dependency.string() == dep_string);
             self.disjunctions.push(PendingDisjunction {
                 owner: owner.to_string(),
                 installed,
@@ -8795,7 +8845,7 @@ impl GraphBuilder<'_> {
                 }
                 continue;
             }
-            if dependency.kind.is_build()
+            if dependency.priority_kind().is_build()
                 && self.installed_self_bootstrap_satisfies(
                     cpv,
                     &dependency.atom,
@@ -8807,7 +8857,7 @@ impl GraphBuilder<'_> {
             // Record an edge: the dependency package must precede this one.
             if let Some(dep_cpv) = self.select_dependency(dependency) {
                 let direct_runtime_self = dep_cpv == cpv
-                    && !dependency.kind.is_build()
+                    && !dependency.priority_kind().is_build()
                     && dependency.atom.category != "virtual";
                 if !direct_runtime_self {
                     let satisfied = self.installed_satisfies(&dependency.atom, &dep_cpv);
@@ -8815,7 +8865,7 @@ impl GraphBuilder<'_> {
                         cpv.to_string(),
                         dep_cpv,
                         DependencyPriority {
-                            kind: dependency.kind,
+                            kind: dependency.priority_kind(),
                             satisfied,
                             // buildtime_slot_op / runtime_slot_op: `if
                             // atom.slot_operator == "="` (depgraph.py:4553-4557).
@@ -8855,11 +8905,15 @@ impl GraphBuilder<'_> {
                 self.note_dependency_failure(cpv, dependency, &failure, false);
                 return Err(failure);
             }
-            if let Some(child) = self.record_ordering_child(cpv, dependency.kind, &dependency.atom)
+            if let Some(child) =
+                self.record_ordering_child(cpv, dependency.priority_kind(), &dependency.atom)
                 && dependency.disjunctive
             {
-                self.disjunctive_children
-                    .insert((cpv.to_string(), dependency.kind, child));
+                self.disjunctive_children.insert((
+                    cpv.to_string(),
+                    dependency.priority_kind(),
+                    child,
+                ));
             }
         }
         self.deferred = outer;
@@ -8985,22 +9039,22 @@ impl GraphBuilder<'_> {
         &self,
         dep_atoms: Vec<DependencyAtom>,
     ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
-        let mut kinds = dependency_kinds(&dep_atoms);
         // `_add_pkg_deps` adds a package's dependency strings in the order
-        // RDEPEND, PDEPEND, DEPEND, BDEPEND and stops at the first string that
-        // has a missing atom, so a USE change an RDEPEND atom needs is
-        // recorded before a missing DEPEND atom ends the run.
+        // RDEPEND, PDEPEND, DEPEND, BDEPEND (each key's test string first)
+        // and stops at the first string that has a missing atom, so a USE
+        // change an RDEPEND atom needs is recorded before a missing DEPEND
+        // atom ends the run.
         //
         // The || ( ) choices are not part of this order: `_add_pkg_dep_string`
         // queues them (`_queue_disjunctive_deps`, see drain_disjunctions) and
         // `_pop_disjunction` resolves them once the plain atoms are in the
         // graph, so a DEPEND atom's package can satisfy an RDEPEND choice.
-        kinds.sort_by_key(|kind| kind.portage_add_order());
-        self.minimize_children(&dep_atoms, kinds)
+        let strings = dependency_strings(&dep_atoms);
+        self.minimize_children(&dep_atoms, strings)
     }
 
     /// `depgraph._minimize_children` over each dependency string (the atoms
-    /// of one kind), the strings taken in `kinds` order up to the first one
+    /// of one `DepString`), the strings taken in `strings` order up to the first one
     /// with a missing atom: the atoms Portage acts on before that failure
     /// come first, then the atoms that select a package. Also returns the
     /// packages `_select_package` picked before the first missing atom (every
@@ -9009,7 +9063,7 @@ impl GraphBuilder<'_> {
     fn minimize_children(
         &self,
         dep_atoms: &[DependencyAtom],
-        kinds: Vec<DependencyKind>,
+        strings: Vec<DepString>,
     ) -> (Vec<DependencyAtom>, Vec<ProbedSelection>) {
         // `_add_pkg_deps` calls `_add_pkg_dep_string` for each string in
         // turn, and `_add_dep` only adds a selected child to the graph and
@@ -9034,10 +9088,10 @@ impl GraphBuilder<'_> {
         let mut unreached = Vec::new();
         let mut probed = Vec::new();
         let mut missing_seen = false;
-        for kind in kinds {
+        for dep_string in strings {
             let string: Vec<&DependencyAtom> = dep_atoms
                 .iter()
-                .filter(|dependency| dependency.kind == kind)
+                .filter(|dependency| dependency.string() == dep_string)
                 .collect();
             if missing_seen {
                 unreached.extend(string.into_iter().cloned());
@@ -9318,13 +9372,21 @@ impl GraphBuilder<'_> {
         // optional dependency nothing can satisfy ("This is an unnecessary
         // build-time dep") instead of failing on it. Neither can fail the
         // parent, so they are left out before ordering.
+        //
+        // A --with-test-deps string read from DEPEND/BDEPEND is skipped with
+        // its key when the key was emptied (`if not dep_string: continue`,
+        // depgraph.py:4311-4312, after `edepend["DEPEND"] = ""`,
+        // :4258-4262), but otherwise it is added with
+        // `self._priority(cross=..., runtime_post=True)` (:4356-4365), which
+        // is not optional, so an unsatisfiable test dependency fails the
+        // parent like a runtime one.
         let dependencies: Vec<DependencyAtom> = dependencies
             .into_iter()
             .filter(|dependency| {
                 dependency.blocker.is_some()
                     || !dependency.kind.is_build()
                     || (self.resolver.params.built_build_deps
-                        && self.dependency_selectable(dependency))
+                        && (dependency.test || self.dependency_selectable(dependency)))
             })
             .collect();
         // _add_pkg_deps walks an installed parent's dependency strings
@@ -9333,9 +9395,8 @@ impl GraphBuilder<'_> {
         // so which atom fails the parent (and which USE changes come before
         // it) is decided in that order, and the selected children are pushed
         // on _dep_stack in it.
-        let mut kinds = dependency_kinds(&dependencies);
-        kinds.sort_by_key(|kind| kind.portage_add_order());
-        let (dependencies, probed) = self.minimize_children(&dependencies, kinds);
+        let strings = dependency_strings(&dependencies);
+        let (dependencies, probed) = self.minimize_children(&dependencies, strings);
         self.record_probed(probed);
         let dependencies = self.minimize_packages(
             &PackageInstance {
@@ -9382,12 +9443,17 @@ impl GraphBuilder<'_> {
                 self.note_dependency_failure(&installed_cpv, dependency, &failure, true);
                 return Err(failure);
             }
-            if let Some(child) =
-                self.record_ordering_child(&installed_cpv, dependency.kind, &dependency.atom)
-                && dependency.disjunctive
+            if let Some(child) = self.record_ordering_child(
+                &installed_cpv,
+                dependency.priority_kind(),
+                &dependency.atom,
+            ) && dependency.disjunctive
             {
-                self.disjunctive_children
-                    .insert((installed_cpv.clone(), dependency.kind, child));
+                self.disjunctive_children.insert((
+                    installed_cpv.clone(),
+                    dependency.priority_kind(),
+                    child,
+                ));
             }
         }
         self.deferred = outer;
@@ -9879,6 +9945,13 @@ impl GraphBuilder<'_> {
         let mut atoms = Vec::new();
         let mut disjunctions: Vec<StringDisjunctions> = Vec::new();
         let mut group_count = 0;
+        let mut test_use_list = use_list.clone();
+        test_use_list.extend_from_slice(&test_subset);
+        let test_options = UseReduceOptions {
+            uselist: &test_use_list,
+            subset: Some(&test_subset),
+            ..UseReduceOptions::default()
+        };
         for key in &self.resolver.params.dep_keys {
             let Some(kind) = DependencyKind::from_key(key) else {
                 continue;
@@ -9892,78 +9965,102 @@ impl GraphBuilder<'_> {
             if dep_str.trim().is_empty() {
                 continue;
             }
-            let mut key_atoms = Vec::new();
-            let mut key_choices = Vec::new();
-            if include_test_deps {
-                let mut test_use_list = use_list.clone();
-                test_use_list.push("test");
-                let test_options = UseReduceOptions {
-                    uselist: &test_use_list,
-                    subset: Some(&test_subset),
-                    ..UseReduceOptions::default()
-                };
-                let reduced = use_reduce(dep_str, &test_options)
-                    .map_err(|err| ResolveFailure::InvalidDependency(err.to_string()))?;
-                self.collect_atoms(&reduced, &mut key_atoms, &mut key_choices)?;
-            }
-            let reduced = use_reduce(dep_str, &options)
-                .map_err(|err| ResolveFailure::InvalidDependency(err.to_string()))?;
-            self.collect_atoms(&reduced, &mut key_atoms, &mut key_choices)?;
-            let key_required_iuse: Vec<(BTreeSet<String>, String)> = key_atoms
-                .iter()
-                .map(|(atom, _)| (atom_required_iuse(atom), atom_to_request(atom)))
-                .collect();
-            bind_parent_use_deps(&mut key_atoms, selected_use)?;
-            atoms.extend(key_atoms.into_iter().zip(key_required_iuse).map(
-                |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
-                    disjunctive: atom.category == "virtual",
-                    atom,
-                    unevaluated,
-                    blocker,
-                    kind,
-                    required_iuse,
-                    child: None,
-                },
-            ));
-            let mut string_choices = Vec::new();
-            for mut branches in key_choices {
-                let mut bound_branches = Vec::new();
-                for mut branch in branches.drain(..) {
-                    let required_iuse: Vec<(BTreeSet<String>, String)> = branch
-                        .iter()
-                        .map(|(atom, _)| (atom_required_iuse(atom), atom_to_request(atom)))
-                        .collect();
-                    bind_parent_use_deps(&mut branch, selected_use)?;
-                    bound_branches.push(
-                        branch
-                            .into_iter()
-                            .zip(required_iuse)
-                            .map(
-                                |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
-                                    atom,
-                                    unevaluated,
-                                    blocker,
-                                    kind,
-                                    required_iuse,
-                                    disjunctive: true,
-                                    child: None,
-                                },
-                            )
-                            .collect(),
-                    );
-                }
-                string_choices.push(bound_branches);
-            }
-            if !string_choices.is_empty() {
-                disjunctions.push(StringDisjunctions {
-                    kind,
-                    first_choice: group_count,
-                    choices: string_choices,
-                });
-                group_count += disjunctions.last().map_or(0, |string| string.choices.len());
+            // `_add_pkg_deps` adds the test string (when with_test_deps) and
+            // then the plain string, each through its own
+            // `_add_pkg_dep_string` (depgraph.py:4328-4418).
+            let test_pass = include_test_deps.then_some((true, &test_options));
+            for (test, reduce_options) in test_pass.into_iter().chain([(false, &options)]) {
+                self.collect_string_parts(
+                    dep_str,
+                    DepString { kind, test },
+                    reduce_options,
+                    selected_use,
+                    &mut atoms,
+                    &mut disjunctions,
+                    &mut group_count,
+                )?;
             }
         }
         Ok((atoms, disjunctions))
+    }
+
+    /// One dependency string of `compute_dependency_parts`: `dep_str`
+    /// reduced with `reduce_options`, its plain atoms appended to `atoms` and
+    /// its `|| ( )` groups, when it has any, to `disjunctions` as one
+    /// `StringDisjunctions` numbered from `group_count`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_string_parts(
+        &self,
+        dep_str: &str,
+        string: DepString,
+        reduce_options: &UseReduceOptions<'_>,
+        selected_use: &BTreeSet<String>,
+        atoms: &mut Vec<DependencyAtom>,
+        disjunctions: &mut Vec<StringDisjunctions>,
+        group_count: &mut usize,
+    ) -> Result<(), ResolveFailure> {
+        let DepString { kind, test } = string;
+        let mut key_atoms = Vec::new();
+        let mut key_choices = Vec::new();
+        let reduced = use_reduce(dep_str, reduce_options)
+            .map_err(|err| ResolveFailure::InvalidDependency(err.to_string()))?;
+        self.collect_atoms(&reduced, &mut key_atoms, &mut key_choices)?;
+        let key_required_iuse: Vec<(BTreeSet<String>, String)> = key_atoms
+            .iter()
+            .map(|(atom, _)| (atom_required_iuse(atom), atom_to_request(atom)))
+            .collect();
+        bind_parent_use_deps(&mut key_atoms, selected_use)?;
+        atoms.extend(key_atoms.into_iter().zip(key_required_iuse).map(
+            |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
+                disjunctive: atom.category == "virtual",
+                atom,
+                unevaluated,
+                blocker,
+                kind,
+                required_iuse,
+                child: None,
+                test,
+            },
+        ));
+        let mut string_choices = Vec::new();
+        for mut branches in key_choices {
+            let mut bound_branches = Vec::new();
+            for mut branch in branches.drain(..) {
+                let required_iuse: Vec<(BTreeSet<String>, String)> = branch
+                    .iter()
+                    .map(|(atom, _)| (atom_required_iuse(atom), atom_to_request(atom)))
+                    .collect();
+                bind_parent_use_deps(&mut branch, selected_use)?;
+                bound_branches.push(
+                    branch
+                        .into_iter()
+                        .zip(required_iuse)
+                        .map(
+                            |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
+                                atom,
+                                unevaluated,
+                                blocker,
+                                kind,
+                                required_iuse,
+                                disjunctive: true,
+                                child: None,
+                                test,
+                            },
+                        )
+                        .collect(),
+                );
+            }
+            string_choices.push(bound_branches);
+        }
+        if !string_choices.is_empty() {
+            *group_count += string_choices.len();
+            disjunctions.push(StringDisjunctions {
+                string,
+                first_choice: *group_count - string_choices.len(),
+                choices: string_choices,
+            });
+        }
+        Ok(())
     }
 
     /// Walks a reduced dependency structure, pushing plain atoms into `out` and
