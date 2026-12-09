@@ -37,7 +37,7 @@ fn merge_cpvs(plan: &[ResolverPlanItem]) -> Vec<&str> {
     plan.iter()
         .filter_map(|item| match item {
             ResolverPlanItem::Merge(item) => Some(item.cpv.as_str()),
-            ResolverPlanItem::Uninstall { .. } => None,
+            ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. } => None,
         })
         .collect()
 }
@@ -46,7 +46,7 @@ fn uninstall_cpvs(plan: &[ResolverPlanItem]) -> BTreeSet<&str> {
     plan.iter()
         .filter_map(|item| match item {
             ResolverPlanItem::Uninstall { cpv, .. } => Some(cpv.as_str()),
-            ResolverPlanItem::Merge(_) => None,
+            ResolverPlanItem::Merge(_) | ResolverPlanItem::SolvedBlocker { .. } => None,
         })
         .collect()
 }
