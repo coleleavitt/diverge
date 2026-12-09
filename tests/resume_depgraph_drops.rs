@@ -104,6 +104,17 @@ fn dropped(cpv: &str, atoms: &[&str]) -> DroppedResumeTask {
 /// resume_depgraph: beta needs the skipped gamma, so it is dropped; alpha
 /// needs beta (pulled in through _parent_atoms), so it is dropped too; the
 /// unrelated delta still merges.
+/// Replaces the wall-clock figure in "Dependency resolution took N s" (it is
+/// 0.01 s instead of 0.00 s on a loaded machine), as the parity harness does.
+fn normalize_timing(stdout: &str) -> String {
+    let Some(start) = stdout.find("took ") else {
+        return stdout.to_string();
+    };
+    let rest = &stdout[start + 5..];
+    let end = rest.find(" s").unwrap();
+    format!("{}took ?{}", &stdout[..start], &rest[end..])
+}
+
 #[test]
 fn skipfirst_drops_every_package_that_needed_the_skipped_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -251,7 +262,7 @@ fn skipfirst_pretend_reports_the_dropped_tasks_on_stderr() {
     );
     assert_eq!(lines[5], "");
     assert!(
-        stdout.contains("Dependency resolution took 0.00 s.\n\n"),
+        normalize_timing(&stdout).contains("Dependency resolution took ? s.\n\n"),
         "{stdout}"
     );
     assert!(!stdout.contains("backtrack"), "{stdout}");
@@ -353,8 +364,8 @@ fn an_installed_parent_missing_the_skipped_package_stops_a_deep_resume() {
 
     assert_eq!(status, Some(1), "{stdout}{stderr}");
     assert_eq!(
-        stdout,
-        "Calculating dependencies ... done!\nDependency resolution took 0.00 s.\n\n"
+        normalize_timing(&stdout),
+        "Calculating dependencies ... done!\nDependency resolution took ? s.\n\n"
     );
     let lines: Vec<&str> = stderr.lines().collect();
     assert_eq!(
