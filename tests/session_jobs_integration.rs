@@ -239,7 +239,9 @@ fn failed_line(root: &Path, log_path: Option<&Path>) -> String {
 // <CATEGORY>:<PF>:<logid time>.log with a ${T}/build.log symlink to it;
 // _failed_pkg_msg names it, Scheduler.merge prints it in background mode, the
 // die report adds the bug #412865 symlink line and mod_echo's summary adds
-// "Log file: ...".
+// "Log file: ...". Background mode here comes from --quiet-build=y: --jobs
+// above 1 alone leaves a one-task merge list in the foreground
+// (Scheduler._background_mode, Scheduler.py:547-549).
 #[cfg(unix)]
 #[test]
 fn failed_build_names_and_prints_the_log_kept_in_port_logdir() {
@@ -256,7 +258,7 @@ fn failed_build_names_and_prints_the_log_kept_in_port_logdir() {
         ),
     );
 
-    let (stdout, status) = run_failing_build(root.path(), &["--jobs=2", "app-misc/brk"]);
+    let (stdout, status) = run_failing_build(root.path(), &["--quiet-build=y", "app-misc/brk"]);
 
     assert_eq!(status, Some(1), "{stdout}");
     let kept: Vec<_> = fs::read_dir(&logdir)
@@ -344,8 +346,10 @@ fn failed_build_prints_a_compressed_log_decompressed() {
 
 // _locate_failure_log returns None for a missing (or empty) log, so
 // _failed_pkg_msg prints no ", Log file:" and Scheduler.merge dumps nothing;
-// fail-clean removed ${T} with the log. Outside background mode (no --jobs
-// above 1, --quiet or --quiet-build=y) the log is named but not dumped.
+// fail-clean removed ${T} with the log. Outside background mode (no --quiet
+// or --quiet-build=y, and --jobs above 1 only for a merge list of two or
+// more tasks, Scheduler._background_mode, Scheduler.py:547-549) the log is
+// named but not dumped.
 #[cfg(unix)]
 #[test]
 fn failed_build_without_a_log_names_none_and_prints_none() {
@@ -354,15 +358,23 @@ fn failed_build_without_a_log_names_none_and_prints_none() {
         .unwrap_or_else(|error| error.into_inner());
     let root = setup_die_tree("FEATURES=\"fail-clean\"\n");
 
-    let (stdout, status) = run_failing_build(root.path(), &["--jobs=2", "app-misc/brk"]);
+    let (stdout, status) = run_failing_build(root.path(), &["--quiet-build=y", "app-misc/brk"]);
 
     assert_eq!(status, Some(1), "{stdout}");
     assert!(stdout.contains(&failed_line(root.path(), None)), "{stdout}");
     assert!(!stdout.contains("Log file:"), "{stdout}");
     assert!(!stdout.contains(" * Package:"), "{stdout}");
 
+    for args in [&["app-misc/brk"][..], &["--jobs=2", "app-misc/brk"][..]] {
+        failed_build_in_the_foreground(args);
+    }
+}
+
+/// A failed build outside background mode: the log is named, not dumped,
+/// and the phases' output went to stdout as they ran.
+fn failed_build_in_the_foreground(args: &[&str]) {
     let root = setup_die_tree("");
-    let (stdout, status) = run_failing_build(root.path(), &["app-misc/brk"]);
+    let (stdout, status) = run_failing_build(root.path(), args);
     let log_path = root
         .path()
         .join("var/tmp/portage/app-misc/brk-1/temp/build.log");

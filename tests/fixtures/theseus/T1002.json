@@ -1,0 +1,66 @@
+[
+  {
+    "thread": "T1002",
+    "root_cause": "A real merge with nothing to merge (e.g. `--quiet-build=y --update cat/pkg` with cat/pkg current) printed only the resolution preamble, while emerge's Scheduler still shows its non-quiet job status display on the empty list and JobStatusDisplay.reset then writes a final newline; conversely the nomerge-favorites path always printed that newline, and --jobs>1 counted as background mode even for a merge list of at most one task.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "--quiet-build=y",
+        "--update",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T1002",
+    "root_cause": "A real merge with nothing to merge (e.g. `--quiet-build=y --update cat/pkg` with cat/pkg current) printed only the resolution preamble, while emerge's Scheduler still shows its non-quiet job status display on the empty list and JobStatusDisplay.reset then writes a final newline; conversely the nomerge-favorites path always printed that newline, and --jobs>1 counted as background mode even for a merge list of at most one task.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--noreplace",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T1002",
+    "root_cause": "A real merge with nothing to merge (e.g. `--quiet-build=y --update cat/pkg` with cat/pkg current) printed only the resolution preamble, while emerge's Scheduler still shows its non-quiet job status display on the empty list and JobStatusDisplay.reset then writes a final newline; conversely the nomerge-favorites path always printed that newline, and --jobs>1 counted as background mode even for a merge list of at most one task.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--jobs=2",
+        "--noreplace",
+        "dev-libs/a"
+      ]
+    }
+  }
+]

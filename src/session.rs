@@ -163,6 +163,10 @@ pub struct MergeReport {
     pub remaining: Vec<String>,
     /// The packages the merge list holds (the `n` of "(i of n)").
     pub total: usize,
+    /// The length of the merge list Scheduler.merge was given, when
+    /// _background_mode reads `len(self._mergelist)` (Scheduler.py:547),
+    /// before --keep-going drops failed pkg_pretend tasks.
+    pub scheduled: usize,
     /// The resolution's backtrack count and time, for the preamble Portage
     /// prints before merging (`Dependency resolution took ...`).
     pub backtracked: usize,
@@ -5812,9 +5816,14 @@ impl Session {
             // (actions.py:347-363), so it stays None, action_build's
             // `if mergecount == 0: retval = os.EX_OK` (:912-913) does not
             // apply, and Scheduler.merge (:918-931) runs on the empty merge
-            // list, printing nothing of its own. What is left on stdout is
-            // the resolution preamble (backtrack_depgraph's spinner notice
-            // and _show_resolution_report, depgraph.py:12343-12351).
+            // list. What is left on stdout is the resolution preamble
+            // (backtrack_depgraph's spinner notice and _show_resolution_report,
+            // depgraph.py:12343-12351), then the job status display's
+            // newline: even with no tasks, _main_loop's _schedule reaches
+            // `self._status_display.display()` (Scheduler.py:2287), and
+            // _main_loop_cleanup's reset() (:1990) writes the newline once
+            // the display was shown (JobStatusDisplay.py:180-182), which
+            // happens whenever the display is not quiet.
             Ok(report)
                 if report.failed.is_none()
                     && report.merged.is_empty()
@@ -5823,7 +5832,9 @@ impl Session {
                     && report.packaged.is_empty()
                     && !merge_list_displayed_before_merge(&request.options) =>
             {
-                merge_preamble(request, report)
+                let mut out = merge_preamble(request, report);
+                out.push_str(status_display_newline(&request.options, report));
+                out
             }
             // Without --keep-going the Scheduler stops at the first failure,
             // so everything merged came before it.
@@ -5888,8 +5899,12 @@ impl Session {
         total: usize,
     ) -> String {
         let repo = self.package_repo(cpv);
-        let mut out = status_msg(request, &format!("Emerging ({n} of {total}) {cpv}::{repo}"));
-        if !scheduler_background(&request.options)
+        let mut out = status_msg(
+            request,
+            report,
+            &format!("Emerging ({n} of {total}) {cpv}::{repo}"),
+        );
+        if !scheduler_background(&request.options, report)
             && let Some(console) = report.console.get(cpv)
         {
             out.push_str(&console.build);
@@ -5912,9 +5927,10 @@ impl Session {
         let repo = self.package_repo(cpv);
         let mut out = status_msg(
             request,
+            report,
             &format!("Installing ({n} of {total}) {cpv}::{repo}"),
         );
-        if !scheduler_background(&request.options)
+        if !scheduler_background(&request.options, report)
             && let Some(console) = report.console.get(cpv)
         {
             out.push_str(&console.install);
@@ -5926,11 +5942,13 @@ impl Session {
         {
             out.push_str(&status_msg(
                 request,
+                report,
                 &format!("Recording {atom} in \"world\" favorites file..."),
             ));
         }
         out.push_str(&status_msg(
             request,
+            report,
             &format!("Completed ({n} of {total}) {cpv}::{repo}"),
         ));
         out
@@ -5958,15 +5976,16 @@ impl Session {
             ));
         }
         if report.merged.is_empty() {
-            // Nothing merged: only the job status display's last newline.
-            out.push('\n');
+            // Nothing merged: only the job status display's last newline,
+            // which a quiet display never writes (status_display_newline).
+            out.push_str(status_display_newline(&request.options, report));
             return out;
         }
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
         out.push_str(&self.merged_progress_lines(request, report, total));
-        out.push_str(status_display_newline(&request.options));
+        out.push_str(status_display_newline(&request.options, report));
         out.push_str(&self.render_post_emerge(report));
         out
     }
@@ -6026,7 +6045,7 @@ impl Session {
         report: &MergeReport,
     ) -> (String, String) {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let params = self.resolve_params(request);
         let mut remaining = report.merge_order.clone();
@@ -6055,11 +6074,15 @@ impl Session {
                 log_path,
             );
             for line in message.lines() {
-                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                out.push_str(&status_msg(
+                    request,
+                    report,
+                    line.trim_start_matches(">>> "),
+                ));
             }
             failed_all.push((cpv.clone(), log_path.map(Path::to_path_buf)));
             // The job status display ends the pass with a newline.
-            out.push_str(status_display_newline(&request.options));
+            out.push_str(status_display_newline(&request.options, report));
             pass_open = false;
             // "if not mergelist: break"
             if remaining.is_empty() {
@@ -6119,11 +6142,11 @@ impl Session {
             }
         }
         if pass_open {
-            out.push_str(status_display_newline(&request.options));
+            out.push_str(status_display_newline(&request.options, report));
         }
         // Scheduler.merge: with one failed package in background mode, its
         // whole log (:1541-1578).
-        if scheduler_background(&request.options)
+        if scheduler_background(&request.options, report)
             && let [(_, Some(log_path))] = failed_all.as_slice()
             && request.options.quiet_fail != crate::cli::YesNo::Yes
         {
@@ -6192,7 +6215,7 @@ impl Session {
     /// failed package's elog messages.
     fn render_merge_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
         out.push_str(&self.merged_progress_lines(request, report, total));
@@ -6211,9 +6234,13 @@ impl Session {
                 log_path,
             );
             for line in message.lines() {
-                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                out.push_str(&status_msg(
+                    request,
+                    report,
+                    line.trim_start_matches(">>> "),
+                ));
             }
-            out.push_str(status_display_newline(&request.options));
+            out.push_str(status_display_newline(&request.options, report));
             // Scheduler.merge, with one failed package in background mode:
             //
             //     log_path = self._locate_failure_log(failed_pkg)
@@ -6226,7 +6253,7 @@ impl Session {
             //             writemsg_level(line, noiselevel=-1)
             //
             // (writemsg_level below logging.WARNING writes to stdout.)
-            if scheduler_background(&request.options)
+            if scheduler_background(&request.options, report)
                 && let Some(log_path) = log_path
             {
                 out.push_str(&read_failure_log(log_path));
@@ -6245,6 +6272,7 @@ impl Session {
         for result in &report.pretended {
             out.push_str(&status_msg(
                 request,
+                report,
                 &format!("Running pre-merge checks for {}", result.cpv),
             ));
             out.push_str(&result.output);
@@ -6257,7 +6285,11 @@ impl Session {
                     locate_failure_log(log.as_deref()),
                 );
                 for line in message.lines() {
-                    out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                    out.push_str(&status_msg(
+                        request,
+                        report,
+                        line.trim_start_matches(">>> "),
+                    ));
                 }
             }
         }
@@ -6273,14 +6305,14 @@ impl Session {
     /// newline precedes the log.
     fn render_pretend_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let failed: Vec<&PretendResult> = report
             .pretended
             .iter()
             .filter(|result| result.failed.is_some())
             .collect();
-        if scheduler_background(&request.options)
+        if scheduler_background(&request.options, report)
             && let [result] = failed.as_slice()
             && let Some(log_path) =
                 locate_failure_log(result.failed.as_ref().and_then(Option::as_deref))
@@ -8376,6 +8408,8 @@ impl Session {
             return Err(SessionError::Config(format!("resolution failed: {err}")));
         }
         let mergelist = resolver_plan_merges(&resolver_plan);
+        // Scheduler's _mergelist holds the uninstall tasks too.
+        let scheduled = resolver_plan.len();
         // On --resume, action_build hands the Scheduler
         // mtimedb["resume"]["favorites"], whose atoms (_args_set) decide
         // which merged packages go into the world file.
@@ -8628,6 +8662,7 @@ impl Session {
         report.failed_log = pretend.failed_log;
         report.elog = pretend.elog;
         report.total = mergelist.len();
+        report.scheduled = scheduled;
         report.merge_order = mergelist.clone();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
@@ -11796,12 +11831,32 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
 /// only in the build log) with more than one job (`--jobs` without a count
 /// is unlimited), `--quiet` or `--quiet-build=y`, unless an option in
 /// _opts_no_background (--pretend, --fetchonly, --fetch-all-uri) is given.
-fn scheduler_background(options: &EmergeOptions) -> bool {
-    (options.jobs.is_some_and(|jobs| jobs > 1)
-        || options.jobs_auto.is_yes()
-        || options.quiet.is_yes()
-        || options.quiet_build.is_yes())
+/// Parallel jobs alone do not make it background for a merge list of at
+/// most one task (Scheduler.py:504-508, 547-549):
+///
+/// ```python
+/// parallel_jobs = self._max_jobs is True or self._max_jobs > 1
+/// quiet = "--quiet" in self.myopts or self.myopts.get("--quiet-build") == "y"
+/// background = (parallel_jobs or quiet) and not bool(...)
+/// if background:
+///     interactive_tasks = self._get_interactive_tasks()
+///     if interactive_tasks:
+///         background = False
+///         ...
+///     elif len(self._mergelist) <= 1 and not quiet:
+///         self._set_max_jobs(1)
+///         background = False
+/// ```
+///
+/// The interactive_tasks branch (PROPERTIES=interactive) is not ported.
+/// Scheduler.merge decides this once, before _merge (:1379), with the
+/// merge list it was given (`MergeReport::scheduled`).
+fn scheduler_background(options: &EmergeOptions, report: &MergeReport) -> bool {
+    let parallel_jobs = options.jobs.is_some_and(|jobs| jobs > 1) || options.jobs_auto.is_yes();
+    let quiet = options.quiet.is_yes() || options.quiet_build.is_yes();
+    (parallel_jobs || quiet)
         && !(options.pretend || options.fetchonly || options.fetch_all_uri)
+        && !(report.scheduled <= 1 && !quiet)
 }
 
 /// The newline JobStatusDisplay.reset writes when the Scheduler ends
@@ -11811,8 +11866,9 @@ fn scheduler_background(options: &EmergeOptions) -> bool {
 /// display is quiet (:218-219), and Scheduler._background_mode makes it
 /// quiet outside background mode or under --quiet without --verbose
 /// (Scheduler.py:551-553).
-fn status_display_newline(options: &EmergeOptions) -> &'static str {
-    let quiet = !scheduler_background(options) || (options.quiet.is_yes() && !options.verbose);
+fn status_display_newline(options: &EmergeOptions, report: &MergeReport) -> &'static str {
+    let quiet =
+        !scheduler_background(options, report) || (options.quiet.is_yes() && !options.verbose);
     if quiet { "" } else { "\n" }
 }
 
@@ -11842,8 +11898,8 @@ fn locate_failure_log(build_log: Option<&Path>) -> Option<&Path> {
 /// Scheduler._status_msg as the status display prints a message: ">>> " and
 /// a newline, after an empty line outside background mode
 /// (Scheduler.py:2604-2617: `if not self._background: writemsg_level("\n")`).
-fn status_msg(request: &EmergeRequest, msg: &str) -> String {
-    let newline = if scheduler_background(&request.options) {
+fn status_msg(request: &EmergeRequest, report: &MergeReport, msg: &str) -> String {
+    let newline = if scheduler_background(&request.options, report) {
         ""
     } else {
         "\n"
@@ -16680,6 +16736,66 @@ mod misspell_tests {
         assert_eq!(
             unsatisfied_target_cp("qur"),
             Some((None, "qur".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod scheduler_background_tests {
+    use super::{MergeReport, scheduler_background, status_display_newline};
+    use crate::cli::{EmergeOptions, YesNo};
+
+    fn report(scheduled: usize) -> MergeReport {
+        MergeReport {
+            scheduled,
+            ..MergeReport::default()
+        }
+    }
+
+    // Scheduler._background_mode (Scheduler.py:504-508, 547-553): parallel
+    // jobs alone stay in the foreground for a merge list of at most one
+    // task; --quiet-build=y and --quiet are background whatever its length.
+    #[test]
+    fn parallel_jobs_need_two_tasks() {
+        let jobs = EmergeOptions {
+            jobs: Some(2),
+            ..EmergeOptions::default()
+        };
+        assert!(!scheduler_background(&jobs, &report(0)));
+        assert!(!scheduler_background(&jobs, &report(1)));
+        assert!(scheduler_background(&jobs, &report(2)));
+        let quiet_build = EmergeOptions {
+            jobs: Some(2),
+            quiet_build: YesNo::Yes,
+            ..EmergeOptions::default()
+        };
+        assert!(scheduler_background(&quiet_build, &report(0)));
+        assert!(!scheduler_background(&EmergeOptions::default(), &report(2)));
+    }
+
+    // JobStatusDisplay.reset writes its newline only once a non-quiet display
+    // was shown (JobStatusDisplay.py:180-182), even for an empty merge list,
+    // whose Scheduler._schedule_tasks still calls display() (Scheduler.py:2287).
+    #[test]
+    fn empty_merge_list_newline() {
+        let quiet_build = EmergeOptions {
+            quiet_build: YesNo::Yes,
+            ..EmergeOptions::default()
+        };
+        assert_eq!(status_display_newline(&quiet_build, &report(0)), "\n");
+        let quiet = EmergeOptions {
+            quiet: YesNo::Yes,
+            ..EmergeOptions::default()
+        };
+        assert_eq!(status_display_newline(&quiet, &report(0)), "");
+        let jobs = EmergeOptions {
+            jobs: Some(2),
+            ..EmergeOptions::default()
+        };
+        assert_eq!(status_display_newline(&jobs, &report(0)), "");
+        assert_eq!(
+            status_display_newline(&EmergeOptions::default(), &report(0)),
+            ""
         );
     }
 }
