@@ -558,8 +558,9 @@ pub struct ResolveParams {
     /// `@profile`). The package each one puts in the graph, and everything
     /// it needs, cannot be uninstalled to resolve a blocker. In the order
     /// `_complete_graph` adds them: @system, @selected, @profile, each
-    /// sorted.
-    pub protected_atoms: Vec<String>,
+    /// sorted. Each atom comes with the name (without the `@`) of the
+    /// nested set whose `SetArg` is its parent there.
+    pub protected_atoms: Vec<(String, String)>,
     /// Atoms of `@system` (`root_config.sets["system"]`): an installed
     /// package any of them matches is never uninstalled to resolve a blocker.
     pub system_atoms: Vec<String>,
@@ -611,6 +612,35 @@ pub struct ResolveParams {
     /// The `use_overrides` entries recorded while their package was already
     /// in the graph (see [`LateUseChange`]), per cpv.
     late_use_changes: BTreeMap<String, LateUseChange>,
+    /// The backtrack node's `BacktrackParameter.circular_dependency`, which
+    /// `depgraph.__init__` makes `_dynamic_config._circular_dependency`
+    /// (depgraph.py:705): what this resolution's first run starts from.
+    circular_dependency: CircularDependency,
+}
+
+/// A `_serialize_tasks` graph node as a key of `circular_dependency`:
+/// Portage keys it by Package, so the ebuild selected for merge and the
+/// installed (nomerge) instance of one cpv are different nodes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CircularNode {
+    pub cpv: String,
+    pub installed: bool,
+}
+
+/// `circular_dependency` (backtracking.py:23, depgraph.py:10299-10317): for
+/// each node of a cycle `_serialize_tasks` could not break, the cycle members
+/// recorded as its `circular_child`.
+pub type CircularDependency = BTreeMap<CircularNode, BTreeSet<CircularNode>>;
+
+/// `Backtracker._feedback_config`'s `circular_dependency` change
+/// (backtracking.py:218-222): `para.circular_dependency.setdefault(pkg,
+/// set()).update(circular_children)`.
+pub fn merge_circular_dependency(into: &mut CircularDependency, recorded: &CircularDependency) {
+    for (node, children) in recorded {
+        into.entry(node.clone())
+            .or_default()
+            .extend(children.iter().cloned());
+    }
 }
 
 /// An autounmask USE change `_pkg_use_enabled` recorded for a package that
@@ -724,6 +754,7 @@ impl Default for ResolveParams {
             session_backtracks_missing_deps: false,
             use_overrides: BTreeMap::new(),
             late_use_changes: BTreeMap::new(),
+            circular_dependency: CircularDependency::new(),
         }
     }
 }
@@ -739,6 +770,13 @@ impl ResolveParams {
                     .map(|(flag, enabled)| (flag.clone(), *enabled)),
             );
         }
+        self
+    }
+
+    /// Starts the resolution from a backtrack node's `circular_dependency`
+    /// parameter (depgraph.py:705).
+    pub fn with_circular_dependency(mut self, circular: &CircularDependency) -> Self {
+        self.circular_dependency.clone_from(circular);
         self
     }
 
@@ -1048,12 +1086,26 @@ impl ResolveParams {
         self
     }
 
-    pub fn with_protected_atoms<I, S>(mut self, atoms: I) -> Self
+    /// Sets the required-set atoms, all of them members of `@selected`.
+    pub fn with_protected_atoms<I, S>(self, atoms: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.protected_atoms = atoms.into_iter().map(Into::into).collect();
+        self.with_required_set_atoms(
+            atoms
+                .into_iter()
+                .map(|atom| ("selected".to_string(), atom.into())),
+        )
+    }
+
+    /// Sets the required-set atoms as `(set name, atom)` pairs, in the
+    /// order `_complete_graph` adds them (see `protected_atoms`).
+    pub fn with_required_set_atoms<I>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        self.protected_atoms = atoms.into_iter().collect();
         self
     }
 
@@ -1260,6 +1312,30 @@ impl ResolveParams {
         declared
     }
 
+    /// `pkg.use.enabled` of a built (installed or binary) package, which
+    /// `depgraph._pkg_use_enabled` returns as is for `pkg.built`
+    /// (depgraph.py:7707-7708): Package._init_use (Package.py:732-744) keeps
+    /// the recorded USE flags `iuse.is_valid_flag` accepts. From EAPI 5 on
+    /// (iuse_effective), dbapi._iuse_implicit_cnstr counts every recorded
+    /// flag as implicit IUSE for a built package (dbapi/__init__.py:261-278),
+    /// so all of them stay, even flags outside IUSE; before it, only IUSE and
+    /// the implicit IUSE ([`Self::valid_iuse_flags`]) do.
+    pub(crate) fn built_use_enabled(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> BTreeSet<String> {
+        if eapi_supports_iuse_effective(metadata.eapi.as_deref().unwrap_or("0")) {
+            return metadata.use_enabled.iter().cloned().collect();
+        }
+        let valid = self.valid_iuse_flags(metadata);
+        metadata
+            .use_enabled
+            .iter()
+            .filter(|flag| valid.contains(flag.as_str()))
+            .cloned()
+            .collect()
+    }
+
     /// Portage `Package._validate_deps`, as `get_masking_status` reports it
     /// (`for msg_type, msgs in pkg.invalid.items(): for msg in msgs:
     /// "invalid: %s" % msg`): every `Package._invalid_metadata` entry, grouped
@@ -1324,20 +1400,26 @@ impl ResolveParams {
                 message: format!("SLOT: invalid value: '{slot}'"),
             });
         }
-        // Portage eapi.py: iuse_defaults is false only for EAPI 0, so a
-        // `+flag`/`-flag` IUSE token there makes the ebuild invalid. Checked
-        // with emerge: such an ebuild is reported with this reason alone.
-        if eapi == "0"
+        // Package.__init__ (_emerge/Package.py:168-173): `if (self.iuse.enabled
+        // or self.iuse.disabled) and not eapi_attrs.iuse_defaults: if not
+        // self.installed: self._invalid_metadata("EAPI.incompatible", ...)`.
+        // eapi.py:305 iuse_defaults is `eapi >= Eapi("1")`, so only EAPI 0
+        // lacks it, and an installed package is never marked.
+        if !installed
+            && eapi == "0"
             && metadata.raw("IUSE").is_some_and(|iuse| {
                 iuse.split_whitespace()
                     .any(|token| token.starts_with(['+', '-']))
             })
         {
             init_invalid.push(InvalidMetadata {
-                category: "IUSE.invalid",
+                category: "EAPI.incompatible",
                 message: "IUSE contains defaults, but EAPI doesn't allow them".to_string(),
             });
         }
+        // The `invalid` property (Package.py:227-232) runs _validate_deps
+        // only while `self._invalid is None`, so an entry recorded by
+        // __init__ leaves every other check unrun.
         if !init_invalid.is_empty() {
             return init_invalid;
         }
@@ -1391,18 +1473,25 @@ impl ResolveParams {
                 }
                 Err(error) => error,
             };
-            // _metadata_exception: qacat is "dependency.syntax" for a key
-            // ending in DEPEND (every key here), k + ".syntax" otherwise.
-            if error.errors.is_empty() {
-                recorded.push(InvalidMetadata {
-                    category: "dependency.syntax",
-                    message: format!("{key}: {}", error.message),
-                });
-            } else {
-                recorded.extend(error.errors.into_iter().map(|error| InvalidMetadata {
-                    category: error.category,
-                    message: format!("{key}: {}", error.message),
-                }));
+            record_metadata_exception(&mut recorded, installed, key, "dependency.syntax", error);
+        }
+        // Package._validate_deps (Package.py:377-386): `for k in
+        // self._use_conditional_misc_keys` (LICENSE, PROPERTIES, RESTRICT),
+        // `use_reduce(v, eapi=dep_eapi, matchall=True,
+        // is_valid_flag=dep_valid_flag)` with no token_class, and an error
+        // goes through `_metadata_exception(k, e)` (qacat k + ".syntax").
+        let misc_options = UseReduceOptions {
+            matchall: true,
+            is_valid_flag: (!installed).then_some(&is_valid_flag as &dyn Fn(&str) -> bool),
+            eapi: Some(dep_eapi),
+            ..UseReduceOptions::default()
+        };
+        for (key, qacat) in USE_CONDITIONAL_MISC_KEYS {
+            let Some(expression) = metadata.raw(key).filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            if let Err(error) = use_reduce_checked(expression, &misc_options) {
+                record_metadata_exception(&mut recorded, installed, key, qacat, error);
             }
         }
         // Package._validate_deps: an unbuilt package's REQUIRED_USE needs an
@@ -1429,6 +1518,10 @@ impl ResolveParams {
                 });
             }
         }
+        // Package._validate_deps' SRC_URI check (Package.py:402-415) starts
+        // with `v = self._metadata.get(k); if v:`, and the depgraph builds
+        // every Package from `Package.metadata_keys` (Package.py:83-111),
+        // which has no SRC_URI, so that check never sees a value there.
         // Package.invalid is a dict of lists: one entry per category, in the
         // order each category was first recorded.
         let mut grouped: Vec<InvalidMetadata> = Vec::with_capacity(recorded.len());
@@ -1782,6 +1875,12 @@ pub struct ResolveOutcome {
     /// (Portage's `_needed_p_mask_changes`). Non-empty only when the
     /// `allow_package_masks` autounmask levels are enabled and used.
     pub p_mask_changes: Vec<String>,
+    /// The merges a `force_reinstall` argument matches (`Display` marks
+    /// them "r", output.py:813-817).
+    pub force_reinstall: BTreeSet<String>,
+    /// `_forced_rebuilds` (`_compute_abi_rebuild_info`), which
+    /// `_show_abi_rebuild_info` prints.
+    pub forced_rebuilds: Vec<ForcedRebuild>,
 }
 
 /// A typed resolver plan plus its legacy [`ResolveOutcome`] projection.
@@ -1837,6 +1936,11 @@ pub struct ResolvePlanOutcome {
     /// of Portage's backtracker (a counted backtrack, and a missed update
     /// `_show_missed_update_unsatisfied_dep` may report).
     pub missing_dep_masks: Vec<(String, String)>,
+    /// For a success: what `_solve_non_slot_operator_slot_conflicts`
+    /// recorded in `_conflict_missed_update` for the conflict packages it
+    /// removed (the shared-version pins of [`Resolver::resolve_core`] stand
+    /// for that in-run solution), in the order it recorded them.
+    pub conflict_missed_updates: Vec<crate::slot_conflict::ConflictMissedUpdate>,
     /// Whether the run this outcome comes from recorded an autounmask change
     /// (`depgraph.need_config_change` -> `_have_autounmask_changes`), so
     /// `_backtrack_depgraph` stops after it unless --autounmask-backtrack=y
@@ -1866,9 +1970,30 @@ pub struct ResolvePlanOutcome {
     /// reports, which `display_problems` explains
     /// (`_show_slot_collision_notice`). None without a conflict.
     pub conflict_graph: Option<crate::slot_conflict::ConflictGraph>,
-    /// The `_slot_operator_trigger_reinstalls` backtracks this resolution
-    /// took (counted in `_backtrack_depgraph`'s `backtracked`).
-    pub trigger_reinstall_steps: usize,
+    /// The `_feedback_config` backtracks this resolution took, each counted
+    /// in `_backtrack_depgraph`'s `backtracked` (`elif
+    /// mydepgraph.need_restart(): backtracked += 1`, depgraph.py:12414-12416):
+    /// the `_slot_operator_trigger_reinstalls` reruns and the
+    /// circular_dependency restarts (depgraph.py:10319-10322).
+    pub config_steps: usize,
+    /// The `circular_dependency` this resolution ended with: the parameter
+    /// it started from (ResolveParams) plus every cycle a run fed back
+    /// (`Backtracker._feedback_config`, backtracking.py:218-222). The
+    /// backtrack nodes created from this outcome's run copy it.
+    pub circular_dependency: CircularDependency,
+    /// The run this outcome reports failed in `_serialize_tasks` on a cycle
+    /// it could not break, so it set `_circular_deps_for_display`
+    /// (depgraph.py:10293-10294): `need_display_problems` holds and
+    /// `_backtrack_depgraph` shows this run instead of get_best_run's
+    /// (depgraph.py:12420, 11827-11836).
+    pub circular_deps_for_display: bool,
+    /// For a run shown as it is because of `circular_deps_for_display`: the
+    /// mask steps (_feedback_missing_dep, _feedback_slot_conflict) this
+    /// resolution took on the way to it that `missing_dep_masks` does not
+    /// list, each counted in `backtracked`.
+    /// Zero otherwise: a failure the session backtracks from is the best
+    /// run's, and the session's Backtracker takes and counts the masks.
+    pub mask_steps: usize,
     /// For a failure: the ebuilds the failed run's graph held, with their
     /// (parent, atom) pairs and whether their dependencies were added. A USE
     /// change the session records for one of them is a [`LateUseChange`].
@@ -2092,6 +2217,8 @@ impl ResolvePlanOutcome {
                 error: None,
                 unstable_keywords: Vec::new(),
                 p_mask_changes: Vec::new(),
+                force_reinstall: BTreeSet::new(),
+                forced_rebuilds: Vec::new(),
             },
             plan,
             missing_parent: None,
@@ -2101,13 +2228,17 @@ impl ResolvePlanOutcome {
             selected_by_run: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
+            conflict_missed_updates: Vec::new(),
             autounmask_change_recorded: false,
             masked_installed: Vec::new(),
             masked_installed_complete: Vec::new(),
             display_graph: DisplayGraph::default(),
             slot_conflict: Vec::new(),
             conflict_graph: None,
-            trigger_reinstall_steps: 0,
+            config_steps: 0,
+            circular_dependency: CircularDependency::new(),
+            circular_deps_for_display: false,
+            mask_steps: 0,
             graph_packages: Vec::new(),
             use_change_chains: BTreeMap::new(),
             blocked: None,
@@ -2121,6 +2252,8 @@ impl ResolvePlanOutcome {
                 error: Some(failure),
                 unstable_keywords: Vec::new(),
                 p_mask_changes: Vec::new(),
+                force_reinstall: BTreeSet::new(),
+                forced_rebuilds: Vec::new(),
             },
             plan: Vec::new(),
             missing_parent: None,
@@ -2130,13 +2263,17 @@ impl ResolvePlanOutcome {
             selected_by_run: Vec::new(),
             use_changes_recorded: UseChanges::new(),
             missing_dep_masks: Vec::new(),
+            conflict_missed_updates: Vec::new(),
             autounmask_change_recorded: false,
             masked_installed: Vec::new(),
             masked_installed_complete: Vec::new(),
             display_graph: DisplayGraph::default(),
             slot_conflict: Vec::new(),
             conflict_graph: None,
-            trigger_reinstall_steps: 0,
+            config_steps: 0,
+            circular_dependency: CircularDependency::new(),
+            circular_deps_for_display: false,
+            mask_steps: 0,
             graph_packages: Vec::new(),
             use_change_chains: BTreeMap::new(),
             blocked: None,
@@ -2623,15 +2760,34 @@ impl ResolverCache {
     }
 }
 
+/// `arg.force_reinstall`: only the internal sets `_gen_reinstall_sets`
+/// yields have it (`SetArg(..., force_reinstall=True, internal=True)`).
+fn is_force_reinstall(argument: &ArgumentParent) -> bool {
+    matches!(argument, ArgumentParent::Set(name) if name == AUTO_REPLACE_INSTALLED_SET)
+}
+
+/// The internal set `_gen_reinstall_sets` makes of
+/// `slot_operator_replace_installed` (depgraph.py:5479-5480).
+pub(crate) const AUTO_REPLACE_INSTALLED_SET: &str = "__auto_slot_operator_replace_installed__";
+
 pub struct Resolver<'a> {
     available: &'a PackageDb,
     installed: &'a PackageDb,
-    /// The installed packages without the backtracker's runtime_pkg_mask:
-    /// `runtime_pkg_mask` only skips a package in
-    /// `_select_pkg_highest_available_imp` (depgraph.py:7910-7912), while
-    /// `_select_pkg_from_installed` (:8561-8603) matches the whole vardb.
+    /// The whole installed db (`vartree.dbapi`), runtime-masked packages
+    /// included. `installed` leaves out the packages `runtime_pkg_mask`
+    /// masks, which `_select_pkg_highest_available_imp` skips
+    /// (depgraph.py:7910); `_complete_graph` does not select through it:
+    /// `vardb.match_pkgs(dep.atom)` (:8806) and `_select_pkg_from_graph`
+    /// over the package tracker, which holds every installed package
+    /// (:8538-8603), see masked ones too.
     vardb: &'a PackageDb,
     params: ResolveParams,
+    /// The atoms of this pass's `@__auto_slot_operator_replace_installed__`
+    /// SetArg (`_gen_reinstall_sets`, depgraph.py:5473-5498): the
+    /// `slot_operator_replace_installed` backtrack parameter, sorted as
+    /// `_resolve` takes them (`sorted(arg.pset.getAtoms(), key=str)`). The
+    /// set is a `force_reinstall` argument.
+    auto_replace_atoms: RefCell<Vec<Atom>>,
     /// Per-package answers shared with the other resolvers of the same
     /// resolution (see [`ResolverCache`]).
     cache: ResolverCache,
@@ -2920,10 +3076,29 @@ struct SearchTrace {
     /// no selectable rebuild: in Portage that parent keeps the installed
     /// child in the graph, a slot conflict with the new one.
     slot_operator_conflict: Option<(SlotKey, String)>,
+    /// The `slot_operator_replace_installed` atoms `_complete_graph`'s
+    /// `_slot_operator_update_probe` branch recorded in this pass
+    /// (`_slot_operator_update_backtrack`, depgraph.py:2448-2464), and
+    /// `_slot_conflict_backtrack_abi`'s.
+    replace_atoms: Vec<String>,
     /// Installed parents a _slot_operator_update_probe chose to rebuild in
     /// this pass (_slot_operator_update_backtrack adds them to the backtrack
     /// parameter slot_operator_replace_installed).
     replace_installed: Vec<String>,
+    /// The part of `replace_atoms` `_slot_operator_unsatisfied_backtrack`
+    /// recorded while the graph was built (`_add_dep`), which a pass that
+    /// then fails still carries into the next run.
+    unsatisfied_replace_atoms: Vec<String>,
+    /// The conflict packages `_slot_conflict_backtrack_abi` found an update
+    /// for (`config["slot_conflict_abi"]`), and whether some conflict
+    /// package is left for `_slot_confict_backtrack` (`remaining`).
+    abi_handled: Vec<PackageInstance>,
+    abi_remaining: bool,
+    /// The pass ended on a slot conflict with an installed package
+    /// `_complete_graph`'s `_unsatisfied_deps` pass added
+    /// (`_add_pkg(pkg, dep)`, depgraph.py:8833-8835): "possibly solvable
+    /// via backtracking", i.e. by `_feedback_slot_conflict`'s masks.
+    complete_graph_conflict: bool,
     forced_soname_rebuild_missing: bool,
     forced_rebuild_required_use: bool,
     /// The selected package whose dependency failed first (innermost).
@@ -2989,6 +3164,10 @@ struct SearchTrace {
     /// The ebuilds whose dependencies `_add_pkg_deps` added in this pass
     /// (see [`LateUseChange::deps_added`]).
     deps_added: BTreeSet<String>,
+    /// When `_serialize_tasks` found no node to select: the
+    /// `backtrack_infos["config"]["circular_dependency"]` it records
+    /// (depgraph.py:10296-10317, see [`circular_dependency_feedback`]).
+    circular_dependency: Option<CircularDependency>,
 }
 
 impl SearchTrace {
@@ -3036,6 +3215,11 @@ struct InstalledConstraint {
 /// Internal node state during graph construction.
 struct GraphBuilder<'a> {
     resolver: &'a Resolver<'a>,
+    /// The last complete-mode walk (`_complete_graph`), when one ran.
+    complete_walk: Option<CompleteWalk>,
+    /// The installed packages `_complete_graph`'s pass over
+    /// `_unsatisfied_deps` added to the graph (`_add_pkg`), in that order.
+    complete_added: Vec<String>,
     /// The argument atoms of this resolution: Portage adds their matches to
     /// the graph as root nodes, so the installed packages they reach stay
     /// in the final graph like those of the required sets.
@@ -3124,6 +3308,10 @@ struct GraphBuilder<'a> {
     /// `_resolve` serializes then holds both packages of the slot, so the
     /// installed constraints are not checked.
     skip_installed_constraints: bool,
+    /// `_dynamic_config._circular_dependency` (depgraph.py:705), which
+    /// `_select_atoms_highest_available` hands to dep_check as
+    /// `mytrees["circular_dependency"]` (:6085-6087).
+    circular_dependency: CircularDependency,
     trace: SearchTrace,
 }
 
@@ -3142,10 +3330,19 @@ struct CompleteWalk {
     /// Each (parent, child, kind, satisfied) dependency edge it records
     /// from a traversed installed package.
     edges: Vec<(String, String, DependencyKind, bool)>,
-    /// `_unsatisfied_deps`: each (installed parent, unevaluated atom, atom)
-    /// runtime dependency no graph package satisfies, in the order
-    /// `_add_dep` appends them.
-    unsatisfied: Vec<(String, String, Atom)>,
+    /// The installed packages the walk has reached.
+    seen: BTreeSet<String>,
+    /// The dependencies `_select_pkg_from_graph` found nothing for, in the
+    /// order `_add_dep` appended them to `_unsatisfied_deps`
+    /// (`allow_unsatisfied=True`): the installed parent, the atom with its
+    /// USE conditionals bound, and the atom as written.
+    unsatisfied: Vec<(String, Atom, String)>,
+    /// The (parent, atom) pairs `_add_pkg` adds to `_parent_atoms` of each
+    /// package a required-set atom or a traversed installed package's
+    /// dependency selects (`_add_dep` -> `_add_pkg`, depgraph.py:3784-3793:
+    /// `self._add_parent_atom(pkg, (dep.parent, dep.atom))`, also when an
+    /// existing node is reused), merges included.
+    parent_atoms: Vec<(PackageInstance, crate::slot_conflict::ParentAtom)>,
 }
 
 /// The graph `_serialize_tasks` orders (`GraphBuilder::ordering_graph`).
@@ -3156,6 +3353,8 @@ struct OrderingGraph {
     /// The nomerge nodes complete mode added, in the order they joined the
     /// digraph (after every node of the main graph).
     complete: Vec<String>,
+    /// The `_parent_atoms` pairs complete mode adds (`CompleteWalk`).
+    complete_parent_atoms: Vec<(PackageInstance, crate::slot_conflict::ParentAtom)>,
 }
 
 /// `_add_pkg_deps`' dependency order (depgraph.py:4268-4306): RDEPEND,
@@ -3211,20 +3410,44 @@ enum DeferredExpansion {
     Installed { installed_cpv: String, depth: usize },
 }
 
+/// What a resolved pass recorded besides its plan.
+#[derive(Debug, Default)]
+struct ResolvedFacts {
+    /// The parents `_slot_operator_trigger_reinstalls` schedules for
+    /// rebuild (`SearchTrace::trigger_reinstalls`).
+    trigger_reinstalls: Vec<String>,
+    /// `SearchTrace::use_change_chains`.
+    use_change_chains: BTreeMap<String, MissingChain>,
+    /// The `slot_operator_replace_installed` atoms the run recorded
+    /// (`SearchTrace::replace_atoms`): a restart.
+    replace_atoms: Vec<String>,
+    /// `_compute_abi_rebuild_info`'s `_forced_rebuilds`.
+    forced_rebuilds: Vec<ForcedRebuild>,
+    /// The merges a `force_reinstall` argument matches.
+    force_reinstall: BTreeSet<String>,
+}
+
+/// One child of `depgraph._forced_rebuilds` (depgraph.py:931-1144): a
+/// package scheduled for merge and the merges it forces to be rebuilt, in
+/// the order `_show_abi_rebuild_info` prints them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcedRebuild {
+    pub child: String,
+    pub parents: Vec<String>,
+}
+
 /// The result of one resolution pass: either a finished merge list or a slot
 /// conflict that backtracking may be able to resolve by pinning a version.
 enum PassResult {
     /// The plan, the installed (nomerge) packages of the final graph
     /// (`GraphBuilder::graph_installed_packages`), the graph --tree
-    /// displays (`GraphBuilder::display_graph`), and the parents
-    /// `_slot_operator_trigger_reinstalls` schedules for rebuild
-    /// (`SearchTrace::trigger_reinstalls`).
+    /// displays (`GraphBuilder::display_graph`), and what else the run
+    /// recorded ([`ResolvedFacts`]).
     Resolved(
         Vec<ResolverPlanItem>,
         GraphInstalled,
         DisplayGraph,
-        Vec<String>,
-        BTreeMap<String, MissingChain>,
+        ResolvedFacts,
     ),
     /// A cp+slot had conflicting selections and needs a narrower pin.
     Conflict {
@@ -3261,6 +3484,7 @@ impl<'a> Resolver<'a> {
             available,
             installed,
             vardb: installed,
+            auto_replace_atoms: RefCell::default(),
             params_masks: PreparedMasks::new(&params.masks, &params.unmasks),
             params,
             cache,
@@ -3282,19 +3506,20 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// This resolver with `vardb` as the whole installed db, of which
+    /// `installed` is the part runtime_pkg_mask leaves selectable.
+    #[must_use]
+    pub fn with_vardb(mut self, vardb: &'a PackageDb) -> Self {
+        self.vardb = vardb;
+        self
+    }
+
     /// `self.available.match_atom(atom)`, once per atom.
     fn available_matches(&self, atom: &Atom) -> Rc<[String]> {
         cached_matches(&self.available_atom_matches, self.available, atom)
     }
 
     /// `self.installed.match_atom(atom)`, once per atom.
-    /// This resolver with `vardb` as the installed packages before any
-    /// runtime_pkg_mask (see the field).
-    pub fn with_vardb(mut self, vardb: &'a PackageDb) -> Self {
-        self.vardb = vardb;
-        self
-    }
-
     fn installed_matches(&self, atom: &Atom) -> Rc<[String]> {
         cached_matches(&self.installed_atom_matches, self.installed, atom)
     }
@@ -3394,7 +3619,8 @@ impl<'a> Resolver<'a> {
     pub fn resolve_candidates(&self, targets: &[&str]) -> CandidateResolveOutcome {
         let prepared = self.prepare_candidate_resolution(targets);
         let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
-        let resolver = Resolver::new(&prepared.available, self.installed, prepared.params);
+        let resolver = Resolver::new(&prepared.available, self.installed, prepared.params)
+            .with_vardb(self.vardb);
         let resolved = resolver.resolve_core(&target_refs);
         let mergelist = resolved
             .plan
@@ -4643,6 +4869,22 @@ impl<'a> Resolver<'a> {
             if mask_atom.is_some() {
                 reasons.push("package.mask".to_string());
             }
+            // _getmaskingstatus (getmaskingstatus.py:146-185): _getMissingLicenses,
+            // _getMissingProperties and _getMissingRestrict each start with
+            // `use_reduce(v, matchall=1, flat=True)` (LicenseManager.py:188,
+            // config.py:2557, :2610), and its InvalidDependString becomes
+            // `_MaskReason("invalid", "KEY: " + str(e))`, after package.mask
+            // and before the KEYWORDS reason.
+            for (key, _) in USE_CONDITIONAL_MISC_KEYS {
+                let value = metadata.raw(key).unwrap_or_default();
+                let options = UseReduceOptions {
+                    matchall: true,
+                    ..UseReduceOptions::default()
+                };
+                if let Err(error) = use_reduce_checked(value, &options) {
+                    reasons.push(format!("{key}: {}", error.message));
+                }
+            }
             if !self.params.keyword_visible(&cpv, metadata) {
                 reasons.push(self.params.keyword_mask_reason(metadata));
             }
@@ -5251,6 +5493,11 @@ impl<'a> Resolver<'a> {
         {
             return ArgumentParent::Set(set.clone());
         }
+        if !self.params.argument_atoms.contains(atom)
+            && self.auto_replace_atoms.borrow().contains(atom)
+        {
+            return ArgumentParent::Set(AUTO_REPLACE_INSTALLED_SET.to_string());
+        }
         ArgumentParent::Atom(atom_to_request(atom))
     }
 
@@ -5298,16 +5545,26 @@ impl<'a> Resolver<'a> {
     /// ```
     ///
     /// Every kind of argument counts (SetArg included): the AtomArg/PackageArg
-    /// filter belongs to `_is_argument` only. `excluded_pkgs` (--exclude) and
-    /// `force_reinstall` (--reinstall-atoms) are not in ResolveParams: the
-    /// resolver gets no --exclude atoms, and Session applies
-    /// --reinstall-atoms itself, so neither branch is reached here.
+    /// filter belongs to `_is_argument` only. `excluded_pkgs` (--exclude) is
+    /// not in ResolveParams (the resolver gets no --exclude atoms) and
+    /// Session applies --reinstall-atoms itself; the `force_reinstall`
+    /// argument here is `@__auto_slot_operator_replace_installed__`.
     fn want_installed_pkg(
         &self,
         cpv: &str,
         greedy_atoms: &[(Atom, ArgumentParent)],
         visible: &dyn Fn(&Atom) -> Vec<(String, bool)>,
     ) -> bool {
+        // Only `@__auto_slot_operator_replace_installed__` is a
+        // force_reinstall argument.
+        if !self.auto_replace_atoms.borrow().is_empty()
+            && self
+                .arguments_for_package(cpv, true, greedy_atoms, visible)
+                .iter()
+                .any(|(_, argument)| is_force_reinstall(argument))
+        {
+            return false;
+        }
         self.selective_target()
             || self
                 .arguments_for_package(cpv, true, greedy_atoms, visible)
@@ -5355,6 +5612,14 @@ impl<'a> Resolver<'a> {
                 arguments.push((atom.clone(), ArgumentParent::Set(set.clone())));
             }
         }
+        for atom in self.auto_replace_atoms.borrow().iter() {
+            if yielded(atom) {
+                arguments.push((
+                    atom.clone(),
+                    ArgumentParent::Set(AUTO_REPLACE_INSTALLED_SET.to_string()),
+                ));
+            }
+        }
         arguments
     }
 
@@ -5379,7 +5644,7 @@ impl<'a> Resolver<'a> {
             return false;
         }
         let db = if installed {
-            self.installed
+            self.vardb
         } else {
             self.available
         };
@@ -6019,6 +6284,7 @@ impl<'a> Resolver<'a> {
             let prepared = self.prepare_candidate_resolution(targets);
             let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
             return Resolver::new(&prepared.available, self.installed, prepared.params)
+                .with_vardb(self.vardb)
                 .resolve_core(&target_refs);
         }
         self.resolve_core(targets)
@@ -6073,7 +6339,8 @@ impl<'a> Resolver<'a> {
                         .insert(flag.clone(), enabled);
                 }
 
-                let trial = Resolver::new(self.available, self.installed, params);
+                let trial =
+                    Resolver::new(self.available, self.installed, params).with_vardb(self.vardb);
                 let mut resolved = trial.resolve_candidates(targets);
                 if !resolved.is_success() {
                     continue;
@@ -6198,18 +6465,33 @@ impl<'a> Resolver<'a> {
 
     fn resolve_core(&self, targets: &[&str]) -> ResolvePlanOutcome {
         let mut first_conflict = Vec::new();
-        let mut outcome = self.resolve_runs(targets, &mut first_conflict);
+        let mut config = ConfigFeedback {
+            steps: 0,
+            circular_dependency: self.params.circular_dependency.clone(),
+        };
+        let mut outcome = self.resolve_runs(targets, &mut first_conflict, &mut config);
         outcome.slot_conflict = first_conflict;
+        // An outcome of a nested resolve_core (the argument pre-check, the
+        // relaxed autounmask resolver) already holds its own steps; those
+        // returns come before this one took any.
+        outcome.config_steps += config.steps;
+        merge_circular_dependency(
+            &mut outcome.circular_dependency,
+            &config.circular_dependency,
+        );
         outcome
     }
 
     /// [`Self::resolve_core`]'s passes. `first_conflict` receives the first
     /// pass's slot-conflict backtrack info (`slot_conflict_masks`) when that
-    /// pass ended on a slot conflict it could not settle.
+    /// pass ended on a slot conflict it could not settle; `config` the
+    /// `_feedback_config` steps taken and the circular_dependency the passes
+    /// ended with.
     fn resolve_runs(
         &self,
         targets: &[&str],
         first_conflict: &mut Vec<SlotConflictChoice>,
+        config: &mut ConfigFeedback,
     ) -> ResolvePlanOutcome {
         if let Err(reason) = self.validate_policy() {
             return ResolvePlanOutcome::failure(ResolveFailure::InvalidPolicy(reason));
@@ -6265,33 +6547,51 @@ impl<'a> Resolver<'a> {
             }
         }
         let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
+        // For each slot pinned on a conflict: the pinned package and the
+        // `_conflict_missed_update` entries of the conflict packages the pin
+        // removes, in the order the pins were taken.
+        let mut conflict_missed: Vec<(
+            SlotKey,
+            String,
+            Vec<crate::slot_conflict::ConflictMissedUpdate>,
+        )> = Vec::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
         let mut rejected_versions: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
         // BacktrackParameter.slot_operator_replace_installed, accumulated
         // from every pass that has run (_slot_operator_update_backtrack).
         let mut replace_installed: BTreeSet<String> = BTreeSet::new();
+        // The same parameter as the atoms `_slot_operator_update_backtrack`
+        // records (`abi_reinstalls`), which `_gen_reinstall_sets` turns into
+        // the `@__auto_slot_operator_replace_installed__` argument.
+        let mut replace_atoms: BTreeSet<String> = BTreeSet::new();
         // Portage runs a single depgraph per backtrack step, so the parent it
         // masks is the one whose dependency failed first, before this
         // resolver's own version retries.
         let mut missing_parent: Option<FailedParent> = None;
-        // The first run's failure when it was a missing dependency of a
-        // selected package: Portage backtracks by masking that parent, and
-        // when the later runs fail too it reruns with the backtracker's best
-        // parameters, which display the first run's problems.
-        let mut first_missing_failure: Option<ResolvePlanOutcome> = None;
-        // Backtracker.get_best_run reruns the deepest terminal node, or the
-        // root run when there is none ("as many config changes as possible
-        // but no masks"). Both mask feedbacks create non-terminal nodes:
-        // _feedback_missing_dep (runtime_pkg_mask "missing dependency") and
-        // _feedback_slot_conflict (runtime_pkg_mask "slot conflict"), so every
-        // retry this loop takes, for an unsatisfied atom (PassResult::Failed:
-        // the parent-version and || ( ) retries) or for a slot conflict
-        // (PassResult::Conflict: the slot pin, the || ( ) and parent-version
-        // retries, mask_slot_operator_conflict_child), is a mask step and
-        // never a node get_best_run picks. Only _feedback_config nodes
-        // (config changes with no mask) stay terminal; this loop takes none,
-        // so when backtracking runs out the root run's problems are shown
-        // (first_missing_failure), on every exhaustion path below.
+        // The failure of get_best_run's node's run when it was a missing
+        // dependency of a selected package: Portage backtracks by masking
+        // that parent, and when the later runs fail too it reruns with the
+        // backtracker's best parameters, which display that run's problems.
+        let mut best_run_failure: Option<ResolvePlanOutcome> = None;
+        // Backtracker.get_best_run (backtracking.py:287-298) reruns the
+        // deepest terminal node, or the root run when there is none ("as
+        // many config changes as possible but no masks"). Both mask feedbacks
+        // create non-terminal nodes: _feedback_missing_dep (runtime_pkg_mask
+        // "missing dependency", :197-207) and _feedback_slot_conflict
+        // (runtime_pkg_mask "slot conflict", :185-195), so every retry this
+        // loop takes for an unsatisfied atom (PassResult::Failed: the
+        // parent-version and || ( ) retries) or for a slot conflict
+        // (PassResult::Conflict: the || ( ) and parent-version retries,
+        // mask_slot_operator_conflict_child) is a mask step and never a node
+        // get_best_run picks. The shared-version pins stand for Portage's
+        // in-run conflict solving and are no step. _feedback_config
+        // (:209-260) deep-copies the current node, `terminal` included, so a
+        // config step (a circular_dependency or a
+        // _slot_operator_trigger_reinstalls restart) taken before any mask
+        // step adds a deeper terminal node: its run, at `best_run_attempt`,
+        // is the one get_best_run picks. A config step after a mask step is
+        // non-terminal and changes nothing here.
+        let mut best_run_attempt = 0;
         // The parent versions retried for a missing dependency, with the atom.
         let mut missing_dep_masks: Vec<(String, String)> = Vec::new();
         // Portage's `_backtrack_depgraph` checks `need_config_change()` after
@@ -6334,25 +6634,40 @@ impl<'a> Resolver<'a> {
         // use_changes_recorded): each later run starts from them
         // (Backtracker._feedback_config copies them into the next node).
         let mut carried_use_changes = UseChanges::new();
-        // The root run's own changes: the root node's parameters are empty,
-        // so get_best_run's rerun of it holds only what attempt 0 records.
-        let mut root_use_changes = UseChanges::new();
+        // The changes get_best_run's node holds: the root node's parameters
+        // are empty, so its rerun holds only what attempt 0 records; a
+        // terminal config node holds what the runs before it fed back.
+        let mut best_run_use_changes = UseChanges::new();
         // The packages the passes so far selected (`selected_by_run`), and
-        // the root run's own.
+        // those of get_best_run's node.
         let mut carried_selections: Vec<String> = Vec::new();
-        let mut root_selections: Vec<String> = Vec::new();
+        let mut best_run_selections: Vec<String> = Vec::new();
         // The passes that only added a shared-version pin (see the Conflict
-        // arm); every other retry is a mask step.
+        // arm); every other retry is a mask step, except the config steps.
         let mut pin_steps = 0;
-        // The `_slot_operator_trigger_reinstalls` reruns taken.
-        let mut trigger_reinstall_steps = 0;
+        // Whether the node the next pass runs is still terminal: no mask step
+        // was taken on the way to it.
+        let terminal = |attempt: usize, config: &ConfigFeedback, pin_steps: usize| {
+            attempt == pin_steps + config.steps
+        };
         for attempt in 0..=self.params.backtrack_limit {
+            // `args.extend(self._gen_reinstall_sets())` (depgraph.py:5445):
+            // the set follows the command-line arguments.
+            let mut auto_atoms: Vec<Atom> = replace_atoms
+                .iter()
+                .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
+                .collect();
+            auto_atoms.sort_by_key(ToString::to_string);
+            let pass_targets: Vec<Atom> =
+                parsed.iter().cloned().chain(auto_atoms.clone()).collect();
+            *self.auto_replace_atoms.borrow_mut() = auto_atoms;
             let result = self.resolve_pass(
-                &parsed,
+                &pass_targets,
                 &pins,
                 &rejected_choices,
                 &rejected_versions,
                 &replace_installed,
+                &config.circular_dependency,
             );
             // Portage's first run already has the autounmask levels
             // (_select_pkg_highest_available_imp tries allow_unstable_keywords
@@ -6372,47 +6687,58 @@ impl<'a> Resolver<'a> {
                 return outcome;
             }
             if let PassResult::Failed { trace, .. } | PassResult::Conflict { trace, .. } = &result {
-                let recorded = trace.all_use_changes();
-                if attempt == 0 {
-                    root_use_changes.clone_from(&recorded);
-                    root_selections.clone_from(&trace.selected);
-                }
-                merge_use_changes(&mut carried_use_changes, &recorded);
+                merge_use_changes(&mut carried_use_changes, &trace.all_use_changes());
                 for cpv in &trace.selected {
                     if !carried_selections.contains(cpv) {
                         carried_selections.push(cpv.clone());
                     }
                 }
+                if attempt == best_run_attempt {
+                    best_run_use_changes.clone_from(&carried_use_changes);
+                    best_run_selections.clone_from(&carried_selections);
+                }
             }
             match result {
-                PassResult::Resolved(_, _, _, trigger_reinstalls, _)
-                    if !trigger_reinstalls.is_empty()
+                PassResult::Resolved(_, _, _, facts)
+                    if (!facts.trigger_reinstalls.is_empty()
+                        || facts
+                            .replace_atoms
+                            .iter()
+                            .any(|atom| !replace_atoms.contains(atom)))
                         && self.params.allow_backtracking
                         && attempt < self.params.backtrack_limit =>
                 {
                     // _slot_operator_update_backtrack: need_restart with the
                     // parents in slot_operator_replace_installed (a config
                     // feedback, one counted backtrack).
-                    replace_installed.extend(trigger_reinstalls);
-                    trigger_reinstall_steps += 1;
+                    replace_installed.extend(facts.trigger_reinstalls);
+                    replace_atoms.extend(facts.replace_atoms);
+                    if terminal(attempt, config, pin_steps) {
+                        best_run_attempt = attempt + 1;
+                        best_run_failure = None;
+                    }
+                    config.steps += 1;
+                    // The restart is a new run: the shared-version pins stand
+                    // for this run's `_solve_non_slot_operator_slot_conflicts`.
+                    pins.clear();
                 }
-                PassResult::Resolved(
-                    plan,
-                    graph_installed,
-                    display_graph,
-                    _,
-                    use_change_chains,
-                ) => {
+                PassResult::Resolved(plan, graph_installed, display_graph, facts) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
                     outcome.display_graph = display_graph;
-                    outcome.use_change_chains = use_change_chains;
-                    outcome.trigger_reinstall_steps = trigger_reinstall_steps;
+                    outcome.use_change_chains = facts.use_change_chains;
                     outcome.masked_installed = self.masked_installed(&graph_installed.main);
                     outcome.masked_installed_complete =
                         self.masked_installed(&graph_installed.complete);
                     outcome.missing_dep_masks = missing_dep_masks;
+                    outcome.conflict_missed_updates = conflict_missed
+                        .into_iter()
+                        .filter(|(slot_key, forced, _)| pins.get(slot_key) == Some(forced))
+                        .flat_map(|(_, _, missed)| missed)
+                        .collect();
                     outcome.use_changes_recorded = carried_use_changes;
                     outcome.selected_by_run = carried_selections;
+                    outcome.outcome.forced_rebuilds = facts.forced_rebuilds;
+                    outcome.outcome.force_reinstall = facts.force_reinstall;
                     return outcome;
                 }
                 PassResult::Failed { failure, trace } => {
@@ -6422,17 +6748,68 @@ impl<'a> Resolver<'a> {
                     if self.params.autounmask {
                         self.record_unsatisfied_dep_aux_gets(&failure, &trace);
                     }
+                    // A run that fails while building the graph never reaches
+                    // `_process_slot_conflicts` (`_slot_operator_trigger_reinstalls`,
+                    // `_slot_conflict_backtrack_abi`); only `_add_dep`'s
+                    // `_slot_operator_unsatisfied_backtrack` has recorded
+                    // its atoms by then.
                     replace_installed.extend(trace.replace_installed.iter().cloned());
+                    replace_atoms.extend(trace.unsatisfied_replace_atoms.iter().cloned());
                     if missing_parent.is_none() {
                         missing_parent.clone_from(&trace.missing_parent);
                     }
-                    if attempt == 0
+                    // _serialize_tasks found no node to select
+                    // (depgraph.py:10293-10324): it sets
+                    // _circular_deps_for_display and, with
+                    // _allow_backtracking, records for every node of every
+                    // cycle `mygraph.get_cycles(ignore_priority=
+                    // DepPrioritySatisfiedRange.ignore_medium_soft)` returns
+                    // its circular_child in backtrack_infos["config"]
+                    // (trace.circular_dependency). A cycle node this run's
+                    // parameter already holds is an unsolved_cycle, which
+                    // sets _skip_restart; otherwise _need_restart, and
+                    // _backtrack_depgraph (:12407-12416) counts the restart
+                    // and feeds it to Backtracker._feedback_config: a config
+                    // step, not a mask, that masks no parent and retries no
+                    // || ( ) choice. dep_zapdeps then bins the choices
+                    // matching a recorded child in `other`
+                    // (GraphBuilder::circular_choice). A run that does not
+                    // restart is displayed as it is: need_display_problems
+                    // holds (:11834), so get_best_run is not consulted.
+                    if let Some(recorded) = &trace.circular_dependency {
+                        let unsolved_cycle = recorded
+                            .keys()
+                            .any(|node| config.circular_dependency.contains_key(node));
+                        if !unsolved_cycle && may_backtrack(attempt, &trace) {
+                            if terminal(attempt, config, pin_steps) {
+                                best_run_attempt = attempt + 1;
+                                best_run_failure = None;
+                            }
+                            merge_circular_dependency(&mut config.circular_dependency, recorded);
+                            config.steps += 1;
+                            continue;
+                        }
+                        let mut outcome = ResolvePlanOutcome::failure(failure);
+                        outcome.circular_deps_for_display = true;
+                        // Every attempt before this one was a pin, a config
+                        // step (counted in config.steps) or a mask step: a
+                        // parent version (missing_dep_masks) or another one.
+                        outcome.mask_steps =
+                            attempt - pin_steps - config.steps - missing_dep_masks.len();
+                        outcome.missing_dep_masks.clone_from(&missing_dep_masks);
+                        outcome.use_changes_recorded = carried_use_changes;
+                        if recorded_autounmask_change(&trace) {
+                            return outcome.halted_on_config_change(&missing_dep_masks);
+                        }
+                        return outcome;
+                    }
+                    if attempt == best_run_attempt
                         && trace.missing_parent.is_some()
                         && matches!(&failure, ResolveFailure::Unsatisfied(_))
                     {
                         let chain = trace.chain_for(&failure);
                         let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
-                        first_missing_failure = Some(
+                        best_run_failure = Some(
                             ResolvePlanOutcome::failure(failure.clone())
                                 .with_missing_parent(trace.missing_parent.clone())
                                 .with_missing_chain(chain)
@@ -6451,6 +6828,8 @@ impl<'a> Resolver<'a> {
                             )
                             .is_some()
                     {
+                        // _feedback_missing_dep for the forced rebuild's
+                        // missing dependency: a non-terminal mask step.
                         continue;
                     }
                     if trace.forced_rebuild_required_use
@@ -6477,10 +6856,10 @@ impl<'a> Resolver<'a> {
                     // version (or the installed one) to avoid it.
                     if matches!(&failure, ResolveFailure::Blocked { .. }) {
                         // A blocker met only after backtracking on a missing
-                        // dependency: the first run's problems are shown.
-                        if let Some(first) = root_run_outcome(
+                        // dependency: get_best_run's run's problems are shown.
+                        if let Some(first) = best_run_outcome(
                             recorded_autounmask_change(&trace),
-                            &mut first_missing_failure,
+                            &mut best_run_failure,
                         ) {
                             return first;
                         }
@@ -6501,18 +6880,39 @@ impl<'a> Resolver<'a> {
                         outcome.selected_by_run = carried_selections;
                         return outcome;
                     }
-                    // A dependency that fails only on its USE deps records
-                    // no backtrack info at all (_add_dep: "Do not backtrack
-                    // if only USE have to be changed", depgraph.py:3495-3522),
-                    // so no run masks the package an || ( ) choice selected.
-                    //
-                    // A dependency _add_dep recorded with its parent gets
-                    // that parent masked (`_feedback_missing_dep`, below),
-                    // never a retry of the || ( ) choice that selected it:
-                    // the next run's dep_zapdeps picks again without the
-                    // masked version.
+                    // _feedback_missing_dep (a non-terminal mask step): the
+                    // parent whose dependency is missing is masked, and the
+                    // rerun selects another version of it when one is
+                    // visible.
+                    // Under the session, its Backtracker masks the parent
+                    // (`session_backtracks_missing_deps`).
+                    if self.records_missing_dep_mask(&failure)
+                        && may_backtrack(attempt, &trace)
+                        && !self.params.session_backtracks_missing_deps
+                        && let Some(masked) = self.mask_missing_parent(
+                            &trace,
+                            &mut pins,
+                            &mut rejected_versions,
+                            &mut rejected_choices,
+                        )
+                    {
+                        if let ResolveFailure::Unsatisfied(atom) = &failure {
+                            missing_dep_masks.push((masked, atom.clone()));
+                        }
+                        continue;
+                    }
+                    // _feedback_missing_dep with no other version of the
+                    // parent: the masked parent leaves its || ( ) choice
+                    // without a package, so dep_zapdeps takes another one (a
+                    // non-terminal mask step).
+                    // Under the session, the next run's dep_zapdeps picks
+                    // again without the parent the session masked. A
+                    // dependency that fails only on its USE deps records no
+                    // backtrack info at all (_add_dep: "Do not backtrack if
+                    // only USE have to be changed", depgraph.py:3495-3522).
                     if may_backtrack(attempt, &trace)
-                        && trace.missing_parent.is_none()
+                        && (trace.missing_parent.is_none()
+                            || !self.params.session_backtracks_missing_deps)
                         && !self.fails_only_on_use_deps(&failure)
                         && retry_or_choice(&trace, &mut rejected_choices)
                     {
@@ -6534,58 +6934,40 @@ impl<'a> Resolver<'a> {
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
                     //
-                    // A dependency _add_dep recorded with its parent
-                    // (`_backtrack_infos["missing dependency"] = dep`,
-                    // depgraph.py:3517) gets `Backtracker._feedback_missing_dep`
-                    // (backtracking.py): it masks exactly `dep.parent`,
-                    // whether or not another version can replace it, and the
-                    // next run's own failure decides the next step. An
-                    // installed parent's instance, and every parent under
-                    // `session_backtracks_missing_deps`, is masked by the
-                    // session (`Session::portage_backtrack`).
-                    let masked = match &trace.missing_parent {
-                        Some(parent) => (!parent.installed
-                            && !self.params.session_backtracks_missing_deps
-                            && self.records_missing_dep_mask(&failure)
-                            && may_backtrack(attempt, &trace))
-                        .then(|| {
-                            self.mask_missing_dep_parent(
-                                &trace,
-                                &parent.cpv,
-                                &mut pins,
-                                &mut rejected_versions,
-                                &mut rejected_choices,
-                            )
-                        })
-                        .flatten(),
-                        None => (self.records_missing_dep_mask(&failure)
-                            && may_backtrack(attempt, &trace))
-                        .then(|| {
-                            self.retry_parent_version(
-                                &trace,
-                                &mut pins,
-                                &mut rejected_versions,
-                                &mut rejected_choices,
-                                true,
-                            )
-                        })
-                        .flatten(),
-                    };
-                    if let Some(masked) = masked {
+                    // Under the session, a dependency _add_dep recorded with
+                    // its parent (`_backtrack_infos["missing dependency"] =
+                    // dep`, depgraph.py:3517) is left to the session's
+                    // Backtracker (`_feedback_missing_dep` masks exactly
+                    // `dep.parent`); walking up the failure path would mask a
+                    // package Portage never masks.
+                    if self.records_missing_dep_mask(&failure)
+                        && may_backtrack(attempt, &trace)
+                        && (trace.missing_parent.is_none()
+                            || !self.params.session_backtracks_missing_deps)
+                        && let Some(masked) = self.retry_parent_version(
+                            &trace,
+                            &mut pins,
+                            &mut rejected_versions,
+                            &mut rejected_choices,
+                            true,
+                        )
+                    {
+                        // _feedback_missing_dep, the mask walking up the
+                        // failure path: a non-terminal mask step.
                         if let ResolveFailure::Unsatisfied(atom) = &failure {
                             missing_dep_masks.push((masked, atom.clone()));
                         }
                         continue;
                     }
-                    // Every attempt failed: with only missing-dependency
-                    // steps behind it, get_best_run picks the root run, so
-                    // its failure is the one displayed. A run that stopped
-                    // because need_config_change() holds is returned by
-                    // _backtrack_depgraph as it is, without get_best_run.
-                    if let Some(first) = root_run_outcome(
-                        recorded_autounmask_change(&trace),
-                        &mut first_missing_failure,
-                    ) {
+                    // Every attempt failed: get_best_run picks the deepest
+                    // terminal node (the root run when only mask steps were
+                    // taken), so its run's failure is the one displayed. A
+                    // run that stopped because need_config_change() holds is
+                    // returned by _backtrack_depgraph as it is, without
+                    // get_best_run.
+                    if let Some(first) =
+                        best_run_outcome(recorded_autounmask_change(&trace), &mut best_run_failure)
+                    {
                         return first;
                     }
                     let chain = trace.chain_for(&failure);
@@ -6611,7 +6993,34 @@ impl<'a> Resolver<'a> {
                     replace_installed.extend(trace.replace_installed.iter().cloned());
                     // Compute one version in this slot satisfying every package
                     // and SONAME constraint, then re-resolve with that pin.
+                    // The pin stands for `_solve_non_slot_operator_slot_conflicts`,
+                    // which runs before `_process_slot_conflict`
+                    // (depgraph.py:2123-2147): a conflict it solves never
+                    // reaches `_slot_conflict_backtrack_abi`, and the
+                    // pinned rerun is where `_slot_operator_trigger_reinstalls`
+                    // looks for updates.
                     let shared = self.shared_version(&slot_key, &constraints, &rejected_versions);
+                    // _process_slot_conflict: when `_slot_conflict_backtrack_abi`
+                    // found an update for every conflict package, the run's
+                    // backtrack info is only "config" (slot_operator_replace_
+                    // installed, "slot_conflict_abi"), a node
+                    // `_feedback_config` explores next (one counted backtrack).
+                    if shared.is_none() {
+                        let known_atoms = replace_atoms.len();
+                        replace_atoms.extend(trace.replace_atoms.iter().cloned());
+                        if replace_atoms.len() > known_atoms
+                            && !trace.abi_remaining
+                            && may_backtrack(attempt, &trace)
+                        {
+                            if terminal(attempt, config, pin_steps) {
+                                best_run_attempt = attempt + 1;
+                                best_run_failure = None;
+                            }
+                            config.steps += 1;
+                            pins.clear();
+                            continue;
+                        }
+                    }
                     // A conflict no shared version settles ends Portage's run
                     // with "slot conflict" backtrack info
                     // (_slot_confict_backtrack); Backtracker._feedback_slot_conflict
@@ -6623,9 +7032,7 @@ impl<'a> Resolver<'a> {
                     // the session's Backtracker replays them from the root
                     // run's failure and explores the conflict from there.
                     if shared.is_none() {
-                        // The `_slot_operator_trigger_reinstalls` reruns are
-                        // config restarts (`_feedback_config`), no mask step.
-                        let mask_steps = attempt - pin_steps - trigger_reinstall_steps;
+                        let mask_steps = attempt - pin_steps - config.steps;
                         if !self.params.allow_backtracking {
                             // get_best_run's rerun: the unsolved conflict
                             // stays and `_resolve` fails on it.
@@ -6639,7 +7046,7 @@ impl<'a> Resolver<'a> {
                         } else if mask_steps == missing_dep_masks.len()
                             && !recorded_autounmask_change(&trace)
                             && instances.len() > 1
-                            && let Some(first) = first_missing_failure
+                            && let Some(first) = best_run_failure
                         {
                             return first;
                         }
@@ -6658,6 +7065,34 @@ impl<'a> Resolver<'a> {
                                 && attempt < self.params.backtrack_limit
                                 && pins.get(&slot_key) != Some(&cpv) =>
                         {
+                            // When the pin is one of the conflicting
+                            // packages, it is the one
+                            // _solve_non_slot_operator_slot_conflicts keeps
+                            // (`forced`); it removes the others and records
+                            // them as missed updates (depgraph.py:2102-2121).
+                            let missed: Vec<crate::slot_conflict::ConflictMissedUpdate> =
+                                match &trace.conflict_graph {
+                                    Some(graph)
+                                        if instances.iter().any(|package| {
+                                            !package.installed && package.cpv == cpv
+                                        }) =>
+                                    {
+                                        instances
+                                            .iter()
+                                            .filter(|package| {
+                                                package.installed || package.cpv != cpv
+                                            })
+                                            .filter_map(|package| {
+                                                crate::slot_conflict::conflict_missed_update(
+                                                    graph, package,
+                                                )
+                                            })
+                                            .collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                            conflict_missed.retain(|(other, _, _)| *other != slot_key);
+                            conflict_missed.push((slot_key.clone(), cpv.clone(), missed));
                             // _feedback_slot_conflict: mask the conflicting
                             // packages so the shared version is chosen (a
                             // non-terminal mask step).
@@ -6665,7 +7100,14 @@ impl<'a> Resolver<'a> {
                             pin_steps += 1;
                         }
                         _ => {
-                            if may_backtrack(attempt, &trace)
+                            // A conflict with an installed package
+                            // `_complete_graph` added is left to the
+                            // backtracker's `_feedback_slot_conflict` masks
+                            // (`first_conflict`); no || ( ) choice or parent
+                            // version of this run pulled that package in.
+                            let complete_graph_conflict = trace.complete_graph_conflict;
+                            if !complete_graph_conflict
+                                && may_backtrack(attempt, &trace)
                                 && retry_or_choice(&trace, &mut rejected_choices)
                             {
                                 // _feedback_slot_conflict: the conflict, not a
@@ -6673,7 +7115,8 @@ impl<'a> Resolver<'a> {
                                 pins.clear();
                                 continue;
                             }
-                            if may_backtrack(attempt, &trace)
+                            if !complete_graph_conflict
+                                && may_backtrack(attempt, &trace)
                                 && self
                                     .retry_parent_version(
                                         &trace,
@@ -6689,11 +7132,11 @@ impl<'a> Resolver<'a> {
                                 continue;
                             }
                             // Backtracking ran out on a slot conflict:
-                            // get_best_run reruns the root run, whose
+                            // get_best_run reruns its node's run, whose
                             // missing dependency is what gets displayed.
-                            if let Some(first) = root_run_outcome(
+                            if let Some(first) = best_run_outcome(
                                 recorded_autounmask_change(&trace),
-                                &mut first_missing_failure,
+                                &mut best_run_failure,
                             ) {
                                 return first;
                             }
@@ -6705,31 +7148,30 @@ impl<'a> Resolver<'a> {
                             // _backtrack_depgraph through need_config_change
                             // and is returned as it is, holding the changes
                             // carried into it. Otherwise backtracking ran out
-                            // and get_best_run reruns the root node (slot
-                            // conflict masks are non-terminal), whose
-                            // parameters are empty: only the root run's own
-                            // changes.
+                            // and get_best_run reruns its node (slot conflict
+                            // masks are non-terminal), which holds only the
+                            // changes fed back before it.
                             if recorded_autounmask_change(&trace) {
                                 outcome.use_changes_recorded = carried_use_changes;
                                 outcome.selected_by_run = carried_selections;
                                 return outcome.halted_on_config_change(&missing_dep_masks);
                             }
-                            outcome.use_changes_recorded = root_use_changes;
-                            outcome.selected_by_run = root_selections;
+                            outcome.use_changes_recorded = best_run_use_changes;
+                            outcome.selected_by_run = best_run_selections;
                             return outcome;
                         }
                     }
                 }
             }
         }
-        // Every attempt allowed was a mask step: get_best_run's root run
-        // (the root node rerun holds only its own USE changes).
-        root_run_outcome(false, &mut first_missing_failure).unwrap_or_else(|| {
+        // Every attempt allowed was taken: get_best_run's run (its node holds
+        // only the USE changes fed back before it).
+        best_run_outcome(false, &mut best_run_failure).unwrap_or_else(|| {
             let mut outcome = ResolvePlanOutcome::failure(ResolveFailure::Unsatisfied(
                 "backtrack limit exceeded".to_string(),
             ));
-            outcome.use_changes_recorded = root_use_changes;
-            outcome.selected_by_run = root_selections;
+            outcome.use_changes_recorded = best_run_use_changes;
+            outcome.selected_by_run = best_run_selections;
             outcome
         })
     }
@@ -6770,25 +7212,28 @@ impl<'a> Resolver<'a> {
         if !self.params.autounmask || (!levels.unstable_keywords && !levels.package_masks) {
             return None;
         }
-        Some(Resolver::with_cache(
-            self.available,
-            self.installed,
-            ResolveParams {
-                accept_keywords: {
-                    let mut kw = self.params.accept_keywords.clone();
-                    if levels.unstable_keywords {
-                        kw.push(self.params.unstable_arch());
-                    }
-                    kw
+        Some(
+            Resolver::with_cache(
+                self.available,
+                self.installed,
+                ResolveParams {
+                    accept_keywords: {
+                        let mut kw = self.params.accept_keywords.clone();
+                        if levels.unstable_keywords {
+                            kw.push(self.params.unstable_arch());
+                        }
+                        kw
+                    },
+                    autounmask: false,
+                    autounmask_package_masks: levels.package_masks,
+                    autounmask_missing_keywords: levels.missing_keywords,
+                    autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
+                    ..self.params.clone()
                 },
-                autounmask: false,
-                autounmask_package_masks: levels.package_masks,
-                autounmask_missing_keywords: levels.missing_keywords,
-                autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
-                ..self.params.clone()
-            },
-            self.cache.with_own_visibility(),
-        ))
+                self.cache.with_own_visibility(),
+            )
+            .with_vardb(self.vardb),
+        )
     }
 
     /// Which unmasking levels `depgraph._autounmask_levels` yields: the
@@ -6971,9 +7416,13 @@ impl<'a> Resolver<'a> {
         rejected_choices: &BTreeMap<ChoiceKey, BTreeSet<usize>>,
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
         replace_installed: &BTreeSet<String>,
+        circular_dependency: &CircularDependency,
     ) -> PassResult {
         let mut builder = GraphBuilder {
+            circular_dependency: circular_dependency.clone(),
             resolver: self,
+            complete_walk: None,
+            complete_added: Vec::new(),
             argument_atoms: targets.to_vec(),
             argument_packages: None,
             edges: BTreeMap::new(),
@@ -7222,8 +7671,8 @@ impl<'a> Resolver<'a> {
                 trace: builder.take_trace(false),
             };
         }
+        builder.complete_graph_unsatisfied();
 
-        builder.add_broken_complete_graph_deps();
         if self.params.soname_deps
             && let Some((slot_key, constraint)) = builder.first_broken_installed_constraint()
         {
@@ -7245,11 +7694,13 @@ impl<'a> Resolver<'a> {
                 .cloned()
                 .unwrap_or_default();
             builder.record_conflict_graph(true);
+            builder.slot_conflict_backtrack_abi(false);
             let graph_installed = builder.conflict_graph_installed();
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
-                Err((_, blocked)) => blocked
+                Err(failure) => failure
+                    .blocked
                     .map(|blocked| blocked.mergelist())
                     .unwrap_or_default(),
             });
@@ -7263,6 +7714,9 @@ impl<'a> Resolver<'a> {
         }
 
         if let Some((slot_key, instances, installed_atom)) = builder.installed_slot_conflict() {
+            builder.trace.complete_graph_conflict = instances
+                .iter()
+                .any(|package| package.installed && builder.complete_added.contains(&package.cpv));
             // The installed package's atom constrains the slot too, so no
             // shared version settles a conflict it takes part in.
             let mut constraints = builder
@@ -7275,12 +7729,14 @@ impl<'a> Resolver<'a> {
                 required_iuse: BTreeSet::new(),
             });
             builder.record_conflict_graph(true);
+            builder.slot_conflict_backtrack_abi(false);
             builder.skip_installed_constraints = true;
             let graph_installed = builder.conflict_graph_installed();
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
-                Err((_, blocked)) => blocked
+                Err(failure) => failure
+                    .blocked
                     .map(|blocked| blocked.mergelist())
                     .unwrap_or_default(),
             });
@@ -7293,8 +7749,14 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        // `_process_slot_conflicts` runs `_slot_conflict_backtrack_abi` for
+        // every conflict of the package tracker, including those the
+        // checks above do not end the pass on.
+        builder.slot_conflict_backtrack_abi(true);
         builder.record_use_change_chains();
         let mut trace = builder.trace.clone();
+        let forced_rebuilds = builder.abi_rebuild_info();
+        let force_reinstall = builder.force_reinstall_merges();
         let graph_installed = builder.graph_installed_packages();
         // Only display() under --tree reads it.
         let display_graph = if self.params.tree_mode {
@@ -7307,14 +7769,24 @@ impl<'a> Resolver<'a> {
                 mergelist,
                 graph_installed,
                 display_graph,
-                trace.trigger_reinstalls,
-                trace.use_change_chains,
+                ResolvedFacts {
+                    trigger_reinstalls: trace.trigger_reinstalls,
+                    use_change_chains: trace.use_change_chains,
+                    replace_atoms: trace.replace_atoms,
+                    forced_rebuilds,
+                    force_reinstall,
+                },
             ),
-            Err((failure, mut blocked)) => {
+            Err(SerializeFailure {
+                failure,
+                mut blocked,
+                circular_dependency,
+            }) => {
                 if let Some(blocked) = &mut blocked {
                     blocked.display_graph = display_graph;
                 }
                 trace.blocked_serialization = blocked.map(|blocked| *blocked);
+                trace.circular_dependency = circular_dependency;
                 PassResult::Failed { failure, trace }
             }
         }
@@ -7423,8 +7895,8 @@ impl<'a> Resolver<'a> {
     /// a parent to mask (runtime_pkg_mask "missing dependency"); every failure
     /// kind is decided here, so a new one has to choose. Two failures never
     /// do. An unbreakable cycle is found by _serialize_tasks, which records
-    /// only the circular_dependency config feedback (the || ( ) choice that
-    /// closed the cycle; retry_or_choice). An unmet REQUIRED_USE of a selected
+    /// only the circular_dependency config feedback (resolve_runs takes it
+    /// before this is asked). An unmet REQUIRED_USE of a selected
     /// ebuild is kept in _dynamic_config._unsatisfied_deps_for_display,
     /// reported by _show_unsatisfied_dep ("has unmet requirements") and
     /// records no backtrack_infos. And a dependency that fails only on its
@@ -7533,33 +8005,6 @@ impl<'a> Resolver<'a> {
         pins.remove(slot_key);
         rejected_choices.clear();
         true
-    }
-
-    /// `Backtracker._feedback_missing_dep` for an ebuild parent: masks the
-    /// version `parent` of the dependency `_add_dep` recorded as missing
-    /// (`runtime_pkg_mask[dep.parent]["missing dependency"]`), even when no
-    /// other version of its slot is left, so the next pass selects without
-    /// it. None when this pass recorded no version choice for `parent`.
-    fn mask_missing_dep_parent(
-        &self,
-        trace: &SearchTrace,
-        parent: &str,
-        pins: &mut BTreeMap<SlotKey, String>,
-        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
-        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
-    ) -> Option<String> {
-        let choice = trace
-            .versions
-            .iter()
-            .rev()
-            .find(|choice| choice.selected == parent)?;
-        rejected_versions
-            .entry(choice.slot_key.clone())
-            .or_default()
-            .insert(choice.selected.clone());
-        pins.remove(&choice.slot_key);
-        rejected_choices.clear();
-        Some(choice.selected.clone())
     }
 
     /// The `(dependency required by ...)` chain `_show_unsatisfied_dep`
@@ -7717,6 +8162,32 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// `Package.__hash__`: `hash(self._hash_key)`, the tuple (type_name,
+    /// root, cpv, operation, repo) (Package.py:276-325).
+    fn package_hash(&self, package: &PackageInstance) -> i64 {
+        use crate::pyset::{str_hash, tuple_hash};
+        let (type_name, operation, repo) = if package.installed {
+            ("installed", "nomerge", "installed".to_string())
+        } else {
+            let metadata = self.available.metadata(&package.cpv);
+            if metadata.is_some_and(PackageMetadata::is_binary) {
+                ("binary", "merge", "binary".to_string())
+            } else {
+                let repo = metadata
+                    .and_then(|metadata| metadata.repo.clone())
+                    .unwrap_or_default();
+                ("ebuild", "merge", repo)
+            }
+        };
+        tuple_hash(&[
+            str_hash(type_name),
+            str_hash(&self.params.eroot),
+            str_hash(&package.cpv),
+            str_hash(operation),
+            str_hash(&repo),
+        ])
+    }
+
     /// `_parent_atoms[pkg]` as Python iterates it: `_add_parent_atom` adds
     /// each (parent, atom) pair to a set, so its order follows the pair
     /// hashes, `hash((parent, atom))` with `Package.__hash__` =
@@ -7730,28 +8201,7 @@ impl<'a> Resolver<'a> {
     ) -> Vec<&'t crate::slot_conflict::ParentAtom> {
         use crate::pyset::{str_hash, tuple_hash};
         let root = str_hash(&self.params.eroot);
-        let package_hash = |package: &PackageInstance| {
-            let (type_name, operation, repo) = if package.installed {
-                ("installed", "nomerge", "installed".to_string())
-            } else {
-                let metadata = self.available.metadata(&package.cpv);
-                if metadata.is_some_and(PackageMetadata::is_binary) {
-                    ("binary", "merge", "binary".to_string())
-                } else {
-                    let repo = metadata
-                        .and_then(|metadata| metadata.repo.clone())
-                        .unwrap_or_default();
-                    ("ebuild", "merge", repo)
-                }
-            };
-            tuple_hash(&[
-                str_hash(type_name),
-                root,
-                str_hash(&package.cpv),
-                str_hash(operation),
-                str_hash(&repo),
-            ])
-        };
+        let package_hash = |package: &PackageInstance| self.package_hash(package);
         let entries = tracker.parent_atoms(package);
         let mut set = crate::pyset::PySet::new();
         for (index, entry) in entries.iter().enumerate() {
@@ -7772,7 +8222,7 @@ impl<'a> Resolver<'a> {
     /// The matcher view of a graph package, for `best_match_to_list`.
     fn chain_candidate(&self, package: &PackageInstance) -> Option<crate::matching::Candidate> {
         let db = if package.installed {
-            self.installed
+            self.vardb
         } else {
             self.available
         };
@@ -7818,30 +8268,146 @@ impl<'a> Resolver<'a> {
             {
                 continue;
             }
-            let rejected = rejected_versions
-                .get(&choice.slot_key)
-                .cloned()
-                .unwrap_or_default();
-            let has_alternative = self
-                .matching_visible_for(&choice.atom, &choice.required_iuse)
-                .into_iter()
-                .any(|cpv| {
-                    package_slot_key(self.available, &cpv) == choice.slot_key
-                        && cpv != choice.selected
-                        && !rejected.contains(&cpv)
-                });
-            if !has_alternative {
-                continue;
+            if self.reject_version_choice(choice, pins, rejected_versions, rejected_choices) {
+                return Some(choice.selected.clone());
             }
-            rejected_versions
-                .entry(choice.slot_key.clone())
-                .or_default()
-                .insert(choice.selected.clone());
-            pins.remove(&choice.slot_key);
-            rejected_choices.clear();
-            return Some(choice.selected.clone());
         }
         None
+    }
+
+    /// What `slot_conflict_handler` reads of `package`: its USE as
+    /// `_pkg_use_enabled` gives it (an ebuild's configured USE with the
+    /// autounmask changes, a built package's own), the flags
+    /// `iuse.is_valid_flag` accepts, and its REQUIRED_USE.
+    pub(crate) fn conflict_package(
+        &self,
+        package: &PackageInstance,
+        recorded_use: &UseChanges,
+    ) -> Option<crate::slot_conflict::ConflictPackage> {
+        let db = if package.installed {
+            self.vardb
+        } else {
+            self.available
+        };
+        let metadata = db.metadata(&package.cpv)?;
+        let binary = !package.installed && metadata.is_binary();
+        let built = package.installed || binary;
+        let use_enabled: BTreeSet<String> = if built {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            // _pkg_use_enabled (depgraph.py:7707-7716) returns the USE of the
+            // package's _needed_use_config_changes entry when it has one,
+            // including the change this pass recorded when it selected the
+            // package (_select_pkg_highest_available_imp).
+            let mut overrides = self
+                .params
+                .use_overrides
+                .get(&package.cpv)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(changes) = recorded_use.get(&package.cpv) {
+                overrides.extend(changes.clone());
+            }
+            self.effective_use_with_overrides(&package.cpv, metadata, Some(&overrides))
+        };
+        let iuse: BTreeSet<String> = if built {
+            metadata
+                .valid_iuse(true)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            self.params
+                .valid_iuse_flags(metadata)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        let iuse_all: BTreeSet<String> = metadata
+            .iuse
+            .iter()
+            .map(|flag| flag.trim_start_matches(['+', '-']).to_string())
+            .collect();
+        let candidate = crate::matching::Candidate {
+            cpv: package.cpv.clone(),
+            slot: metadata.slot.clone(),
+            sub_slot: metadata.sub_slot.clone(),
+            repo: metadata.repo.clone(),
+            use_enabled,
+            iuse,
+        };
+        let equiv_ebuild_visible = !package.installed || self.equiv_ebuild_visible(&package.cpv);
+        Some(crate::slot_conflict::ConflictPackage {
+            candidate,
+            iuse_all,
+            repo: metadata.repo.clone().unwrap_or_default(),
+            binary,
+            required_use: metadata.raw("REQUIRED_USE").map(str::to_string),
+            eapi: metadata.eapi.clone(),
+            equiv_ebuild_visible,
+            // The session fills these from --exclude / --useoldpkg-atoms.
+            excluded: false,
+            useoldpkg: false,
+        })
+    }
+
+    /// Backtracker._feedback_missing_dep masks `dep.parent` itself
+    /// (`runtime_pkg_mask.setdefault(dep.parent, {})["missing dependency"]`,
+    /// backtracking.py:197-207): when another visible version matches the
+    /// atom that selected the parent ebuild, the rerun selects it. Returns
+    /// the masked cpv; None when the parent is installed or no other version
+    /// is left.
+    fn mask_missing_parent(
+        &self,
+        trace: &SearchTrace,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    ) -> Option<String> {
+        let parent = trace
+            .missing_parent
+            .as_ref()
+            .filter(|parent| !parent.installed)?;
+        let choice = trace
+            .versions
+            .iter()
+            .rev()
+            .find(|choice| choice.selected == parent.cpv)?;
+        self.reject_version_choice(choice, pins, rejected_versions, rejected_choices)
+            .then(|| choice.selected.clone())
+    }
+
+    /// Rejects `choice`'s selected version when another visible version in
+    /// its slot matches its atom, so the next pass selects that one.
+    fn reject_version_choice(
+        &self,
+        choice: &VersionChoice,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    ) -> bool {
+        let rejected = rejected_versions
+            .get(&choice.slot_key)
+            .cloned()
+            .unwrap_or_default();
+        let has_alternative = self
+            .matching_visible_for(&choice.atom, &choice.required_iuse)
+            .into_iter()
+            .any(|cpv| {
+                package_slot_key(self.available, &cpv) == choice.slot_key
+                    && cpv != choice.selected
+                    && !rejected.contains(&cpv)
+            });
+        if !has_alternative {
+            return false;
+        }
+        rejected_versions
+            .entry(choice.slot_key.clone())
+            .or_default()
+            .insert(choice.selected.clone());
+        pins.remove(&choice.slot_key);
+        rejected_choices.clear();
+        true
     }
 
     /// The "slot conflict" backtrack info of a pass that ended on a conflict
@@ -7892,17 +8458,49 @@ impl<'a> Resolver<'a> {
         let matches = |entry: &crate::slot_conflict::ParentAtom, package: &PackageInstance| {
             self.parent_atom_matches(entry, &package.cpv, package.installed)
         };
-        let conflict_atoms_of = |package: &PackageInstance| -> Vec<(ConflictParent, String)> {
+        let unmatched = |package: &PackageInstance| -> Vec<&crate::slot_conflict::ParentAtom> {
             all_parents
                 .iter()
+                .copied()
                 .filter(|entry| !matches(entry, package))
-                .map(|entry| (entry.parent.clone(), atom_to_request(&entry.atom)))
                 .collect()
         };
+        let recorded_use = trace.all_use_changes();
+        // The mask's "slot conflict" info, and what `_get_missed_updates`
+        // shows of it.
+        let mask =
+            |package: &PackageInstance, entries: Vec<&crate::slot_conflict::ParentAtom>| {
+                let mut packages = BTreeMap::new();
+                for instance in std::iter::once(package).chain(entries.iter().filter_map(|entry| {
+                    match &entry.parent {
+                        ConflictParent::Package(parent) => Some(parent),
+                        ConflictParent::Argument(_) => None,
+                    }
+                })) {
+                    if let Some(info) = self.conflict_package(instance, &recorded_use) {
+                        packages.insert(instance.clone(), info);
+                    }
+                }
+                SlotConflictMask {
+                    package: package.clone(),
+                    conflict_atoms: entries
+                        .iter()
+                        .map(|entry| (entry.parent.clone(), atom_to_request(&entry.atom)))
+                        .collect(),
+                    missed_update: crate::slot_conflict::ConflictMissedUpdate {
+                        package: package.clone(),
+                        parent_atoms: entries.into_iter().cloned().collect(),
+                        packages,
+                    },
+                }
+            };
+        // `remaining`: the conflict packages `_slot_conflict_backtrack_abi`
+        // found no update for.
         let mut conflict_pkgs: Vec<PackageInstance> = conflict
             .packages
             .iter()
-            .filter(|package| !conflict_atoms_of(package).is_empty())
+            .filter(|package| !unmatched(package).is_empty())
+            .filter(|package| !trace.abi_handled.contains(package))
             .cloned()
             .collect();
         if conflict_pkgs.is_empty() {
@@ -7920,7 +8518,7 @@ impl<'a> Resolver<'a> {
         let mut backtrack_data: Vec<SlotConflictChoice> = conflict_pkgs
             .iter()
             .map(|package| {
-                let conflict_atoms = conflict_atoms_of(package);
+                let conflict_atoms = unmatched(package);
                 let mut masks = Vec::new();
                 if !conflict_atoms.is_empty() {
                     for similar in self.matching_visible(&slot_atom).into_iter().rev() {
@@ -7931,27 +8529,18 @@ impl<'a> Resolver<'a> {
                         if conflict_pkgs.contains(&similar) {
                             continue;
                         }
-                        let similar_conflict_atoms: Vec<(ConflictParent, String)> = all_parents
-                            .iter()
-                            .filter(|entry| {
-                                conflict_atoms.iter().any(|(parent, atom)| {
-                                    *parent == entry.parent && *atom == atom_to_request(&entry.atom)
-                                }) && !matches(entry, &similar)
-                            })
-                            .map(|entry| (entry.parent.clone(), atom_to_request(&entry.atom)))
-                            .collect();
+                        let similar_conflict_atoms: Vec<&crate::slot_conflict::ParentAtom> =
+                            conflict_atoms
+                                .iter()
+                                .copied()
+                                .filter(|entry| !matches(entry, &similar))
+                                .collect();
                         if !similar_conflict_atoms.is_empty() {
-                            masks.push(SlotConflictMask {
-                                package: similar,
-                                conflict_atoms: similar_conflict_atoms,
-                            });
+                            masks.push(mask(&similar, similar_conflict_atoms));
                         }
                     }
                 }
-                masks.push(SlotConflictMask {
-                    package: package.clone(),
-                    conflict_atoms,
-                });
+                masks.push(mask(package, conflict_atoms));
                 SlotConflictChoice { masks }
             })
             .collect();
@@ -9020,12 +9609,37 @@ impl GraphBuilder<'_> {
                 || self.resolver.selective_target()
                 || self.resolver.params.installed_set_members.contains(atom))
             && !installed_rejected
+            && !self.force_reinstall_selected(atom, required_iuse)
             && !(is_target
                 && self
                     .resolver
                     .avoid_update_passes_over_installed(atom, required_iuse))
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
                 || !self.wants_reinstall(atom, required_iuse, is_target, depth))
+    }
+
+    /// `_wrapped_select_pkg_highest_available_imp`'s force_reinstall
+    /// check (depgraph.py:8121-8131): the ebuild it selects for `atom` is
+    /// matched by a `force_reinstall` argument (`for myarg, myarg_atom in
+    /// self._iter_atoms_for_pkg(pkg): if myarg.force_reinstall: reinstall =
+    /// True`), so the installed db is skipped (`want_reinstall and
+    /// matched_packages`, :7891-7896) at any depth. The exemption `if not
+    /// (effective_parent and self._will_replace_child(effective_parent,
+    /// root, atom))` (:7364-7385) only covers a parent depending on its own
+    /// slot; the auto set names whole slots, so such a parent is replaced by
+    /// the same set.
+    fn force_reinstall_selected(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
+        let auto = self.resolver.auto_replace_atoms.borrow();
+        if auto.is_empty() {
+            return false;
+        }
+        let Some(cpv) = self.select_with_iuse(atom, required_iuse) else {
+            return false;
+        };
+        auto.iter().any(|auto_atom| {
+            self.resolver
+                .package_matches_with_own_use(auto_atom, &cpv, false)
+        })
     }
 
     /// The package `_select_package` returns for a (non-argument)
@@ -9280,7 +9894,7 @@ impl GraphBuilder<'_> {
     /// that `atom` does not match.
     fn slot_conflict_with_existing(&self, package: &PackageInstance, atom: &Atom) -> bool {
         let db = if package.installed {
-            self.resolver.installed
+            self.resolver.vardb
         } else {
             self.resolver.available
         };
@@ -9729,11 +10343,12 @@ impl GraphBuilder<'_> {
                 }
             }
         }
+        let recorded_use = self.trace.all_use_changes();
         for package in involved {
             if packages.contains_key(&package) {
                 continue;
             }
-            if let Some(info) = self.conflict_package(&package) {
+            if let Some(info) = self.resolver.conflict_package(&package, &recorded_use) {
                 packages.insert(package, info);
             }
         }
@@ -9744,85 +10359,6 @@ impl GraphBuilder<'_> {
             eroot: self.resolver.params.eroot.clone(),
             allow_backtracking: self.resolver.params.allow_backtracking,
         });
-    }
-
-    /// What `slot_conflict_handler` reads of `package`: its USE as
-    /// `_pkg_use_enabled` gives it (an ebuild's configured USE with the
-    /// autounmask changes, a built package's own), the flags
-    /// `iuse.is_valid_flag` accepts, and its REQUIRED_USE.
-    fn conflict_package(
-        &self,
-        package: &PackageInstance,
-    ) -> Option<crate::slot_conflict::ConflictPackage> {
-        let db = if package.installed {
-            self.resolver.installed
-        } else {
-            self.resolver.available
-        };
-        let metadata = db.metadata(&package.cpv)?;
-        let binary = !package.installed && metadata.is_binary();
-        let built = package.installed || binary;
-        let use_enabled: BTreeSet<String> = if built {
-            metadata.use_enabled.iter().cloned().collect()
-        } else {
-            // _pkg_use_enabled (depgraph.py:7707-7716) returns the USE of the
-            // package's _needed_use_config_changes entry when it has one,
-            // including the change this pass recorded when it selected the
-            // package (_select_pkg_highest_available_imp).
-            let mut overrides = self
-                .resolver
-                .params
-                .use_overrides
-                .get(&package.cpv)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(changes) = self.trace.all_use_changes().get(&package.cpv) {
-                overrides.extend(changes.clone());
-            }
-            self.resolver
-                .effective_use_with_overrides(&package.cpv, metadata, Some(&overrides))
-        };
-        let iuse: BTreeSet<String> = if built {
-            metadata
-                .valid_iuse(true)
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        } else {
-            self.resolver
-                .params
-                .valid_iuse_flags(metadata)
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        };
-        let iuse_all: BTreeSet<String> = metadata
-            .iuse
-            .iter()
-            .map(|flag| flag.trim_start_matches(['+', '-']).to_string())
-            .collect();
-        let candidate = crate::matching::Candidate {
-            cpv: package.cpv.clone(),
-            slot: metadata.slot.clone(),
-            sub_slot: metadata.sub_slot.clone(),
-            repo: metadata.repo.clone(),
-            use_enabled,
-            iuse,
-        };
-        let equiv_ebuild_visible =
-            !package.installed || self.resolver.equiv_ebuild_visible(&package.cpv);
-        Some(crate::slot_conflict::ConflictPackage {
-            candidate,
-            iuse_all,
-            repo: metadata.repo.clone().unwrap_or_default(),
-            binary,
-            required_use: metadata.raw("REQUIRED_USE").map(str::to_string),
-            eapi: metadata.eapi.clone(),
-            equiv_ebuild_visible,
-            // The session fills these from --exclude / --useoldpkg-atoms.
-            excluded: false,
-            useoldpkg: false,
-        })
     }
 
     /// `_iter_atoms_for_pkg(pkg)` with this graph's `_greedy_slots` atoms and
@@ -10064,6 +10600,7 @@ impl GraphBuilder<'_> {
             if !pending.choices.is_empty() {
                 self.resolve_or_choices(
                     &pending.owner,
+                    pending.installed,
                     &pending.choices,
                     pending.first_choice,
                     &mut atoms,
@@ -10766,11 +11303,26 @@ impl GraphBuilder<'_> {
                 },
             );
             pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
+            if let Err(failure) = &expanded
+                && *failure == ResolveFailure::Unsatisfied(atom_to_request(&dependency.atom))
+                && self.slot_operator_unsatisfied(&installed_cpv, &dependency.atom)
+            {
+                continue;
+            }
             if let Err(failure) = expanded {
                 // Portage's _add_dep records "missing dependency" backtrack
                 // info for the installed parent too (runtime_pkg_mask then
                 // masks that installed instance), and _show_unsatisfied_dep
-                // names it in the chain as `[installed]`.
+                // names it in the chain as `[installed]`. Its branch for a
+                // parent already in runtime_pkg_mask (`if
+                // dep.parent.installed and dep.parent in
+                // self._dynamic_config._runtime_pkg_mask and not
+                // any(self._iter_match_pkgs_any(...))`: the dependency goes to
+                // `_initially_unsatisfied_deps`, depgraph.py:3478-3486) is not
+                // reached: a runtime-masked installed package is left out of
+                // the installed db this pass selects from, so its
+                // dependencies are never walked here, and `_complete_graph`
+                // walks the ones it adds with `allow_unsatisfied=True`.
                 self.deferred = outer;
                 self.note_dependency_failure(&installed_cpv, dependency, &failure, true);
                 return Err(failure);
@@ -11233,8 +11785,19 @@ impl GraphBuilder<'_> {
         let key = (cpv.to_string(), installed, argument_package, before_change);
         let cached = self.resolver.dependency_parts.borrow().get(&key).cloned();
         let parts = cached.unwrap_or_else(|| {
-            let selected_use = if metadata.is_binary() {
-                Rc::new(metadata.use_enabled.iter().cloned().collect())
+            // depgraph._pkg_use_enabled (depgraph.py:7707-7708): a built
+            // package (installed or binary) is reduced with its recorded USE
+            // (`pkg.use.enabled`, see built_use_enabled), never with the
+            // configured USE or autounmask changes. An installed package's
+            // Package, and so its iuse, comes from the vdb entry; dynamic deps
+            // only replace its dependencies.
+            let built = if installed {
+                self.resolver.installed.metadata(cpv).or(Some(metadata))
+            } else {
+                metadata.is_binary().then_some(metadata)
+            };
+            let selected_use = if let Some(built) = built {
+                Rc::new(self.resolver.params.built_use_enabled(built))
             } else {
                 match before_change
                     .then(|| self.resolver.use_before_late_change(cpv))
@@ -11483,6 +12046,7 @@ impl GraphBuilder<'_> {
     fn resolve_or_choices(
         &mut self,
         owner: &str,
+        owner_installed: bool,
         or_choices: &[Vec<Vec<DependencyAtom>>],
         first_index: usize,
         out: &mut Vec<DependencyAtom>,
@@ -11538,9 +12102,13 @@ impl GraphBuilder<'_> {
             // rejected choice keeps its key from one pass to the next.
             let key = (owner.to_string(), first_index + index);
             let viable = self.viable_branch_indices(branches);
+            let parent = CircularNode {
+                cpv: owner.to_string(),
+                installed: owner_installed,
+            };
             let (selected, chosen) = self.pick_branch(
                 &key,
-                owner,
+                &parent,
                 depth,
                 branches,
                 &viable,
@@ -11569,13 +12137,18 @@ impl GraphBuilder<'_> {
     fn pick_branch<'b>(
         &self,
         key: &ChoiceKey,
-        owner: &str,
+        parent: &CircularNode,
         depth: usize,
         branches: &'b [Vec<DependencyAtom>],
         viable: &BTreeSet<usize>,
         committed: &Committed<'_>,
         minimize_slots: bool,
     ) -> (usize, Vec<DependencyAtom>) {
+        let owner = parent.cpv.as_str();
+        // dep_zapdeps bins an all_available choice with a circular_atom in
+        // `other` (dep_check.py:691-692), ahead of every use_satisfied and
+        // unsat_use bin it would otherwise join (:693-712).
+        let circular = |branch: &[DependencyAtom]| self.circular_choice(parent, branch);
         let candidates = || {
             branches
                 .iter()
@@ -11614,6 +12187,7 @@ impl GraphBuilder<'_> {
             .filter(|(_, b)| {
                 (self.choice_in_graph(b, committed) || self.choice_all_installed(b))
                     && !self.branch_downgrades_unmasked(owner, b)
+                    && !circular(b)
             })
             .collect();
         if let Some((selected, branch)) = self
@@ -11631,9 +12205,10 @@ impl GraphBuilder<'_> {
         // runs the same promotion loop over every bin (:745-810): a choice
         // moves in front of an earlier one when it upgrades a package they
         // share (e.g. `|| ( B:1 B:2 )`), or by the all_installed_slots /
-        // all_in_graph rules.
-        let (non_installed, downgrades): (Vec<_>, Vec<_>) =
-            candidates().partition(|(_, b)| !self.branch_downgrades_unmasked(owner, b));
+        // all_in_graph rules. A choice with a circular_atom goes to `other`
+        // too (:691-692).
+        let (non_installed, downgrades): (Vec<_>, Vec<_>) = candidates()
+            .partition(|(_, b)| !self.branch_downgrades_unmasked(owner, b) && !circular(b));
         if let Some((selected, branch)) = self
             .promote_preferred(minimize(non_installed), committed, owner, depth)
             .first()
@@ -11650,8 +12225,16 @@ impl GraphBuilder<'_> {
             .enumerate()
             .filter(|(branch, _)| !viable.contains(branch) && !self.is_rejected(key, *branch))
             .filter_map(|(index, atoms)| {
-                self.unsat_use_choice_bin(atoms, committed)
-                    .map(|bin| (index, atoms, bin))
+                self.unsat_use_choice_bin(atoms, committed).map(|bin| {
+                    // An unsat_use choice is all_available (USE deps are
+                    // ignored there, :467-478), so a circular_atom bins it
+                    // in `other` as well.
+                    if bin < ChoiceBin::OtherAvailable && circular(atoms) {
+                        (index, atoms, ChoiceBin::OtherAvailable)
+                    } else {
+                        (index, atoms, bin)
+                    }
+                })
             })
             .collect();
         if let Some((selected, branch, _)) = unsat_use
@@ -11663,7 +12246,8 @@ impl GraphBuilder<'_> {
         }
         // 4. The all_available choices of `other`, which the first pass
         // returns before any choice that is not all_available: the
-        // installed_downgrade choices and the unsat-USE choices whose change
+        // installed_downgrade choices, the circular_atom choices and the
+        // unsat-USE choices whose change
         // use.mask/use.force forbid (`if not all_use_unmasked:
         // other.append(this_choice)`, :705-706), in ebuild order, then
         // promoted (:765-810).
@@ -11800,6 +12384,35 @@ impl GraphBuilder<'_> {
             });
         }
         matches
+    }
+
+    /// dep_zapdeps' circular_atom test (dep_check.py:673-689): a non-blocker
+    /// atom of the choice that no installed package satisfies
+    /// (`vardb.match(atom)`) and that matches (`atom.match(circular_child)`,
+    /// with the child's own USE) a child `circular_dependency` recorded for
+    /// `parent`. dep_zapdeps also reads the entry of `virt_parent`, the
+    /// new-style virtual whose dependencies it is expanding
+    /// (_expand_new_virtuals); this port does not expand virtuals into their
+    /// dependencies, so the parent is always the package itself.
+    fn circular_choice(&self, parent: &CircularNode, branch: &[DependencyAtom]) -> bool {
+        let Some(children) = self.circular_dependency.get(parent) else {
+            return false;
+        };
+        children.iter().any(|child| {
+            branch.iter().any(|dependency| {
+                dependency.blocker.is_none()
+                    && self
+                        .resolver
+                        .installed
+                        .match_atom(&dependency.atom)
+                        .is_empty()
+                    && self.resolver.package_matches_with_own_use(
+                        &dependency.atom,
+                        &child.cpv,
+                        child.installed,
+                    )
+            })
+        })
     }
 
     /// dep_zapdeps' `all_in_graph`: every atom of the choice has a match
@@ -12202,9 +12815,7 @@ impl GraphBuilder<'_> {
     /// A pass failing on blockers also returns the merge list Portage's
     /// `_serialize_tasks` still produces: the merges, then the unsolvable
     /// blockers.
-    fn finish(
-        mut self,
-    ) -> Result<Vec<ResolverPlanItem>, (ResolveFailure, Option<Box<BlockedSerialization>>)> {
+    fn finish(mut self) -> Result<Vec<ResolverPlanItem>, SerializeFailure> {
         self.collect_installed_blockers();
         // Portage's _validate_blockers only records a blocker between two
         // merges (_unsolvable_blockers) and still plans the [uninstall] of
@@ -12213,29 +12824,21 @@ impl GraphBuilder<'_> {
         // (altlist -> _serialize_tasks), which lists the merges, the
         // uninstalls with their solved blockers, and last the unsolvable
         // blockers (_serialized_tasks_cache). A circular dependency found
-        // there raises _serialize_tasks_retry / records
-        // _circular_dependency for the backtracker before any blocker is
-        // displayed, so an ordering failure wins over the blocker and the
-        // || ( ) choice that closed the cycle is retried. Both outcomes go
-        // through blocker_uninstalls, the one place that decides which
-        // blockers stay unsolved.
+        // there records circular_dependency for the backtracker
+        // (depgraph.py:10293-10324) before any blocker is displayed, so an
+        // ordering failure wins over the blocker. Both outcomes go through
+        // blocker_uninstalls, the one place that decides which blockers stay
+        // unsolved.
         let merge_blocked = self.check_blockers().err();
         if merge_blocked.is_none() {
-            self.check_required_use()
-                .map_err(|failure| (failure, None))?;
+            self.check_required_use()?;
             if !self.skip_installed_constraints {
-                self.check_installed_constraints()
-                    .map_err(|failure| (failure, None))?;
+                self.check_installed_constraints()?;
             }
-            self.check_complete_graph()
-                .map_err(|failure| (failure, None))?;
+            self.check_complete_graph()?;
         }
-        let order = self
-            .merge_order(&BTreeSet::new())
-            .map_err(|failure| (failure, None))?;
-        let mut resolution = self
-            .blocker_uninstalls(&order)
-            .map_err(|failure| (failure, None))?;
+        let order = self.merge_order(&BTreeSet::new())?;
+        let mut resolution = self.blocker_uninstalls(&order)?;
         // _validate_blockers adds each uninstall task to the digraph as a
         // child of the packages it waits for, and _serialize_tasks schedules
         // it only when no other node is selectable (see topological_order).
@@ -12244,16 +12847,10 @@ impl GraphBuilder<'_> {
         let mut serialized = None;
         if !resolution.tasks.is_empty() || !resolution.before.is_empty() {
             let order = self
-                .merge_steps(&resolution.deferred(&self), &resolution.tasks)
-                .map_err(|failure| (failure, None))?
+                .merge_steps(&resolution.deferred(&self), &resolution.tasks)?
                 .packages();
-            resolution = self
-                .blocker_uninstalls(&order)
-                .map_err(|failure| (failure, None))?;
-            serialized = Some(
-                self.merge_steps(&resolution.deferred(&self), &resolution.tasks)
-                    .map_err(|failure| (failure, None))?,
-            );
+            resolution = self.blocker_uninstalls(&order)?;
+            serialized = Some(self.merge_steps(&resolution.deferred(&self), &resolution.tasks)?);
         }
         let Serialized { steps, dropped } = serialized.unwrap_or_else(|| Serialized {
             steps: order.into_iter().map(OrderStep::Package).collect(),
@@ -12298,6 +12895,7 @@ impl GraphBuilder<'_> {
                 OrderStep::Uninstall(index) => plan.extend(tasks[index].item.clone()),
             }
         }
+        let between_merges = merge_blocked.is_some();
         let failure = merge_blocked.or_else(|| unsolved.first().map(|entry| entry.failure.clone()));
         if let Some(failure) = failure {
             let blocked_world = tasks
@@ -12310,31 +12908,70 @@ impl GraphBuilder<'_> {
                 })
                 .collect();
             let blockers = self.unsolvable_blocker_order(&unsolved);
-            let mut parent_atoms = BTreeMap::new();
+            // _parent_atoms as _show_unsatisfied_blockers reads it: the main
+            // pass's pairs, then those _complete_graph adds in complete mode
+            // (altlist() runs _resolve_conflicts -> _complete_graph before
+            // each _serialize_tasks, :9352-9361). Complete mode is on from
+            // the start (`complete_mode`), or _serialize_tasks turned it on:
+            // `if have_uninstall_task and not complete and not
+            // unsolvable_blockers: self._dynamic_config.myparams["complete"]
+            // = True ... raise self._serialize_tasks_retry("")`
+            // (:10400-10416). That retry happened when the first,
+            // incomplete serialization scheduled an uninstall and left no
+            // blocker unsolved, i.e. every unsolved blocker is one whose
+            // installed package only the completed graph keeps (an uninstall
+            // task refused as `World(None)`, see `serialize_refusal`).
+            let retried_complete = !between_merges
+                && !unsolved.is_empty()
+                && unsolved.iter().all(|entry| {
+                    let installed = if entry.blocked.installed {
+                        &entry.blocked
+                    } else {
+                        &entry.owner
+                    };
+                    installed.installed
+                        && tasks.iter().any(|task| {
+                            matches!(&task.refusal,
+                                Some((cpv, Refusal::World(None))) if *cpv == installed.cpv)
+                        })
+                });
+            let complete_parent_atoms = if self.complete_mode() || retried_complete {
+                self.ordering_graph_in(true).complete_parent_atoms
+            } else {
+                Vec::new()
+            };
+            let mut parent_atoms: BTreeMap<PackageInstance, Vec<crate::slot_conflict::ParentAtom>> =
+                BTreeMap::new();
             for package in blockers
                 .iter()
                 .flat_map(|blocker| blocker.blocked.iter().chain(&blocker.parents))
             {
-                let entries = self.trace.tracker.parent_atoms(package);
+                let mut entries = self.trace.tracker.parent_atoms(package).to_vec();
+                for (child, entry) in &complete_parent_atoms {
+                    if child == package && !entries.contains(entry) {
+                        entries.push(entry.clone());
+                    }
+                }
                 if !entries.is_empty() {
-                    parent_atoms.insert(package.clone(), entries.to_vec());
+                    parent_atoms.insert(package.clone(), entries);
                 }
             }
-            return Err((
+            return Err(SerializeFailure {
                 failure,
-                Some(Box::new(BlockedSerialization {
+                blocked: Some(Box::new(BlockedSerialization {
                     plan,
                     blockers,
                     blocked_world,
                     parent_atoms,
                     display_graph: DisplayGraph::default(),
                 })),
-            ));
+                circular_dependency: None,
+            });
         }
         Ok(plan)
     }
 
-    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, ResolveFailure> {
+    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, SerializeFailure> {
         Ok(self.merge_steps(deferred, &[])?.packages())
     }
 
@@ -12344,11 +12981,12 @@ impl GraphBuilder<'_> {
         &self,
         deferred: &BTreeSet<String>,
         tasks: &[UninstallTask],
-    ) -> Result<Serialized, ResolveFailure> {
+    ) -> Result<Serialized, SerializeFailure> {
         let OrderingGraph {
             nomerge,
             edges,
             complete,
+            ..
         } = self.ordering_graph();
         let insertion = self.serialization_order(&nomerge, &edges, &complete);
         let mut nodes = self.selected.clone();
@@ -12390,12 +13028,18 @@ impl GraphBuilder<'_> {
             serialized
         });
         match ordered {
-            Err(ResolveFailure::CircularDependency(cycle))
-                if !self.slot_operator_conflicts.is_empty() =>
-            {
+            Err(SerializeFailure {
+                failure: ResolveFailure::CircularDependency(cycle),
+                blocked,
+                circular_dependency,
+            }) if !self.slot_operator_conflicts.is_empty() => {
                 let mut conflicts = vec![ConflictDiagnostic::CircularDependency { cycle }];
                 conflicts.extend(self.slot_operator_conflicts.iter().cloned());
-                Err(ResolveFailure::Unsolved { conflicts })
+                Err(SerializeFailure {
+                    failure: ResolveFailure::Unsolved { conflicts },
+                    blocked,
+                    circular_dependency,
+                })
             }
             result => result,
         }
@@ -12687,7 +13331,7 @@ impl GraphBuilder<'_> {
     /// even for an installed package), then to those whose ebuild is
     /// visible (`_equiv_ebuild_visible`), each step only when it keeps some.
     fn select_pkg_from_installed(&self, atom: &Atom) -> Option<String> {
-        let installed = self.resolver.installed;
+        let installed = self.resolver.vardb;
         let mut matches = installed.match_atom(atom);
         matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
         if matches.len() > 1 {
@@ -12770,90 +13414,6 @@ impl GraphBuilder<'_> {
             )
     }
 
-    /// `_complete_graph`'s last step (depgraph.py:8799-8837): every
-    /// dependency the complete-mode walk left in `_unsatisfied_deps` is
-    /// popped (last first); one no installed package satisfies is only
-    /// initially unsatisfied, but for one an installed package satisfied
-    /// before, "a scheduled installation broke a deep dependency": the
-    /// highest installed match is added to the graph (`_add_pkg`) "so that
-    /// it will be appropriately reported as a slot collision (possibly
-    /// solvable via backtracking)". Here it joins the package tracker with
-    /// its (parent, atom) and is kept as an installed constraint, so
-    /// `installed_slot_conflict` ends the pass on that slot conflict.
-    ///
-    /// A built slot-operator atom (`:slot/sub-slot=`, `dep.atom.package
-    /// and dep.atom.slot_operator_built`) of a package `_want_installed_pkg`
-    /// refuses is first given to `_slot_operator_update_probe` when
-    /// backtracking is allowed (:8816-8832); the port leaves such a
-    /// dependency out instead of adding the installed package.
-    fn add_broken_complete_graph_deps(&mut self) {
-        if !self.complete_mode() {
-            return;
-        }
-        let main = self.graph_installed_packages().main;
-        let walk = self.complete_mode_walk(&main);
-        for (parent, unevaluated, atom) in walk.unsatisfied.into_iter().rev() {
-            // `_select_pkg_from_installed`: the highest vardb match.
-            let Some(pkg) = self
-                .resolver
-                .vardb
-                .match_atom(&atom)
-                .into_iter()
-                .max_by(|left, right| crate::version::cpv_cmp(left, right))
-            else {
-                continue;
-            };
-            let slot_operator_built =
-                atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
-            if self.resolver.params.allow_backtracking
-                && slot_operator_built
-                && !self
-                    .resolver
-                    .want_installed_pkg(&pkg, &self.greedy_argument_atoms, &|atom| {
-                        self.visible_packages(atom)
-                    })
-            {
-                continue;
-            }
-            // The packages the port's slot-operator steps select in the same
-            // pass (apply_slot_operator_update_probes / _rebuilds) stand for
-            // Portage's run after a `slot_operator_replace_installed` config
-            // restart and are not in the package tracker, so the slot
-            // collision `_add_pkg` would report has no other side here; the
-            // pass keeps its earlier handling of that dependency.
-            let (cp, _) = crate::version::split_cpv(&pkg);
-            let slot = package_slot_key(self.resolver.vardb, &pkg).1;
-            if !self
-                .trace
-                .tracker
-                .in_slot(&cp, &slot)
-                .any(|tracked| !tracked.installed)
-            {
-                continue;
-            }
-            let parent = ConflictParent::Package(PackageInstance {
-                cpv: parent,
-                installed: true,
-            });
-            self.track_package(
-                PackageInstance {
-                    cpv: pkg,
-                    installed: true,
-                },
-                &atom,
-                DepParent {
-                    parent: &parent,
-                    unevaluated: &unevaluated,
-                    child: None,
-                },
-            );
-            self.installed_constraints.push(InstalledConstraint {
-                atom,
-                stale_owner: None,
-            });
-        }
-    }
-
     /// The installed packages `_complete_graph` adds to the digraph
     /// (depgraph.py:8696-8797), with the dependency edges it records from
     /// every installed package it traverses. `main` holds the installed
@@ -12882,8 +13442,8 @@ impl GraphBuilder<'_> {
             .collect();
         let installed_node = |cpv: &String| {
             !self.selected.contains(cpv)
-                && self.resolver.installed.metadata(cpv).is_some()
-                && !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
+                && self.resolver.vardb.metadata(cpv).is_some()
+                && !selected_slots.contains(&package_slot_key(self.resolver.vardb, cpv))
         };
         let final_db = self.final_package_db();
         // _select_pkg_from_graph: the highest match in the digraph (the
@@ -12894,20 +13454,80 @@ impl GraphBuilder<'_> {
                 self.selected.contains(cpv) || seen.contains(cpv)
             })
         };
-        let mut seen: BTreeSet<String> = main.iter().cloned().collect();
-        let mut walk = CompleteWalk::default();
+        let mut walk = CompleteWalk {
+            seen: main.iter().cloned().collect(),
+            ..CompleteWalk::default()
+        };
         let mut stack: Vec<String> = Vec::new();
-        for text in &self.resolver.params.protected_atoms {
-            if let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS)
-                && let Some(cpv) = best(&atom, &seen)
-                && installed_node(&cpv)
-                && seen.insert(cpv.clone())
-            {
+        // The graph instance a selected child is: the merge, else the
+        // installed node.
+        let instance = |cpv: &String| PackageInstance {
+            cpv: cpv.clone(),
+            installed: !self.selected.contains(cpv),
+        };
+        for (set, text) in &self.resolver.params.protected_atoms {
+            let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS) else {
+                continue;
+            };
+            let Some(cpv) = best(&atom, &walk.seen) else {
+                continue;
+            };
+            if !self.selected.contains(&cpv) && !installed_node(&cpv) {
+                continue;
+            }
+            // Dependency(atom=atom, parent=arg) for the set's SetArg
+            // (depgraph.py:8778-8786).
+            walk.parent_atoms.push((
+                instance(&cpv),
+                crate::slot_conflict::ParentAtom {
+                    parent: ConflictParent::Argument(ArgumentParent::Set(set.clone())),
+                    atom: atom.clone(),
+                    unevaluated: atom,
+                },
+            ));
+            if installed_node(&cpv) && walk.seen.insert(cpv.clone()) {
                 walk.nodes.push(cpv.clone());
                 stack.push(cpv);
             }
         }
         stack.extend(main.iter().cloned());
+        // The installed packages the `_unsatisfied_deps` pass added
+        // (`_add_pkg`, then `_create_graph` walks their dependencies).
+        for cpv in &self.complete_added {
+            if walk.seen.insert(cpv.clone()) {
+                stack.push(cpv.clone());
+            }
+        }
+        self.continue_complete_walk(&mut walk, stack);
+        walk
+    }
+
+    /// `_create_graph(allow_unsatisfied=True)` over `stack` in complete
+    /// mode, continuing `walk`: pops last in, first out and walks each
+    /// installed package's dependencies (see [`Self::complete_mode_walk`]).
+    fn continue_complete_walk(&self, walk: &mut CompleteWalk, mut stack: Vec<String>) {
+        // The graph instance a selected child is: the merge, else the
+        // installed node.
+        let instance = |cpv: &String| PackageInstance {
+            cpv: cpv.clone(),
+            installed: !self.selected.contains(cpv),
+        };
+        let selected_slots: BTreeSet<SlotKey> = self
+            .selected
+            .iter()
+            .map(|cpv| package_slot_key(self.resolver.available, cpv))
+            .collect();
+        let installed_node = |cpv: &String| {
+            !self.selected.contains(cpv)
+                && self.resolver.vardb.metadata(cpv).is_some()
+                && !selected_slots.contains(&package_slot_key(self.resolver.vardb, cpv))
+        };
+        let final_db = self.final_package_db();
+        let best = |atom: &Atom, seen: &BTreeSet<String>| {
+            self.select_pkg_from_graph(&final_db, atom, |cpv| {
+                self.selected.contains(cpv) || seen.contains(cpv)
+            })
+        };
         // _add_pkg_deps' `deps` tuple (depgraph.py:4268-4306): RDEPEND,
         // IDEPEND, PDEPEND, DEPEND, BDEPEND. IDEPEND's priority is
         // `installtime=True, runtime=True`; no ignore_priority filter of
@@ -12930,16 +13550,21 @@ impl GraphBuilder<'_> {
                     .any(|dep_key| dep_key == key)
             })
             .collect();
+        let mut seen = std::mem::take(&mut walk.seen);
         while let Some(cpv) = stack.pop() {
             let Some(metadata) = self.resolver.installed_dependency_metadata_shared(&cpv) else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
+            let parent_use = self
+                .resolver
+                .params
+                .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(&metadata));
+            let use_list: Vec<&str> = parent_use.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
-            let parent_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             // dep_check's use_reduce(..., uselist=myuse, token_class=Atom)
             // evaluates each atom's conditional USE deps with the parent's
             // USE (`_pkg_use_enabled(pkg)`, depgraph.py:4508-4515).
@@ -12981,18 +13606,77 @@ impl GraphBuilder<'_> {
                         continue;
                     }
                     let Some(child) = best(&atom, &seen) else {
-                        // `_add_dep` with `allow_unsatisfied=True`
-                        // (depgraph.py:3410-3421): an unsatisfied runtime
-                        // dependency goes to `_unsatisfied_deps`; a built
-                        // package's build-time dependencies are optional
-                        // (:4209-4221) and return before that.
-                        if matches!(kind, DependencyKind::Rdepend | DependencyKind::Pdepend) {
-                            walk.unsatisfied.push((cpv.clone(), token.clone(), atom));
+                        // graph_db is `PackageTrackerDbapiWrapper` over the
+                        // package tracker, whose `match` also yields the
+                        // installed packages `_add_pkg` put in the graph
+                        // (`_cp_pkg_map`), replaced in their slot or not.
+                        let mut in_graph: Vec<String> = self
+                            .resolver
+                            .vardb
+                            .match_atom(&atom)
+                            .into_iter()
+                            .filter(|cpv| {
+                                self.trace.tracker.contains(&PackageInstance {
+                                    cpv: cpv.clone(),
+                                    installed: true,
+                                })
+                            })
+                            .collect();
+                        in_graph.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+                        let in_graph = in_graph.pop();
+                        if let Some(child) = &in_graph {
+                            // `_select_pkg_from_graph` returns it, and
+                            // `_add_pkg` records the pair in `_parent_atoms`.
+                            walk.parent_atoms.push((
+                                PackageInstance {
+                                    cpv: child.clone(),
+                                    installed: true,
+                                },
+                                crate::slot_conflict::ParentAtom {
+                                    parent: ConflictParent::Package(PackageInstance {
+                                        cpv: cpv.clone(),
+                                        installed: true,
+                                    }),
+                                    atom: atom.clone(),
+                                    unevaluated: Atom::parse_with_options(
+                                        &token,
+                                        DEPENDENCY_ATOM_OPTIONS,
+                                    )
+                                    .unwrap_or_else(|_| atom.clone()),
+                                },
+                            ));
+                        }
+                        let in_graph = in_graph.is_some();
+                        // `_add_dep`: `if dep.collapsed_priority.optional or
+                        // dep.collapsed_priority.ignored: return 1` ("This is
+                        // an unnecessary build-time dep", depgraph.py:
+                        // 3410-3413) before `allow_unsatisfied` appends it:
+                        // the build-time deps of a built (installed) package
+                        // are optional (:4209-4219).
+                        if !in_graph
+                            && !matches!(kind, DependencyKind::Depend | DependencyKind::Bdepend)
+                        {
+                            walk.unsatisfied.push((cpv.clone(), atom, token));
                         }
                         continue;
                     };
                     if !self.selected.contains(&child) && !installed_node(&child) {
                         continue;
+                    }
+                    if let Ok(unevaluated) =
+                        Atom::parse_with_options(&token, DEPENDENCY_ATOM_OPTIONS)
+                    {
+                        walk.parent_atoms.push((
+                            instance(&child),
+                            crate::slot_conflict::ParentAtom {
+                                parent: ConflictParent::Package(PackageInstance {
+                                    cpv: cpv.clone(),
+                                    installed: true,
+                                }),
+                                atom: atom.clone(),
+                                unevaluated,
+                            },
+                        ));
                     }
                     // _add_pkg_dep_string: `mypriority.satisfied` is set
                     // when the vardb has a match for the atom.
@@ -13006,7 +13690,947 @@ impl GraphBuilder<'_> {
                 }
             }
         }
-        walk
+        walk.seen = seen;
+    }
+
+    /// `_iter_similar_available(graph_pkg, atom)` (depgraph.py:3030-3072):
+    /// the packages of `cp` matching `atom` that could be installed, highest
+    /// first (`_iter_match_pkgs_any`). Installed packages are skipped
+    /// (`if pkg.installed: continue`), and so are the runtime-masked ones
+    /// (`if pkg in self._dynamic_config._runtime_pkg_mask: continue`) and the
+    /// invisible ones (`_pkg_visibility_check`), which the available db and
+    /// `matching_visible` leave out.
+    fn similar_available(&self, cp: &str, atom: &Atom) -> Vec<String> {
+        let mut matches = self.resolver.matching_visible(atom);
+        matches.retain(|cpv| crate::version::split_cpv(cpv).0 == cp);
+        matches.sort_by(|left, right| crate::version::cpv_cmp(right, left));
+        matches
+    }
+
+    /// `pkg.slot_atom` of the package `cpv` (installed or not).
+    fn slot_atom_of(&self, package: &PackageInstance) -> Option<Atom> {
+        let db = if package.installed {
+            self.resolver.vardb
+        } else {
+            self.resolver.available
+        };
+        let (cp, slot) = package_slot_key(db, &package.cpv);
+        Atom::parse_with_options(&format!("{cp}:{slot}"), DEPENDENCY_ATOM_OPTIONS).ok()
+    }
+
+    /// `depgraph._downgrade_probe(pkg)` (depgraph.py:2961-2973): no similar
+    /// available package of the same or a higher version, but some lower one.
+    fn downgrade_probe(&self, package: &PackageInstance) -> bool {
+        let Some(slot_atom) = self.slot_atom_of(package) else {
+            return false;
+        };
+        let cp = slot_atom.cp();
+        let available = self.similar_available(&cp, &slot_atom);
+        if available
+            .iter()
+            .any(|cpv| crate::version::cpv_cmp(cpv, &package.cpv).is_ge())
+        {
+            return false;
+        }
+        !available.is_empty()
+    }
+
+    /// `depgraph._upgrade_available(pkg)` (depgraph.py:2950-2959).
+    fn upgrade_available(&self, package: &PackageInstance) -> bool {
+        let Some(slot_atom) = self.slot_atom_of(package) else {
+            return false;
+        };
+        self.similar_available(&slot_atom.cp(), &slot_atom)
+            .iter()
+            .any(|cpv| crate::version::cpv_cmp(cpv, &package.cpv).is_gt())
+    }
+
+    /// The dependency strings of `package` reduced with its USE (the
+    /// installed one's with its built USE): each key of `pkg._dep_keys`
+    /// that is set.
+    fn reduced_dependencies(&self, package: &PackageInstance) -> Vec<Dep> {
+        let (metadata, use_enabled) = if package.installed {
+            let Some(metadata) = self
+                .resolver
+                .installed_dependency_metadata_shared(&package.cpv)
+            else {
+                return Vec::new();
+            };
+            let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+            (metadata, Rc::new(use_enabled))
+        } else {
+            let Some(metadata) = self.resolver.available.metadata(&package.cpv) else {
+                return Vec::new();
+            };
+            let use_enabled = self.resolver.effective_use_for(&package.cpv, metadata);
+            (Rc::new(metadata.clone()), use_enabled)
+        };
+        let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
+        let options = UseReduceOptions {
+            uselist: &use_list,
+            ..UseReduceOptions::default()
+        };
+        let mut reduced = Vec::new();
+        for key in ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"] {
+            if let Some(Ok(nodes)) = metadata.raw(key).map(|value| use_reduce(value, &options)) {
+                reduced.extend(nodes);
+            }
+        }
+        reduced
+    }
+
+    /// `depgraph._flatten_atoms(pkg, use)` (depgraph.py:2987-3028): every
+    /// atom of the ebuild's dependencies, `||` groups flattened, as
+    /// `(atom with its USE conditionals bound, atom as written)`.
+    fn flatten_atoms(&self, cpv: &str) -> Vec<(Atom, Atom)> {
+        let use_enabled = self
+            .resolver
+            .available
+            .metadata(cpv)
+            .map(|metadata| self.resolver.effective_use_for(cpv, metadata))
+            .unwrap_or_default();
+        let mut atoms = Vec::new();
+        collect_all_atoms(
+            &self.reduced_dependencies(&PackageInstance {
+                cpv: cpv.to_string(),
+                installed: false,
+            }),
+            &mut atoms,
+        );
+        atoms
+            .into_iter()
+            .filter_map(|unevaluated| {
+                let atom = evaluate_use_conditionals(&unevaluated, &use_enabled)?;
+                Some((atom, unevaluated))
+            })
+            .collect()
+    }
+
+    /// `depgraph._select_atoms_probe(root, pkg)` (depgraph.py:2975-2985):
+    /// the atoms (as written) `_select_atoms` keeps from the package's
+    /// dependencies against the graph, `||` groups resolved the way
+    /// [`select_depclean_choice_atoms`] resolves them for `_complete_graph`.
+    fn select_atoms_probe(&self, package: &PackageInstance) -> BTreeSet<String> {
+        let final_db = self.final_package_db();
+        let satisfied = |token: &str, in_graph: bool| {
+            Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).is_ok_and(|atom| {
+                let db = if in_graph {
+                    &final_db
+                } else {
+                    self.resolver.vardb
+                };
+                atom.blocker.is_some() || !db.match_atom(&atom).is_empty()
+            })
+        };
+        let mut selected = Vec::new();
+        select_depclean_choice_atoms(
+            &self.reduced_dependencies(package),
+            &mut selected,
+            &satisfied,
+        );
+        selected
+            .into_iter()
+            .filter_map(|token| {
+                Atom::parse_with_options(&token, DEPENDENCY_ATOM_OPTIONS)
+                    .ok()
+                    .map(|atom| atom.to_string())
+            })
+            .collect()
+    }
+
+    /// `depgraph._slot_operator_check_reverse_dependencies(existing_pkg,
+    /// candidate_pkg, replacement_parent)` (depgraph.py:2487-2589): whether
+    /// the ebuild `candidate` matches the atom of every parent of `existing`
+    /// that stays. `parent_atoms` is `_parent_atoms[existing_pkg]`. The
+    /// blocker-conflict exemption (`parent.installed and
+    /// self._in_blocker_conflict(parent)`) needs `_validate_blockers`, which
+    /// has not run when `_complete_graph` probes, so it is not taken.
+    fn slot_operator_check_reverse_dependencies(
+        &self,
+        parent_atoms: &[crate::slot_conflict::ParentAtom],
+        existing: &PackageInstance,
+        candidate: &str,
+        replacement_parent: Option<&str>,
+        walk_edges: &[(String, String, DependencyKind, bool)],
+    ) -> bool {
+        let built_slot_operator =
+            |atom: &Atom| atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
+        let built_parents: BTreeSet<&ConflictParent> = parent_atoms
+            .iter()
+            .filter(|entry| built_slot_operator(&entry.atom))
+            .map(|entry| &entry.parent)
+            .collect();
+        for entry in parent_atoms {
+            let mut atom = entry.atom.clone();
+            if let ConflictParent::Package(parent) = &entry.parent {
+                if built_parents.contains(&entry.parent) && built_slot_operator(&atom) {
+                    // "This discards the slot/subslot component."
+                    atom.slot = Some(SlotDependency {
+                        slot: None,
+                        sub_slot: None,
+                        operator: Some("=".to_string()),
+                    });
+                }
+                let parent_slot = self.slot_atom_of(parent);
+                if let Some(replacement) = replacement_parent {
+                    let replacement_slot = self.slot_atom_of(&PackageInstance {
+                        cpv: replacement.to_string(),
+                        installed: false,
+                    });
+                    if replacement_slot == parent_slot || replacement == parent.cpv {
+                        continue;
+                    }
+                }
+                let cp = crate::version::split_cpv(&parent.cpv).0;
+                if self.trace.tracker.packages_of(&cp).any(|other| {
+                    other != parent
+                        && (self.slot_atom_of(other) == parent_slot || other.cpv == parent.cpv)
+                }) {
+                    continue;
+                }
+                // `not self._too_deep(parent.depth)`: complete mode sets
+                // `myparams["deep"] = True`.
+                if self.upgrade_available(parent) {
+                    continue;
+                }
+                if walk_edges
+                    .iter()
+                    .any(|(owner, child, _, _)| *owner == parent.cpv && *child == existing.cpv)
+                    || self
+                        .edges
+                        .get(&parent.cpv)
+                        .is_some_and(|children| children.contains_key(&existing.cpv))
+                {
+                    continue;
+                }
+            }
+            if !self
+                .resolver
+                .package_matches_with_own_use(&atom, candidate, false)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `depgraph._slot_operator_update_probe(dep)` (depgraph.py:2591-2830)
+    /// with `new_child_slot=False`, as `_complete_graph` (`slot_conflict=
+    /// False`) and `_slot_conflict_backtrack_abi` (`slot_conflict=True`) call
+    /// it, for the `parent`'s built slot operator atom on `child`: the
+    /// replacement parent and the new child of the first update found, or
+    /// None. `walk` holds the `_parent_atoms` complete mode recorded.
+    fn slot_operator_update_probe(
+        &self,
+        parent: &PackageInstance,
+        child: &PackageInstance,
+        slot_conflict: bool,
+        walk: &CompleteWalk,
+    ) -> Option<(String, String)> {
+        let parent_slot = self.slot_atom_of(parent)?;
+        let child_db = if child.installed {
+            self.resolver.vardb
+        } else {
+            self.resolver.available
+        };
+        let child_identity = package_slot_identity(child_db, &child.cpv);
+        let child_cp = crate::version::split_cpv(&child.cpv).0;
+        let selective = self.resolver.selective_target();
+        let parent_atoms_of = |package: &PackageInstance| -> Vec<crate::slot_conflict::ParentAtom> {
+            let mut atoms = self.trace.tracker.parent_atoms(package).to_vec();
+            atoms.extend(
+                walk.parent_atoms
+                    .iter()
+                    .filter(|(child, _)| child == package)
+                    .map(|(_, entry)| entry.clone()),
+            );
+            atoms
+        };
+        let parent_parent_atoms = parent_atoms_of(parent);
+        let child_parent_atoms = parent_atoms_of(child);
+        let mut want_downgrade: Option<bool> = None;
+        let mut want_downgrade_parent: Option<bool> = None;
+        for replacement in self.similar_available(&parent_slot.cp(), &parent_slot) {
+            if crate::version::cpv_cmp(&replacement, &parent.cpv).is_lt()
+                && !*want_downgrade_parent.get_or_insert_with(|| self.downgrade_probe(parent))
+            {
+                continue;
+            }
+            if !self.slot_operator_check_reverse_dependencies(
+                &parent_parent_atoms,
+                parent,
+                &replacement,
+                None,
+                &walk.edges,
+            ) {
+                continue;
+            }
+            let mut selected_atoms: Option<BTreeSet<String>> = None;
+            // The child, atom pairs each atom agrees on, and the children
+            // every atom agrees on.
+            let mut replacement_candidates: Vec<Vec<(String, Atom)>> = Vec::new();
+            let mut all_candidate_pkgs: Option<BTreeSet<String>> = None;
+            for (atom, unevaluated) in self.flatten_atoms(&replacement) {
+                if atom.blocker.is_some() || atom.cp() != child_cp {
+                    continue;
+                }
+                // "Discard USE deps": the replacement is an ebuild, so the
+                // `replacement_parent.built and _match_slot` skip does not
+                // apply.
+                let atom = atom.without_use();
+                let mut atom_not_selected: Option<bool> = None;
+                let mut candidate_pkg_atoms: Vec<(String, Atom)> = Vec::new();
+                for pkg in self.similar_available(&child_cp, &atom) {
+                    let identity = package_slot_identity(self.resolver.available, &pkg);
+                    // dep.atom.package: "If slot/sub-slot is identical, then
+                    // there's no point in updating."
+                    if identity == child_identity {
+                        continue;
+                    }
+                    // `new_child_slot` is False (:2708-2722).
+                    if identity.0 != child_identity.0 {
+                        continue;
+                    }
+                    if crate::version::cpv_cmp(&pkg, &child.cpv).is_lt()
+                        && !*want_downgrade.get_or_insert_with(|| self.downgrade_probe(child))
+                    {
+                        continue;
+                    }
+                    if !child.installed
+                        && crate::version::split_cpv(&pkg).1
+                            == crate::version::split_cpv(&child.cpv).1
+                    {
+                        continue;
+                    }
+                    let insignificant = !slot_conflict
+                        && selective
+                        && parent.installed
+                        && child.installed
+                        && crate::version::cpv_cmp(&parent.cpv, &replacement).is_ge()
+                        && child.cpv == pkg;
+                    if !insignificant {
+                        let selected = selected_atoms.get_or_insert_with(|| {
+                            self.select_atoms_probe(&PackageInstance {
+                                cpv: replacement.clone(),
+                                installed: false,
+                            })
+                        });
+                        let not_selected = !selected.contains(&unevaluated.to_string());
+                        atom_not_selected = Some(not_selected);
+                        if not_selected {
+                            break;
+                        }
+                    }
+                    if !insignificant
+                        && self.slot_operator_check_reverse_dependencies(
+                            &child_parent_atoms,
+                            child,
+                            &pkg,
+                            Some(&replacement),
+                            &walk.edges,
+                        )
+                    {
+                        candidate_pkg_atoms.push((pkg, unevaluated.clone()));
+                    }
+                }
+                let atom_not_selected = *atom_not_selected.get_or_insert_with(|| {
+                    !selected_atoms
+                        .get_or_insert_with(|| {
+                            self.select_atoms_probe(&PackageInstance {
+                                cpv: replacement.clone(),
+                                installed: false,
+                            })
+                        })
+                        .contains(&unevaluated.to_string())
+                });
+                if atom_not_selected {
+                    continue;
+                }
+                let candidate_pkgs: BTreeSet<String> = candidate_pkg_atoms
+                    .iter()
+                    .map(|(pkg, _)| pkg.clone())
+                    .collect();
+                replacement_candidates.push(candidate_pkg_atoms);
+                match &mut all_candidate_pkgs {
+                    None => all_candidate_pkgs = Some(candidate_pkgs),
+                    Some(all) => all.retain(|pkg| candidate_pkgs.contains(pkg)),
+                }
+            }
+            let Some(all_candidate_pkgs) = all_candidate_pkgs.filter(|all| !all.is_empty()) else {
+                // "If the atoms that connect parent and child can't agree on
+                // any replacement child, we can't do anything."
+                continue;
+            };
+            // "Now select one of the pkgs as replacement. This is as easy as
+            // selecting the highest version."
+            let mut selected: Option<(String, usize)> = None;
+            for candidate_pkg_atoms in &replacement_candidates {
+                for (index, (pkg, _)) in candidate_pkg_atoms.iter().enumerate() {
+                    if !all_candidate_pkgs.contains(pkg) {
+                        continue;
+                    }
+                    let better = match &selected {
+                        None => true,
+                        Some((best, best_index)) => {
+                            crate::version::cpv_cmp(best, pkg).is_lt()
+                                || (best == pkg && index < *best_index)
+                        }
+                    };
+                    if better {
+                        selected = Some((pkg.clone(), index));
+                    }
+                }
+            }
+            return selected.map(|(pkg, _)| (replacement, pkg));
+        }
+        None
+    }
+
+    /// `depgraph._replace_installed_atom(inst_pkg)` (depgraph.py:3074-3102):
+    /// the slot atom of the ebuild of the installed package's version, else
+    /// of the first similar ebuild in its slot. Only ebuilds are available
+    /// here (no binary package is `built` and not installed).
+    fn replace_installed_atom(&self, installed: &PackageInstance) -> Option<String> {
+        let exact =
+            Atom::parse_with_options(&format!("={}", installed.cpv), DEPENDENCY_ATOM_OPTIONS)
+                .ok()?;
+        let cp = crate::version::split_cpv(&installed.cpv).0;
+        let slot_atom = self.slot_atom_of(installed)?;
+        self.similar_available(&cp, &exact)
+            .into_iter()
+            .chain(self.similar_available(&cp, &slot_atom))
+            .next()
+            .and_then(|cpv| {
+                self.slot_atom_of(&PackageInstance {
+                    cpv,
+                    installed: false,
+                })
+            })
+            .map(|atom| atom.to_string())
+    }
+
+    /// `depgraph._want_installed_pkg(pkg)` (depgraph.py:7308-7330) in
+    /// complete mode, where `_complete_graph`'s `_set_args` added the
+    /// required sets' SetArg, so their atoms count as arguments too.
+    fn complete_want_installed(&self, cpv: &str) -> bool {
+        let visible = |atom: &Atom| self.visible_packages(atom);
+        if !self
+            .resolver
+            .want_installed_pkg(cpv, &self.greedy_argument_atoms, &visible)
+        {
+            return false;
+        }
+        self.resolver.selective_target()
+            || !self
+                .resolver
+                .params
+                .protected_atoms
+                .iter()
+                .any(|(_, text)| {
+                    Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).is_ok_and(|atom| {
+                        atom.cp() == crate::version::split_cpv(cpv).0
+                            && self
+                                .resolver
+                                .atom_yielded_for_package(&atom, cpv, true, &visible)
+                    })
+                })
+    }
+
+    /// `_process_slot_conflict`'s `_slot_conflict_backtrack_abi`
+    /// (depgraph.py:2149-2219, 2297-2330) for every slot conflict of the
+    /// package tracker, in its order: a conflict package (one some parent
+    /// atom of the slot does not match) is handled when a built parent's
+    /// built slot operator atom among the conflict atoms can be updated
+    /// against another package of the slot (`_slot_operator_update_probe(
+    /// dep, slot_conflict=True)`), which `_slot_operator_update_backtrack`
+    /// records as `slot_operator_replace_installed` atoms ("config":
+    /// "slot_conflict_abi"). Only installed parents are built here.
+    /// `_accept_blocker_conflicts()` is False whenever backtracking is
+    /// allowed (:9308-9309). `_slot_operator_update_probe_slot_conflict`
+    /// retries the probe at each autounmask level when `_autounmask is
+    /// True`; with no autounmask level relaxing an ebuild the probe sees,
+    /// that retry is not taken here.
+    fn slot_conflict_backtrack_abi(&mut self, complete_added_only: bool) {
+        if !self.resolver.params.allow_backtracking {
+            return;
+        }
+        let walk = self.complete_walk.take().unwrap_or_default();
+        let mut remaining_any = false;
+        for conflict in self.trace.tracker.slot_conflicts() {
+            // A pass that resolves despite a tracker conflict settled it
+            // in-run (the port's stand-in for
+            // `_solve_non_slot_operator_slot_conflicts`), except a conflict
+            // with an installed package `_complete_graph` added.
+            if complete_added_only
+                && !conflict
+                    .packages
+                    .iter()
+                    .any(|package| package.installed && self.complete_added.contains(&package.cpv))
+            {
+                continue;
+            }
+            let mut slot_parent_atoms: Vec<crate::slot_conflict::ParentAtom> = Vec::new();
+            for package in &conflict.packages {
+                for entry in self.trace.tracker.parent_atoms(package) {
+                    if !slot_parent_atoms
+                        .iter()
+                        .any(|other| other.parent == entry.parent && other.atom == entry.atom)
+                    {
+                        slot_parent_atoms.push(entry.clone());
+                    }
+                }
+            }
+            let mut conflict_atoms: Vec<(crate::slot_conflict::ParentAtom, Vec<PackageInstance>)> =
+                Vec::new();
+            let mut conflict_pkgs: Vec<PackageInstance> = Vec::new();
+            for package in &conflict.packages {
+                let own = self.trace.tracker.parent_atoms(package);
+                let mut all_match = true;
+                for entry in &slot_parent_atoms {
+                    if own
+                        .iter()
+                        .any(|other| other.parent == entry.parent && other.atom == entry.atom)
+                        || self
+                            .resolver
+                            .parent_atom_matches(entry, &package.cpv, package.installed)
+                    {
+                        continue;
+                    }
+                    all_match = false;
+                    match conflict_atoms
+                        .iter_mut()
+                        .find(|(other, _)| other.parent == entry.parent && other.atom == entry.atom)
+                    {
+                        Some((_, packages)) => packages.push(package.clone()),
+                        None => conflict_atoms.push((entry.clone(), vec![package.clone()])),
+                    }
+                }
+                if !all_match {
+                    conflict_pkgs.push(package.clone());
+                }
+            }
+            for package in conflict_pkgs {
+                let mut found_update = false;
+                for (entry, packages) in &conflict_atoms {
+                    let ConflictParent::Package(parent) = &entry.parent else {
+                        continue;
+                    };
+                    if !parent.installed
+                        || !(entry.atom.slot_operator() == Some("=")
+                            && entry.atom.sub_slot().is_some())
+                    {
+                        continue;
+                    }
+                    for other in &conflict.packages {
+                        if packages.contains(other) {
+                            continue;
+                        }
+                        if let Some((replacement, _)) =
+                            self.slot_operator_update_probe(parent, other, true, &walk)
+                        {
+                            self.record_slot_operator_update_backtrack(parent, other, &replacement);
+                            found_update = true;
+                        }
+                    }
+                }
+                if found_update {
+                    if !self.trace.abi_handled.contains(&package) {
+                        self.trace.abi_handled.push(package);
+                    }
+                } else {
+                    remaining_any = true;
+                }
+            }
+        }
+        self.trace.abi_remaining = remaining_any;
+        self.complete_walk = Some(walk);
+    }
+
+    /// `_slot_operator_update_backtrack(dep, new_dep=new_dep)`
+    /// (depgraph.py:2415-2466) for an installed `parent` (the only built
+    /// parents here): `new_dep.parent.slot_atom` (the probe's `new_parent`)
+    /// and, for an installed child, `_replace_installed_atom(child)` go into
+    /// `slot_operator_replace_installed` (`new_child_slot` is False). A
+    /// child that is not installed would be masked
+    /// ("slot_operator_mask_built", `if not child.installed`) only when it is
+    /// built; an ebuild child is not.
+    fn record_slot_operator_update_backtrack(
+        &mut self,
+        parent: &PackageInstance,
+        child: &PackageInstance,
+        new_parent: &str,
+    ) {
+        let parent_atom = parent
+            .installed
+            .then(|| {
+                self.slot_atom_of(&PackageInstance {
+                    cpv: new_parent.to_string(),
+                    installed: false,
+                })
+            })
+            .flatten()
+            .map(|atom| atom.to_string());
+        let child_atom = child
+            .installed
+            .then(|| self.replace_installed_atom(child))
+            .flatten();
+        for atom in parent_atom.into_iter().chain(child_atom) {
+            if !self.trace.replace_atoms.contains(&atom) {
+                self.trace.replace_atoms.push(atom);
+            }
+        }
+    }
+
+    /// `depgraph._compute_abi_rebuild_info` (depgraph.py:931-1144): for each
+    /// atom of a `force_reinstall` argument (the
+    /// `@__auto_slot_operator_replace_installed__` set, in the order the
+    /// `atoms[root]` set iterates), the installed package in its slot and
+    /// the package replacing it; when the installed one's selected
+    /// dependencies hold built slot operator atoms, each slot operator
+    /// dependency on the slot (`_slot_operator_deps`, the `:=` atoms
+    /// `_add_pkg` recorded) and each child of the replacement those atoms
+    /// match, whose child changed slot or sub-slot, forces a rebuild of its
+    /// parent (the replacement of an installed parent). Soname
+    /// dependencies (`inst_pkg.requires`) are not modeled here.
+    fn abi_rebuild_info(&self) -> Vec<ForcedRebuild> {
+        use crate::pyset::{PySet, str_hash};
+        let atoms = self.resolver.auto_replace_atoms.borrow().clone();
+        let mut ordered: PySet<usize> = PySet::new();
+        for (index, atom) in atoms.iter().enumerate() {
+            ordered.add(str_hash(&atom.to_string()), index);
+        }
+        let in_graph_replacement = |package: &PackageInstance| -> Option<PackageInstance> {
+            let slot_atom = self.slot_atom_of(package)?;
+            let mut in_slot: Vec<&PackageInstance> = self
+                .trace
+                .tracker
+                .packages_of(&slot_atom.cp())
+                .filter(|other| {
+                    !other.installed && self.slot_atom_of(other) == Some(slot_atom.clone())
+                })
+                .collect();
+            in_slot.sort_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv));
+            in_slot.first().map(|package| (*package).clone())
+        };
+        let built_slot_operator =
+            |atom: &Atom| atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
+        let mut forced: Vec<(PackageInstance, PySet<PackageInstance>)> = Vec::new();
+        for index in ordered.iter() {
+            let slot_atom = &atoms[*index];
+            let Some(inst_cpv) = self.select_pkg_from_installed(slot_atom) else {
+                continue;
+            };
+            let inst_pkg = PackageInstance {
+                cpv: inst_cpv,
+                installed: true,
+            };
+            let Some(reinst_pkg) = in_graph_replacement(&inst_pkg) else {
+                continue;
+            };
+            let built_slot_op_atoms: Vec<Atom> = self
+                .select_atoms_probe(&inst_pkg)
+                .iter()
+                .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok())
+                .filter(|atom| built_slot_operator(atom))
+                .collect();
+            if built_slot_op_atoms.is_empty() {
+                continue;
+            }
+            // `_slot_operator_deps[(root, slot_atom)]`: the `:=`
+            // dependencies whose child is in the slot.
+            let mut deps: Vec<(PackageInstance, Atom, PackageInstance)> = Vec::new();
+            for child in self.trace.tracker.packages_of(&slot_atom.cp()) {
+                if self.slot_atom_of(child).as_ref() != Some(slot_atom) {
+                    continue;
+                }
+                for entry in self.trace.tracker.parent_atoms(child) {
+                    if let ConflictParent::Package(parent) = &entry.parent
+                        && entry.atom.slot_operator() == Some("=")
+                    {
+                        deps.push((parent.clone(), entry.atom.clone(), child.clone()));
+                    }
+                }
+            }
+            for child in self
+                .edges
+                .get(&reinst_pkg.cpv)
+                .into_iter()
+                .flat_map(|children| children.keys())
+            {
+                if !self.selected.contains(child) {
+                    continue;
+                }
+                let child = PackageInstance {
+                    cpv: child.clone(),
+                    installed: false,
+                };
+                let child_slot = package_slot_key(self.resolver.available, &child.cpv);
+                for atom in &built_slot_op_atoms {
+                    // "simply use atom.cp and atom.slot for matching"
+                    if atom.cp() != child_slot.0 {
+                        continue;
+                    }
+                    if atom.slot().is_some_and(|slot| slot != child_slot.1) {
+                        continue;
+                    }
+                    deps.push((reinst_pkg.clone(), atom.clone(), child.clone()));
+                }
+            }
+            for (parent, _, child) in deps {
+                let (child, inst_child) = if child.installed {
+                    let Some(replacement) = in_graph_replacement(&child) else {
+                        continue;
+                    };
+                    (replacement, Some(child.cpv.clone()))
+                } else {
+                    let inst_child = self
+                        .slot_atom_of(&child)
+                        .and_then(|slot_atom| self.select_pkg_from_installed(&slot_atom));
+                    (child, inst_child)
+                };
+                // "Make sure the child's slot/subslot has changed."
+                if let Some(inst_child) = inst_child
+                    && package_slot_identity(self.resolver.vardb, &inst_child)
+                        == package_slot_identity(self.resolver.available, &child.cpv)
+                {
+                    continue;
+                }
+                let parent = if parent.installed {
+                    let Some(replacement) = in_graph_replacement(&parent) else {
+                        continue;
+                    };
+                    replacement
+                } else {
+                    parent
+                };
+                let hash = self.resolver.package_hash(&parent);
+                match forced.iter_mut().find(|(other, _)| *other == child) {
+                    Some((_, parents)) => parents.add(hash, parent),
+                    None => {
+                        let mut parents = PySet::new();
+                        parents.add(hash, parent);
+                        forced.push((child, parents));
+                    }
+                }
+            }
+        }
+        forced
+            .into_iter()
+            .map(|(child, parents)| ForcedRebuild {
+                child: child.cpv,
+                parents: parents.iter().map(|parent| parent.cpv.clone()).collect(),
+            })
+            .collect()
+    }
+
+    /// The merges `Display` marks "r" (output.py:813-817): `for arg, atom
+    /// in depgraph._iter_atoms_for_pkg(pkg): if arg.force_reinstall`.
+    fn force_reinstall_merges(&self) -> BTreeSet<String> {
+        if self.resolver.auto_replace_atoms.borrow().is_empty() {
+            return BTreeSet::new();
+        }
+        self.selected
+            .iter()
+            .filter(|cpv| {
+                self.resolver
+                    .arguments_for_package(cpv, false, &self.greedy_argument_atoms, &|atom| {
+                        self.visible_packages(atom)
+                    })
+                    .iter()
+                    .any(|(_, argument)| is_force_reinstall(argument))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// `_add_dep`'s branch for an unsatisfied built slot operator
+    /// dependency (depgraph.py:3462-3470): `if
+    /// self._dynamic_config._allow_backtracking: if dep.parent not in
+    /// self._dynamic_config._runtime_pkg_mask and dep.atom.package and
+    /// dep.atom.slot_operator_built and
+    /// self._slot_operator_unsatisfied_probe(dep):
+    /// self._slot_operator_unsatisfied_backtrack(dep); return 1`. The
+    /// installed parent is not runtime-masked (a masked installed package is
+    /// not in the selectable installed db, so its dependencies are not
+    /// walked). `_slot_operator_unsatisfied_backtrack` (:2896-2931)
+    /// schedules the replacement of the installed parent
+    /// (`_replace_installed_atom(parent)`); only a parent that is not
+    /// installed would get "slot_operator_mask_built".
+    fn slot_operator_unsatisfied(&mut self, installed_parent: &str, atom: &Atom) -> bool {
+        if !self.resolver.params.allow_backtracking
+            || !(atom.slot_operator() == Some("=") && atom.sub_slot().is_some())
+        {
+            return false;
+        }
+        let parent = PackageInstance {
+            cpv: installed_parent.to_string(),
+            installed: true,
+        };
+        if !self.slot_operator_unsatisfied_probe(&parent, atom) {
+            return false;
+        }
+        if let Some(replacement) = self.replace_installed_atom(&parent)
+            && !self.trace.replace_atoms.contains(&replacement)
+        {
+            self.trace
+                .unsatisfied_replace_atoms
+                .push(replacement.clone());
+            self.trace.replace_atoms.push(replacement);
+        }
+        true
+    }
+
+    /// `depgraph._slot_operator_unsatisfied_probe(dep)` (depgraph.py:
+    /// 2832-2894): a similar available replacement of the parent with a
+    /// `:=` atom on the same cp (`replacement_parent.validated_atoms`, every
+    /// atom of its dependencies, conditionals included) for which
+    /// `_select_package(atom.without_use)` finds a package.
+    fn slot_operator_unsatisfied_probe(&self, parent: &PackageInstance, dep_atom: &Atom) -> bool {
+        let Some(parent_slot) = self.slot_atom_of(parent) else {
+            return false;
+        };
+        for replacement in self.similar_available(&parent_slot.cp(), &parent_slot) {
+            let Some(metadata) = self.resolver.available.metadata(&replacement) else {
+                continue;
+            };
+            let options = UseReduceOptions {
+                matchall: true,
+                ..UseReduceOptions::default()
+            };
+            let mut atoms = Vec::new();
+            for key in ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"] {
+                if let Some(Ok(nodes)) = metadata.raw(key).map(|value| use_reduce(value, &options))
+                {
+                    collect_all_atoms(&nodes, &mut atoms);
+                }
+            }
+            for atom in atoms {
+                if atom.slot_operator() != Some("=") || atom.cp() != dep_atom.cp() {
+                    continue;
+                }
+                // "Discard USE deps".
+                let atom = atom.without_use();
+                if self.select_available(&atom).is_some()
+                    || !self.resolver.installed.match_atom(&atom).is_empty()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `_complete_graph`'s pass over `_unsatisfied_deps` (depgraph.py:
+    /// 8799-8837): the dependencies [`Self::complete_mode_walk`] found
+    /// nothing for in the graph, popped last first (`while
+    /// self._dynamic_config._unsatisfied_deps: dep = ....pop()`):
+    ///
+    /// ```text
+    /// matches = vardb.match_pkgs(dep.atom)
+    /// if not matches:
+    ///     self._dynamic_config._initially_unsatisfied_deps.append(dep)
+    ///     continue
+    /// # An scheduled installation broke a deep dependency.
+    /// # Add the installed package to the graph so that it
+    /// # will be appropriately reported as a slot collision
+    /// # (possibly solvable via backtracking).
+    /// pkg = matches[-1]  # highest match
+    /// ...
+    /// if not self._add_pkg(pkg, dep):
+    ///     return 0
+    /// if not self._create_graph(allow_unsatisfied=True):
+    ///     return 0
+    /// ```
+    ///
+    /// `vardb` is the whole installed db: runtime_pkg_mask does not apply
+    /// here. `_add_pkg` puts the installed package in the package tracker
+    /// next to the package replacing it, a slot conflict, and
+    /// `_create_graph` walks its dependencies, whose own unsatisfied ones
+    /// are appended to the list (and popped next).
+    fn complete_graph_unsatisfied(&mut self) {
+        if !self.complete_mode() {
+            return;
+        }
+        let main = self.main_graph_installed();
+        // (parent, atom as written) of every dependency already appended,
+        // so a walk after an `_add_pkg` appends only the new ones.
+        let mut appended: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut pending: Vec<(String, Atom, String)> = Vec::new();
+        let mut walk = self.complete_mode_walk(&main);
+        let mut added: Option<String> = None;
+        loop {
+            if let Some(cpv) = added.take() {
+                // `_create_graph(allow_unsatisfied=True)` after `_add_pkg`
+                // (depgraph.py:8836): the added package's dependencies are
+                // walked, and those nothing satisfies are appended.
+                walk.seen.insert(cpv.clone());
+                self.continue_complete_walk(&mut walk, vec![cpv]);
+            }
+            for (parent, atom, unevaluated) in std::mem::take(&mut walk.unsatisfied) {
+                if appended.insert((parent.clone(), unevaluated.clone())) {
+                    pending.push((parent, atom, unevaluated));
+                }
+            }
+            let Some((parent, atom, unevaluated)) = pending.pop() else {
+                break;
+            };
+            let mut matches = self.resolver.vardb.match_atom(&atom);
+            matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+            let Some(pkg) = matches.pop() else {
+                continue;
+            };
+            let package = PackageInstance {
+                cpv: pkg,
+                installed: true,
+            };
+            let parent = PackageInstance {
+                cpv: parent,
+                installed: true,
+            };
+            // `dep.atom.soname or (dep.atom.package and
+            // dep.atom.slot_operator_built)`
+            let slot_operator_built =
+                atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
+            if self.resolver.params.allow_backtracking
+                && slot_operator_built
+                && !self.complete_want_installed(&package.cpv)
+                && let Some((replacement, _new_child)) =
+                    self.slot_operator_update_probe(&parent, &package, false, &walk)
+            {
+                // "If pkg was already scheduled for rebuild by the previous
+                // calculation, then pulling in the installed instance will
+                // trigger a slot conflict that may go unsolved. Therefore,
+                // trigger a rebuild of the parent if appropriate."
+                self.record_slot_operator_update_backtrack(&parent, &package, &replacement);
+                continue;
+            }
+            let previously_added = self.trace.tracker.contains(&package);
+            let parent = ConflictParent::Package(parent);
+            // `_add_pkg(pkg, dep)`: the package tracker and `_parent_atoms`;
+            // `installed_slot_conflict` reports the slot conflict it makes.
+            self.track_package(
+                package.clone(),
+                &atom,
+                DepParent {
+                    parent: &parent,
+                    unevaluated: &unevaluated,
+                    child: Some(&package),
+                },
+            );
+            if !previously_added && self.trace.tracker.contains(&package) {
+                self.complete_added.push(package.cpv.clone());
+                added = Some(package.cpv);
+            }
+        }
+        // `_add_pkg` records each complete-mode (parent, atom) pair of a
+        // package in the graph in `_parent_atoms`, which
+        // `_process_slot_conflicts` reads.
+        for (package, entry) in &walk.parent_atoms {
+            if self.trace.tracker.contains(package) {
+                self.trace.tracker.add_parent_atom(package, entry.clone());
+            }
+        }
+        self.complete_walk = Some(walk);
     }
 
     /// The installed (nomerge) packages Portage's digraph keeps for merge
@@ -13019,6 +14643,12 @@ impl GraphBuilder<'_> {
     /// dependencies. The edges to and from them are added here (as
     /// satisfied, so cycle breaking may drop them).
     fn ordering_graph(&self) -> OrderingGraph {
+        self.ordering_graph_in(self.complete_mode())
+    }
+
+    /// [`Self::ordering_graph`], with or without what `_complete_graph`
+    /// adds in complete mode.
+    fn ordering_graph_in(&self, complete_mode: bool) -> OrderingGraph {
         // An installed package a selected package replaces in its slot, or
         // that a selected package blocks, is not kept as a nomerge node.
         let selected_slots: BTreeSet<SlotKey> = self
@@ -13090,15 +14720,16 @@ impl GraphBuilder<'_> {
                     });
             }
         }
-        let complete = if self.complete_mode() {
+        let (complete, complete_parent_atoms) = if complete_mode {
             self.add_complete_mode_nodes(&mut nomerge, &mut edges, &keeps)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         OrderingGraph {
             nomerge,
             edges,
             complete,
+            complete_parent_atoms,
         }
     }
 
@@ -13111,17 +14742,23 @@ impl GraphBuilder<'_> {
     /// removed_nodes.add(node)`, repeated until no root is installed, so an
     /// installed package stays only while a merge or a remaining installed
     /// package (e.g. one in a cycle) depends on it. Returns the remaining
-    /// added packages in the order they joined the digraph.
+    /// added packages in the order they joined the digraph, and the
+    /// `_parent_atoms` pairs the walk recorded (pruning a root node leaves
+    /// `_parent_atoms` alone).
     fn add_complete_mode_nodes(
         &self,
         nomerge: &mut BTreeSet<String>,
         edges: &mut DependencyEdges,
         keeps: &dyn Fn(&String) -> bool,
-    ) -> Vec<String> {
+    ) -> (
+        Vec<String>,
+        Vec<(PackageInstance, crate::slot_conflict::ParentAtom)>,
+    ) {
         let insertion = self.digraph_insertion_order();
         let mut main: Vec<String> = nomerge.iter().cloned().collect();
         main.sort_by_key(|cpv| insertion.get(cpv).copied().unwrap_or(usize::MAX));
         let walk = self.complete_mode_walk(&main);
+        let parent_atoms = walk.parent_atoms;
         let mut added: Vec<String> = Vec::new();
         for cpv in walk.nodes {
             if keeps(&cpv) && nomerge.insert(cpv.clone()) {
@@ -13188,7 +14825,7 @@ impl GraphBuilder<'_> {
         }
         nomerge.retain(|cpv| !removed.contains(cpv));
         added.retain(|cpv| nomerge.contains(cpv));
-        added
+        (added, parent_atoms)
     }
 
     /// `_find_deep_system_runtime_deps(mygraph)` with the default "deep"
@@ -13891,7 +15528,14 @@ impl GraphBuilder<'_> {
         let mut runtime_deps = vec![portage_atom.clone()];
         if let Some(running) = self.resolver.vardb.match_atom(&portage_atom).pop() {
             if let Some(metadata) = self.resolver.installed_dependency_metadata(&running) {
-                let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+                // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
+                let use_enabled = self.resolver.params.built_use_enabled(
+                    self.resolver
+                        .installed
+                        .metadata(&running)
+                        .unwrap_or(&metadata),
+                );
+                let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
                 let options = UseReduceOptions {
                     uselist: &use_list,
                     ..UseReduceOptions::default()
@@ -14037,7 +15681,7 @@ impl GraphBuilder<'_> {
             .params
             .protected_atoms
             .iter()
-            .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok());
+            .filter_map(|(_, text)| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok());
         // An argument atom puts the one package it selects in the graph, not
         // every installed slot it matches: the package selected for merge, or,
         // when the argument is satisfied without a merge (selective mode,
@@ -14098,12 +15742,21 @@ impl GraphBuilder<'_> {
             let Some(metadata) = metadata else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // A selected node's final_db entry carries its effective USE; an
+            // installed node uses its built USE (`_pkg_use_enabled`,
+            // depgraph.py:7707-7708).
+            let parent_use: BTreeSet<String> = if self.selected.contains(&cpv) {
+                metadata.use_enabled.iter().cloned().collect()
+            } else {
+                self.resolver
+                    .params
+                    .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(metadata))
+            };
+            let use_list: Vec<&str> = parent_use.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
-            let parent_use: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             for key in &self.resolver.params.dep_keys {
                 let Some(expression) = metadata.raw(key) else {
                     continue;
@@ -14212,21 +15865,45 @@ impl GraphBuilder<'_> {
             if stale_owner_replaced || !final_db.match_atom(&constraint.atom).is_empty() {
                 continue;
             }
-            // The installed package kept for the atom: `keep_installed`'s
-            // match, or the vardb package `add_broken_complete_graph_deps`
-            // added past runtime_pkg_mask.
-            let candidates = self.resolver.vardb.match_atom(&constraint.atom);
-            if let Some((slot_key, conflict)) = conflicts.iter().find_map(|conflict| {
-                let kept = conflict
-                    .packages
-                    .iter()
-                    .find(|package| package.installed && candidates.contains(&package.cpv))?;
-                let slot_key = package_slot_key(self.resolver.vardb, &kept.cpv);
-                (conflict.slot_atom == format!("{}:{}", slot_key.0, slot_key.1))
-                    .then_some((slot_key, conflict))
+            let mut matches = self.resolver.vardb.match_atom(&constraint.atom);
+            matches.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+            let Some(kept) = matches.pop() else {
+                continue;
+            };
+            let slot_key = package_slot_key(self.resolver.vardb, &kept);
+            let kept = PackageInstance {
+                cpv: kept,
+                installed: true,
+            };
+            let slot_atom = format!("{}:{}", slot_key.0, slot_key.1);
+            if let Some(conflict) = conflicts.iter().find(|conflict| {
+                conflict.slot_atom == slot_atom && conflict.packages.contains(&kept)
             }) {
                 return Some((slot_key, conflict.packages.clone(), constraint.atom.clone()));
             }
+        }
+        // The installed packages `_complete_graph`'s `_unsatisfied_deps`
+        // pass added next to the package replacing them, with the atom that
+        // pulled each in.
+        for cpv in &self.complete_added {
+            let kept = PackageInstance {
+                cpv: cpv.clone(),
+                installed: true,
+            };
+            let Some(conflict) = conflicts
+                .iter()
+                .find(|conflict| conflict.packages.contains(&kept))
+            else {
+                continue;
+            };
+            let Some(entry) = self.trace.tracker.parent_atoms(&kept).first() else {
+                continue;
+            };
+            return Some((
+                package_slot_key(self.resolver.vardb, cpv),
+                conflict.packages.clone(),
+                entry.atom.clone(),
+            ));
         }
         None
     }
@@ -14739,7 +16416,14 @@ impl GraphBuilder<'_> {
             else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // The built USE (`_pkg_use_enabled`, depgraph.py:7707-7708).
+            let use_enabled = self.resolver.params.built_use_enabled(
+                self.resolver
+                    .installed
+                    .metadata(&dependent)
+                    .unwrap_or(&metadata),
+            );
+            let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
@@ -14940,7 +16624,13 @@ impl GraphBuilder<'_> {
             let Some(metadata) = self.resolver.installed_dependency_metadata(&cpv) else {
                 continue;
             };
-            let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
+            // myuse=self._pkg_use_enabled(pkg): the built USE
+            // (depgraph.py:7707-7708), with the vdb entry's EAPI and IUSE.
+            let use_enabled = self
+                .resolver
+                .params
+                .built_use_enabled(self.resolver.installed.metadata(&cpv).unwrap_or(&metadata));
+            let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
             let options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
@@ -14965,7 +16655,6 @@ impl GraphBuilder<'_> {
                 // and is listed in its evaluated form.
                 let mut bound: Vec<(Atom, Option<bool>)> =
                     atoms.into_iter().map(|atom| (atom, None)).collect();
-                let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
                 if bind_parent_use_deps(&mut bound, &use_enabled).is_err() {
                     continue;
                 }
@@ -15166,6 +16855,43 @@ fn collect_dep_check_atoms(
 
 /// Dependency keys Portage's `Package._dep_keys` validates.
 const VALIDATED_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
+/// Portage `Package._use_conditional_misc_keys` (`_emerge/Package.py:116`),
+/// each with the qacat `_metadata_exception` gives a key that does not end
+/// in DEPEND (`k + ".syntax"`, Package.py:550-553).
+const USE_CONDITIONAL_MISC_KEYS: [(&str, &str); 3] = [
+    ("LICENSE", "LICENSE.syntax"),
+    ("PROPERTIES", "PROPERTIES.syntax"),
+    ("RESTRICT", "RESTRICT.syntax"),
+];
+
+/// Portage `Package._metadata_exception(k, e)` (`_emerge/Package.py:549-572`)
+/// with `qacat` already chosen for `k`. Not installed: every categorized
+/// error of `e.errors` is filed under its own category as "k: error", and
+/// without one the whole error goes under `qacat` as "k: e". Installed: the
+/// whole error goes under `qacat`; Portage appends " in '<vdb path of k>'"
+/// to the message, which no caller of an installed package's entries
+/// prints (they only test `Package.invalid` for emptiness: installed_has_masks
+/// and the FakeVartree visibility check), so the path is left out.
+fn record_metadata_exception(
+    recorded: &mut Vec<InvalidMetadata>,
+    installed: bool,
+    key: &str,
+    qacat: &'static str,
+    error: crate::dep::InvalidDependString,
+) {
+    if !installed && !error.errors.is_empty() {
+        recorded.extend(error.errors.into_iter().map(|error| InvalidMetadata {
+            category: error.category,
+            message: format!("{key}: {}", error.message),
+        }));
+    } else {
+        recorded.push(InvalidMetadata {
+            category: qacat,
+            message: format!("{key}: {}", error.message),
+        });
+    }
+}
 
 /// Portage `Atom.slot_operator_built`: a dependency atom carrying a
 /// sub-slot together with the `=` slot operator (`:slot/sub=`; a plain
@@ -15823,20 +17549,29 @@ pub(crate) fn overlap_dnf<T: Clone>(
 
 /// What `_backtrack_depgraph` shows when backtracking runs out: unless the
 /// last run stopped on need_config_change (`config_change`, returned as it
-/// is), Backtracker.get_best_run reruns the root node, because every step
-/// this port takes is a mask feedback (_feedback_missing_dep and
-/// _feedback_slot_conflict create nodes with terminal=False), and the root
-/// run's problems are the first run's missing dependency
-/// (`first_missing_failure`). `None` when that rule does not decide.
-fn root_run_outcome(
+/// is), Backtracker.get_best_run reruns the deepest terminal node: the root
+/// node when every step was a mask feedback (_feedback_missing_dep and
+/// _feedback_slot_conflict create nodes with terminal=False), else the last
+/// _feedback_config node taken before any mask. That run's problems are its
+/// missing dependency (`best_run_failure`). `None` when that rule does not
+/// decide.
+fn best_run_outcome(
     config_change: bool,
-    first_missing_failure: &mut Option<ResolvePlanOutcome>,
+    best_run_failure: &mut Option<ResolvePlanOutcome>,
 ) -> Option<ResolvePlanOutcome> {
     if config_change {
         None
     } else {
-        first_missing_failure.take()
+        best_run_failure.take()
     }
+}
+
+/// The `_feedback_config` side of [`Resolver::resolve_runs`]: the config
+/// steps taken and the circular_dependency parameter of the node the next
+/// pass runs.
+struct ConfigFeedback {
+    steps: usize,
+    circular_dependency: CircularDependency,
 }
 
 /// What dep_zapdeps' promotion loop knows about one choice of its first bin.
@@ -16202,6 +17937,27 @@ enum OrderStep {
     Uninstall(usize),
 }
 
+/// Why a pass's graph could not be serialized (`GraphBuilder::finish`).
+struct SerializeFailure {
+    failure: ResolveFailure,
+    /// For unsolvable blockers: what `_serialize_tasks` still produces (the
+    /// merges, then the blockers).
+    blocked: Option<Box<BlockedSerialization>>,
+    /// For a cycle no priority level breaks: the circular_dependency
+    /// `_serialize_tasks` records (see [`circular_dependency_feedback`]).
+    circular_dependency: Option<CircularDependency>,
+}
+
+impl From<ResolveFailure> for SerializeFailure {
+    fn from(failure: ResolveFailure) -> Self {
+        Self {
+            failure,
+            blocked: None,
+            circular_dependency: None,
+        }
+    }
+}
+
 /// The serialized merge list and the uninstall tasks `_serialize_tasks`
 /// dropped on the way (`ignored_uninstall_tasks`, by index).
 struct Serialized {
@@ -16431,7 +18187,7 @@ fn topological_order(
     deferred: &BTreeSet<String>,
     uninstalls: &[UninstallTask],
     inputs: &SerializeInputs<'_>,
-) -> Result<Serialized, ResolveFailure> {
+) -> Result<Serialized, SerializeFailure> {
     let rank = |cpv: &String| inputs.insertion.get(cpv).copied().unwrap_or(usize::MAX);
     let sort_by_rank = |nodes: &mut Vec<String>| {
         nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
@@ -16465,7 +18221,7 @@ fn topological_order(
         leaves
     };
     if let Some(cycle) = virtual_runtime_cycle(nodes, edges) {
-        return Err(ResolveFailure::CircularDependency(cycle));
+        return Err(ResolveFailure::CircularDependency(cycle).into());
     }
     let satisfied_medium_soft =
         PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
@@ -16680,7 +18436,11 @@ fn topological_order(
             }
             let cycle = shortest_cycle(&graph.remaining, edges)
                 .expect("a finite dependency graph without leaves contains a cycle");
-            return Err(ResolveFailure::CircularDependency(cycle));
+            return Err(SerializeFailure {
+                failure: ResolveFailure::CircularDependency(cycle),
+                blocked: None,
+                circular_dependency: Some(circular_dependency_feedback(&graph, inputs, &rank)),
+            });
         }
 
         prefer_asap = true;
@@ -16695,6 +18455,109 @@ fn topological_order(
         steps: emitted,
         dropped,
     })
+}
+
+/// The circular_dependency `_serialize_tasks` records when it finds no node
+/// to select (depgraph.py:10304-10317): for every cycle of
+/// `mygraph.get_cycles(ignore_priority=DepPrioritySatisfiedRange.
+/// ignore_medium_soft)` over the nodes still to pop, and every node of it,
+/// `circular_child = cycle[-1] if index == 0 else cycle[index - 1]` (the
+/// cycle member whose edge leads to the node) is added to the node's set.
+///
+/// `digraph.get_cycles` (util/digraph.py:444-467): for each node, in digraph
+/// order, and each child, `shortest_path(child, node)`; it keeps every path
+/// that is not longer than the shortest one found so far, then the ones of
+/// the final shortest length. Which path `shortest_path` returns when two
+/// tie is `bfs`'s order ([`bfs_shortest_path`]).
+fn circular_dependency_feedback(
+    graph: &OrderGraph,
+    inputs: &SerializeInputs<'_>,
+    rank: &dyn Fn(&String) -> usize,
+) -> CircularDependency {
+    let ignore = PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
+    // `child_nodes` in the order the edges joined the digraph, which follows
+    // the order the nodes joined it.
+    let children_of = |cpv: &String| {
+        let mut children = graph.children(cpv, ignore, &graph.remaining);
+        children.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+        children
+    };
+    let node_of = |cpv: &String| CircularNode {
+        cpv: cpv.clone(),
+        installed: inputs.nomerge.contains(cpv),
+    };
+    let mut nodes: Vec<&String> = graph.remaining.iter().collect();
+    nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+    let mut recorded = CircularDependency::new();
+    for node in nodes {
+        let mut shortest: Option<usize> = None;
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        for child in children_of(node) {
+            let Some(path) = bfs_shortest_path(&child, node, &children_of, inputs.hashes) else {
+                continue;
+            };
+            // `if not shortest_path or len(shortest_path) >= len(path)`
+            if shortest.is_none_or(|length| length >= path.len()) {
+                shortest = Some(path.len());
+                candidates.push(path);
+            }
+        }
+        let Some(length) = shortest else {
+            continue;
+        };
+        for cycle in candidates.iter().filter(|path| path.len() == length) {
+            for (index, member) in cycle.iter().enumerate() {
+                let circular_child = if index == 0 {
+                    &cycle[cycle.len() - 1]
+                } else {
+                    &cycle[index - 1]
+                };
+                recorded
+                    .entry(node_of(member))
+                    .or_default()
+                    .insert(node_of(circular_child));
+            }
+        }
+    }
+    recorded
+}
+
+/// `digraph.shortest_path(start, end, ignore_priority)` (util/digraph.py:
+/// 374-385) over `digraph.bfs` (:362-372): the first path that reaches
+/// `end`. `bfs` enqueues `new = set(self.child_nodes_iter(n,
+/// ignore_priority)) - enqueued` in that set's iteration order, which
+/// [`crate::pyset::PySet`] replays from each Package's `hash(_hash_key)`
+/// (`hashes`, see `GraphBuilder::package_hashes`).
+fn bfs_shortest_path(
+    start: &str,
+    end: &str,
+    children_of: &dyn Fn(&String) -> Vec<String>,
+    hashes: &BTreeMap<String, i64>,
+) -> Option<Vec<String>> {
+    let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+    let mut queue: std::collections::VecDeque<(Option<String>, String)> =
+        std::collections::VecDeque::from([(None, start.to_string())]);
+    let mut enqueued: HashSet<String> = HashSet::from([start.to_string()]);
+    while let Some((parent, node)) = queue.pop_front() {
+        // `paths[child] = paths[parent] + [child]`
+        let mut path = parent
+            .and_then(|parent| paths.get(&parent).cloned())
+            .unwrap_or_default();
+        path.push(node.clone());
+        if node == end {
+            return Some(path);
+        }
+        paths.insert(node.clone(), path);
+        let mut children = crate::pyset::PySet::new();
+        for child in children_of(&node) {
+            let hash = hashes.get(&child).copied().unwrap_or_default();
+            children.add(hash, child);
+        }
+        let new = children.difference_order(enqueued.len(), |child| enqueued.contains(child));
+        enqueued.extend(new.iter().cloned());
+        queue.extend(new.into_iter().map(|child| (Some(node.clone()), child)));
+    }
+    None
 }
 
 /// `find_smallest_cycle` (depgraph.py:9841-9909): over `sorted(nodes)` (the
@@ -17222,6 +19085,72 @@ mod conditional_use_dep_tests {
         assert_eq!(invalid_reason(&["dup"], "app-misc/d[dup,-dup,dup=]"), None);
     }
 
+    // Portage Package._validate_deps (_emerge/Package.py:377-386) reduces
+    // LICENSE, PROPERTIES and RESTRICT (_use_conditional_misc_keys) with
+    // use_reduce(v, eapi=dep_eapi, matchall=True, is_valid_flag=dep_valid_flag)
+    // after the dependency keys, and _metadata_exception (:549-572) files a
+    // categorized error (IUSE.missing) under its category and an
+    // uncategorized one under "KEY.syntax". An installed package gets
+    // dep_valid_flag=None, so a conditional outside IUSE is accepted there,
+    // and Package.__init__ (:168-173) only marks EAPI 0 IUSE defaults of a
+    // package that is not installed.
+    #[test]
+    fn misc_use_conditional_keys_are_validated_like_package_validate_deps() {
+        let metadata = PackageMetadata {
+            eapi: Some("7".to_string()),
+            iuse: vec!["x".to_string()],
+            deps: BTreeMap::from([
+                ("DEPEND".to_string(), "y? ( app-misc/e )".to_string()),
+                ("LICENSE".to_string(), "GPL-2 ( BSD".to_string()),
+                ("PROPERTIES".to_string(), "w? ( interactive )".to_string()),
+                ("RESTRICT".to_string(), "x? ( test )".to_string()),
+                ("RDEPEND".to_string(), "q? ( app-misc/e )".to_string()),
+            ]),
+            ..PackageMetadata::default()
+        };
+        let params = ResolveParams::default();
+        let reasons = |entries: Vec<InvalidMetadata>| {
+            entries
+                .into_iter()
+                .map(|entry| format!("{}: {}", entry.category, entry.message))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reasons(params.invalid_metadata(&metadata)),
+            vec![
+                "IUSE.missing: DEPEND: USE flag 'y' referenced in conditional 'y?' is not in IUSE"
+                    .to_string(),
+                "IUSE.missing: RDEPEND: USE flag 'q' referenced in conditional 'q?' is not in IUSE"
+                    .to_string(),
+                "IUSE.missing: PROPERTIES: USE flag 'w' referenced in conditional 'w?' is not in IUSE"
+                    .to_string(),
+                "LICENSE.syntax: LICENSE: Missing ')' at end of string".to_string(),
+            ]
+        );
+        // Installed: only the uncategorized LICENSE syntax error remains.
+        assert_eq!(
+            reasons(params.installed_invalid_metadata(&metadata)),
+            vec!["LICENSE.syntax: LICENSE: Missing ')' at end of string".to_string()]
+        );
+        let eapi0_defaults = PackageMetadata {
+            eapi: Some("0".to_string()),
+            deps: BTreeMap::from([("IUSE".to_string(), "+foo".to_string())]),
+            ..PackageMetadata::default()
+        };
+        assert_eq!(
+            reasons(params.invalid_metadata(&eapi0_defaults)),
+            vec![
+                "EAPI.incompatible: IUSE contains defaults, but EAPI doesn't allow them"
+                    .to_string()
+            ]
+        );
+        assert!(
+            params
+                .installed_invalid_metadata(&eapi0_defaults)
+                .is_empty()
+        );
+    }
+
     // Portage Package._metadata_exception(k, e) files an error with no
     // categorized part under qacat ("dependency.syntax" for every key ending
     // in DEPEND, k + ".syntax" otherwise), and depgraph._get_masking_status lists Package.invalid, a dict
@@ -17388,6 +19317,63 @@ mod conditional_use_dep_tests {
             "REQUIRED_USE",
             "?? ( foo bar )"
         ));
+    }
+}
+
+#[cfg(test)]
+mod circular_feedback_tests {
+    use super::*;
+
+    /// util/digraph.py:362-385: `bfs` enqueues `set(child_nodes) -
+    /// enqueued` in the set's iteration order, so `shortest_path` returns the
+    /// path through the child the set yields first, whatever the names or
+    /// the order the children were added in. An 8-slot table yields the
+    /// lower `hash & 7` first.
+    #[test]
+    fn shortest_path_ties_follow_python_set_order() {
+        // s -> p -> e and s -> q -> e: two shortest paths of one length.
+        let tie_children = |cpv: &String| match cpv.as_str() {
+            "x/s-1" => vec!["x/p-1".to_string(), "x/q-1".to_string()],
+            "x/p-1" | "x/q-1" => vec!["x/e-1".to_string()],
+            _ => Vec::new(),
+        };
+        let start = "x/s-1".to_string();
+        let end = "x/e-1".to_string();
+        let hashes = |p: i64, q: i64| -> BTreeMap<String, i64> {
+            [
+                ("x/s-1".to_string(), 0),
+                ("x/p-1".to_string(), p),
+                ("x/q-1".to_string(), q),
+                ("x/e-1".to_string(), 3),
+            ]
+            .into()
+        };
+        assert_eq!(
+            bfs_shortest_path(&start, &end, &tie_children, &hashes(5, 2)),
+            Some(vec![
+                "x/s-1".to_string(),
+                "x/q-1".to_string(),
+                "x/e-1".to_string()
+            ])
+        );
+        assert_eq!(
+            bfs_shortest_path(&start, &end, &tie_children, &hashes(2, 5)),
+            Some(vec![
+                "x/s-1".to_string(),
+                "x/p-1".to_string(),
+                "x/e-1".to_string()
+            ])
+        );
+        // shortest_path(n, n) is [n] (a self edge's cycle), and an
+        // unreachable end gives None.
+        assert_eq!(
+            bfs_shortest_path(&start, &start, &tie_children, &hashes(5, 2)),
+            Some(vec!["x/s-1".to_string()])
+        );
+        assert_eq!(
+            bfs_shortest_path(&end, &start, &tie_children, &hashes(5, 2)),
+            None
+        );
     }
 }
 

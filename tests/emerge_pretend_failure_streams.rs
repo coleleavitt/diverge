@@ -513,8 +513,11 @@ fn skipped_updates_precede_missing_world_atoms() {
         "app-office/suite\napp-misc/orphan\n",
     );
 
-    let expected = "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
-         app-office/suite:0\n\n  \
+    // The tree is ROOT, so the slot atom gets `f" for {pkg.root}"`
+    // (`if pkg.root_config.settings["ROOT"] != "/"`).
+    let expected = format!(
+        "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
+         app-office/suite:0 for {}/\n\n  \
          selected: (app-office/suite-1:0/0::gentoo, installed)\n  \
          skipped: (app-office/suite-2:0/0::gentoo, ebuild scheduled for merge) \
          (see unsatisfied dependency below)\n\n\
@@ -524,7 +527,9 @@ fn skipped_updates_precede_missing_world_atoms() {
          !!! Please run emaint --check world\n\n\n\
          !!! Ebuilds for the following packages are either all\n\
          !!! masked or don't exist:\n\
-         app-misc/orphan\n";
+         app-misc/orphan\n",
+        dir.path().display()
+    );
     for args in [
         &["-puD", "@world"][..],
         &["-puD", "--fetchonly", "@world"][..],
@@ -600,12 +605,14 @@ fn a_run_ending_on_a_slot_conflict_backtracks_through_its_nodes() {
              [ebuild  N     ] dev-libs/qa-1 \n"
         )
     );
+    // The tree is ROOT: `f" for {pkg.root}"` follows the slot atom.
     assert!(
-        stderr.contains(
+        stderr.contains(&format!(
             "\n!!! The following update(s) have been skipped due to unsatisfied dependencies\n\
              !!! triggered by backtracking:\n\n\
-             dev-libs/qb:0\n"
-        ),
+             dev-libs/qb:0 for {}/\n",
+            dir.path().display()
+        )),
         "{stderr}"
     );
 }

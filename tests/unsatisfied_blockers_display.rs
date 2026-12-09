@@ -176,6 +176,86 @@ fn a_blocker_held_by_two_merges_names_both_in_set_order() {
     );
 }
 
+/// An installed world package with IUSE="foo", built with USE="foo", whose
+/// RDEPEND is `rdepend` (the same in its ebuild, which dynamic deps read).
+fn add_world_parent(root: &Path, cat_pkg_ver: &str, rdepend: &str) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!(
+            "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nIUSE=\"foo\"\nRDEPEND=\"{rdepend}\"\n"
+        ),
+    );
+    let vdb = root.join("var/db/pkg").join(cat_pkg_ver);
+    write(&vdb.join("SLOT"), "0\n");
+    write(&vdb.join("EAPI"), "7\n");
+    write(&vdb.join("KEYWORDS"), "amd64\n");
+    write(&vdb.join("IUSE"), "foo\n");
+    write(&vdb.join("USE"), "foo\n");
+    write(&vdb.join("RDEPEND"), &format!("{rdepend}\n"));
+    write(&vdb.join("repository"), "gentoo\n");
+}
+
+/// Without complete mode the first `_serialize_tasks` schedules the
+/// uninstall of dev-libs/C (no @selected atom names it, nothing in the graph
+/// needs it), so it sets myparams["complete"] and raises
+/// `_serialize_tasks_retry` (depgraph.py:10400-10416). `_complete_graph`
+/// then adds the world package W and its dependency on C
+/// (`_add_parent_atom`, :3784-3787), C is in the graph, its blocker stays
+/// unsolved, and `_show_unsatisfied_blockers` lists C as pulled in by W.
+#[test]
+fn the_uninstall_retry_lists_the_parents_complete_mode_adds() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path(), "dev-libs/W\n");
+    add_ebuild(dir.path(), "dev-libs/A-1", "!dev-libs/C");
+    add_ebuild(dir.path(), "dev-libs/C-1", "");
+    add_installed(dir.path(), "dev-libs/C-1");
+    add_world_parent(dir.path(), "dev-libs/W-1", "foo? ( dev-libs/C )");
+
+    let (_, stderr) = streams(dir.path(), &["-pq", "dev-libs/A"]);
+    assert_eq!(
+        stderr,
+        format!(
+            "{ERROR}\n  (dev-libs/C-1:0/0::gentoo, installed) pulled in by\n    \
+             dev-libs/C required by (dev-libs/W-1:0/0::gentoo, installed) USE=\"foo\"\n\n  \
+             (dev-libs/A-1:0/0::gentoo, ebuild scheduled for merge) pulled in by\n    \
+             dev-libs/A\n\n"
+        )
+    );
+}
+
+/// A merge that changes an installed version (A-0 -> A-1) puts
+/// `_complete_graph` in complete mode from the start (complete_if_new_ver,
+/// depgraph.py:8621-8694), so W's dependency on C is a `_parent_atoms`
+/// pair of C, shown with its unevaluated atom (:10749-10756).
+#[test]
+fn complete_mode_parents_of_a_blocked_package_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path(), "dev-libs/A\ndev-libs/W\n");
+    add_ebuild(dir.path(), "dev-libs/A-1", "dev-libs/B");
+    add_ebuild(dir.path(), "dev-libs/B-1", "!dev-libs/C");
+    add_installed(dir.path(), "dev-libs/A-0");
+    add_world_parent(dir.path(), "dev-libs/C-1", "");
+    add_world_parent(dir.path(), "dev-libs/W-1", "dev-libs/C[foo?]");
+
+    let (_, stderr) = streams(dir.path(), &["-pq", "dev-libs/A"]);
+    assert_eq!(
+        stderr,
+        format!(
+            "{ERROR}\n  (dev-libs/C-1:0/0::gentoo, installed) pulled in by\n    \
+             dev-libs/C[foo?] (dev-libs/C[foo]) required by \
+             (dev-libs/W-1:0/0::gentoo, installed) USE=\"foo\"\n\n  \
+             (dev-libs/B-1:0/0::gentoo, ebuild scheduled for merge) pulled in by\n    \
+             dev-libs/B required by (dev-libs/A-1:0/0::gentoo, ebuild scheduled for merge) \
+             USE=\"\"\n\n"
+        )
+    );
+}
+
 /// A strong blocker is refused before the world check (forbid_overlap,
 /// :10072-10073), so nothing records the installed package in
 /// `_blocked_world_pkgs` and only the merge holding the blocker is listed.

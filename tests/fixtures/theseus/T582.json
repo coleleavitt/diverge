@@ -1,0 +1,56 @@
+[
+  {
+    "thread": "T582",
+    "root_cause": "An ebuild whose LICENSE, PROPERTIES or RESTRICT has a USE conditional outside IUSE, or a syntax error, was not masked by the port, while Portage's Package._validate_deps also reduces those _use_conditional_misc_keys and marks the package invalid (so emerge reports it as masked, or picks a lower version), and _getmaskingstatus adds its own 'KEY: <error>' reason for a syntax error.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/a-2": {
+          "EAPI": "7",
+          "LICENSE": "foo? ( MIT )"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "SRC_URI": "bar? ( http://x.org/b.tar.gz )"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RESTRICT": "baz? ( test )"
+        }
+      },
+      "args": [
+        "-pv",
+        "dev-libs/a",
+        "dev-libs/b",
+        "dev-libs/c"
+      ]
+    }
+  },
+  {
+    "thread": "T582",
+    "root_cause": "An ebuild whose LICENSE, PROPERTIES or RESTRICT has a USE conditional outside IUSE, or a syntax error, was not masked by the port, while Portage's Package._validate_deps also reduces those _use_conditional_misc_keys and marks the package invalid (so emerge reports it as masked, or picks a lower version), and _getmaskingstatus adds its own 'KEY: <error>' reason for a syntax error.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/d-1": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "DEPEND": "y? ( dev-libs/e )",
+          "LICENSE": "( MIT",
+          "PROPERTIES": "z? ( live )",
+          "RDEPEND": "q? ( dev-libs/e )"
+        },
+        "dev-libs/e-1": {
+          "EAPI": "7"
+        }
+      },
+      "args": [
+        "-pv",
+        "dev-libs/d"
+      ]
+    }
+  }
+]

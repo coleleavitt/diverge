@@ -178,12 +178,14 @@ fn installed_parent_children_pop_last_first() {
     world(dir.path(), &["cat/p"]);
 
     let (_, stderr) = streams(dir.path(), &["-puD", "@world"]);
+    // The tree is ROOT: `f" for {pkg.root}"` follows the slot atom.
     assert!(
-        stderr.contains(
+        stderr.contains(&format!(
             "!!! The following update has been skipped due to unsatisfied dependencies:\n\
              \n\
-             cat/b:0\n"
-        ),
+             cat/b:0 for {}/\n",
+            dir.path().display()
+        )),
         "{stderr}"
     );
     assert_eq!(missing_atom(&stderr), "cat/y", "{stderr}");
