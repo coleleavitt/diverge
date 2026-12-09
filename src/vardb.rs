@@ -63,6 +63,8 @@ const RAW_METADATA_KEYS: &[&str] = &[
     "SIZE",
     "BINARY_URI",
     "MERGE_TYPE",
+    // With its `+`/`-` defaults, which `config.setcpv(pkg)` reads.
+    "IUSE",
 ];
 
 /// Loads the installed-package database rooted at `vdb_root` (typically

@@ -6886,13 +6886,48 @@ impl<'a> Resolver<'a> {
     /// Mirrors `depgraph._reinstall_for_flags`: only flags inside IUSE count.
     /// `--newuse` also reinstalls when IUSE itself changed (ignoring forced
     /// and masked flags); `--changed-use` compares enabled IUSE flags only.
+    ///
+    /// The installed package is compared with `myeb`, the ebuild selected
+    /// for the atom (depgraph.py:8302-8331, 8378-8379): where a binary
+    /// package of `available_cpv` was selected, its ebuild; under
+    /// --usepkgonly there is none, and `pkgsettings.setcpv(pkg)`'s USE for
+    /// the installed package itself is used, with its own IUSE.
     fn reinstall_for_flags(&self, installed_cpv: &str, available_cpv: &str) -> bool {
-        let (Some(orig), Some(cur)) = (
+        let (Some(orig), Some(selected)) = (
             self.installed.metadata(installed_cpv),
             self.available.metadata(available_cpv),
         ) else {
             return false;
         };
+        if selected.is_binary() {
+            let myeb = ebuild_metadata(self.available, available_cpv)
+                .filter(|_| self.params.binary.mode != BinarySelectionMode::Only);
+            let (now_use, forced, cur_iuse) = match myeb {
+                Some(myeb) => (
+                    self.effective_use_for(available_cpv, myeb),
+                    self.forced_flags_for(available_cpv, myeb),
+                    &myeb.iuse,
+                ),
+                None => {
+                    let configured = binary_config_view(orig);
+                    (
+                        self.effective_use_for(installed_cpv, &configured),
+                        self.forced_flags_for(installed_cpv, &configured),
+                        &orig.iuse,
+                    )
+                }
+            };
+            return !reinstall_flags(
+                &orig.iuse,
+                &orig.use_enabled,
+                cur_iuse,
+                &now_use,
+                &forced,
+                self.params.changed_use_only,
+            )
+            .is_empty();
+        }
+        let cur = selected;
         let cur_selected = self.selected_use(available_cpv).unwrap_or_default();
         let forced = self.forced_flags_for(available_cpv, cur);
         !reinstall_flags(
@@ -11575,6 +11610,25 @@ impl GraphBuilder<'_> {
         // the `virtual/` atoms (marked `disjunctive`) wait on
         // _dep_disjunctive_stack with the || ( ) groups, so _create_graph
         // pops them only once the _dep_stack is empty.
+        // A binary package's build-time dependencies have an optional
+        // priority (`optional=(pkg.built or ...)`, depgraph.py:4286-4305):
+        // as for an installed parent (expand_installed_dependency_atoms), one
+        // nothing selects without autounmask is dropped instead of failing it.
+        let binary = self
+            .resolver
+            .available
+            .metadata(cpv)
+            .is_some_and(PackageMetadata::is_binary);
+        let dep_atoms: Vec<DependencyAtom> = dep_atoms
+            .into_iter()
+            .filter(|dependency| {
+                !binary
+                    || dependency.blocker.is_some()
+                    || !dependency.kind.is_build()
+                    || dependency.test
+                    || self.selectable_without_autounmask(dependency)
+            })
+            .collect();
         let (virtual_atoms, dep_atoms): (Vec<DependencyAtom>, Vec<DependencyAtom>) = dep_atoms
             .into_iter()
             .partition(|dependency| dependency.disjunctive);
@@ -12876,7 +12930,9 @@ impl GraphBuilder<'_> {
             let Some(kind) = DependencyKind::from_key(key) else {
                 continue;
             };
-            if metadata.is_binary() && kind.is_build() {
+            // `ignore_build_time_deps` for a built package unless the bdeps
+            // param is "y" or "auto" (depgraph.py:4209-4221, 4258-4262).
+            if metadata.is_binary() && kind.is_build() && !self.resolver.params.built_build_deps {
                 continue;
             }
             // `if not pkg.built and "--buildpkgonly" in myopts and "deep" not

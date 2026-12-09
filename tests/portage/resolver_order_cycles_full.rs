@@ -290,10 +290,15 @@ fn depend_choices_suppress_redundant_rdepend_providers() {
         "dev-db/hsqldb-1.8",
         metadata(&[("DEPEND", "virtual/jdk"), ("RDEPEND", "virtual/jre")]),
     );
-    let params = ResolveParams::default().with_binary_policy(BinarySelectionPolicy::new(
-        BinarySelectionMode::Prefer,
-        vec![binary],
-    ));
+    // test_disjunctive_depend_order.py runs this with `--usepkg`, which
+    // leaves the bdeps param unset (create_depgraph_params.py:97-103), so
+    // the binary package's DEPEND is ignored (depgraph.py:4209-4221).
+    let params = ResolveParams::default()
+        .with_built_build_deps(false)
+        .with_binary_policy(BinarySelectionPolicy::new(
+            BinarySelectionMode::Prefer,
+            vec![binary],
+        ));
     let binary =
         Resolver::new(&available, &PackageDb::new(), params).resolve_candidates(&["dev-db/hsqldb"]);
     assert_eq!(binary.error, None);

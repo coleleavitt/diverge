@@ -2018,17 +2018,19 @@ impl Session {
             &targets.targets,
             crate::session_targets::ExpandedTarget::named_by_argument,
         ));
+        // Each atom with the SetArg `_resolve` walks it under: the innermost
+        // nested set that lists it (`_expand_set_args`, depgraph.py:
+        // 3286-3341), e.g. @selected for a @world member.
         params = params.with_set_argument_atoms(targets.targets.iter().flat_map(|target| {
             let atom = Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok();
-            target
-                .origins
-                .iter()
-                .filter_map(move |origin| match origin {
-                    crate::session_targets::TargetOrigin::Set(set) => {
-                        atom.clone().map(|atom| (atom, set.clone()))
-                    }
-                    crate::session_targets::TargetOrigin::Argument => None,
-                })
+            let mut sets: Vec<String> = Vec::new();
+            for argument in &target.arguments {
+                if argument.parent != "args" && !sets.contains(&argument.parent) {
+                    sets.push(argument.parent.clone());
+                }
+            }
+            sets.into_iter()
+                .filter_map(move |set| atom.clone().map(|atom| (atom, set)))
         }));
         let mut unsatisfied_set_members = Vec::new();
         let mut resolved = loop {
@@ -3892,7 +3894,15 @@ impl Session {
                 let has_visible = atom
                     .as_ref()
                     .is_some_and(|atom| !resolver.visible_matches(atom).is_empty());
-                if !has_visible {
+                // Under --usepkgonly an installed match is selected and not
+                // listed (`and not usepkgonly`, depgraph.py:5561-5575); only
+                // a target `_select_package` finds nothing for is
+                // (:5581-5619).
+                let usepkgonly_installed = request.options.usepkgonly
+                    && atom
+                        .as_ref()
+                        .is_some_and(|atom| !self.installed.match_atom(atom).is_empty());
+                if !has_visible && !usepkgonly_installed {
                     let world_file_entry = self.is_world_file_target(request, &target);
                     resolution.push_missing(&target, world_file_entry);
                     if !atom.is_some_and(|atom| !available.match_atom(&atom).is_empty()) {
@@ -14332,7 +14342,6 @@ fn render_unsatisfied_blockers(
 /// chain (its `target_atom`), and `patom.unevaluated_atom` for every other
 /// parent and for the autounmask comments.
 fn dep_chain_package_name(
-    session: &Session,
     resolver: &Resolver,
     available: &PackageDb,
     params: &ResolveParams,
@@ -14479,7 +14488,6 @@ fn render_use_change_streams(
             comment.push(format!(
                 "required by {}",
                 dep_chain_package_name(
-                    session,
                     &resolver,
                     &available,
                     params,
@@ -17433,9 +17441,7 @@ fn render_unsatisfied_parents(
             })
             .or_else(|| (index == 0).then_some(chain.atom.as_deref()).flatten());
         let name = match atom {
-            Some(atom) => {
-                dep_chain_package_name(session, &resolver, db, params, cpv, atom, installed)
-            }
+            Some(atom) => dep_chain_package_name(&resolver, db, params, cpv, atom, installed),
             None => format!("{cpv}::{repo}"),
         };
         out.push_str(&format!(

@@ -366,3 +366,72 @@ fn missing_use_report_lists_the_ebuild_and_the_binary_package() {
         "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/B[foo]\".\n!!! One of the following packages is required to complete your request:\n- dev-libs/B-1::test_repo (Missing IUSE: foo)\n- dev-libs/B-1::test_repo (Missing IUSE: foo)\n(dependency required by \"dev-libs/A-1::test_repo\" [ebuild])\n(dependency required by \"dev-libs/A\" [argument])\n"
     );
 }
+
+/// A binary package's build-time dependencies are pulled in only when the
+/// bdeps param is "y" or "auto" (depgraph.py:4209-4221); --usepkg leaves it
+/// unset (create_depgraph_params.py:97-103).
+#[test]
+fn binary_build_deps_follow_with_bdeps() {
+    let tmp = root(
+        &[
+            ("dev-libs/A-1", "BDEPEND=\"dev-libs/B\"\n"),
+            ("dev-libs/B-1", ""),
+        ],
+        &["CPV: dev-libs/A-1\nBDEPEND: dev-libs/B"],
+        &[],
+        "",
+    );
+    let (stdout, _) = pretend(tmp.path(), &["-p", "--usepkg", "dev-libs/A"]);
+    assert_eq!(merge_lines(&stdout), ["[binary  N     ] dev-libs/A-1 "]);
+    let (stdout, _) = pretend(
+        tmp.path(),
+        &["-p", "--usepkg", "--with-bdeps=y", "dev-libs/A"],
+    );
+    assert_eq!(
+        merge_lines(&stdout),
+        [
+            "[ebuild  N     ] dev-libs/B-1 ",
+            "[binary  N     ] dev-libs/A-1 "
+        ]
+    );
+}
+
+/// Under --usepkgonly there is no `myeb`: --newuse compares the installed
+/// package with `config.setcpv(pkg)` of itself (depgraph.py:8302-8319), so it
+/// is kept and, without --update, returned (`avoid_update`, :8503-8508)
+/// rather than the binary package of another slot.
+#[test]
+fn usepkgonly_newuse_keeps_the_installed_argument() {
+    let tmp = root(
+        &[
+            ("dev-libs/A-1", "IUSE=\"+foo\"\n"),
+            ("dev-libs/A-2", "SLOT=\"1\"\nIUSE=\"bar\"\n"),
+        ],
+        &["CPV: dev-libs/A-2\nSLOT: 1\nIUSE: bar"],
+        &[("dev-libs/A-1", "1")],
+        "",
+    );
+    let pkg = tmp.path().join("var/db/pkg/dev-libs/A-1");
+    write(&pkg.join("IUSE"), "+foo\n");
+    write(&pkg.join("USE"), "foo\n");
+    let (stdout, stderr) = pretend(
+        tmp.path(),
+        &["-p", "--usepkgonly", "--newuse", "dev-libs/A"],
+    );
+    assert_eq!(merge_lines(&stdout), Vec::<&str>::new());
+    assert_eq!(stderr, "");
+}
+
+/// A @world member with an installed package and no binary package is not
+/// listed as missing under --usepkgonly (`and not usepkgonly`,
+/// depgraph.py:5561-5575); its unsatisfied dependency is reported.
+#[test]
+fn usepkgonly_world_member_is_not_a_missing_argument() {
+    let tmp = root(&[("dev-libs/A-1", "")], &[], &[("dev-libs/A-1", "1")], "");
+    write(&tmp.path().join("var/lib/portage/world"), "dev-libs/A\n");
+    let (_, stderr) = pretend(tmp.path(), &["-p", "--usepkgonly", "@world"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no binary packages to satisfy \"dev-libs/A\".\n(dependency required by \"@selected\" [set])\n(dependency required by \"@world\" [argument])\n"
+    );
+}
