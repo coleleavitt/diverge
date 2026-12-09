@@ -1,0 +1,96 @@
+[
+  {
+    "thread": "T1140",
+    "root_cause": "When an installed parent's vdb deps lack a USE conditional that its repository ebuild has (e.g. ebuild RDEPEND `foo? ( d[bar] )`), the port computed the dep chain's affecting flags from the vdb strings and printed `a-1::test_repo` where Portage's _get_dep_chain reads node._metadata, which the FakeVartree's _apply_dynamic_deps filled with the ebuild's deps, and prints `a-1::test_repo[foo]`.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "|| ( dev-libs/b:= dev-libs/c:= ) foo? ( dev-libs/d[bar] )"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86",
+          "SLOT": "0/1"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "0/2"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7",
+          "IUSE": "bar"
+        },
+        "dev-libs/d-2": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "USE": "foo",
+          "RDEPEND": "dev-libs/c:0/1="
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "0/1"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "USE": ""
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/d-1"
+        ]
+      },
+      "args": [
+        "-puD",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T1140",
+    "root_cause": "When an installed parent's vdb deps lack a USE conditional that its repository ebuild has (e.g. ebuild RDEPEND `foo? ( d[bar] )`), the port computed the dep chain's affecting flags from the vdb strings and printed `a-1::test_repo` where Portage's _get_dep_chain reads node._metadata, which the FakeVartree's _apply_dynamic_deps filled with the ebuild's deps, and prints `a-1::test_repo[foo]`.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( dev-libs/d[bar] )"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "USE": "foo"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "args": [
+        "-p",
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  }
+]
