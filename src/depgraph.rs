@@ -3304,16 +3304,27 @@ struct InstalledWalkDeps {
     deps: Vec<(DependencyKind, Vec<Dep>)>,
     /// The built USE the trees were reduced with.
     parent_use: BTreeSet<String>,
-    /// Each token's atom with its conditional USE deps evaluated against
-    /// `parent_use`, and as written; `None` when it is no atom.
-    atoms: RefCell<HashMap<String, Option<Rc<(Atom, Atom)>>>>,
+    /// Each token's atom; `None` when it is no atom.
+    atoms: RefCell<HashMap<String, Option<Rc<WalkAtom>>>>,
+}
+
+/// One dependency token of an installed package, as the complete-mode walk
+/// reads it.
+struct WalkAtom {
+    /// The atom with its conditional USE deps evaluated against the
+    /// package's built USE.
+    evaluated: Atom,
+    /// The atom as written.
+    written: Atom,
+    /// `mypriority.satisfied`: the installed db has a match for it.
+    satisfied: std::cell::OnceCell<bool>,
 }
 
 impl InstalledWalkDeps {
     /// dep_check's use_reduce(..., uselist=myuse, token_class=Atom)
     /// evaluates each atom's conditional USE deps with the parent's USE
     /// (`_pkg_use_enabled(pkg)`, depgraph.py:4508-4515).
-    fn atom(&self, token: &str) -> Option<Rc<(Atom, Atom)>> {
+    fn atom(&self, token: &str) -> Option<Rc<WalkAtom>> {
         if let Some(atom) = self.atoms.borrow().get(token) {
             return atom.clone();
         }
@@ -3321,7 +3332,11 @@ impl InstalledWalkDeps {
             .ok()
             .and_then(|written| {
                 let evaluated = evaluate_use_conditionals(&written, &self.parent_use)?;
-                Some(Rc::new((evaluated, written)))
+                Some(Rc::new(WalkAtom {
+                    evaluated,
+                    written,
+                    satisfied: std::cell::OnceCell::new(),
+                }))
             });
         self.atoms
             .borrow_mut()
@@ -13438,10 +13453,17 @@ impl GraphBuilder<'_> {
             .iter()
             .map(|cpv| package_slot_key(self.resolver.available, cpv))
             .collect();
+        // Whether `cpv` is an installed package no merge replaces, per cpv.
+        let installed_nodes: RefCell<HashMap<String, bool>> = RefCell::default();
         let installed_node = |cpv: &String| {
-            !self.selected.contains(cpv)
+            if let Some(node) = installed_nodes.borrow().get(cpv) {
+                return *node;
+            }
+            let node = !self.selected.contains(cpv)
                 && self.resolver.vardb.metadata(cpv).is_some()
-                && !selected_slots.contains(&package_slot_key(self.resolver.vardb, cpv))
+                && !selected_slots.contains(&package_slot_key(self.resolver.vardb, cpv));
+            installed_nodes.borrow_mut().insert(cpv.clone(), node);
+            node
         };
         let final_db = self.final_package_db();
         let best = |atom: &Atom, seen: &BTreeSet<String>| {
@@ -13460,18 +13482,22 @@ impl GraphBuilder<'_> {
                     .atom(token)
                     .as_deref()
                 {
-                    Some((atom, _)) if atom.blocker.is_none() => {
-                        best(atom, &seen).is_some_and(|child| {
-                            !in_graph || self.selected.contains(&child) || seen.contains(&child)
-                        })
-                    }
+                    Some(WalkAtom {
+                        evaluated: atom, ..
+                    }) if atom.blocker.is_none() => best(atom, &seen).is_some_and(|child| {
+                        !in_graph || self.selected.contains(&child) || seen.contains(&child)
+                    }),
                     _ => true,
                 });
                 for token in tokens {
                     let Some(parsed) = deps.atom(&token) else {
                         continue;
                     };
-                    let (atom, unevaluated) = &*parsed;
+                    let WalkAtom {
+                        evaluated: atom,
+                        written: unevaluated,
+                        satisfied,
+                    } = &*parsed;
                     if atom.blocker.is_some() {
                         continue;
                     }
@@ -13542,7 +13568,8 @@ impl GraphBuilder<'_> {
                     ));
                     // _add_pkg_dep_string: `mypriority.satisfied` is set
                     // when the vardb has a match for the atom.
-                    let satisfied = !self.resolver.installed_matches(atom).is_empty();
+                    let satisfied = *satisfied
+                        .get_or_init(|| !self.resolver.installed_matches(atom).is_empty());
                     walk.edges
                         .push((cpv.clone(), child.clone(), *kind, satisfied));
                     if installed_node(&child) && seen.insert(child.clone()) {
