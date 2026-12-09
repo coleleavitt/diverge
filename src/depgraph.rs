@@ -2018,14 +2018,21 @@ fn unavailable_choice<'a>(
 }
 
 /// The failure of a run left with a slot conflict: the conflicts of its
-/// graph (`trace.conflict_graph`) and the merge list `_resolve` serialized
+/// graph (`trace.conflict_graph`), the merge list `_resolve` serialized
 /// before failing on them (`altlist()` runs before the
-/// `have_slot_conflict` check, `_emerge/depgraph.py:5695-5705`).
-fn slot_conflict_outcome(trace: &SearchTrace) -> ResolvePlanOutcome {
+/// `have_slot_conflict` check, `_emerge/depgraph.py:5695-5705`), and the
+/// masked installed packages `_add_pkg` put in `_masked_installed` on the
+/// way (`masked_installed`, which `display_problems` still prints after the
+/// slot collision notice, :11414-11433).
+fn slot_conflict_outcome(
+    trace: &SearchTrace,
+    masked_installed: Vec<MaskedCandidate>,
+) -> ResolvePlanOutcome {
     let mut outcome =
         ResolvePlanOutcome::failure(ResolveFailure::SlotConflict).with_conflict_graph(trace);
     outcome.outcome.mergelist = trace.conflict_mergelist.clone().unwrap_or_default();
     outcome.use_changes_recorded = trace.all_use_changes();
+    outcome.masked_installed = masked_installed;
     outcome
 }
 
@@ -3170,6 +3177,9 @@ enum PassResult {
         /// The package instances in the slot (`first_conflicting_slot`);
         /// empty for a broken SONAME constraint.
         instances: Vec<PackageInstance>,
+        /// The installed packages of the conflicting graph
+        /// (`GraphBuilder::conflict_graph_installed`).
+        graph_installed: Vec<String>,
         trace: SearchTrace,
     },
     Failed {
@@ -6311,6 +6321,7 @@ impl<'a> Resolver<'a> {
                     slot_key,
                     constraints,
                     instances,
+                    graph_installed,
                     trace,
                 } => {
                     replace_installed.extend(trace.replace_installed.iter().cloned());
@@ -6332,7 +6343,10 @@ impl<'a> Resolver<'a> {
                         if !self.params.allow_backtracking {
                             // get_best_run's rerun: the unsolved conflict
                             // stays and `_resolve` fails on it.
-                            return slot_conflict_outcome(&trace);
+                            return slot_conflict_outcome(
+                                &trace,
+                                self.masked_installed(&graph_installed),
+                            );
                         }
                         if mask_steps == 0 {
                             *first_conflict = self.slot_conflict_masks(&slot_key, &trace);
@@ -6397,7 +6411,10 @@ impl<'a> Resolver<'a> {
                             ) {
                                 return first;
                             }
-                            let mut outcome = slot_conflict_outcome(&trace);
+                            let mut outcome = slot_conflict_outcome(
+                                &trace,
+                                self.masked_installed(&graph_installed),
+                            );
                             // A run that recorded an autounmask change ends
                             // _backtrack_depgraph through need_config_change
                             // and is returned as it is, holding the changes
@@ -6907,6 +6924,7 @@ impl<'a> Resolver<'a> {
                 slot_key,
                 constraints: vec![constraint],
                 instances: Vec::new(),
+                graph_installed: builder.conflict_graph_installed(),
                 trace: builder.take_trace(true),
             };
         }
@@ -6920,6 +6938,7 @@ impl<'a> Resolver<'a> {
                 .cloned()
                 .unwrap_or_default();
             builder.record_conflict_graph(true);
+            let graph_installed = builder.conflict_graph_installed();
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
@@ -6931,6 +6950,7 @@ impl<'a> Resolver<'a> {
                 slot_key,
                 constraints,
                 instances,
+                graph_installed,
                 trace,
             };
         }
@@ -6949,6 +6969,7 @@ impl<'a> Resolver<'a> {
             });
             builder.record_conflict_graph(true);
             builder.skip_installed_constraints = true;
+            let graph_installed = builder.conflict_graph_installed();
             let mut trace = builder.trace.clone();
             trace.conflict_mergelist = Some(match builder.finish() {
                 Ok(plan) => plan_mergelist(&plan),
@@ -6960,6 +6981,7 @@ impl<'a> Resolver<'a> {
                 slot_key,
                 constraints,
                 instances,
+                graph_installed,
                 trace,
             };
         }
@@ -11979,6 +12001,19 @@ impl GraphBuilder<'_> {
             }
         }
         matches.pop()
+    }
+
+    /// The installed packages of a pass that ends on a slot conflict: those
+    /// of the main graph, and, when `_complete_graph` runs in complete mode
+    /// (`altlist()` -> `_resolve_conflicts` -> `_complete_graph` runs before
+    /// `_resolve`'s `have_slot_conflict` check, depgraph.py:5695-5705,
+    /// 9482), the ones it adds.
+    fn conflict_graph_installed(&self) -> Vec<String> {
+        let GraphInstalled { mut main, complete } = self.graph_installed_packages();
+        if self.complete_mode() {
+            main.extend(complete);
+        }
+        main
     }
 
     /// Whether `_complete_graph` runs in complete mode for this pass
