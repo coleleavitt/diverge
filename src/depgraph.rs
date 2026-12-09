@@ -16905,14 +16905,16 @@ fn slot_operator_built_token(token: &str) -> bool {
 }
 
 /// Portage `versions._get_slot_re`: `[\w][\w+.-]*`, followed by an optional
-/// `/sub-slot` of the same form when the EAPI has slot operators.
+/// `/sub-slot` of the same form when the EAPI has slot operators. The
+/// pattern is compiled with `re.ASCII` (versions.py:86), so `\w` is
+/// `[A-Za-z0-9_]` and a non-ASCII letter makes the SLOT invalid.
 fn valid_slot_value(slot: &str, sub_slots: bool) -> bool {
     let name = |part: &str| {
         let mut chars = part.chars();
         chars
             .next()
-            .is_some_and(|first| first.is_alphanumeric() || first == '_')
-            && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+            .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
     };
     match slot.split_once('/') {
         Some((slot, sub)) => sub_slots && name(slot) && name(sub),
@@ -16977,7 +16979,12 @@ fn portage_atom_check(
     let strong_blocks_and_use_deps = eapi_has_strong_blocks(eapi);
     let use_dep_defaults = !pre(&["0", "1", "2", "3", "3_pre1", "3_pre2"]);
     let slot_operator = !pre(&["0", "1", "2", "3", "4", "3_pre1", "3_pre2", "4_pre1"]);
+    // A build id (`=cat/pkg-1-2`) is only accepted with allow_build_id,
+    // which Atom.__init__ defaults to True only when eapi is None
+    // (dep/__init__.py:1984-1995); with the package's EAPI it stays None and
+    // the op branch raises a bare InvalidAtom (:2067-2081).
     if atom.repo.is_some()
+        || atom.build_id.is_some()
         || ((atom.sub_slot().is_some() || atom.slot_operator().is_some()) && !slot_operator)
     {
         return Err(malformed());
@@ -19227,6 +19234,19 @@ mod conditional_use_dep_tests {
         assert!(invalid("8", &[], "DEPEND", "app-misc/child::gentoo"));
     }
 
+    // Portage Atom.__init__ (dep/__init__.py:1984-1995, 2067-2081): with the
+    // package's EAPI, allow_build_id stays None, so an atom whose regex match
+    // takes a build id (`=cat/pkg-1-2`) raises InvalidAtom in every EAPI,
+    // while the same version without one is fine.
+    #[test]
+    fn build_id_atom_invalid_in_ebuild_deps() {
+        for eapi in ["0", "5", "8"] {
+            assert!(invalid(eapi, &[], "RDEPEND", "=app-misc/child-1-2"));
+            assert!(invalid(eapi, &[], "DEPEND", "!=app-misc/child-1-r1-3"));
+            assert!(!invalid(eapi, &[], "RDEPEND", "=app-misc/child-1-r2"));
+        }
+    }
+
     // Portage versions._get_slot_re / Package.__init__ (SLOT.invalid): no
     // sub-slot before EAPI 5, and a slot name never starts with '+', '.' or '-'.
     #[test]
@@ -19237,6 +19257,11 @@ mod conditional_use_dep_tests {
         assert!(invalid("5", &[], "SLOT", "+x"));
         assert!(invalid("5", &[], "SLOT", ""));
         assert!(!invalid("5", &[], "SLOT", "x.y-z_w+"));
+        // _get_slot_re is compiled with re.ASCII (versions.py:86): a
+        // non-ASCII letter or digit is not `\w`, in the slot or the sub-slot.
+        assert!(invalid("5", &[], "SLOT", "\u{e9}"));
+        assert!(invalid("5", &[], "SLOT", "0/\u{e9}"));
+        assert!(invalid("0", &[], "SLOT", "x\u{0661}"));
     }
 
     // Portage Package._validate_deps: an ebuild's slot-operator "built" atom
