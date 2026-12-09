@@ -438,6 +438,14 @@ pub struct ResolveParams {
     /// ebuild, and a selected ebuild it masks is a recorded
     /// `_needed_p_mask_changes` entry.
     pub autounmask_package_masks: bool,
+    /// Set only on the relaxed resolver `try_autounmask` runs when
+    /// `allow_missing_keywords` levels exist (depgraph.py:7517-7520,
+    /// 7531-7538: neither --autounmask-keep-keywords nor
+    /// --autounmask-keep-masks): an ebuild whose KEYWORDS mask carries the
+    /// `**` unmask hint (getmaskingstatus.py:143-144) is visible, and
+    /// selecting it records a `_needed_unstable_keywords` entry
+    /// (depgraph.py:7622-7625, 7670-7671).
+    pub autounmask_missing_keywords: bool,
     /// Set only on the keyword-relaxed resolver `try_autounmask` runs: the
     /// `ACCEPT_KEYWORDS` before `~arch` was added. Portage's autounmask only
     /// unmasks a package when no visible one matches the atom
@@ -649,6 +657,7 @@ impl Default for ResolveParams {
             autounmask_keep_keywords: false,
             autounmask_keep_masks: false,
             autounmask_package_masks: false,
+            autounmask_missing_keywords: false,
             autounmask_strict_accept_keywords: None,
             update: false,
             update_if_installed: false,
@@ -1605,6 +1614,41 @@ impl ResolveParams {
 
     fn keyword_visible(&self, cpv: &str, metadata: &crate::dbapi::PackageMetadata) -> bool {
         self.keyword_visible_with(cpv, metadata, &self.accept_keywords)
+            || (self.autounmask_missing_keywords
+                && self.keyword_mask_hint(cpv, metadata) == Some(KeywordMaskHint::Missing))
+    }
+
+    /// The unmask hint of the KEYWORDS mask reason `_getmaskingstatus`
+    /// gives an ebuild the strict `ACCEPT_KEYWORDS` (before autounmask's
+    /// `~arch`) does not accept (getmaskingstatus.py:112-144), None when it
+    /// is accepted. Walking KEYWORDS in order, `-arch` gives a reason with
+    /// no hint (`_pkg_visibility_check` treats it as masked by something
+    /// else, depgraph.py:7620-7621) and `~arch` the `~arch` hint; when
+    /// neither comes first the keyword is missing and the hint is `**`.
+    fn keyword_mask_hint(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Option<KeywordMaskHint> {
+        let strict = self
+            .autounmask_strict_accept_keywords
+            .as_deref()
+            .unwrap_or(&self.accept_keywords);
+        if self.keyword_visible_with(cpv, metadata, strict) {
+            return None;
+        }
+        let stable = self.arch.clone();
+        let unstable = self.unstable_arch();
+        let negated = format!("-{stable}");
+        for keyword in &metadata.keywords {
+            if keyword == &negated {
+                return Some(KeywordMaskHint::Unhinted);
+            }
+            if keyword == &unstable {
+                return Some(KeywordMaskHint::Unstable);
+            }
+        }
+        Some(KeywordMaskHint::Missing)
     }
 
     /// `keyword_visible` without the autounmask pass's added `~arch`: the
@@ -2112,14 +2156,42 @@ impl ResolvePlanOutcome {
 pub type UseChanges = BTreeMap<String, BTreeMap<String, bool>>;
 
 /// The visibility changes a candidate needs on the relaxed autounmask
-/// resolver, ordered like depgraph._autounmask_levels yields them: ~arch
-/// (levels 2-3) before package.mask alone (level 4) before both (5-6).
+/// resolver, ordered like depgraph._autounmask_levels (:7503-7538) yields
+/// the first level allowing them: ~arch (:7513-7515), ~arch + missing
+/// keywords (:7517-7520), package.mask alone (:7522-7529), ~arch + masks
+/// and ~arch + missing keywords + masks (:7531-7538).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AutounmaskLevel {
     None,
     UnstableKeywords,
+    MissingKeywords,
     PackageMasks,
     UnstableKeywordsAndPackageMasks,
+    MissingKeywordsAndPackageMasks,
+}
+
+impl AutounmaskLevel {
+    /// The level's `allow_unstable_keywords`/`allow_missing_keywords` as a
+    /// rank (0 none, 1 unstable, 2 unstable + missing) and its
+    /// `allow_unmasks`.
+    fn parts(self) -> (u8, bool) {
+        match self {
+            Self::None => (0, false),
+            Self::UnstableKeywords => (1, false),
+            Self::MissingKeywords => (2, false),
+            Self::PackageMasks => (0, true),
+            Self::UnstableKeywordsAndPackageMasks => (1, true),
+            Self::MissingKeywordsAndPackageMasks => (2, true),
+        }
+    }
+
+    /// Whether `_pkg_visibility_check` at this level allows the changes a
+    /// candidate needing `needed` makes (depgraph.py:7655-7668).
+    fn allows(self, needed: Self) -> bool {
+        let (level_keywords, level_masks) = self.parts();
+        let (needed_keywords, needed_masks) = needed.parts();
+        needed_keywords <= level_keywords && (level_masks || !needed_masks)
+    }
 }
 
 /// The USE change a sibling atom ahead of a missing one was selected with
@@ -3793,13 +3865,17 @@ impl<'a> Resolver<'a> {
             .params
             .keyword_visible_without_autounmask(cpv, metadata)
             && self.params.keyword_visible(cpv, metadata);
+        let missing = keyword
+            && self.params.keyword_mask_hint(cpv, metadata) == Some(KeywordMaskHint::Missing);
         let p_mask =
             self.params.autounmask_package_masks && self.package_mask_matches(cpv, metadata);
-        match (keyword, p_mask) {
-            (false, false) => AutounmaskLevel::None,
-            (true, false) => AutounmaskLevel::UnstableKeywords,
-            (false, true) => AutounmaskLevel::PackageMasks,
-            (true, true) => AutounmaskLevel::UnstableKeywordsAndPackageMasks,
+        match (keyword, missing, p_mask) {
+            (false, _, false) => AutounmaskLevel::None,
+            (true, false, false) => AutounmaskLevel::UnstableKeywords,
+            (true, true, false) => AutounmaskLevel::MissingKeywords,
+            (false, _, true) => AutounmaskLevel::PackageMasks,
+            (true, false, true) => AutounmaskLevel::UnstableKeywordsAndPackageMasks,
+            (true, true, true) => AutounmaskLevel::MissingKeywordsAndPackageMasks,
         }
     }
 
@@ -3884,11 +3960,14 @@ impl<'a> Resolver<'a> {
         for level in [
             AutounmaskLevel::None,
             AutounmaskLevel::UnstableKeywords,
+            AutounmaskLevel::MissingKeywords,
+            AutounmaskLevel::PackageMasks,
             AutounmaskLevel::UnstableKeywordsAndPackageMasks,
+            AutounmaskLevel::MissingKeywordsAndPackageMasks,
         ] {
             for cpv in &candidates {
                 let needed = self.autounmask_level_needed(cpv);
-                if needed > level {
+                if !level.allows(needed) {
                     continue;
                 }
                 if needed != AutounmaskLevel::None && !considered.contains(cpv) {
@@ -6398,6 +6477,7 @@ impl<'a> Resolver<'a> {
                 },
                 autounmask: false,
                 autounmask_package_masks: levels.package_masks,
+                autounmask_missing_keywords: levels.missing_keywords,
                 autounmask_strict_accept_keywords: Some(self.params.accept_keywords.clone()),
                 ..self.params.clone()
             },
@@ -6407,10 +6487,15 @@ impl<'a> Resolver<'a> {
 
     /// Which unmasking levels `depgraph._autounmask_levels` yields: the
     /// `allow_unstable_keywords` ones unless --autounmask-keep-keywords, the
-    /// `allow_package_masks` ones unless --autounmask-keep-masks.
+    /// `allow_missing_keywords` ones unless either of
+    /// --autounmask-keep-keywords and --autounmask-keep-masks
+    /// (depgraph.py:7517, 7531), the `allow_package_masks` ones unless
+    /// --autounmask-keep-masks.
     fn unmask_levels(&self) -> UnmaskLevels {
         UnmaskLevels {
             unstable_keywords: !self.params.autounmask_keep_keywords,
+            missing_keywords: !(self.params.autounmask_keep_keywords
+                || self.params.autounmask_keep_masks),
             package_masks: !self.params.autounmask_keep_masks,
         }
     }
@@ -6429,9 +6514,15 @@ impl<'a> Resolver<'a> {
             let Some(metadata) = self.available.metadata(cpv) else {
                 continue;
             };
+            // A `**` (missing keyword) hint also sets
+            // masked_by_unstable_keywords (depgraph.py:7622-7625), so its
+            // package joins `_needed_unstable_keywords` (:7670-7671).
             if levels.unstable_keywords
                 && !self.params.keyword_visible(cpv, metadata)
-                && self.params.keyword_visible_with_unstable(cpv, metadata)
+                && (self.params.keyword_visible_with_unstable(cpv, metadata)
+                    || (levels.missing_keywords
+                        && self.params.keyword_mask_hint(cpv, metadata)
+                            == Some(KeywordMaskHint::Missing)))
                 && seen_unstable.insert(cpv.clone())
             {
                 unstable.push(cpv.clone());
@@ -7579,7 +7670,22 @@ enum SelectionCaller {
 #[derive(Debug, Clone, Copy)]
 struct UnmaskLevels {
     unstable_keywords: bool,
+    missing_keywords: bool,
     package_masks: bool,
+}
+
+/// The unmask hint of an ebuild's KEYWORDS mask reason
+/// (`ResolveParams::keyword_mask_hint`, getmaskingstatus.py:123-144).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeywordMaskHint {
+    /// `~arch keyword`, hint `~arch`: unmasked by the
+    /// `allow_unstable_keywords` levels.
+    Unstable,
+    /// `missing keyword`, hint `**`: unmasked only by the
+    /// `allow_missing_keywords` levels.
+    Missing,
+    /// `-arch keyword`, no hint: never unmasked.
+    Unhinted,
 }
 
 fn retry_or_choice(
