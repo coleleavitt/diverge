@@ -5432,6 +5432,24 @@ impl Session {
             {
                 self.render_merge_progress(request, report)
             }
+            // Nothing to merge and no merge list shown: _resolve_in_process
+            // sets resolution.mergecount only inside its display branch
+            // (actions.py:347-363), so it stays None, action_build's
+            // `if mergecount == 0: retval = os.EX_OK` (:912-913) does not
+            // apply, and Scheduler.merge (:918-931) runs on the empty merge
+            // list, printing nothing of its own. What is left on stdout is
+            // the resolution preamble (backtrack_depgraph's spinner notice
+            // and _show_resolution_report, depgraph.py:12343-12351).
+            Ok(report)
+                if report.failed.is_none()
+                    && report.merged.is_empty()
+                    && report.unmerged.is_empty()
+                    && report.fetched.is_empty()
+                    && report.packaged.is_empty()
+                    && !merge_list_displayed_before_merge(&request.options) =>
+            {
+                merge_preamble(request, report)
+            }
             // Without --keep-going the Scheduler stops at the first failure,
             // so everything merged came before it.
             Ok(report)
@@ -12222,6 +12240,22 @@ pub(crate) const DEPCLEAN_DEP_KEYS: [&str; 5] =
 /// --nodeps).
 fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
     !options.quiet.is_yes() && !options.nodeps
+}
+
+/// Whether a real merge displays its merge list before merging
+/// (_resolve_in_process, actions.py:347-351):
+///
+/// ```python
+/// if (
+///     not pretend
+///     and ("--ask" in myopts or "--tree" in myopts or "--verbose" in myopts)
+///     and not ("--quiet" in myopts and "--ask" not in myopts)
+/// ):
+/// ```
+fn merge_list_displayed_before_merge(options: &EmergeOptions) -> bool {
+    !options.pretend
+        && (options.ask.is_yes() || options.tree || options.verbose)
+        && !(options.quiet.is_yes() && !options.ask.is_yes())
 }
 
 /// What emerge writes to stdout before the dependency calculation finishes:

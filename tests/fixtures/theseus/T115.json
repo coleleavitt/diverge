@@ -117,5 +117,51 @@
         "%gone"
       ]
     }
+  },
+  {
+    "thread": "T115",
+    "root_cause": "A real (non-pretend) merge that resolves to nothing to merge without displaying a merge list (no --ask/--tree/--verbose, e.g. `emerge --update cat/pkg` with cat/pkg current) printed the stub '\\n>>> 0 package(s) merged.\\n' (26 bytes), while emerge prints only the resolution preamble because action_build runs the Scheduler on the empty list.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "src_install() { :; }"
+        }
+      },
+      "installed": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/foo"
+      ],
+      "args": [
+        "--update",
+        "dev-libs/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T115",
+    "root_cause": "A real (non-pretend) merge that resolves to nothing to merge without displaying a merge list (no --ask/--tree/--verbose, e.g. `emerge --update cat/pkg` with cat/pkg current) printed the stub '\\n>>> 0 package(s) merged.\\n' (26 bytes), while emerge prints only the resolution preamble because action_build runs the Scheduler on the empty list.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/leaf-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "src_install() { :; }"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "--jobs=2",
+        "--onlydeps",
+        "app-misc/leaf"
+      ]
+    }
   }
 ]

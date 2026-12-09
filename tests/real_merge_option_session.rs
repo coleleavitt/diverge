@@ -38,6 +38,15 @@ fn failed_build_line(root: &std::path::Path, cpv: &str) -> String {
     )
 }
 
+/// What a real merge with nothing to merge prints when no merge list is
+/// displayed: _resolve_in_process sets mergecount only in its display
+/// branch (actions.py:347-363), so action_build's `if mergecount == 0`
+/// (:912) does not return and Scheduler.merge runs on the empty list,
+/// printing nothing. Only backtrack_depgraph's spinner notice and
+/// _show_resolution_report (depgraph.py:12343-12351, :12265-12274) remain.
+const EMPTY_MERGE_OUTPUT: &str =
+    "Calculating dependencies ... done!\nDependency resolution took 0.00 s (backtrack: 0/20).\n\n";
+
 fn write_package(repo: &Path, cpv: &str, extra: &str) {
     let (cp, version) = cpv.rsplit_once('-').unwrap();
     let package = cp.rsplit_once('/').unwrap().1;
@@ -733,10 +742,9 @@ fn parallel_jobs_empty_real_merge_is_wired_without_parallelism() {
     let report = session.dispatch(&request);
 
     assert!(!report.contains("not yet wired"), "report: {report}");
-    assert!(
-        report.contains(">>> 0 package(s) merged."),
-        "report: {report}"
-    );
+    // Nothing to merge: action_build runs the Scheduler on the empty list
+    // (actions.py:912-931), so only the resolution preamble is printed.
+    assert!(report == EMPTY_MERGE_OUTPUT, "report: {report}");
 }
 
 #[test]
@@ -810,10 +818,28 @@ fn load_average_empty_real_merge_is_wired_without_scheduler_throttling() {
     let report = session.dispatch(&request);
 
     assert!(!report.contains("not yet wired"), "report: {report}");
-    assert!(
-        report.contains(">>> 0 package(s) merged."),
-        "report: {report}"
-    );
+    assert!(report == EMPTY_MERGE_OUTPUT, "report: {report}");
+}
+
+#[test]
+fn update_with_nothing_to_merge_prints_only_the_resolution_preamble() {
+    // actions.py:347-363 and :912-931: without --ask/--tree/--verbose no
+    // merge list is shown, mergecount stays None, and the Scheduler runs on
+    // the empty merge list; there is no "package(s) merged" summary.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = write_base(root);
+    write_package(&repo, "app-misc/leaf-1", "");
+    record_installed(root, "app-misc/leaf-1");
+
+    let session = diverge::session::Session::load(root, root).unwrap();
+    let request = diverge::parse(["--oneshot", "--update", "app-misc/leaf"]).unwrap();
+    assert_eq!(session.dispatch(&request), EMPTY_MERGE_OUTPUT);
+
+    // --quiet puts the spinner in QUIET mode (depgraph.py:12259-12260), so
+    // nothing at all is printed.
+    let request = diverge::parse(["--quiet", "--oneshot", "--update", "app-misc/leaf"]).unwrap();
+    assert_eq!(session.dispatch(&request), "");
 }
 
 #[test]
@@ -830,10 +856,7 @@ fn complete_graph_empty_real_merge_is_wired_without_installed_graph_work() {
     let report = session.dispatch(&request);
 
     assert!(!report.contains("not yet wired"), "report: {report}");
-    assert!(
-        report.contains(">>> 0 package(s) merged."),
-        "report: {report}"
-    );
+    assert!(report == EMPTY_MERGE_OUTPUT, "report: {report}");
 }
 
 #[test]
