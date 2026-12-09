@@ -241,6 +241,41 @@ fn an_argument_with_invalid_metadata_is_reported_as_masked() {
     );
 }
 
+/// Before EAPI 5, `Package._iuse.is_valid_flag` accepts IUSE plus
+/// `config._get_implicit_iuse` (portage/package/ebuild/config.py:2356-2387):
+/// ARCH, PORTAGE_ARCHLIST, USE_EXPAND_HIDDEN flags, masked and forced flags,
+/// build and bootstrap. `test` is not among them (FEATURES=test only adds it
+/// to USE, config.py:2080-2084), so a `test? ( )` group without IUSE test
+/// masks the ebuild in every EAPI, before EAPI 5 as well as after.
+#[test]
+fn a_test_conditional_without_iuse_test_is_invalid_before_eapi_5() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    for (version, eapi) in [("1", "4"), ("2", "5")] {
+        write(
+            &dir.path()
+                .join(format!("var/db/repos/gentoo/dev-libs/a/a-{version}.ebuild")),
+            &format!(
+                "EAPI=\"{eapi}\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nDEPEND=\"test? ( dev-libs/b )\"\n"
+            ),
+        );
+    }
+    add_raw_ebuild(dir.path(), "dev-libs/b-1", "");
+
+    let reason = "masked by: invalid: DEPEND: USE flag 'test' referenced in conditional \
+                  'test?' is not in IUSE";
+    assert_eq!(
+        stderr(dir.path(), &["-p", "dev-libs/a"]),
+        format!(
+            "\n!!! All ebuilds that could satisfy \"dev-libs/a\" have been masked.\n\
+             !!! One of the following masked packages is required to complete your request:\n\
+             - dev-libs/a-2::gentoo ({reason})\n\
+             - dev-libs/a-1::gentoo ({reason})\n\
+             \n{MASK_DOCS}"
+        )
+    );
+}
+
 /// `_validate_deps` reduces each dependency key on its own and records one
 /// `invalid:` reason per key (BDEPEND, DEPEND, IDEPEND, PDEPEND, RDEPEND).
 /// Within a key, use_reduce checks a `flag? ( ... )` group's flag

@@ -1303,9 +1303,11 @@ impl ResolveParams {
     /// The flags Portage's `Package._iuse.is_valid_flag` accepts for an
     /// ebuild: its IUSE plus the implicit IUSE. From EAPI 5 on
     /// (iuse_effective) that is IUSE_IMPLICIT and the USE_EXPAND_IMPLICIT /
-    /// USE_EXPAND_UNPREFIXED values; before it, config._get_implicit_iuse:
-    /// ARCH, USE_EXPAND_HIDDEN flags, masked and forced flags, plus build,
-    /// bootstrap and test.
+    /// USE_EXPAND_UNPREFIXED values; before it, config._get_implicit_iuse
+    /// (portage/package/ebuild/config.py:2356-2387): ARCH, USE_EXPAND_HIDDEN
+    /// flags, masked and forced flags, plus build and bootstrap. `test` is
+    /// not implicit: FEATURES=test only adds it to USE (config.py:2080-2084),
+    /// so a `test? ( )` conditional without `test` in IUSE is invalid.
     pub(crate) fn valid_iuse_flags<'a>(
         &'a self,
         metadata: &'a crate::dbapi::PackageMetadata,
@@ -1321,7 +1323,7 @@ impl ResolveParams {
             );
         } else {
             declared.insert(self.arch.as_str());
-            declared.extend(["build", "bootstrap", "test"]);
+            declared.extend(["build", "bootstrap"]);
             declared.extend(
                 self.profile_policy
                     .use_expand
@@ -20107,6 +20109,24 @@ mod conditional_use_dep_tests {
         // config._get_implicit_iuse: ARCH is implicit before IUSE_EFFECTIVE.
         assert!(!invalid("4", &[], "RDEPEND", "x86? ( app-misc/child )"));
         assert!(invalid("5", &[], "RDEPEND", "x86? ( app-misc/child )"));
+        // config._get_implicit_iuse (config.py:2356-2387) adds build and
+        // bootstrap, but not test: FEATURES=test only puts it in USE
+        // (config.py:2080-2084), so `test?` needs test in IUSE in any EAPI.
+        assert!(!invalid("4", &[], "RDEPEND", "build? ( app-misc/child )"));
+        assert!(!invalid(
+            "4",
+            &[],
+            "RDEPEND",
+            "bootstrap? ( app-misc/child )"
+        ));
+        assert!(invalid("4", &[], "RDEPEND", "test? ( app-misc/child )"));
+        assert!(invalid("0", &[], "DEPEND", "test? ( app-misc/child )"));
+        assert!(!invalid(
+            "4",
+            &["test"],
+            "RDEPEND",
+            "test? ( app-misc/child )"
+        ));
     }
 
     fn invalid_reason(iuse: &[&str], deps: &str) -> Option<String> {

@@ -890,5 +890,25 @@
         "@world"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "An EAPI 0-4 ebuild with a `test? ( )` dependency group and no IUSE test was valid in the port, because ResolveParams::valid_iuse_flags counted `test` as implicit IUSE before EAPI 5, while Portage's config._get_implicit_iuse (config.py:2356-2387) has no `test`, so Package._validate_deps masks the ebuild as invalid and the resolution fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "4",
+          "DEPEND": "test? ( dev-libs/b )"
+        },
+        "dev-libs/b-1": {}
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/a"
+      ]
+    }
   }
 ]
