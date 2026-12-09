@@ -25,10 +25,14 @@ very same files (the port adapter runs this mode; it never resolves here).
 """
 
 import base64
+import bz2
 import glob
 import grp
+import gzip
 import hashlib
+import io
 import json
+import lzma
 import os
 import pwd
 import re
@@ -37,6 +41,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 import private_trees
@@ -182,6 +187,7 @@ def playground(case):
         ebuilds=case.get("ebuilds", {}),
         installed=case.get("installed", {}),
         binpkgs=case.get("binpkgs", {}),
+        binrepos=case.get("binrepos", {}),
         distfiles=distfiles,
         world=case.get("world", []),
         profile=case.get("profile", {}),
@@ -326,10 +332,12 @@ def run_emerge(case):
 
 
 # What a merge leaves in the tree that is not the merge's result: Portage's own
-# config and caches, build directories, the repositories, binary packages.
+# config and caches, build directories, the repositories, binary packages
+# (PKGDIR and binhosts; each side's binhost was built by Portage separately, so
+# its files differ in their build times).
 MERGE_SKIP = (
     "etc/portage", "home", "pkgdir", "tmp", "usr/share/portage", "var/cache", "var/db/pkg",
-    "var/lib/portage", "var/log", "var/portage", "var/repositories", "var/tmp",
+    "var/binrepos", "var/lib/portage", "var/log", "var/portage", "var/repositories", "var/tmp",
 )
 
 
@@ -451,8 +459,90 @@ def merge_state(eprefix):
         {"step": "installed", "pieces": [piece("installed", "\n".join(installed))]},
         {"step": "world", "pieces": [piece("world", world)]},
         {"step": "files", "pieces": [piece("files", "\n".join(files))]},
-        {"step": "packages", "pieces": [piece("packages", "\n".join(packages))]},
+        {"step": "packages", "pieces": [piece("packages", "\n".join(packages)), *(
+            [piece("index", binpkg_index(pkgdir)),
+             piece("contents", "\n".join(binpkg_contents(pkgdir, p, eprefix) for p in packages if p != "Packages.gz"))]
+            if eprefix in BINPKG_STATE else []
+        )]},
     ]
+
+
+# The trees of cases with "binpkg_state": their packages step also shows
+# PKGDIR's Packages index and what each binary package holds. Older merge
+# cases (and their fixtures) compare only the package paths.
+BINPKG_STATE = set()
+
+
+# Keys of a binary package (its Packages entry, its metadata) that record when
+# and from which bytes it was built, not what was built.
+BINPKG_VOLATILE = {"BUILD_TIME", "MD5", "MTIME", "SHA1", "SIZE", "TIMESTAMP"}
+
+
+def binpkg_index(pkgdir):
+    """PKGDIR's Packages index (bintree._populate_local writes it): the header
+    and every entry, in file order, without BINPKG_VOLATILE keys."""
+    try:
+        text = open(os.path.join(pkgdir, "Packages"), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+    return "\n".join(l for l in text.split("\n") if l.split(":", 1)[0] not in BINPKG_VOLATILE)
+
+
+def decompressed(data):
+    """A compressed stream (BINPKG_COMPRESS) unpacked, by its magic bytes."""
+    if data[:4] == b"\x28\xb5\x2f\xfd":
+        return subprocess.run(["zstd", "-dcq"], input=data, capture_output=True, check=True).stdout
+    for magic, unpack in ((b"BZh", bz2.decompress), (b"\xfd7zXZ", lzma.decompress), (b"\x1f\x8b", gzip.decompress)):
+        if data.startswith(magic):
+            return unpack(data)
+    return data
+
+
+def tar_listing(data, eprefix):
+    """Each member of a tar archive: path, type and mode (no owners, no times)."""
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        return [f"{m.name} {'d' if m.isdir() else 'l -> ' + m.linkname if m.issym() else 'f'} {oct(m.mode)}"
+                .replace(eprefix.lstrip("/"), "${EPREFIX}")
+                for m in sorted(tar.getmembers(), key=lambda m: m.name)]
+
+
+def binpkg_contents(pkgdir, rel, eprefix):
+    """One binary package as it was packed: a gpkg's own members
+    (gpkg.py compress), then its metadata (one KEY: value per file;
+    environment.bz2 only by name, it holds the build's whole environment),
+    then its image's members. An xpak (.tbz2/.xpak) has its metadata in the
+    xpak segment at the end (xpak.py tbz2.scan, get_data) and the image as
+    the compressed tar before it."""
+    path = os.path.join(pkgdir, rel)
+    lines = [rel]
+    meta = {}
+    image = b""
+    if rel.endswith(".gpkg.tar"):
+        with tarfile.open(path) as outer:
+            for m in outer.getmembers():
+                lines.append(f"  member {m.name}")
+                part = os.path.basename(m.name)
+                if part.startswith("metadata.tar"):
+                    with tarfile.open(fileobj=io.BytesIO(decompressed(outer.extractfile(m).read()))) as mt:
+                        for f in mt.getmembers():
+                            if f.isfile():
+                                meta[os.path.basename(f.name)] = mt.extractfile(f).read()
+                elif part.startswith("image.tar"):
+                    image = decompressed(outer.extractfile(m).read())
+    else:
+        xpak = portage.xpak.tbz2(path)
+        meta = {k.decode(): v for k, v in xpak.get_data().items()}
+        with open(path, "rb") as f:
+            raw = f.read()
+        image = decompressed(raw[: len(raw) - xpak.xpaksize])
+    for key in sorted(meta):
+        if key in BINPKG_VOLATILE or key == "environment.bz2":
+            lines.append(f"  meta {key}")
+        else:
+            value = meta[key].decode("utf-8", "replace").strip().replace(eprefix, "${EPREFIX}")
+            lines.append(f"  meta {key}: " + value.replace("\n", "\n    "))
+    lines += ["  image " + l for l in (tar_listing(image, eprefix) if image else [])]
+    return "\n".join(lines)
 
 
 def merge_steps(code, out, err, eprefix):
@@ -592,10 +682,56 @@ def sync_source(spec, eprefix):
     return f"[{name}]\nlocation = {location}\nsync-type = git\nsync-uri = file://{src}\n{extra}"
 
 
+def build_binpkgs(case, eprefix, repositories):
+    """Binary packages a case starts with, built by Portage's own emerge in the
+    tree before either side runs, so both read the very same files:
+    "binpkg_builds" is a list of {"args": [...], "env": {...}, "binrepo": name,
+    "binrepo_conf": {key: value}}.
+    Each entry runs bin/emerge (sandboxed) with args, usually --buildpkgonly,
+    and env added to emerge_env (USE="...", say, so the package is built
+    with other flags than the case's config). With "binrepo", whatever the
+    entry left in PKGDIR (packages and the Packages index) moves to
+    var/binrepos/<name>, a binhost binrepos.conf names with a file:// URI
+    and the keys of binrepo_conf (verify-signature = false, say),
+    which --getbinpkg fetches from (BinpkgFetcher.py:99 copies a file:// URI
+    locally). Then "drop_ebuilds" (cpvs) are removed from test_repo: a
+    binary package with no ebuild. A build that fails is a broken case."""
+    pkgdir = os.path.join(eprefix, "pkgdir")
+    sections = []
+    for build in case["binpkg_builds"]:
+        proc = subprocess.run(
+            sandboxed([sys.executable, EMERGE, *build["args"]], eprefix),
+            cwd=eprefix,
+            env={**emerge_env(eprefix, repositories), **build.get("env", {})},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=140,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"binpkg build {build['args']} failed: {proc.stderr.decode('utf-8', 'replace')[-1500:]}")
+        if "binrepo" in build:
+            name = build["binrepo"]
+            binrepo = os.path.join(eprefix, "var", "binrepos", name)
+            os.makedirs(binrepo, exist_ok=True)
+            for entry in os.listdir(pkgdir):
+                shutil.move(os.path.join(pkgdir, entry), os.path.join(binrepo, entry))
+            extra = "".join(f"{k} = {v}\n" for k, v in sorted(build.get("binrepo_conf", {}).items()))
+            sections.append(f"[{name}]\nsync-uri = file://{binrepo}\n{extra}")
+    if sections:
+        with open(os.path.join(eprefix, "etc", "portage", "binrepos.conf"), "a") as f:
+            f.write("\n".join(sections))
+    for cpv in case.get("drop_ebuilds", []):
+        cat, pf = cpv.split("/")
+        pn = re.sub(r"-[0-9][^-]*(-r[0-9]+)?$", "", pf)
+        os.unlink(os.path.join(eprefix, "var", "repositories", "test_repo", cat, pn, pf + ".ebuild"))
+
+
 def materialize(case):
     """Write the case's tree; returns (EPREFIX, the repositories config string)."""
     pg = playground(case)
     repositories = pg.settings.repositories.config_string()
+    if case.get("binpkg_state"):
+        BINPKG_STATE.add(pg.eprefix)
     if "sync" in case:
         section = sync_source(case["sync"], pg.eprefix)
         repositories += "\n" + section
@@ -603,6 +739,8 @@ def materialize(case):
         # PORTAGE_REPOSITORIES.
         with open(os.path.join(pg.eprefix, "etc", "portage", "repos.conf"), "a") as f:
             f.write(section)
+    if case.get("binpkg_builds"):
+        build_binpkgs(case, pg.eprefix, repositories)
     # Keep the files; drop Portage's in-memory state. The port deletes the tree.
     portage.const.EPREFIX = pg._orig_eprefix
     # The playground links make.globals and sets/portage.conf into Portage's
@@ -635,8 +773,11 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     sweep_stale_gpg()
     mode_materialize = "--materialize" in sys.argv[1:]
-    out = sys.stdout
-    sys.stdout = sys.stderr  # nothing but answers on the real stdout
+    # Nothing but answers on the real stdout: Python's prints and the fetch
+    # commands Portage spawns (a binhost's Packages) write to stderr.
+    out = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
     try:
         for line in sys.stdin:
             if not line.strip():

@@ -112,6 +112,29 @@ snapshot exists. Packages with source archives are not used: they need the
 network or the host's distfiles, and a toolchain build of real sources takes
 far longer than a case may run.
 
+## Binary packages
+
+Resolve and emerge cases can carry binary packages: `binpkgs` (PKGDIR) and
+`binrepos` (a binhost that `binrepos.conf` names by a local path), written
+by ResolverPlayground from metadata only, the way upstream's resolver tests
+make them (`test_binary_pkg_ebuild_visibility.py`, `test_changed_deps.py`,
+`binpkg_multi_instance/`). The generator makes them differ from their
+ebuilds on purpose (USE, IUSE, deps, SLOT, no ebuild, masked, several build
+ids) and runs them with `-k`, `-K`, `-g`, `-G`, `--binpkg-respect-use`,
+`--binpkg-changed-deps`, `--rebuilt-binaries`, `--with-bdeps`,
+`--use-ebuild-visibility`, in gpkg or xpak format.
+
+A merge case can start with real binary packages: `binpkg_builds` are
+emerge commands (`--buildpkgonly`) that Portage itself runs in the tree when
+the legacy adapter writes it, for both sides, so both install from the same
+files. An entry's `env` changes the build (other USE), its `binrepo` moves
+the result to a binhost that `binrepos.conf` names with a `file://` URI, and
+`drop_ebuilds` removes ebuilds afterwards. With `binpkg_state`, the
+`packages` step also shows PKGDIR's `Packages` index (without build times,
+sizes and hashes) and what each package holds: a gpkg's members, every
+metadata file, and the image's paths and modes. `--buildpkg` and
+`--buildpkgonly` cases compare the packages each side made this way.
+
 ## How a host case runs (this machine, copied)
 
 `theseus/host_snapshot.sh` copies this machine's Portage state, `/etc/portage`,
