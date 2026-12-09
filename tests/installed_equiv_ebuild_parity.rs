@@ -528,3 +528,70 @@ fn installed_selection_reads_keywords_through_the_fake_vartree() {
         ]
     );
 }
+
+/// `_add_pkg_dep_string` turns autounmask off for an optional dependency
+/// (depgraph.py:4426-4436): the installed qux's BDEPEND
+/// `<media-libs/ncurses-2[X]` (optional for a built package, :4286-4305)
+/// would need a USE change on ncurses-1, so nothing is selected and
+/// `_add_dep` drops it (:3410-3413). No USE change is needed.
+#[test]
+fn an_installed_packages_build_dependency_records_no_autounmask_change() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "media-libs/ncurses-1",
+        "KEYWORDS=\"amd64\"\nIUSE=\"X\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/ncurses-3",
+        "KEYWORDS=\"amd64\"\nRDEPEND=\"media-libs/qux\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "media-libs/qux-1.5",
+        "KEYWORDS=\"amd64\"\nBDEPEND=\"<media-libs/ncurses-2[X]\"\n",
+    );
+    add_installed(dir.path(), "media-libs/qux-1.5", "0", "");
+    write(
+        &dir.path().join("var/db/pkg/media-libs/qux-1.5/BDEPEND"),
+        "<media-libs/ncurses-2[X]\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--deep", "media-libs/ncurses"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["media-libs/ncurses-3"]);
+}
+
+/// The installed ncurses' DEPEND (optional, depgraph.py:4286-4305) selects
+/// core-1, whose PDEPEND is missing. `_feedback_missing_dep` masks core-1
+/// although no other core matches, and the rerun's `_add_dep` drops the
+/// optional dependency it can no longer satisfy (:3410-3413), so zlib-2-r1
+/// merges without the keyword change zlib-1 would need.
+#[test]
+fn a_package_an_optional_dependency_pulls_is_masked_for_a_missing_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "sys-apps/core-1",
+        "KEYWORDS=\"amd64\"\nPDEPEND=\"=app-misc/util-1[ssl(+)]\"\n",
+    );
+    ebuild(dir.path(), "sys-apps/zlib-1", "KEYWORDS=\"~amd64\"\n");
+    ebuild(
+        dir.path(),
+        "sys-apps/zlib-2-r1",
+        "KEYWORDS=\"amd64\"\nDEPEND=\"|| ( =app-misc/util-3[-test] app-misc/ncurses )\"\n",
+    );
+    add_installed(dir.path(), "app-misc/ncurses-1", "0", "");
+    write(
+        &dir.path().join("var/db/pkg/app-misc/ncurses-1/DEPEND"),
+        "<sys-apps/core-1.5 sys-apps/core <app-misc/util-1.5\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--deep", "--autounmask=y", "sys-apps/zlib"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.unstable_keywords.is_empty());
+    assert_eq!(outcome.mergelist, ["sys-apps/zlib-2-r1"]);
+}

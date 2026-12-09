@@ -2978,6 +2978,11 @@ struct VersionChoice {
     slot_key: SlotKey,
     selected: String,
     is_target: bool,
+    /// Selected for a dependency with Portage's optional priority (a built
+    /// package's build-time dependency, `optional=(pkg.built or ...)`,
+    /// depgraph.py:4286-4305). Masking it leaves that dependency with
+    /// nothing to select, and `_add_dep` drops it (:3410-3413).
+    optional: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -7909,7 +7914,11 @@ impl<'a> Resolver<'a> {
                     && cpv != choice.selected
                     && !rejected.contains(&cpv)
             });
-        if !has_alternative {
+        // `_feedback_missing_dep` masks the parent whatever else matches;
+        // masking a package an optional dependency pulled leaves that
+        // dependency unselectable, and `_add_dep` drops it ("This is an
+        // unnecessary build-time dep", depgraph.py:3410-3413).
+        if !has_alternative && !choice.optional {
             return false;
         }
         rejected_versions
@@ -8954,6 +8963,7 @@ impl GraphBuilder<'_> {
             slot_key,
             selected: cpv.clone(),
             is_target,
+            optional: false,
         });
         self.record_constraint(
             &cpv,
@@ -10605,6 +10615,16 @@ impl GraphBuilder<'_> {
         (first, probed)
     }
 
+    /// [`Self::dependency_selectable`] with autounmask off: an installed
+    /// match, or a package selected without a keyword or mask change.
+    fn selectable_without_autounmask(&self, dependency: &DependencyAtom) -> bool {
+        self.resolver
+            .installed_satisfies_for(&dependency.atom, &dependency.required_iuse)
+            || self
+                .select_dependency(dependency)
+                .is_some_and(|cpv| !self.resolver.selected_by_autounmask(&cpv))
+    }
+
     /// Whether Portage's `_select_package` would find a package for the
     /// dependency: a visible ebuild, an installed or provided match, or an
     /// ebuild after an autounmask USE change.
@@ -10803,13 +10823,18 @@ impl GraphBuilder<'_> {
         // `self._priority(cross=..., runtime_post=True)` (:4356-4365), which
         // is not optional, so an unsatisfiable test dependency fails the
         // parent like a runtime one.
+        // `_add_pkg_dep_string` turns autounmask off for an optional or
+        // ignored dependency ("Temporarily disable autounmask for deps that
+        // don't necessarily need to be satisfied", depgraph.py:4426-4436),
+        // so only a package selectable without a USE, keyword or mask
+        // change keeps a built package's build-time dependency.
         let dependencies: Vec<DependencyAtom> = dependencies
             .into_iter()
             .filter(|dependency| {
                 dependency.blocker.is_some()
                     || !dependency.kind.is_build()
                     || (self.resolver.params.built_build_deps
-                        && (dependency.test || self.dependency_selectable(dependency)))
+                        && (dependency.test || self.selectable_without_autounmask(dependency)))
             })
             .collect();
         // _add_pkg_deps walks an installed parent's dependency strings
@@ -10843,6 +10868,7 @@ impl GraphBuilder<'_> {
                 cpv: installed_cpv.clone(),
                 installed: true,
             });
+            let first_choice = self.trace.versions.len();
             let expanded = self.expand_atom(
                 &dependency.atom,
                 &dependency.required_iuse,
@@ -10855,6 +10881,15 @@ impl GraphBuilder<'_> {
                     child: dependency.child.as_ref(),
                 },
             );
+            // A built package's build-time dependency is optional
+            // (depgraph.py:4286-4305).
+            if dependency.kind.is_build() {
+                for choice in &mut self.trace.versions[first_choice..] {
+                    if choice.atom == dependency.atom {
+                        choice.optional = true;
+                    }
+                }
+            }
             pushed.extend(self.take_deferred().into_iter().map(|item| (index, item)));
             if let Err(failure) = expanded {
                 // Portage's _add_dep records "missing dependency" backtrack
@@ -11203,6 +11238,7 @@ impl GraphBuilder<'_> {
                     slot_key,
                     selected: rebuild_cpv.clone(),
                     is_target: false,
+                    optional: false,
                 });
                 self.record_constraint(&rebuild_cpv, constraint);
             }
@@ -11275,6 +11311,7 @@ impl GraphBuilder<'_> {
                     slot_key,
                     selected: rebuild_cpv.clone(),
                     is_target: false,
+                    optional: false,
                 });
                 self.record_constraint(&rebuild_cpv, constraint);
             }
@@ -14769,6 +14806,7 @@ impl GraphBuilder<'_> {
                                     slot_key,
                                     selected: child.clone(),
                                     is_target: false,
+                                    optional: false,
                                 });
                                 self.record_constraint(&child, constraint);
                             }
@@ -14846,6 +14884,7 @@ impl GraphBuilder<'_> {
                 slot_key: parent_slot_key,
                 selected: replacement_parent.to_string(),
                 is_target: false,
+                optional: false,
             });
             self.record_constraint(replacement_parent, parent_constraint);
         }
@@ -14991,6 +15030,7 @@ impl GraphBuilder<'_> {
                         slot_key,
                         selected: rebuild_cpv.clone(),
                         is_target: false,
+                        optional: false,
                     });
                     self.record_constraint(&rebuild_cpv, constraint);
                 }
