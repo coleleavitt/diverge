@@ -18,14 +18,13 @@ use diverge::depgraph::{
     BinaryPackageCandidate,
     BinarySelectionMode,
     BinarySelectionPolicy,
-    ConflictDiagnostic,
     ResolveFailure,
     ResolveParams,
     Resolver,
     ResolverPlanItem,
 };
 
-use crate::resolver_fixture::{db, pkg, pkg_slot};
+use crate::resolver_fixture::{db, pkg, pkg_slot, playground_resolve};
 
 fn metadata(slot: &str, iuse: &[&str], enabled: &[&str], deps: &[(&str, &str)]) -> PackageMetadata {
     let mut metadata = pkg_slot(slot, deps);
@@ -119,6 +118,7 @@ fn unevaluated_conditional_use_deps_still_require_provider_iuse() {
 
 #[test]
 fn slot_operator_rebuild_selection_enforces_required_use() {
+    // test_slot_operator_required_use.py's world.
     let available = db(&[
         ("app-misc/A-1", pkg_slot("0/1", &[])),
         ("app-misc/A-2", pkg_slot("0/2", &[])),
@@ -140,8 +140,14 @@ fn slot_operator_rebuild_selection_enforces_required_use() {
         ),
     ]);
 
-    let outcome =
-        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/A"]);
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        ResolveParams::default()
+            .with_protected_atoms(["app-misc/B"])
+            .with_argument_atoms([diverge::atom::Atom::parse("app-misc/A").unwrap()]),
+    )
+    .resolve(&["app-misc/A"]);
 
     assert_eq!(
         outcome.error,
@@ -173,17 +179,24 @@ fn broken_recorded_slot_binding_rebuilds_only_in_complete_update_mode() {
         ),
     ]);
 
-    let complete = Resolver::new(
-        &available,
-        &installed,
-        ResolveParams::default().with_update(true).with_deep(true),
-    )
-    .resolve(&["app-misc/B"]);
+    // test_slot_operator_unsatisfied.py: `emerge -uD @world` with world
+    // app-misc/B, then `emerge --oneshot app-misc/A`, both through
+    // `_backtrack_depgraph` (emerge 3.0.83 gives the same lists).
+    let complete = playground_resolve(
+        available.clone(),
+        installed.clone(),
+        &["app-misc/B"],
+        &["--update", "--deep", "@world"],
+    );
     assert_eq!(complete.error, None);
     assert_eq!(complete.mergelist, ["app-misc/B-0"]);
 
-    let oneshot =
-        Resolver::new(&available, &installed, ResolveParams::default()).resolve(&["app-misc/A"]);
+    let oneshot = playground_resolve(
+        available,
+        installed,
+        &["app-misc/B"],
+        &["--oneshot", "app-misc/A"],
+    );
     assert_eq!(oneshot.error, None);
     assert_eq!(oneshot.mergelist, ["app-misc/A-2"]);
 }
@@ -280,13 +293,23 @@ fn reverse_slot_operator_rebuilds_close_over_all_consumers() {
             ),
         ),
     ]);
-    let params = ResolveParams::default()
-        .with_update(true)
-        .with_deep(true)
-        .with_backtrack_limit(4);
-
-    let outcome = Resolver::new(&available, &installed, params)
-        .resolve(&[">=dev-python/pypy3-7.3.2_rc", "dev-vcs/mercurial"]);
+    // test_slot_operator_missed_update.py: `emerge -uD --backtrack=4
+    // >=dev-python/pypy3-7.3.2_rc @world` through `_backtrack_depgraph`.
+    // emerge 3.0.83 takes 4/4 backtracks: the trigger-reinstalls restart,
+    // the setuptools conflict's mask node, its prune_rebuilds restart
+    // (depgraph.py:5778-5789) and the rebuilds scheduled again.
+    let outcome = playground_resolve(
+        available,
+        installed,
+        &["dev-vcs/mercurial"],
+        &[
+            "--update",
+            "--deep",
+            "--backtrack=4",
+            ">=dev-python/pypy3-7.3.2_rc",
+            "@world",
+        ],
+    );
 
     assert_eq!(outcome.error, None);
     assert_eq!(
@@ -464,9 +487,7 @@ fn exclusive_slot_update_from_a_reverse_dep_keeps_orphaned_clang_out_of_the_plan
 }
 
 #[test]
-fn missed_qt_update_xfail_material_expectation_is_solved() {
-    // Upstream marks this method with pytest.xfail, but its material assertion
-    // is still the successful upgrade plan below (bug 968228).
+fn missed_qt_update_fails_on_the_qtbase_slot_conflict_like_emerge() {
     let available = db(&[
         (
             "dev-qt/qtbase-6.9.3",
@@ -692,31 +713,24 @@ fn missed_qt_update_xfail_material_expectation_is_solved() {
             ),
         ),
     ]);
-    let params = ResolveParams::default().with_update(true).with_deep(true);
-
-    let outcome =
-        Resolver::new(&available, &installed, params).resolve_plan(&["media-gfx/freecad"]);
-
-    assert_eq!(outcome.error, None);
-    assert_eq!(
-        merge_cpvs(&outcome.plan),
-        [
-            "dev-qt/qtbase-6.10.1",
-            "dev-qt/qttools-6.10.1",
-            // qtbase's PDEPEND is merged as soon as its own dependency
-            // (qttools) is, as emerge orders the same graph without the
-            // slot-operator rebuild.
-            "dev-qt/qttranslations-6.10.1",
-            "dev-qt/qtsvg-6.10.1",
-            "dev-qt/qtconnectivity-6.10.1",
-            "dev-python/pyside-6.10.1",
-            "media-gfx/freecad-1.0.1-r2",
-        ]
+    // `emerge -uD @world` with world media-gfx/freecad. Upstream marks this
+    // test pytest.xfail (bug 968228) because emerge 3.0.83 misses the
+    // upgrade: after 4/20 backtracks (`_backtrack_depgraph`) it fails on
+    // the dev-qt/qtbase:6 slot conflict, which the port reproduces.
+    let outcome = playground_resolve(
+        available,
+        installed,
+        &["media-gfx/freecad"],
+        &["--update", "--deep", "@world"],
     );
+
+    // The slot conflict leaves nothing to merge (emerge shows an empty list
+    // and the conflict).
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
 }
 
 #[test]
-fn unsolved_slot_rebuild_and_build_cycle_report_structured_conflicts() {
+fn unsolved_slot_rebuild_and_build_cycle_fail_on_the_build_cycle() {
     let available = db(&[
         ("dev-libs/icu-50.1.2", pkg_slot("0/50.1.2", &[])),
         (
@@ -777,22 +791,14 @@ fn unsolved_slot_rebuild_and_build_cycle_report_structured_conflicts() {
     let outcome = Resolver::new(&available, &installed, params)
         .resolve(&["net-libs/webkit-gtk", "dev-ruby/hoe"]);
 
-    let Some(ResolveFailure::Unsolved { conflicts }) = outcome.error else {
-        panic!(
-            "expected structured unsolved conflicts, got {:?}",
-            outcome.error
-        );
+    // test_slot_operator_unsolved.py asserts the failure and the cycle's
+    // USE solutions. emerge 3.0.83 restarts once
+    // (`_slot_operator_unsatisfied_backtrack` for the installed
+    // webkit-gtk's unsatisfied `:0/50=` dependency, depgraph.py:3462-3470)
+    // and fails on the hoe/rdoc test-dependency cycle.
+    let Some(ResolveFailure::CircularDependency(cycle)) = outcome.error else {
+        panic!("expected the circular dependency, got {:?}", outcome.error);
     };
-    assert!(conflicts.iter().any(|conflict| matches!(
-        conflict,
-        ConflictDiagnostic::CircularDependency { cycle }
-            if cycle.iter().any(|cpv| cpv == "dev-ruby/hoe-2.13.0")
-                && cycle.iter().any(|cpv| cpv == "dev-ruby/rdoc-3.12.1")
-    )));
-    assert!(conflicts.iter().any(|conflict| matches!(
-        conflict,
-        ConflictDiagnostic::SlotOperatorRebuild { dependent, dependency, .. }
-            if dependent == "net-libs/webkit-gtk-1.10.2-r300"
-                && dependency == "dev-libs/icu"
-    )));
+    assert!(cycle.iter().any(|cpv| cpv == "dev-ruby/hoe-2.13.0"));
+    assert!(cycle.iter().any(|cpv| cpv == "dev-ruby/rdoc-3.12.1"));
 }

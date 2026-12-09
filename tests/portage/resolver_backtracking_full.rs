@@ -7,6 +7,7 @@
 //! - `research/portage/lib/portage/tests/resolver/test_slot_conflict_update.py`
 //! - `research/portage/lib/portage/tests/resolver/test_solve_non_slot_operator_slot_conflicts.py`
 
+use diverge::atom::Atom;
 use diverge::dbapi::{PackageDb, PackageMetadata};
 use diverge::depgraph::{ResolveParams, Resolver};
 
@@ -249,6 +250,7 @@ fn slot_conflict_reconsiders_the_parent_version() {
 
 #[test]
 fn slot_conflict_update_rebuilds_the_slot_operator_parent() {
+    // test_slot_conflict_update.py's world.
     let available = db(&[
         (
             "dev-cpp/libcmis-0.3.1",
@@ -264,8 +266,16 @@ fn slot_conflict_update_rebuilds_the_slot_operator_parent() {
         ),
         ("dev-util/boost-build-1.53.0", pkg(&[])),
         ("dev-util/boost-build-1.52.0", pkg(&[])),
+        (
+            "app-text/podofo-0.9.2",
+            pkg(&[("RDEPEND", "dev-util/boost-build")]),
+        ),
     ]);
     let installed = db(&[
+        (
+            "app-text/podofo-0.9.2",
+            pkg(&[("RDEPEND", "dev-util/boost-build")]),
+        ),
         (
             "dev-cpp/libcmis-0.3.1",
             pkg(&[("RDEPEND", "dev-libs/boost:0/1.52=")]),
@@ -278,7 +288,16 @@ fn slot_conflict_update_rebuilds_the_slot_operator_parent() {
     ]);
     let params = ResolveParams::default().with_update(true).with_deep(true);
 
-    let outcome = Resolver::new(&available, &installed, params).resolve(&["dev-libs/boost"]);
+    // `emerge -uD @world`: the world atoms are the (set) arguments.
+    let world = ["dev-cpp/libcmis", "dev-libs/boost", "app-text/podofo"];
+    let outcome = Resolver::new(
+        &available,
+        &installed,
+        params.with_protected_atoms(world).with_set_argument_atoms(
+            world.map(|atom| (Atom::parse(atom).unwrap(), "selected".to_string())),
+        ),
+    )
+    .resolve(&world);
 
     assert_eq!(
         outcome.mergelist,

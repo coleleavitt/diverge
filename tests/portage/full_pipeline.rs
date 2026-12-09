@@ -94,10 +94,12 @@ fn resolve_advanced_then_schedule_and_package() {
     assert!(outcome.mergelist.contains(&"sys-libs/sqlite-3".to_string()));
     assert!(!outcome.mergelist.contains(&"sys-libs/bdb-6".to_string()));
     assert!(outcome.mergelist.contains(&"app-misc/app-1".to_string()));
-    // lib upgrades to 0/2 and forces the consumer rebuild.
+    // lib upgrades to 0/2. The installed consumer is in no argument's
+    // graph and not in @world, so `_complete_graph` does not reach it and
+    // emerge 3.0.83 does not rebuild it.
     assert!(outcome.mergelist.contains(&"sys-libs/lib-2".to_string()));
     assert!(
-        outcome
+        !outcome
             .mergelist
             .contains(&"app-misc/consumer-1".to_string())
     );
@@ -106,7 +108,7 @@ fn resolve_advanced_then_schedule_and_package() {
     let pos = |c: &str| outcome.mergelist.iter().position(|x| x == c).unwrap();
     assert!(pos("sys-libs/sqlite-3") < pos("virtual/db-1"));
     assert!(pos("virtual/db-1") < pos("app-misc/app-1"));
-    assert!(pos("sys-libs/lib-2") < pos("app-misc/consumer-1"));
+    assert!(pos("sys-libs/lib-2") < pos("app-misc/app-1"));
 
     // Drive the resolved plan through the scheduler (full build + merge).
     let mut spawner = OkSpawner::default();

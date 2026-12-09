@@ -865,3 +865,361 @@ fn an_or_choice_on_an_installed_instance_conflicts_and_backtracks() {
         "{stderr}"
     );
 }
+
+/// `_process_slot_conflicts` (`_emerge/depgraph.py:2143-2144`) sends every
+/// conflict of the package tracker to `_process_slot_conflict`, in the order
+/// the tracker met them (`PackageTracker.conflicts`, the cps of
+/// `_multi_pkgs` in the order each got its second package), and
+/// `Backtracker._feedback_slot_conflicts` (`resolver/backtracking.py:178-183`)
+/// creates nodes for the first one only. x-1's `>=app-misc/z-2` meets t-1's
+/// `=app-misc/z-1` before its `>=app-misc/a-2` meets `=app-misc/a-1`, so the
+/// z conflict is explored first: masking z-1 leaves t-1 missing, t-0.9
+/// conflicts on a, and its two nodes and the z-2 node follow; emerge's own
+/// run takes 8 backtracks (6 when the a conflict was taken first).
+#[test]
+fn several_slot_conflicts_backtrack_on_the_first_one_the_tracker_met() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "app-misc/t-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "app-misc/x =app-misc/a-1 =app-misc/z-1"),
+                ],
+            ),
+            (
+                "app-misc/t-0.9",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "app-misc/x =app-misc/a-1"),
+                ],
+            ),
+            (
+                "app-misc/x-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", ">=app-misc/z-2 >=app-misc/a-2"),
+                ],
+            ),
+            ("app-misc/a-1", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/a-2", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/z-1", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/z-2", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+        ],
+        &[],
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/t"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 8/20).\n\n\
+         [ebuild  N     ] app-misc/a-1 \n\
+         [ebuild  N     ] app-misc/z-1 \n\
+         [ebuild  N     ] app-misc/z-2 \n\
+         [ebuild  N     ] app-misc/a-2 \n\
+         [ebuild  N     ] app-misc/x-1 \n\
+         [ebuild  N     ] app-misc/t-1 \n"
+    );
+    let z = stderr.find("app-misc/z:0\n").expect(&stderr);
+    let a = stderr.find("app-misc/a:0\n").expect(&stderr);
+    assert!(z < a, "{stderr}");
+}
+
+/// `_solve_non_slot_operator_slot_conflicts` (`_emerge/depgraph.py:1789-2121`)
+/// keeps every package some parent atom matches alone (`forced`): p1-1's
+/// `>=app-misc/c-2` matches only the c-3 ebuild and p2-1's `<app-misc/c-3`
+/// only the installed c-1, so the run keeps both and backtracks, although
+/// c-2 would satisfy both atoms. The node masking c-1 (with its installed
+/// instance, `_iter_similar_available`) reruns with c-3 and c-2, which the
+/// solver settles on c-2 (both atoms match it, p2-1's only it): 1 backtrack,
+/// and c-3 is the update skipped for the conflict.
+#[test]
+fn a_slot_conflict_backtracks_unless_one_conflict_package_satisfies_every_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "app-misc/p1-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", ">=app-misc/c-2"),
+                ],
+            ),
+            (
+                "app-misc/p2-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "<app-misc/c-3"),
+                ],
+            ),
+            ("app-misc/c-1", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/c-2", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/c-3", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+        ],
+        &[(
+            "app-misc/c-1",
+            &[
+                ("EAPI", "8"),
+                ("SLOT", "0"),
+                ("KEYWORDS", "x86"),
+                ("COUNTER", "1"),
+            ],
+        )],
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-p", "app-misc/p2", "app-misc/p1"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 1/20).\n\n\
+         [ebuild     U  ] app-misc/c-2 [1]\n\
+         [ebuild  N     ] app-misc/p2-1 \n\
+         [ebuild  N     ] app-misc/p1-1 \n"
+    );
+    assert!(
+        stderr.contains(
+            "  (app-misc/c-3:0/0::test_repo, ebuild scheduled for merge) USE=\"\" conflicts with\n\
+             \x20   <app-misc/c-3 required by (app-misc/p2-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"\n"
+        ),
+        "{stderr}"
+    );
+}
+
+/// `_solve_non_slot_operator_slot_conflicts` with one conflict package
+/// every parent accepts: x-1's `>=app-misc/c-2` matches c-3 and c-2 (an
+/// `or_tuple`), y-1's `<app-misc/c-3` only c-2, which is forced and
+/// satisfies the tuple (`_emerge/depgraph.py:2014-2021`). The run removes
+/// c-3 and goes on without backtracking.
+#[test]
+fn a_slot_conflict_one_package_solves_is_settled_in_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "app-misc/x-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", ">=app-misc/c-2"),
+                ],
+            ),
+            (
+                "app-misc/y-1",
+                &[
+                    ("EAPI", "8"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "<app-misc/c-3"),
+                ],
+            ),
+            ("app-misc/c-1", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/c-2", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+            ("app-misc/c-3", &[("EAPI", "8"), ("KEYWORDS", "x86")]),
+        ],
+        &[],
+    );
+    let (stdout, _) = streams(dir.path(), &["-p", "app-misc/x", "app-misc/y"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 0/20).\n\n\
+         [ebuild  N     ] app-misc/c-2 \n\
+         [ebuild  N     ] app-misc/x-1 \n\
+         [ebuild  N     ] app-misc/y-1 \n"
+    );
+}
+
+/// test_slot_operator_complete_graph.py through `_backtrack_depgraph`
+/// (emerge 3.0.83: backtrack 5/9). Run 0's `_slot_conflict_backtrack_abi`
+/// on the dev-libs/foo conflict schedules app-misc/D and dev-libs/foo
+/// (`slot_operator_replace_installed`); app-misc/B-1's atoms do not count,
+/// since `_solve_non_slot_operator_slot_conflicts` removed it
+/// (`_remove_pkg`, `_emerge/depgraph.py:4094-4107`). Run 1 adds app-misc/B
+/// with the app-misc/D conflict, whose node masks D-2; run 2 succeeds and
+/// `_resolve`'s prune_rebuilds check (:5778-5789) restarts it
+/// (`_feedback_config`, `resolver/backtracking.py:247-257`, clears the
+/// rebuilds), and runs 3 and 4 schedule them again.
+#[test]
+fn prune_rebuilds_restarts_a_run_with_missed_updates_and_rebuilds_again() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "app-misc/meta-pkg-2",
+                &[
+                    ("EAPI", "6"),
+                    (
+                        "DEPEND",
+                        "=app-misc/B-2 =app-misc/C-1 =app-misc/D-1 =dev-libs/foo-2",
+                    ),
+                    (
+                        "RDEPEND",
+                        "=app-misc/B-2 =app-misc/C-1 =app-misc/D-1 =dev-libs/foo-2",
+                    ),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/meta-pkg-1",
+                &[
+                    ("EAPI", "6"),
+                    (
+                        "DEPEND",
+                        "=app-misc/B-1 =app-misc/C-1 =app-misc/D-1 =dev-libs/foo-1",
+                    ),
+                    (
+                        "RDEPEND",
+                        "=app-misc/B-1 =app-misc/C-1 =app-misc/D-1 =dev-libs/foo-1",
+                    ),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/B-1",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:="),
+                    ("RDEPEND", "dev-libs/foo:="),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/B-2",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:="),
+                    ("RDEPEND", "dev-libs/foo:="),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/C-1",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:= app-misc/B"),
+                    ("RDEPEND", "dev-libs/foo:= app-misc/B"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/C-2",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:= app-misc/B"),
+                    ("RDEPEND", "dev-libs/foo:= app-misc/B"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/D-1",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:="),
+                    ("RDEPEND", "dev-libs/foo:="),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "app-misc/D-2",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:="),
+                    ("RDEPEND", "dev-libs/foo:="),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "dev-libs/foo-1",
+                &[("EAPI", "6"), ("SLOT", "0/1"), ("KEYWORDS", "x86")],
+            ),
+            (
+                "dev-libs/foo-2",
+                &[("EAPI", "6"), ("SLOT", "0/2"), ("KEYWORDS", "x86")],
+            ),
+        ],
+        &[
+            (
+                "app-misc/meta-pkg-1",
+                &[
+                    ("EAPI", "6"),
+                    (
+                        "DEPEND",
+                        "=app-misc/B-1 =app-misc/C-1 =app-misc/D-1 =dev-libs/foo-1",
+                    ),
+                    (
+                        "RDEPEND",
+                        "=app-misc/B-1 =app-misc/C-1 =app-misc/D-1 =dev-libs/foo-1",
+                    ),
+                    ("COUNTER", "1"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "app-misc/B-1",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:0/1="),
+                    ("RDEPEND", "dev-libs/foo:0/1="),
+                    ("COUNTER", "2"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "app-misc/C-1",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:0/1= app-misc/B"),
+                    ("RDEPEND", "dev-libs/foo:0/1= app-misc/B"),
+                    ("COUNTER", "3"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "app-misc/D-1",
+                &[
+                    ("EAPI", "6"),
+                    ("DEPEND", "dev-libs/foo:0/1="),
+                    ("RDEPEND", "dev-libs/foo:0/1="),
+                    ("COUNTER", "4"),
+                    ("SLOT", "0"),
+                ],
+            ),
+            (
+                "dev-libs/foo-1",
+                &[("EAPI", "6"), ("SLOT", "0/1"), ("COUNTER", "5")],
+            ),
+        ],
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "app-misc/meta-pkg\n",
+    );
+    let (stdout, _) = streams(
+        dir.path(),
+        &["-p", "--backtrack=9", "=app-misc/meta-pkg-2", "app-misc/C"],
+    );
+    assert!(
+        stdout.starts_with(
+            "\nThese are the packages that would be merged, in order:\n\n\
+             Calculating dependencies ... done!\n\
+             Dependency resolution took ? s (backtrack: 5/9).\n\n\
+             [ebuild  r  U  ] dev-libs/foo-2 [1]\n\
+             [ebuild  r  U  ] app-misc/B-2 [1]\n\
+             [ebuild  rR    ] app-misc/D-1 \n\
+             [ebuild   R    ] app-misc/C-1 \n\
+             [ebuild     U  ] app-misc/meta-pkg-2 [1]\n"
+        ),
+        "{stdout}"
+    );
+}
