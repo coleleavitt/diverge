@@ -1590,10 +1590,15 @@ impl Session {
         }
         let dbs = self.masked_dbs(request, runtime_masks, cache);
         let (available, installed) = &*dbs;
+        // A runtime_pkg_mask entry masks the ebuild for selection only
+        // (`_select_pkg_highest_available_imp` skips `pkg in
+        // _runtime_pkg_mask`, depgraph.py:7910-7912); the ebuild still
+        // exists, so its installed package stays a target.
+        let unmasked = self.masked_dbs(request, &[], cache);
         let mut targets = match self.resolution_targets(
             request,
             &Resolver::with_cache(available, installed, params.clone(), cache.resolver.clone()),
-            available,
+            &unmasked.0,
         ) {
             Ok(targets) => targets,
             Err(error) => {
@@ -14160,11 +14165,17 @@ fn render_unsatisfied_target(
     };
     // `_show_unsatisfied_dep`'s `show_missing_use` branch lists the packages
     // a USE change or IUSE would let satisfy the atom.
+    let unevaluated = unsatisfied
+        .and_then(|chain| chain.atom.as_deref())
+        .unwrap_or(target);
     let missing_use = unsatisfied.and_then(|_| {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params.clone())
-            .missing_use_report(target, parent)
+        Resolver::new(&available, &installed, report_params.clone()).missing_use_report(
+            target,
+            unevaluated,
+            parent,
+        )
     });
     let requested = target;
     // It names a package's dependency by `atom.unevaluated_atom`, its USE

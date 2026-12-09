@@ -267,3 +267,170 @@ fn newuse_compares_the_highest_installed_package_with_the_best_ebuild() {
     let (stdout, _) = streams(dir.path(), &["-p", "--noreplace", "sys-apps/qux"]);
     assert!(!stdout.contains("[ebuild"), "{stdout}");
 }
+
+/// Installed glib-1 (no visible ebuild: its ebuild is ~amd64) needs
+/// `=dev-libs/zlib-1[X?]`; zlib-1 has no IUSE X.
+fn conditional_use_dep_tree(root: &Path) {
+    base(root);
+    let glib = [
+        ("EAPI", "8"),
+        ("IUSE", "test"),
+        ("RDEPEND", "=dev-libs/zlib-1[X?]"),
+    ];
+    ebuild(root, "dev-libs/glib-1", &glib);
+    write(&root.join("etc/portage/package.mask"), "dev-libs/glib\n");
+    ebuild(root, "dev-libs/zlib-1", &[("EAPI", "7")]);
+    let mut glib_installed = glib.to_vec();
+    glib_installed.push(("COUNTER", "1"));
+    installed(root, "dev-libs/glib-1", &glib_installed);
+    write(&root.join("var/lib/portage/world"), "dev-libs/glib\n");
+}
+
+#[test]
+fn installed_package_without_visible_ebuild_has_its_deps_walked() {
+    // _select_package returns the installed glib-1 for the @selected atom
+    // (no ebuild matches, so `found_available_arg` stays false,
+    // depgraph.py:7891-7896); _add_pkg / _add_pkg_deps walk its deps under
+    // --deep. The unevaluated `[X?]` needs IUSE X even though the parent's X
+    // is off (_show_unsatisfied_dep checks `atom.unevaluated_atom.use.required`,
+    // depgraph.py:6623-6634, 6741-6748), and its USE-less form selects zlib-1,
+    // so _add_dep records no backtrack and the run fails.
+    let dir = tempfile::tempdir().unwrap();
+    conditional_use_dep_tree(dir.path());
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--deep", "@world"]);
+    assert_eq!(backtracks(&stdout), "0", "{stdout}");
+    assert!(!stdout.contains("[ebuild"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "emerge: there are no ebuilds built with USE flags to satisfy \"=dev-libs/zlib-1[X?]\".\n\
+             !!! One of the following packages is required to complete your request:\n\
+             - dev-libs/zlib-1::gentoo (Missing IUSE: X)\n\
+             (dependency required by \"dev-libs/glib-1::gentoo\" [installed])\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn installed_package_without_visible_ebuild_has_its_deps_walked_counter_case() {
+    // The same walk with a dependency zlib-1 satisfies: nothing to merge.
+    let dir = tempfile::tempdir().unwrap();
+    conditional_use_dep_tree(dir.path());
+    ebuild(
+        dir.path(),
+        "dev-libs/zlib-1",
+        &[("EAPI", "7"), ("IUSE", "X")],
+    );
+
+    let (stdout, _) = streams(dir.path(), &["-p", "--deep", "@world"]);
+    assert!(
+        stdout.contains("[ebuild  N     ] dev-libs/zlib-1"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn runtime_masked_ebuild_keeps_its_installed_world_package() {
+    // Backtracking masks core-2's ebuild for its missing BDEPEND
+    // (_feedback_missing_dep). runtime_pkg_mask only skips the ebuild in
+    // _select_pkg_highest_available_imp (depgraph.py:7910-7912); it still
+    // exists, so the @selected atom selects the installed core-2, whose deps
+    // pull qux-2 in, and installed glib-2's weak blocker uninstalls glib-2.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "sys-apps/core-2",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", "sys-apps/qux"),
+            ("BDEPEND", "sys-apps/missing"),
+        ],
+    );
+    ebuild(dir.path(), "sys-apps/qux-2", &[("EAPI", "8")]);
+    ebuild(
+        dir.path(),
+        "sys-apps/glib-2",
+        &[("EAPI", "8"), ("RDEPEND", "!sys-apps/qux")],
+    );
+    installed(
+        dir.path(),
+        "sys-apps/core-2",
+        &[("EAPI", "8"), ("RDEPEND", "sys-apps/qux"), ("COUNTER", "1")],
+    );
+    installed(
+        dir.path(),
+        "sys-apps/glib-2",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", "!sys-apps/qux"),
+            ("COUNTER", "2"),
+        ],
+    );
+    write(&dir.path().join("var/lib/portage/world"), "sys-apps/core\n");
+
+    let (stdout, _) = streams(dir.path(), &["-p", "--deep", "@world"]);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+    assert!(
+        stdout.contains("[ebuild  N     ] sys-apps/qux-2"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[uninstall     ] sys-apps/glib-2"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn use_only_failure_does_not_retry_an_any_of_choice() {
+    // foo-2-r1's DEPEND `|| ( dev-libs/bar media-libs/core )` takes the
+    // installed bar-1.5 (dep_zapdeps). bar-1.5's `=media-libs/libpng-1.5[X]`
+    // fails only on its USE deps, so _add_dep records no backtrack info
+    // ("Do not backtrack if only USE have to be changed",
+    // depgraph.py:3488-3522) and no run tries the other choice.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "dev-libs/foo-2",
+        &[
+            ("EAPI", "8"),
+            ("DEPEND", "|| ( dev-libs/bar media-libs/core )"),
+        ],
+    );
+    ebuild(dir.path(), "media-libs/core-1", &[("EAPI", "8")]);
+    ebuild(
+        dir.path(),
+        "media-libs/libpng-1.5",
+        &[("EAPI", "8"), ("IUSE", "gtk")],
+    );
+    installed(
+        dir.path(),
+        "dev-libs/bar-1.5",
+        &[
+            ("EAPI", "7"),
+            ("RDEPEND", "=media-libs/libpng-1.5[X]"),
+            ("COUNTER", "2"),
+        ],
+    );
+    installed(
+        dir.path(),
+        "dev-libs/foo-2",
+        &[
+            ("EAPI", "8"),
+            ("DEPEND", "|| ( dev-libs/bar media-libs/core )"),
+            ("COUNTER", "1"),
+        ],
+    );
+    write(&dir.path().join("var/lib/portage/world"), "dev-libs/foo\n");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--deep", "@world"]);
+    assert!(!stdout.contains("media-libs/core"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "emerge: there are no ebuilds built with USE flags to satisfy \"=media-libs/libpng-1.5[X]\"."
+        ),
+        "{stderr}"
+    );
+}

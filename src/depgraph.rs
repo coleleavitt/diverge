@@ -4087,19 +4087,36 @@ impl<'a> Resolver<'a> {
     /// USE change win: the newest one besides the parent, then the parent.
     /// Otherwise the unmasked ones missing IUSE are listed, unless a masked
     /// version has all the IUSE.
+    ///
+    /// `unevaluated` is the dependency as written (`atom.unevaluated_atom`):
+    /// the branch is taken when it has USE deps, and IUSE is checked against
+    /// its required flags ("Use the unevaluated atom here, because some
+    /// flags might have gone lost during evaluation", depgraph.py:6623-6634,
+    /// 6741-6744), while a USE change is judged by `atom`, the atom bound to
+    /// the parent's USE (:6751-6752).
     pub fn missing_use_report(
         &self,
         atom: &str,
+        unevaluated: &str,
         parent: Option<&str>,
     ) -> Option<Vec<MissingUseCandidate>> {
         let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
         if atom.blocker.is_some() {
             return None;
         }
-        let tokens = atom.parsed_use_deps()?.tokens;
-        if tokens.is_empty() {
+        let unevaluated = Atom::parse_with_options(unevaluated, DEPENDENCY_ATOM_OPTIONS)
+            .unwrap_or_else(|_| atom.clone());
+        if unevaluated
+            .parsed_use_deps()
+            .is_none_or(|deps| deps.tokens.is_empty())
+        {
             return None;
         }
+        let required_flags = atom_required_iuse(&unevaluated);
+        let tokens = atom
+            .parsed_use_deps()
+            .map(|deps| deps.tokens)
+            .unwrap_or_default();
         let mut structural = atom.clone();
         structural.use_deps = None;
         let mut cpvs = self.available.match_atom(&structural);
@@ -4123,9 +4140,9 @@ impl<'a> Resolver<'a> {
             // show_missing_use: `pkg.iuse.get_missing_iuse(...)`, judged by
             // Package._iuse.is_valid_flag (IUSE plus implicit IUSE).
             let valid_iuse = self.params.valid_iuse_flags(metadata);
-            let missing_iuse: Vec<&str> = tokens
+            let missing_iuse: Vec<&str> = required_flags
                 .iter()
-                .map(|token| token.name.as_str())
+                .map(String::as_str)
                 .filter(|flag| !valid_iuse.contains(flag))
                 .collect();
             if masked {
@@ -5931,7 +5948,12 @@ impl<'a> Resolver<'a> {
                         outcome.use_changes_recorded = carried_use_changes;
                         return outcome;
                     }
+                    // A dependency that fails only on its USE deps records
+                    // no backtrack info at all (_add_dep: "Do not backtrack
+                    // if only USE have to be changed", depgraph.py:3495-3522),
+                    // so no run masks the package an || ( ) choice selected.
                     if may_backtrack(attempt, &trace)
+                        && !self.fails_only_on_use_deps(&failure)
                         && retry_or_choice(&trace, &mut rejected_choices)
                     {
                         pins.clear();
@@ -7888,7 +7910,21 @@ impl GraphBuilder<'_> {
                     &self.rejected_versions,
                 )
             {
+                // `_select_package` returned the installed package: `_add_pkg`
+                // adds it and `_add_pkg_deps` walks its dependencies within
+                // the requested depth (depgraph.py:3735-3793), as for an
+                // installed package kept above.
+                if is_target
+                    && let Some(installed_cpv) =
+                        self.resolver.installed_matches(atom).last().cloned()
+                    && !self.roots.contains(&installed_cpv)
+                {
+                    self.roots.push(installed_cpv);
+                }
                 self.keep_installed(atom, stale_owner, dep);
+                if self.resolver.within_depth(depth.saturating_add(1)) {
+                    self.expand_satisfied_dependencies(atom, depth)?;
+                }
                 return Ok(());
             }
             // rejected_candidate skips invalid metadata (a mask, not a policy
