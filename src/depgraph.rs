@@ -7902,17 +7902,17 @@ impl<'a> Resolver<'a> {
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
     ) -> bool {
-        let rejected = rejected_versions
-            .get(&choice.slot_key)
-            .cloned()
-            .unwrap_or_default();
+        // Another visible match in any slot: the rerun's
+        // `_select_pkg_highest_available` takes the best match of the atom
+        // that is not masked, whatever its slot.
         let has_alternative = self
             .matching_visible_for(&choice.atom, &choice.required_iuse)
             .into_iter()
             .any(|cpv| {
-                package_slot_key(self.available, &cpv) == choice.slot_key
-                    && cpv != choice.selected
-                    && !rejected.contains(&cpv)
+                cpv != choice.selected
+                    && !rejected_versions
+                        .get(&package_slot_key(self.available, &cpv))
+                        .is_some_and(|rejected| rejected.contains(&cpv))
             });
         // `_feedback_missing_dep` masks the parent whatever else matches;
         // masking a package an optional dependency pulled leaves that

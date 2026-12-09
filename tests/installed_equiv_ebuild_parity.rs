@@ -595,3 +595,65 @@ fn a_package_an_optional_dependency_pulls_is_masked_for_a_missing_dependency() {
     assert!(outcome.unstable_keywords.is_empty());
     assert_eq!(outcome.mergelist, ["sys-apps/zlib-2-r1"]);
 }
+
+/// `_feedback_missing_dep` masks the parent of a missing dependency, and the
+/// rerun takes the best match of the atom that is left, in any slot: foo-2-r1
+/// (slot 2, whose PDEPEND is missing) gives way to foo-2 in slot 0, so
+/// ncurses-3 stays selected.
+#[test]
+fn a_missing_dependency_masks_its_parent_for_a_version_in_another_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "dev-libs/ncurses-2", "KEYWORDS=\"amd64\"\n");
+    ebuild(
+        dir.path(),
+        "dev-libs/ncurses-3",
+        "KEYWORDS=\"amd64\"\nPDEPEND=\"media-libs/foo\"\n",
+    );
+    ebuild(dir.path(), "media-libs/foo-2", "KEYWORDS=\"amd64\"\n");
+    ebuild(
+        dir.path(),
+        "media-libs/foo-2-r1",
+        "KEYWORDS=\"amd64\"\nSLOT=\"2\"\nPDEPEND=\"<media-libs/libpng-1\"\n",
+    );
+
+    let outcome = resolve(dir.path(), &["dev-libs/ncurses"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.mergelist,
+        ["media-libs/foo-2", "dev-libs/ncurses-3"]
+    );
+}
+
+/// The same masking for a dependency that a visible foo-1.5 has: glib-3
+/// (missing BDEPEND) gives way to glib-2-r1 in slot 2, and the
+/// keyword-masked foo-2 is never needed.
+#[test]
+fn a_missing_dependency_masks_its_parent_before_any_keyword_change() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "dev-libs/foo-1.5",
+        "KEYWORDS=\"amd64\"\nDEPEND=\"|| ( >=dev-libs/glib-3:* dev-libs/glib )\"\n",
+    );
+    ebuild(dir.path(), "dev-libs/foo-2", "KEYWORDS=\"~amd64\"\n");
+    ebuild(
+        dir.path(),
+        "dev-libs/glib-2-r1",
+        "KEYWORDS=\"amd64\"\nSLOT=\"2/2\"\n",
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/glib-3",
+        "KEYWORDS=\"amd64\"\nBDEPEND=\"<dev-libs/baz-1\"\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--autounmask=y", "dev-libs/foo"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.unstable_keywords.is_empty());
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/glib-2-r1", "dev-libs/foo-1.5"]
+    );
+}
