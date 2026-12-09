@@ -21,7 +21,7 @@ use diverge::dbapi::{PackageDb, PackageMetadata};
 use diverge::depgraph::{ResolveFailure, ResolveOutcome, ResolveParams, Resolver};
 use diverge::session::Session;
 
-use crate::resolver_fixture::{db, pkg, pkg_slot};
+use crate::resolver_fixture::{db, pkg, pkg_slot, playground_resolve};
 
 fn with_repo(mut metadata: PackageMetadata, repo: &str) -> PackageMetadata {
     metadata.repo = Some(repo.to_string());
@@ -203,6 +203,10 @@ fn slot_graph_fixture(c_depends_on_b: bool) -> (PackageDb, PackageDb) {
 
 #[test]
 fn bdepend_slot_operator_rebuilds_consumers_after_a_go_upgrade() {
+    // test_slot_operator_bdeps.py resolves @world: the world atoms are the
+    // arguments. Their installed BDEPEND `dev-lang/go:0/1.14.12=` is walked
+    // under bdeps=auto, and `_slot_operator_trigger_reinstalls` schedules
+    // the rebuilds (emerge 3.0.83: backtrack 1/20).
     let available = db(&[
         (
             "app-emulation/buildah-1.16.1",
@@ -229,9 +233,12 @@ fn bdepend_slot_operator_rebuilds_consumers_after_a_go_upgrade() {
     let outcome = Resolver::new(
         &available,
         &installed,
-        ResolveParams::default().with_update(true).with_deep(true),
+        ResolveParams::default()
+            .with_update(true)
+            .with_deep(true)
+            .with_protected_atoms(["app-emulation/buildah", "app-emulation/libpod"]),
     )
-    .resolve(&["dev-lang/go"]);
+    .resolve(&["app-emulation/buildah", "app-emulation/libpod"]);
 
     assert_eq!(outcome.error, None);
     assert_eq!(
@@ -246,13 +253,16 @@ fn bdepend_slot_operator_rebuilds_consumers_after_a_go_upgrade() {
 
 #[test]
 fn slot_operator_complete_graph_keeps_the_scheduled_rebuild_set() {
+    // test_slot_operator_complete_graph.py's world.
+    // `emerge --backtrack=9 =app-misc/meta-pkg-2 app-misc/C` through
+    // `_backtrack_depgraph` (emerge 3.0.83: backtrack 5/9, the same list).
     let (available, installed) = slot_graph_fixture(true);
-    let outcome = Resolver::new(
-        &available,
-        &installed,
-        ResolveParams::default().with_backtrack_limit(9),
-    )
-    .resolve(&["=app-misc/meta-pkg-2", "app-misc/C"]);
+    let outcome = playground_resolve(
+        available,
+        installed,
+        &["app-misc/meta-pkg"],
+        &["--backtrack=9", "=app-misc/meta-pkg-2", "app-misc/C"],
+    );
 
     assert_slot_graph(outcome);
 }
@@ -340,13 +350,15 @@ fn virtual_reverse_dependencies_rebuild_for_the_new_kernel_subslot() {
 
 #[test]
 fn runtime_package_mask_backtracking_preserves_slot_operator_rebuilds() {
+    // test_slot_operator_runtime_pkg_mask.py through `_backtrack_depgraph`
+    // (emerge 3.0.83: backtrack 5/14, the same list).
     let (available, installed) = slot_graph_fixture(false);
-    let outcome = Resolver::new(
-        &available,
-        &installed,
-        ResolveParams::default().with_backtrack_limit(14),
-    )
-    .resolve(&["=app-misc/meta-pkg-2"]);
+    let outcome = playground_resolve(
+        available,
+        installed,
+        &["app-misc/meta-pkg"],
+        &["--backtrack=14", "=app-misc/meta-pkg-2"],
+    );
 
     assert_slot_graph(outcome);
 }

@@ -163,6 +163,10 @@ pub struct MergeReport {
     pub remaining: Vec<String>,
     /// The packages the merge list holds (the `n` of "(i of n)").
     pub total: usize,
+    /// The length of the merge list Scheduler.merge was given, when
+    /// _background_mode reads `len(self._mergelist)` (Scheduler.py:547),
+    /// before --keep-going drops failed pkg_pretend tasks.
+    pub scheduled: usize,
     /// The resolution's backtrack count and time, for the preamble Portage
     /// prints before merging (`Dependency resolution took ...`).
     pub backtracked: usize,
@@ -470,10 +474,14 @@ struct SessionResolveOutcome {
     circular_deps_for_display: bool,
     /// `ResolvePlanOutcome::mask_steps`.
     mask_steps: usize,
-    /// The backtrack node's circular_dependency this run was resolved with
-    /// (empty for the root node). The autounmask USE reruns of a run keep
-    /// it, like `runtime_masks`.
-    backtrack_circular: crate::depgraph::CircularDependency,
+    /// `ResolvePlanOutcome::slot_operator_replace_installed`: the parameter
+    /// the backtrack nodes created from this run copy.
+    slot_operator_replace_installed: BTreeSet<String>,
+    /// The backtrack node's circular_dependency and
+    /// slot_operator_replace_installed this run was resolved with (empty for
+    /// the root node). The autounmask USE reruns of a run keep them, like
+    /// `runtime_masks`.
+    backtrack_config: NodeConfig,
     /// Whether this run recorded an autounmask change, so need_config_change
     /// stops `_backtrack_depgraph` after it
     /// (`ResolvePlanOutcome::autounmask_change_recorded`).
@@ -506,12 +514,78 @@ struct SessionResolveOutcome {
 }
 
 impl SessionResolveOutcome {
+    /// The `_feedback_config` parameters the backtrack nodes created from
+    /// this run copy.
+    fn node_config(&self) -> NodeConfig {
+        NodeConfig {
+            circular_dependency: self.circular_dependency.clone(),
+            slot_operator_replace_installed: self.slot_operator_replace_installed.clone(),
+            prune_rebuilds: self.backtrack_config.prune_rebuilds,
+        }
+    }
+
     /// `success` in `_backtrack_depgraph`: the run resolved, and did not end
     /// its first pass on a slot conflict (which records "slot conflict"
     /// backtrack info and needs a restart, whatever later retries found).
     fn succeeded_without_restart(&self) -> bool {
         self.outcome.error.is_none() && self.slot_conflict.is_empty()
     }
+}
+
+/// `_get_missed_updates`' runtime_pkg_mask candidates (`for pkg,
+/// mask_reasons in runtime_pkg_mask.items()`, then `for mask_type,
+/// parent_atoms in mask_reasons.items(): if not parent_atoms: continue; ...;
+/// break`): the first mask type of a package with parent atoms.
+fn mask_missed_candidates(masks: &[BacktrackMask]) -> Vec<MissedCandidate> {
+    let mut candidates: Vec<MissedCandidate> = Vec::new();
+    let mut seen: Vec<&RuntimeMask> = Vec::new();
+    for mask in masks {
+        if seen.contains(&&mask.mask) {
+            continue;
+        }
+        seen.push(&mask.mask);
+        let reason = masks
+            .iter()
+            .filter(|other| other.mask == mask.mask)
+            .find_map(|other| match &other.info {
+                MaskInfo::MissingDependency(atom) => Some(MissedCandidate::MissingDependency {
+                    mask: other.mask.clone(),
+                    atom: atom.clone(),
+                }),
+                MaskInfo::SlotConflict {
+                    parent_atoms,
+                    missed_update,
+                } => (!parent_atoms.is_empty())
+                    .then(|| MissedCandidate::SlotConflict(missed_update.clone())),
+            });
+        candidates.extend(reason);
+    }
+    candidates
+}
+
+/// `_get_missed_updates`' candidates from the resolver's own passes: the
+/// parent versions it rejected for a missing dependency and its
+/// `_conflict_missed_update` (`chain(runtime_pkg_mask.items(),
+/// _conflict_missed_update.items())`).
+fn internal_missed_candidates(resolved: &SessionResolveOutcome) -> Vec<MissedCandidate> {
+    resolved
+        .missing_dep_masks
+        .iter()
+        .map(|(cpv, atom)| MissedCandidate::MissingDependency {
+            mask: RuntimeMask {
+                cpv: cpv.clone(),
+                installed: false,
+            },
+            atom: Some(atom.clone()),
+        })
+        .chain(
+            resolved
+                .conflict_missed_updates
+                .iter()
+                .cloned()
+                .map(MissedCandidate::SlotConflict),
+        )
+        .collect()
 }
 
 /// One entry of `depgraph._get_missed_updates`: an update the successful
@@ -585,8 +659,19 @@ struct BacktrackMask {
     info: MaskInfo,
 }
 
+/// The parameters `Backtracker._feedback_config` carries into a node that a
+/// run starts from besides runtime_pkg_mask and the USE changes:
+/// circular_dependency, slot_operator_replace_installed and prune_rebuilds
+/// (backtracking.py:218-222, 241-249).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NodeConfig {
+    circular_dependency: crate::depgraph::CircularDependency,
+    slot_operator_replace_installed: BTreeSet<String>,
+    prune_rebuilds: bool,
+}
+
 /// A `_BacktrackNode`: its parameter's runtime_pkg_mask, its `mask_steps`
-/// and the USE, keyword and package.mask changes and circular_dependency
+/// and the USE, keyword and package.mask changes and config
 /// `_feedback_config` carried into it (`needed_use_config_changes`,
 /// `needed_unstable_keywords`, `needed_p_mask_changes`).
 #[derive(Debug, Clone)]
@@ -596,14 +681,14 @@ struct BacktrackNode {
     use_changes: crate::depgraph::UseChanges,
     unstable_keywords: Vec<String>,
     p_mask_changes: Vec<String>,
-    circular_dependency: crate::depgraph::CircularDependency,
+    config: NodeConfig,
 }
 
 /// What the first resolution's own `_feedback_config` steps left for
-/// [`Session::portage_backtrack`]: the circular_dependency of the node its
-/// run belongs to, and how many restarts they counted.
-struct FirstRunConfig<'a> {
-    circular_dependency: &'a crate::depgraph::CircularDependency,
+/// [`Session::portage_backtrack`]: the config of the node its run belongs
+/// to, and how many restarts they counted.
+struct FirstRunConfig {
+    config: NodeConfig,
     steps: usize,
 }
 
@@ -657,7 +742,7 @@ impl BacktrackNode {
         self.use_changes == other.use_changes
             && same_set(&self.unstable_keywords, &other.unstable_keywords)
             && same_set(&self.p_mask_changes, &other.p_mask_changes)
-            && self.circular_dependency == other.circular_dependency
+            && self.config == other.config
             && self.masks.len() == other.masks.len()
             && self.masks.iter().all(|mask| {
                 other
@@ -721,18 +806,21 @@ impl Backtracker {
         }
     }
 
-    /// `Backtracker._add`: a node is dropped when `_check_runtime_pkg_mask`
-    /// rejects it, when it takes more than `max_depth` mask steps, or when a
-    /// node with the same parameters was added before (`node not in
-    /// self._nodes`); otherwise it is recorded and queued for exploring.
-    fn add(&mut self, node: BacktrackNode) {
+    /// `Backtracker._add(node, explore)`: a node is dropped when
+    /// `_check_runtime_pkg_mask` rejects it, when it takes more than
+    /// `max_depth` mask steps, or when a node with the same parameters was
+    /// added before (`node not in self._nodes`); otherwise it is recorded,
+    /// and queued for exploring when `explore` (backtracking.py:118-129).
+    fn add(&mut self, node: BacktrackNode, explore: bool) {
         if !node.runtime_pkg_mask_valid() {
             return;
         }
         if node.mask_steps <= self.max_depth
             && !self.nodes.iter().any(|added| added.same_parameters(&node))
         {
-            self.unexplored.push(node.clone());
+            if explore {
+                self.unexplored.push(node.clone());
+            }
             self.nodes.push(node);
         }
     }
@@ -758,6 +846,9 @@ struct RunFeedback<'a> {
     slot_conflict: &'a [crate::depgraph::SlotConflictChoice],
     /// The unsatisfied atom as written (`dep.atom.unevaluated_atom`).
     unevaluated: Option<&'a str>,
+    /// The run recorded `config["prune_rebuilds"]`
+    /// ([`Session::needs_prune_rebuilds`]).
+    prune_rebuilds: bool,
 }
 
 /// One entry of Portage's `_needed_use_config_changes`: the package, its
@@ -1451,13 +1542,14 @@ impl Session {
         cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
         // The root node's parameter is empty (`BacktrackParameter()`).
-        let root_circular = crate::depgraph::CircularDependency::new();
-        let mut resolved = self.resolve_with_runtime_masks(request, &[], &root_circular, cache);
+        let root = NodeConfig::default();
+        let mut resolved = self.resolve_with_runtime_masks(request, &[], &root, cache);
+        let prune_rebuilds = self.needs_prune_rebuilds(request, &resolved, &root, &[]);
         // need_config_change: a run that recorded an autounmask change ends
         // _backtrack_depgraph unless --autounmask-backtrack=y, also when it
         // failed on something else. An outcome that already needs autounmask
         // (needs_autounmask) never backtracks here, as before.
-        if !resolved.succeeded_without_restart()
+        if (!resolved.succeeded_without_restart() || prune_rebuilds)
             && !resolved.outcome.needs_autounmask()
             && !self.needs_config_change(request, &resolved)
         {
@@ -1475,11 +1567,12 @@ impl Session {
                         .unsatisfied_chain
                         .as_ref()
                         .and_then(|chain| chain.atom.as_deref()),
+                    prune_rebuilds,
                 },
                 &resolved.use_changes_recorded,
                 &resolved.outcome,
                 FirstRunConfig {
-                    circular_dependency: &resolved.circular_dependency,
+                    config: resolved.node_config(),
                     steps: resolved.config_steps + resolved.mask_steps,
                 },
                 cache,
@@ -1496,11 +1589,11 @@ impl Session {
             // Rerunning it matters for a run that ended on a slot conflict:
             // the resolver's own retries went past it, the rerun keeps it.
             if backtracked > 0 && !resolved.slot_conflict.is_empty() {
-                let circular = resolved.circular_dependency.clone();
+                let config = resolved.node_config();
                 resolved = self.resolve_with_use_overrides(
                     request,
                     &[],
-                    &circular,
+                    &config,
                     &BTreeMap::new(),
                     false,
                     cache,
@@ -1572,38 +1665,51 @@ impl Session {
         resolved.backtrack_steps = steps;
         resolved.missed_updates = Vec::new();
         if resolved.outcome.error.is_none() {
-            // `for pkg, mask_reasons in runtime_pkg_mask.items()`, then `for
-            // mask_type, parent_atoms in mask_reasons.items(): if not
-            // parent_atoms: continue; ...; break`: the first mask type of a
-            // package with parent atoms.
-            let mut candidates: Vec<MissedCandidate> = Vec::new();
-            let mut seen: Vec<&RuntimeMask> = Vec::new();
-            for mask in masks {
-                if seen.contains(&&mask.mask) {
-                    continue;
-                }
-                seen.push(&mask.mask);
-                let reason = masks
-                    .iter()
-                    .filter(|other| other.mask == mask.mask)
-                    .find_map(|other| match &other.info {
-                        MaskInfo::MissingDependency(atom) => {
-                            Some(MissedCandidate::MissingDependency {
-                                mask: other.mask.clone(),
-                                atom: atom.clone(),
-                            })
-                        }
-                        MaskInfo::SlotConflict {
-                            parent_atoms,
-                            missed_update,
-                        } => (!parent_atoms.is_empty())
-                            .then(|| MissedCandidate::SlotConflict(missed_update.clone())),
-                    });
-                candidates.extend(reason);
-            }
-            resolved.missed_updates = self.missed_updates(request, resolved, &candidates);
+            resolved.missed_updates =
+                self.missed_updates(request, resolved, &mask_missed_candidates(masks));
         }
         self.count_internal_masks(request, resolved);
+    }
+
+    /// `_resolve`'s prune_rebuilds check (depgraph.py:5778-5789) for a run
+    /// that got past every restart: with `_slot_operator_replace_installed`
+    /// set and `prune_rebuilds` not yet, a missed update
+    /// (`_get_missed_updates()` over runtime_pkg_mask and
+    /// `_conflict_missed_update`) records `config["prune_rebuilds"] = True`
+    /// and restarts.
+    ///
+    /// ```text
+    /// if not self._dynamic_config._prune_rebuilds and (
+    ///     self._ignored_binaries_autounmask_backtrack()
+    ///     or (
+    ///         self._dynamic_config._ENABLE_PRUNE_REBUILDS
+    ///         and self._dynamic_config._slot_operator_replace_installed
+    ///         and self._get_missed_updates()
+    ///     )
+    /// ):
+    /// ```
+    ///
+    /// `_ignored_binaries_autounmask_backtrack` needs
+    /// `self._dynamic_config.ignored_binaries` (:1211-1218), which this
+    /// resolver never fills, so it is False here.
+    fn needs_prune_rebuilds(
+        &self,
+        request: &EmergeRequest,
+        resolved: &SessionResolveOutcome,
+        node: &NodeConfig,
+        masks: &[BacktrackMask],
+    ) -> bool {
+        if node.prune_rebuilds
+            || !resolved.succeeded_without_restart()
+            || resolved.slot_operator_replace_installed.is_empty()
+        {
+            return false;
+        }
+        let mut candidates = mask_missed_candidates(masks);
+        candidates.extend(internal_missed_candidates(resolved));
+        !self
+            .missed_updates(request, resolved, &candidates)
+            .is_empty()
     }
 
     /// A resolution whose passes rejected parent versions for a missing
@@ -1621,45 +1727,21 @@ impl Session {
         if resolved.outcome.error.is_some() {
             return;
         }
-        let candidates: Vec<MissedCandidate> = resolved
-            .missing_dep_masks
-            .iter()
-            .map(|(cpv, atom)| MissedCandidate::MissingDependency {
-                mask: RuntimeMask {
-                    cpv: cpv.clone(),
-                    installed: false,
-                },
-                atom: Some(atom.clone()),
-            })
-            .chain(
-                resolved
-                    .conflict_missed_updates
-                    .iter()
-                    .cloned()
-                    .map(MissedCandidate::SlotConflict),
-            )
-            .collect();
+        let candidates = internal_missed_candidates(resolved);
         resolved.missed_updates = self.missed_updates(request, resolved, &candidates);
     }
 
     /// Resolves with the given cpvs masked, the way Portage's backtracker reruns
     /// the depgraph with `runtime_pkg_mask` entries, starting from the node's
-    /// `circular_dependency`.
+    /// `_feedback_config` parameters.
     fn resolve_with_runtime_masks(
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
-        circular: &crate::depgraph::CircularDependency,
+        node: &NodeConfig,
         cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
-        self.resolve_with_use_overrides(
-            request,
-            runtime_masks,
-            circular,
-            &BTreeMap::new(),
-            true,
-            cache,
-        )
+        self.resolve_with_use_overrides(request, runtime_masks, node, &BTreeMap::new(), true, cache)
     }
 
     /// Resolves with autounmask USE changes applied on top of the configured
@@ -1670,7 +1752,7 @@ impl Session {
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
-        circular: &crate::depgraph::CircularDependency,
+        node: &NodeConfig,
         use_overrides: &crate::depgraph::UseChanges,
         allow_backtracking: bool,
         cache: &ResolutionCache,
@@ -1678,7 +1760,7 @@ impl Session {
         self.resolve_with_late_use_changes(
             request,
             runtime_masks,
-            circular,
+            node,
             use_overrides,
             &BTreeMap::new(),
             allow_backtracking,
@@ -1694,7 +1776,7 @@ impl Session {
         &self,
         request: &EmergeRequest,
         runtime_masks: &[RuntimeMask],
-        circular: &crate::depgraph::CircularDependency,
+        node: &NodeConfig,
         use_overrides: &crate::depgraph::UseChanges,
         late: &BTreeMap<String, crate::depgraph::LateUseChange>,
         allow_backtracking: bool,
@@ -1704,7 +1786,8 @@ impl Session {
         let mut params = params
             .with_use_overrides(use_overrides)
             .with_late_use_changes(late)
-            .with_circular_dependency(circular)
+            .with_circular_dependency(&node.circular_dependency)
+            .with_slot_operator_replace_installed(&node.slot_operator_replace_installed)
             // `allow_backtracking = max_retries > 0`, where `max_retries = 0
             // if nodeps else myopts.get("--backtrack", 20)`.
             .with_allow_backtracking(
@@ -1717,6 +1800,8 @@ impl Session {
         // --autounmask-use=n, --binpkg-respect-use=y).
         params.autounmask_halts_backtrack =
             !request.options.autounmask_backtrack.is_yes() && params.autounmask_use_changes;
+        // portage_backtrack explores the run's slot conflict nodes.
+        params.slot_conflict_feedback = true;
         match policy_error {
             None => {}
             Some(error) => {
@@ -1743,10 +1828,11 @@ impl Session {
                     missing_dep_masks: Vec::new(),
                     conflict_missed_updates: Vec::new(),
                     config_steps: 0,
-                    circular_dependency: circular.clone(),
+                    circular_dependency: node.circular_dependency.clone(),
                     circular_deps_for_display: false,
                     mask_steps: 0,
-                    backtrack_circular: circular.clone(),
+                    slot_operator_replace_installed: node.slot_operator_replace_installed.clone(),
+                    backtrack_config: node.clone(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
@@ -1798,10 +1884,11 @@ impl Session {
                     missing_dep_masks: Vec::new(),
                     conflict_missed_updates: Vec::new(),
                     config_steps: 0,
-                    circular_dependency: circular.clone(),
+                    circular_dependency: node.circular_dependency.clone(),
                     circular_deps_for_display: false,
                     mask_steps: 0,
-                    backtrack_circular: circular.clone(),
+                    slot_operator_replace_installed: node.slot_operator_replace_installed.clone(),
+                    backtrack_config: node.clone(),
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
@@ -1916,6 +2003,7 @@ impl Session {
         let conflict_missed_updates = resolved.conflict_missed_updates.clone();
         let config_steps = resolved.config_steps;
         let circular_dependency = resolved.circular_dependency.clone();
+        let slot_operator_replace_installed = resolved.slot_operator_replace_installed.clone();
         let circular_deps_for_display = resolved.circular_deps_for_display;
         let mask_steps = resolved.mask_steps;
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
@@ -2045,7 +2133,8 @@ impl Session {
             circular_dependency,
             circular_deps_for_display,
             mask_steps,
-            backtrack_circular: circular.clone(),
+            slot_operator_replace_installed,
+            backtrack_config: node.clone(),
             autounmask_change_recorded,
             runtime_masks: Vec::new(),
             use_changes_recorded,
@@ -2090,7 +2179,7 @@ impl Session {
         first_run: RunFeedback<'_>,
         first_use_changes: &crate::depgraph::UseChanges,
         first_outcome: &ResolveOutcome,
-        first_config: FirstRunConfig<'_>,
+        first_config: FirstRunConfig,
         cache: &ResolutionCache,
     ) -> (usize, Option<SessionResolveOutcome>) {
         let max_retries = request
@@ -2109,23 +2198,30 @@ impl Session {
                 use_changes: crate::depgraph::UseChanges::new(),
                 unstable_keywords: Vec::new(),
                 p_mask_changes: Vec::new(),
-                circular_dependency: crate::depgraph::CircularDependency::new(),
+                config: NodeConfig::default(),
             },
             max_depth,
         );
-        // Backtracker._feedback_config: each run's USE changes and
-        // circular_dependency go into the parameters of the nodes it creates
-        // (backtracking.py:213-234); the first resolution's own config steps
-        // are already counted.
+        // Backtracker._feedback_config: each run's USE changes,
+        // circular_dependency and slot_operator_replace_installed go into the
+        // parameters of the nodes it creates (backtracking.py:209-260); the
+        // first resolution's own config steps are already counted.
         let mut current = BacktrackNode {
             masks: Vec::new(),
             mask_steps: 0,
             use_changes: first_use_changes.clone(),
             unstable_keywords: first_outcome.unstable_keywords.clone(),
             p_mask_changes: first_outcome.p_mask_changes.clone(),
-            circular_dependency: first_config.circular_dependency.clone(),
+            config: first_config.config,
         };
         let mut backtracked = first_config.steps;
+        // `_feedback_config` added the node the run's config steps reached
+        // to `_nodes` (`self._add(new_node, explore=explore)`,
+        // backtracking.py:259), explored or not, so a later node with the
+        // same parameters is dropped.
+        if current.config != NodeConfig::default() {
+            backtracker.add(current.clone(), false);
+        }
         let mut children = self.backtrack_feedback(request, &current, first_run, cache);
         // The last rerun, with its node's masks, when it ended on a cycle
         // `_serialize_tasks` could not break (`_circular_deps_for_display`).
@@ -2144,7 +2240,7 @@ impl Session {
             if !children.is_empty() {
                 backtracked += 1;
                 for child in children {
-                    backtracker.add(child);
+                    backtracker.add(child, true);
                 }
             } else if backtracker.has_unexplored() {
                 backtracked += 1;
@@ -2155,12 +2251,8 @@ impl Session {
             current = node;
             let runtime_masks: Vec<RuntimeMask> =
                 current.masks.iter().map(|mask| mask.mask.clone()).collect();
-            let mut rerun = self.resolve_with_runtime_masks(
-                request,
-                &runtime_masks,
-                &current.circular_dependency,
-                cache,
-            );
+            let mut rerun =
+                self.resolve_with_runtime_masks(request, &runtime_masks, &current.config, cache);
             crate::depgraph::merge_use_changes(
                 &mut current.use_changes,
                 &rerun.use_changes_recorded,
@@ -2181,18 +2273,28 @@ impl Session {
             // _backtrack_depgraph: `if success or mydepgraph.need_config_change():
             // break`. A rerun that recorded an autounmask change is the
             // result as it is; get_best_run never replaces it.
-            if rerun.succeeded_without_restart() || self.needs_config_change(request, &rerun) {
+            let prune_rebuilds =
+                self.needs_prune_rebuilds(request, &rerun, &current.config, &current.masks);
+            if (rerun.succeeded_without_restart() && !prune_rebuilds)
+                || self.needs_config_change(request, &rerun)
+            {
                 self.finish_backtracked_run(request, &mut rerun, &current.masks, backtracked);
                 rerun.use_changes_recorded = current.use_changes;
                 rerun.outcome.unstable_keywords = current.unstable_keywords;
                 rerun.outcome.p_mask_changes = current.p_mask_changes;
                 return (backtracked, Some(rerun));
             }
-            // The rerun's own circular_dependency restarts are config steps
+            // The rerun's own config restarts (circular_dependency,
+            // slot_operator_replace_installed) are config steps
             // (`backtracked += 1` each) whose _feedback_config node, holding
-            // the cycles, is the one this rerun's feedback starts from.
+            // them, is the one this rerun's feedback starts from; so is the
+            // config its last run fed back with its slot conflict
+            // (`_feedback_config(..., explore=False)`, backtracking.py:272-273).
             backtracked += rerun.config_steps + rerun.mask_steps;
-            current.circular_dependency = rerun.circular_dependency.clone();
+            if rerun.node_config() != current.config {
+                current.config = rerun.node_config();
+                backtracker.add(current.clone(), false);
+            }
             let feedback = RunFeedback {
                 failure: rerun.outcome.error.as_ref(),
                 missing_parent: rerun.missing_parent.clone().map(|parent| RuntimeMask {
@@ -2204,6 +2306,7 @@ impl Session {
                     .unsatisfied_chain
                     .as_ref()
                     .and_then(|chain| chain.atom.as_deref()),
+                prune_rebuilds,
             };
             children = self.backtrack_feedback(request, &current, feedback, cache);
             last_cycle_run = rerun
@@ -2239,6 +2342,16 @@ impl Session {
         run: RunFeedback<'_>,
         cache: &ResolutionCache,
     ) -> Vec<BacktrackNode> {
+        // `_feedback_config` for "prune_rebuilds" (backtracking.py:247-257):
+        // the new node sets prune_rebuilds and drops
+        // slot_operator_replace_installed (slot_operator_mask_built is not
+        // modeled); it takes no mask step.
+        if run.prune_rebuilds {
+            let mut pruned = node.clone();
+            pruned.config.prune_rebuilds = true;
+            pruned.config.slot_operator_replace_installed.clear();
+            return vec![pruned];
+        }
         let runtime_masks: Vec<RuntimeMask> =
             node.masks.iter().map(|mask| mask.mask.clone()).collect();
         if !run.slot_conflict.is_empty() {
@@ -4117,7 +4230,7 @@ impl Session {
         // keep the runtime_pkg_mask that run was resolved with.
         let masks = resolved.runtime_masks.clone();
         let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|mask| mask.mask.clone()).collect();
-        let circular = resolved.backtrack_circular.clone();
+        let node = resolved.backtrack_config.clone();
         // The USE reruns continue that run, so _backtrack_depgraph's counter
         // stays where the backtracker left it.
         let steps = resolved.backtrack_steps;
@@ -4191,7 +4304,7 @@ impl Session {
             *resolved = self.resolve_with_late_use_changes(
                 request,
                 &runtime_masks,
-                &circular,
+                &node,
                 &overrides,
                 &late,
                 true,
@@ -5812,9 +5925,14 @@ impl Session {
             // (actions.py:347-363), so it stays None, action_build's
             // `if mergecount == 0: retval = os.EX_OK` (:912-913) does not
             // apply, and Scheduler.merge (:918-931) runs on the empty merge
-            // list, printing nothing of its own. What is left on stdout is
-            // the resolution preamble (backtrack_depgraph's spinner notice
-            // and _show_resolution_report, depgraph.py:12343-12351).
+            // list. What is left on stdout is the resolution preamble
+            // (backtrack_depgraph's spinner notice and _show_resolution_report,
+            // depgraph.py:12343-12351), then the job status display's
+            // newline: even with no tasks, _main_loop's _schedule reaches
+            // `self._status_display.display()` (Scheduler.py:2287), and
+            // _main_loop_cleanup's reset() (:1990) writes the newline once
+            // the display was shown (JobStatusDisplay.py:180-182), which
+            // happens whenever the display is not quiet.
             Ok(report)
                 if report.failed.is_none()
                     && report.merged.is_empty()
@@ -5823,7 +5941,9 @@ impl Session {
                     && report.packaged.is_empty()
                     && !merge_list_displayed_before_merge(&request.options) =>
             {
-                merge_preamble(request, report)
+                let mut out = merge_preamble(request, report);
+                out.push_str(status_display_newline(&request.options, report));
+                out
             }
             // Without --keep-going the Scheduler stops at the first failure,
             // so everything merged came before it.
@@ -5888,8 +6008,12 @@ impl Session {
         total: usize,
     ) -> String {
         let repo = self.package_repo(cpv);
-        let mut out = status_msg(request, &format!("Emerging ({n} of {total}) {cpv}::{repo}"));
-        if !scheduler_background(&request.options)
+        let mut out = status_msg(
+            request,
+            report,
+            &format!("Emerging ({n} of {total}) {cpv}::{repo}"),
+        );
+        if !scheduler_background(&request.options, report)
             && let Some(console) = report.console.get(cpv)
         {
             out.push_str(&console.build);
@@ -5912,9 +6036,10 @@ impl Session {
         let repo = self.package_repo(cpv);
         let mut out = status_msg(
             request,
+            report,
             &format!("Installing ({n} of {total}) {cpv}::{repo}"),
         );
-        if !scheduler_background(&request.options)
+        if !scheduler_background(&request.options, report)
             && let Some(console) = report.console.get(cpv)
         {
             out.push_str(&console.install);
@@ -5926,11 +6051,13 @@ impl Session {
         {
             out.push_str(&status_msg(
                 request,
+                report,
                 &format!("Recording {atom} in \"world\" favorites file..."),
             ));
         }
         out.push_str(&status_msg(
             request,
+            report,
             &format!("Completed ({n} of {total}) {cpv}::{repo}"),
         ));
         out
@@ -5958,15 +6085,16 @@ impl Session {
             ));
         }
         if report.merged.is_empty() {
-            // Nothing merged: only the job status display's last newline.
-            out.push('\n');
+            // Nothing merged: only the job status display's last newline,
+            // which a quiet display never writes (status_display_newline).
+            out.push_str(status_display_newline(&request.options, report));
             return out;
         }
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
         out.push_str(&self.merged_progress_lines(request, report, total));
-        out.push_str(status_display_newline(&request.options));
+        out.push_str(status_display_newline(&request.options, report));
         out.push_str(&self.render_post_emerge(report));
         out
     }
@@ -6026,7 +6154,7 @@ impl Session {
         report: &MergeReport,
     ) -> (String, String) {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let params = self.resolve_params(request);
         let mut remaining = report.merge_order.clone();
@@ -6055,11 +6183,15 @@ impl Session {
                 log_path,
             );
             for line in message.lines() {
-                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                out.push_str(&status_msg(
+                    request,
+                    report,
+                    line.trim_start_matches(">>> "),
+                ));
             }
             failed_all.push((cpv.clone(), log_path.map(Path::to_path_buf)));
             // The job status display ends the pass with a newline.
-            out.push_str(status_display_newline(&request.options));
+            out.push_str(status_display_newline(&request.options, report));
             pass_open = false;
             // "if not mergelist: break"
             if remaining.is_empty() {
@@ -6119,11 +6251,11 @@ impl Session {
             }
         }
         if pass_open {
-            out.push_str(status_display_newline(&request.options));
+            out.push_str(status_display_newline(&request.options, report));
         }
         // Scheduler.merge: with one failed package in background mode, its
         // whole log (:1541-1578).
-        if scheduler_background(&request.options)
+        if scheduler_background(&request.options, report)
             && let [(_, Some(log_path))] = failed_all.as_slice()
             && request.options.quiet_fail != crate::cli::YesNo::Yes
         {
@@ -6192,7 +6324,7 @@ impl Session {
     /// failed package's elog messages.
     fn render_merge_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
         out.push_str(&self.merged_progress_lines(request, report, total));
@@ -6211,9 +6343,13 @@ impl Session {
                 log_path,
             );
             for line in message.lines() {
-                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                out.push_str(&status_msg(
+                    request,
+                    report,
+                    line.trim_start_matches(">>> "),
+                ));
             }
-            out.push_str(status_display_newline(&request.options));
+            out.push_str(status_display_newline(&request.options, report));
             // Scheduler.merge, with one failed package in background mode:
             //
             //     log_path = self._locate_failure_log(failed_pkg)
@@ -6226,7 +6362,7 @@ impl Session {
             //             writemsg_level(line, noiselevel=-1)
             //
             // (writemsg_level below logging.WARNING writes to stdout.)
-            if scheduler_background(&request.options)
+            if scheduler_background(&request.options, report)
                 && let Some(log_path) = log_path
             {
                 out.push_str(&read_failure_log(log_path));
@@ -6245,6 +6381,7 @@ impl Session {
         for result in &report.pretended {
             out.push_str(&status_msg(
                 request,
+                report,
                 &format!("Running pre-merge checks for {}", result.cpv),
             ));
             out.push_str(&result.output);
@@ -6257,7 +6394,11 @@ impl Session {
                     locate_failure_log(log.as_deref()),
                 );
                 for line in message.lines() {
-                    out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+                    out.push_str(&status_msg(
+                        request,
+                        report,
+                        line.trim_start_matches(">>> "),
+                    ));
                 }
             }
         }
@@ -6273,14 +6414,14 @@ impl Session {
     /// newline precedes the log.
     fn render_pretend_failure(&self, request: &EmergeRequest, report: &MergeReport) -> String {
         let mut out = merge_preamble(request, report);
-        out.push_str(&status_msg(request, "Verifying ebuild manifests"));
+        out.push_str(&status_msg(request, report, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let failed: Vec<&PretendResult> = report
             .pretended
             .iter()
             .filter(|result| result.failed.is_some())
             .collect();
-        if scheduler_background(&request.options)
+        if scheduler_background(&request.options, report)
             && let [result] = failed.as_slice()
             && let Some(log_path) =
                 locate_failure_log(result.failed.as_ref().and_then(Option::as_deref))
@@ -8376,6 +8517,8 @@ impl Session {
             return Err(SessionError::Config(format!("resolution failed: {err}")));
         }
         let mergelist = resolver_plan_merges(&resolver_plan);
+        // Scheduler's _mergelist holds the uninstall tasks too.
+        let scheduled = resolver_plan.len();
         // On --resume, action_build hands the Scheduler
         // mtimedb["resume"]["favorites"], whose atoms (_args_set) decide
         // which merged packages go into the world file.
@@ -8628,6 +8771,7 @@ impl Session {
         report.failed_log = pretend.failed_log;
         report.elog = pretend.elog;
         report.total = mergelist.len();
+        report.scheduled = scheduled;
         report.merge_order = mergelist.clone();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
@@ -11798,12 +11942,32 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
 /// only in the build log) with more than one job (`--jobs` without a count
 /// is unlimited), `--quiet` or `--quiet-build=y`, unless an option in
 /// _opts_no_background (--pretend, --fetchonly, --fetch-all-uri) is given.
-fn scheduler_background(options: &EmergeOptions) -> bool {
-    (options.jobs.is_some_and(|jobs| jobs > 1)
-        || options.jobs_auto.is_yes()
-        || options.quiet.is_yes()
-        || options.quiet_build.is_yes())
+/// Parallel jobs alone do not make it background for a merge list of at
+/// most one task (Scheduler.py:504-508, 547-549):
+///
+/// ```python
+/// parallel_jobs = self._max_jobs is True or self._max_jobs > 1
+/// quiet = "--quiet" in self.myopts or self.myopts.get("--quiet-build") == "y"
+/// background = (parallel_jobs or quiet) and not bool(...)
+/// if background:
+///     interactive_tasks = self._get_interactive_tasks()
+///     if interactive_tasks:
+///         background = False
+///         ...
+///     elif len(self._mergelist) <= 1 and not quiet:
+///         self._set_max_jobs(1)
+///         background = False
+/// ```
+///
+/// The interactive_tasks branch (PROPERTIES=interactive) is not ported.
+/// Scheduler.merge decides this once, before _merge (:1379), with the
+/// merge list it was given (`MergeReport::scheduled`).
+fn scheduler_background(options: &EmergeOptions, report: &MergeReport) -> bool {
+    let parallel_jobs = options.jobs.is_some_and(|jobs| jobs > 1) || options.jobs_auto.is_yes();
+    let quiet = options.quiet.is_yes() || options.quiet_build.is_yes();
+    (parallel_jobs || quiet)
         && !(options.pretend || options.fetchonly || options.fetch_all_uri)
+        && !(report.scheduled <= 1 && !quiet)
 }
 
 /// The newline JobStatusDisplay.reset writes when the Scheduler ends
@@ -11813,8 +11977,9 @@ fn scheduler_background(options: &EmergeOptions) -> bool {
 /// display is quiet (:218-219), and Scheduler._background_mode makes it
 /// quiet outside background mode or under --quiet without --verbose
 /// (Scheduler.py:551-553).
-fn status_display_newline(options: &EmergeOptions) -> &'static str {
-    let quiet = !scheduler_background(options) || (options.quiet.is_yes() && !options.verbose);
+fn status_display_newline(options: &EmergeOptions, report: &MergeReport) -> &'static str {
+    let quiet =
+        !scheduler_background(options, report) || (options.quiet.is_yes() && !options.verbose);
     if quiet { "" } else { "\n" }
 }
 
@@ -11844,8 +12009,8 @@ fn locate_failure_log(build_log: Option<&Path>) -> Option<&Path> {
 /// Scheduler._status_msg as the status display prints a message: ">>> " and
 /// a newline, after an empty line outside background mode
 /// (Scheduler.py:2604-2617: `if not self._background: writemsg_level("\n")`).
-fn status_msg(request: &EmergeRequest, msg: &str) -> String {
-    let newline = if scheduler_background(&request.options) {
+fn status_msg(request: &EmergeRequest, report: &MergeReport, msg: &str) -> String {
+    let newline = if scheduler_background(&request.options, report) {
         ""
     } else {
         "\n"
@@ -16741,8 +16906,68 @@ mod misspell_tests {
 }
 
 #[cfg(test)]
+mod scheduler_background_tests {
+    use super::{MergeReport, scheduler_background, status_display_newline};
+    use crate::cli::{EmergeOptions, YesNo};
+
+    fn report(scheduled: usize) -> MergeReport {
+        MergeReport {
+            scheduled,
+            ..MergeReport::default()
+        }
+    }
+
+    // Scheduler._background_mode (Scheduler.py:504-508, 547-553): parallel
+    // jobs alone stay in the foreground for a merge list of at most one
+    // task; --quiet-build=y and --quiet are background whatever its length.
+    #[test]
+    fn parallel_jobs_need_two_tasks() {
+        let jobs = EmergeOptions {
+            jobs: Some(2),
+            ..EmergeOptions::default()
+        };
+        assert!(!scheduler_background(&jobs, &report(0)));
+        assert!(!scheduler_background(&jobs, &report(1)));
+        assert!(scheduler_background(&jobs, &report(2)));
+        let quiet_build = EmergeOptions {
+            jobs: Some(2),
+            quiet_build: YesNo::Yes,
+            ..EmergeOptions::default()
+        };
+        assert!(scheduler_background(&quiet_build, &report(0)));
+        assert!(!scheduler_background(&EmergeOptions::default(), &report(2)));
+    }
+
+    // JobStatusDisplay.reset writes its newline only once a non-quiet display
+    // was shown (JobStatusDisplay.py:180-182), even for an empty merge list,
+    // whose Scheduler._schedule_tasks still calls display() (Scheduler.py:2287).
+    #[test]
+    fn empty_merge_list_newline() {
+        let quiet_build = EmergeOptions {
+            quiet_build: YesNo::Yes,
+            ..EmergeOptions::default()
+        };
+        assert_eq!(status_display_newline(&quiet_build, &report(0)), "\n");
+        let quiet = EmergeOptions {
+            quiet: YesNo::Yes,
+            ..EmergeOptions::default()
+        };
+        assert_eq!(status_display_newline(&quiet, &report(0)), "");
+        let jobs = EmergeOptions {
+            jobs: Some(2),
+            ..EmergeOptions::default()
+        };
+        assert_eq!(status_display_newline(&jobs, &report(0)), "");
+        assert_eq!(
+            status_display_newline(&EmergeOptions::default(), &report(0)),
+            ""
+        );
+    }
+}
+
+#[cfg(test)]
 mod backtracker_tests {
-    use super::{BacktrackMask, BacktrackNode, Backtracker, MaskInfo, RuntimeMask};
+    use super::{BacktrackMask, BacktrackNode, Backtracker, MaskInfo, NodeConfig, RuntimeMask};
     use crate::depgraph::{ArgumentParent, ConflictParent, PackageInstance, UseChanges};
 
     fn ebuild(cpv: &str) -> RuntimeMask {
@@ -16793,7 +17018,7 @@ mod backtracker_tests {
             use_changes: UseChanges::new(),
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
-            circular_dependency: crate::depgraph::CircularDependency::new(),
+            config: NodeConfig::default(),
         }
     }
 
@@ -16807,15 +17032,21 @@ mod backtracker_tests {
         let second = missing("app-misc/beta-2", "app-misc/lost");
         let a_then_b = root().with_mask(first.clone()).with_mask(second.clone());
         let b_then_a = root().with_mask(second).with_mask(first);
-        backtracker.add(a_then_b);
-        backtracker.add(b_then_a);
+        backtracker.add(a_then_b, true);
+        backtracker.add(b_then_a, true);
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_none());
 
         // Different mask info is a different parameter.
         let mut backtracker = Backtracker::new(root(), 10);
-        backtracker.add(root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
-        backtracker.add(root().with_mask(missing("app-misc/alpha-2", "app-misc/other")));
+        backtracker.add(
+            root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
+        backtracker.add(
+            root().with_mask(missing("app-misc/alpha-2", "app-misc/other")),
+            true,
+        );
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_some());
 
@@ -16826,8 +17057,14 @@ mod backtracker_tests {
             "app-misc/beta-1".to_string(),
             [("flag".to_string(), true)].into(),
         );
-        backtracker.add(root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
-        backtracker.add(with_use.with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
+        backtracker.add(
+            root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
+        backtracker.add(
+            with_use.with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_some());
 
@@ -16840,19 +17077,46 @@ mod backtracker_tests {
         let mut backtracker = Backtracker::new(root(), 10);
         let mut with_cycle = root();
         with_cycle
+            .config
             .circular_dependency
             .insert(node("app-misc/a-1"), [node("app-misc/x-1")].into());
-        backtracker.add(root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
+        backtracker.add(
+            root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
         backtracker.add(
             with_cycle
                 .clone()
                 .with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
         );
         // The same cycle reached again is the same parameter.
-        backtracker.add(with_cycle.with_mask(missing("app-misc/alpha-2", "app-misc/gone")));
+        backtracker.add(
+            with_cycle.with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_none());
+
+        // And different slot_operator_replace_installed parameters
+        // (backtracking.py:73-74).
+        let mut backtracker = Backtracker::new(root(), 10);
+        let mut with_replace = root();
+        with_replace
+            .config
+            .slot_operator_replace_installed
+            .insert("app-misc/a:0".to_string());
+        backtracker.add(
+            root().with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
+        backtracker.add(
+            with_replace.with_mask(missing("app-misc/alpha-2", "app-misc/gone")),
+            true,
+        );
+        assert!(backtracker.get().is_some());
+        assert!(backtracker.get().is_some());
     }
 
     /// "slot conflict" info is a set of (parent, atom) pairs: its order does
@@ -16874,8 +17138,8 @@ mod backtracker_tests {
             ),
             (package("app-misc/top-1"), "=app-misc/mid-2"),
         ];
-        backtracker.add(root().with_mask(conflict("app-misc/mid-1", &one)));
-        backtracker.add(root().with_mask(conflict("app-misc/mid-1", &other)));
+        backtracker.add(root().with_mask(conflict("app-misc/mid-1", &one)), true);
+        backtracker.add(root().with_mask(conflict("app-misc/mid-1", &other)), true);
         assert!(backtracker.get().is_some());
         assert!(backtracker.get().is_none());
     }
@@ -16888,6 +17152,7 @@ mod backtracker_tests {
             root()
                 .with_mask(missing("app-misc/alpha-2", "app-misc/gone"))
                 .with_mask(missing("app-misc/beta-2", "app-misc/lost")),
+            true,
         );
         assert!(backtracker.get().is_none());
     }
