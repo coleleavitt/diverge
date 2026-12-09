@@ -8,6 +8,7 @@
 //! - `research/portage/lib/portage/news.py`
 //! - `research/portage/lib/portage/tests/news/test_NewsItem.py`
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -186,8 +187,18 @@ impl NewsItem {
 
     /// Restrictions of one type are ORed, while distinct types are ANDed.
     pub fn is_relevant(&self, env: &NewsEnvironment) -> bool {
+        self.is_relevant_with(env, &OnceCell::new())
+    }
+
+    /// [`Self::is_relevant`], with `installed` holding (or receiving) the
+    /// installed packages' match candidates, which every item reads alike.
+    fn is_relevant_with(
+        &self,
+        env: &NewsEnvironment,
+        installed: &OnceCell<Vec<Candidate>>,
+    ) -> bool {
         self.valid
-            && (self.display_if_installed.is_empty() || self.installed_matches(env))
+            && (self.display_if_installed.is_empty() || self.installed_matches(env, installed))
             && (self.display_if_keyword.is_empty()
                 || self.display_if_keyword.contains(&env.keyword))
             && (self.display_if_profile.is_empty()
@@ -196,21 +207,26 @@ impl NewsItem {
                 }))
     }
 
-    fn installed_matches(&self, env: &NewsEnvironment) -> bool {
+    fn installed_matches(
+        &self,
+        env: &NewsEnvironment,
+        installed: &OnceCell<Vec<Candidate>>,
+    ) -> bool {
         self.display_if_installed.iter().any(|atom| {
             let Ok(atom) = Atom::parse_with_options(atom, NEWS_ATOM_OPTIONS) else {
                 return false;
             };
-            let candidates = env
-                .installed
-                .iter()
-                .map(|cpv| {
-                    Candidate::from_atom_str(cpv)
-                        .or_else(|_| Candidate::from_atom_str(&format!("={cpv}")))
-                        .unwrap_or_else(|_| Candidate::new(cpv))
-                })
-                .collect::<Vec<_>>();
-            !match_from_list(&atom, &candidates).is_empty()
+            let candidates = installed.get_or_init(|| {
+                env.installed
+                    .iter()
+                    .map(|cpv| {
+                        Candidate::from_atom_str(cpv)
+                            .or_else(|_| Candidate::from_atom_str(&format!("={cpv}")))
+                            .unwrap_or_else(|_| Candidate::new(cpv))
+                    })
+                    .collect()
+            });
+            !match_from_list(&atom, candidates).is_empty()
         })
     }
 }
@@ -344,11 +360,12 @@ impl NewsManager {
 
         unread.entries.retain(|name| discovery.live.contains(name));
         skip.entries.retain(|name| discovery.live.contains(name));
+        let installed = OnceCell::new();
         for discovered in &discovery.items {
             if skip.entries.contains(&discovered.id.name) {
                 continue;
             }
-            if discovered.item.is_relevant(env) {
+            if discovered.item.is_relevant_with(env, &installed) {
                 unread.entries.insert(discovered.id.name.clone());
                 skip.entries.insert(discovered.id.name.clone());
             }

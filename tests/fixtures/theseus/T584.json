@@ -1,0 +1,45 @@
+[
+  {
+    "thread": "T584",
+    "root_cause": "Ebuilds with a build-id dependency atom (=cat/pkg-1-2) or a SLOT with non-ASCII word characters were accepted by the port, while Portage's Atom.__init__ refuses build ids when an EAPI is given and _get_slot_re is compiled with re.ASCII, so emerge masks the package as invalid.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "=dev-libs/b-1-2"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T584",
+    "root_cause": "Ebuilds with a build-id dependency atom (=cat/pkg-1-2) or a SLOT with non-ASCII word characters were accepted by the port, while Portage's Atom.__init__ refuses build ids when an EAPI is given and _get_slot_re is compiled with re.ASCII, so emerge masks the package as invalid.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "SLOT": "é"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-pv",
+        "dev-libs/a"
+      ]
+    }
+  }
+]

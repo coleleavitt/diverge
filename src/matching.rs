@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use crate::atom::{Atom, Operator};
 use crate::dep::DepError;
-use crate::version::{split_cpv, vercmp};
+use crate::version::{split_cpv_str, vercmp};
 
 /// A concrete package a request can match against: a `category/package-version`
 /// plus optional slot/sub-slot, repository, enabled USE flags, and the set of
@@ -110,12 +110,12 @@ impl Candidate {
         self
     }
 
-    fn cp(&self) -> String {
-        split_cpv(&self.cpv).0
+    fn cp(&self) -> &str {
+        split_cpv_str(&self.cpv).0
     }
 
-    fn version(&self) -> Option<String> {
-        split_cpv(&self.cpv).1
+    fn version(&self) -> Option<&str> {
+        split_cpv_str(&self.cpv).1
     }
 
     fn is_valid_flag(&self, flag: &str) -> bool {
@@ -189,7 +189,7 @@ fn glob_matches(atom_cp: &str, atom_version: &str, candidate: &Candidate) -> boo
         return false;
     };
     let target = normalized_cpv(atom_cp, atom_version);
-    let actual = normalized_cpv(&candidate.cp(), &cand_version);
+    let actual = normalized_cpv(candidate.cp(), cand_version);
     if !actual.starts_with(&target) {
         return false;
     }
@@ -206,11 +206,11 @@ fn glob_matches(atom_cp: &str, atom_version: &str, candidate: &Candidate) -> boo
 }
 
 fn cpv_equal(left: &str, right: &str) -> bool {
-    let (left_cp, left_ver) = split_cpv(left);
-    let (right_cp, right_ver) = split_cpv(right);
+    let (left_cp, left_ver) = split_cpv_str(left);
+    let (right_cp, right_ver) = split_cpv_str(right);
     left_cp == right_cp
         && match (left_ver, right_ver) {
-            (Some(l), Some(r)) => vercmp(&l, &r) == Ordering::Equal,
+            (Some(l), Some(r)) => vercmp(l, r) == Ordering::Equal,
             (None, None) => true,
             _ => false,
         }
@@ -263,13 +263,13 @@ fn operator_matches(atom: &Atom, atom_cp: &str, candidate: &Candidate) -> bool {
             candidate.cp() == atom_cp
                 && candidate
                     .version()
-                    .is_some_and(|version| version_only(&version) == want)
+                    .is_some_and(|version| version_only(version) == want)
         }
         Some(op) => {
             candidate.cp() == atom_cp
                 && candidate
                     .version()
-                    .is_some_and(|version| ordering_keeps(op, vercmp(&version, want)))
+                    .is_some_and(|version| ordering_keeps(op, vercmp(version, want)))
         }
     }
 }
@@ -469,7 +469,7 @@ fn closer_ordering_atom<'a>(
         return best;
     };
     let this_version = atom.version.clone().unwrap_or_default();
-    if vercmp(&this_version, &cand_version) == Ordering::Equal {
+    if vercmp(&this_version, cand_version) == Ordering::Equal {
         return Some(atom);
     }
     best

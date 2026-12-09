@@ -38,5 +38,10 @@
     "pattern": "(order|iteration)\\s+(varies|may vary|can vary|could vary|might vary)\\s+between\\s+legacy\\s+runs",
     "paths": "src/",
     "message": "Legacy's set/dict order does not vary between runs: the harness fixes PYTHONHASHSEED=0 and uses one case tree path for both sides. Derive the order from the cited code with src/pyset.rs (Package/Blocker _hash_key with the real EROOT) and pin it in a test."
+  },
+  {
+    "pattern": "[Kk]nown approximation",
+    "paths": "src/",
+    "message": "An approximation of cited Portage code is not allowed. Port the branch as written, or quote the exact lines that keep it from running."
   }
 ]

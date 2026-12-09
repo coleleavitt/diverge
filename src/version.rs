@@ -480,24 +480,38 @@ fn compare_suffixes(left: &[Suffix], right: &[Suffix]) -> Ordering {
 /// intentionally rejected here; see `atom.rs` for the wildcard-aware variant
 /// used during atom parsing.
 pub fn is_version(input: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let without_revision = match input.rsplit_once("-r") {
-        Some((base, rev)) if digits(rev) => base,
-        _ => input,
-    };
-    let mut parts = without_revision.split('_');
-    let base = parts.next().unwrap_or_default();
-    let base = match base.as_bytes().last() {
-        Some(b) if b.is_ascii_lowercase() => &base[..base.len() - 1],
-        _ => base,
-    };
-    base.split('.').all(digits)
-        && parts.all(|token| {
-            ["alpha", "beta", "pre", "rc", "p"].iter().any(|name| {
-                token
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
-            })
+    let bytes = input.as_bytes();
+    let all_digits = |part: &[u8]| part.iter().all(u8::is_ascii_digit);
+    // A trailing `-r<digits>` revision (the last `-r`).
+    let mut end = bytes.len();
+    if let Some(revision) = input.rfind("-r")
+        && revision + 2 < bytes.len()
+        && all_digits(&bytes[revision + 2..])
+    {
+        end = revision;
+    }
+    let body = &bytes[..end];
+    // The base runs to the first `_`; one trailing lowercase letter is
+    // the version letter.
+    let base_end = body.iter().position(|b| *b == b'_').unwrap_or(body.len());
+    let mut base = &body[..base_end];
+    if base.last().is_some_and(u8::is_ascii_lowercase) {
+        base = &base[..base.len() - 1];
+    }
+    if !base
+        .split(|b| *b == b'.')
+        .all(|number| !number.is_empty() && all_digits(number))
+    {
+        return false;
+    }
+    // Each `_`-separated suffix: a known name, then digits.
+    body[base_end..]
+        .split(|b| *b == b'_')
+        .skip(1)
+        .all(|suffix| {
+            [&b"alpha"[..], b"beta", b"pre", b"rc", b"p"]
+                .iter()
+                .any(|name| suffix.strip_prefix(*name).is_some_and(all_digits))
         })
 }
 
@@ -540,4 +554,72 @@ pub fn cpv_cmp(left: &str, right: &str) -> Ordering {
 /// Sorts cpv strings in place using [`cpv_cmp`].
 pub fn sort_cpvs(values: &mut [String]) {
     values.sort_by(|left, right| cpv_cmp(left, right));
+}
+
+#[cfg(test)]
+mod is_version_tests {
+    use super::is_version;
+
+    /// The `ver_regexp` check as a straightforward string scan, which the
+    /// byte scanner of [`is_version`] must agree with on every input.
+    fn reference(input: &str) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let without_revision = match input.rsplit_once("-r") {
+            Some((base, rev)) if digits(rev) => base,
+            _ => input,
+        };
+        let mut parts = without_revision.split('_');
+        let base = parts.next().unwrap_or_default();
+        let base = match base.as_bytes().last() {
+            Some(b) if b.is_ascii_lowercase() => &base[..base.len() - 1],
+            _ => base,
+        };
+        base.split('.').all(digits)
+            && parts.all(|token| {
+                ["alpha", "beta", "pre", "rc", "p"].iter().any(|name| {
+                    token
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+    }
+
+    // portage/versions.py ver_regexp:
+    // `(\d+)((\.\d+)*)([a-z]?)((_(pre|p|beta|alpha|rc)\d*)*)(-r(\d+))?`.
+    #[test]
+    fn byte_scan_matches_ver_regexp_scan() {
+        let pieces = [
+            "1", "02", ".", "_", "-", "-r", "r", "a", "z", "p", "pre", "rc", "alpha", "beta", "x",
+            "é", "",
+        ];
+        let mut checked = 0;
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    for d in pieces {
+                        for e in pieces {
+                            let input = format!("{a}{b}{c}{d}{e}");
+                            assert_eq!(is_version(&input), reference(&input), "{input:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 17usize.pow(5));
+        for version in [
+            "1.0",
+            "1.0a_pre2_p-r10",
+            "2_rc",
+            "3b",
+            "1.2.3_alpha1_beta_p3-r1",
+        ] {
+            assert!(is_version(version), "{version}");
+        }
+        for version in [
+            "", "a", "1.", ".1", "1ab", "1_", "1-r", "1_x", "1-r1-r", "1.0-rr1",
+        ] {
+            assert!(!is_version(version), "{version}");
+        }
+    }
 }
