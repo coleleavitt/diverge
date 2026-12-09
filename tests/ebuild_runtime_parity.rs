@@ -2417,6 +2417,84 @@ fn builtin_qa_rejects_world_writable_setid_files() {
     assert!(log.contains("setid and world writable"), "{log}");
 }
 
+/// bin/install-qa-check.d/05prefix (install_qa_check_prefix): with an EPREFIX,
+/// files in ${D} outside ${ED} (and ${ED}${EPREFIX} double-prefix files) abort
+/// the install; files under ${ED} pass; EAPIs without prefix variables run it
+/// with `EPREFIX= ED=${D}` (misc-functions.sh:79-81), so it returns at once.
+#[test]
+fn builtin_qa_rejects_files_outside_the_prefix() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let run = |eapi: &str, body: &str| {
+        let (dir, mut context) = ebuild_fixture(body, eapi, &[]);
+        context.eprefix = "/prefix".to_string();
+        let mut env = context.environment(Phase::SrcInstall);
+        env.insert("FEATURES".to_string(), "nostrip".to_string());
+        let outcome = EbuildSpawner::new().run_phase(Phase::SrcInstall, &env);
+        let mut log = std::fs::read_to_string(context.dirs.temp_dir.join("src_install.log"))
+            .unwrap_or_default();
+        if let Some(phase) =
+            diverge::executor::ebuild_sh::failed_post_phase(&context.dirs.build_dir)
+        {
+            log.push_str(&format!("post phase failed: {phase}\n"));
+        }
+        (dir, outcome.success, log)
+    };
+    let outside = r#"src_install() {
+    mkdir -p "${D}/usr/share/c"
+    echo c > "${D}/usr/share/c/f"
+}
+"#;
+
+    let (_dir, success, log) = run("7", outside);
+    assert!(!success, "{log}");
+    assert!(
+        log.contains(
+            " * QA Notice: the following files are outside of the prefix:\n * /usr\n * /usr/share\n * /usr/share/c\n * /usr/share/c/f\n"
+        ),
+        "{log}"
+    );
+    // die inside the check reports misc-functions.sh's frames
+    // (misc-functions.sh:757 runs install_qa_check, :129 sources the check)
+    // and the check's own line, without a phase (EBUILD_PHASE is unset).
+    assert!(
+        log.contains(
+            " * ERROR: cat/pkg-1:: failed:\n *   Aborting due to QA concerns: there are files installed outside the prefix\n * \n * Call stack:\n *   misc-functions.sh, line 757:  Called install_qa_check\n *   misc-functions.sh, line 129:  Called source 'install_symlink_html_docs'\n *            05prefix, line 114:  Called install_qa_check_prefix\n *            05prefix, line  29:  Called die\n * The specific snippet of code:\n *   \t\t\tdie \"Aborting due to QA concerns: there are files installed outside the prefix\"\n"
+        ),
+        "{log}"
+    );
+    assert!(log.ends_with("post phase failed: install\n"), "{log}");
+
+    let (_dir, success, log) = run(
+        "7",
+        r#"src_install() {
+    mkdir -p "${ED}/usr/share/c"
+    echo c > "${ED}/usr/share/c/f"
+}
+"#,
+    );
+    assert!(success, "{log}");
+    assert!(!log.contains("QA Notice"), "{log}");
+    assert!(!log.contains("post phase failed"), "{log}");
+
+    let (_dir, success, log) = run(
+        "7",
+        r#"src_install() {
+    mkdir -p "${ED}${EPREFIX}/usr"
+}
+"#,
+    );
+    assert!(!success, "{log}");
+    assert!(
+        log.contains("Aborting due to QA concerns: double prefix files installed"),
+        "{log}"
+    );
+
+    let (_dir, success, log) = run("2", outside);
+    assert!(success, "{log}");
+    assert!(!log.contains("outside of the prefix"), "{log}");
+}
+
 /// __dyn_install (phase-functions.sh:640-648): without ${S}, EAPI 4+ enters
 /// ${WORKDIR} only when nothing is unpacked and no src phase up to install is
 /// defined (DEFINED_PHASES, __has_phase_defined_up_to :428-436); an ebuild

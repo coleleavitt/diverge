@@ -197,6 +197,10 @@ pub struct MergeReport {
     /// phases write to emerge's stdout as they run (SpawnProcess with
     /// PORTAGE_BACKGROUND unset copies the output to stdout and the log).
     pub console: BTreeMap<String, PackageConsole>,
+    /// The post phases (e.g. "install") whose commands failed, in the order
+    /// the builds failed; each was reported on stderr as
+    /// `!!! post <phase> failed; exiting.` (EbuildPhase._post_phase_exit).
+    pub failed_post_phases: Vec<String>,
 }
 
 /// One package's phase output as a foreground emerge shows it.
@@ -5965,6 +5969,13 @@ impl Session {
             }) => render_dropped_resume_tasks(self, dropped),
             _ => String::new(),
         };
+        // EbuildPhase._post_phase_exit's writemsg (EbuildPhase.py:485), as
+        // each build fails.
+        if let Ok(report) = &result {
+            for phase in &report.failed_post_phases {
+                stderr.push_str(&format!("!!! post {phase} failed; exiting.\n"));
+            }
+        }
         let failed = result
             .as_ref()
             .map_or(true, |report| report.failed.is_some());
@@ -9275,6 +9286,14 @@ impl Session {
         cpv: &str,
         plan: &dyn crate::executor::scheduler::PackagePlan,
     ) {
+        // EbuildPhase._post_phase_exit (EbuildPhase.py:484-487) writes
+        // "!!! post <phase> failed; exiting." when the phase's post-phase
+        // commands fail, before the build's failure is handled.
+        if let Some(phase) =
+            crate::executor::ebuild_sh::failed_post_phase(&plan.phase_context(cpv).dirs.build_dir)
+        {
+            report.failed_post_phases.push(phase);
+        }
         let environment = self.failed_package_environment(request, cpv, plan);
         record_failed_package(
             report,
