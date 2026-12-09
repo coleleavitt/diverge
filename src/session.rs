@@ -483,6 +483,9 @@ struct SessionResolveOutcome {
     /// The packages this failed run's graph held
     /// (`ResolvePlanOutcome::graph_packages`).
     graph_packages: Vec<crate::depgraph::GraphPackage>,
+    /// The dep chain of each USE-changed package in this run's graph
+    /// (`ResolvePlanOutcome::use_change_chains`).
+    use_change_chains: BTreeMap<String, crate::depgraph::MissingChain>,
     /// The tasks and unsolvable blockers of a run that failed on blockers
     /// (`ResolvePlanOutcome::blocked`).
     blocked: Option<crate::depgraph::BlockedSerialization>,
@@ -1614,6 +1617,7 @@ impl Session {
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                     graph_packages: Vec::new(),
+                    use_change_chains: BTreeMap::new(),
                     blocked: None,
                 };
             }
@@ -1654,6 +1658,7 @@ impl Session {
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                     graph_packages: Vec::new(),
+                    use_change_chains: BTreeMap::new(),
                     blocked: None,
                 };
             }
@@ -1768,6 +1773,7 @@ impl Session {
         let slot_conflict = resolved.slot_conflict.clone();
         let conflict_graph = resolved.conflict_graph.clone();
         let graph_packages = resolved.graph_packages.clone();
+        let use_change_chains = resolved.use_change_chains.clone();
         let blocked = resolved.blocked.clone();
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
@@ -1864,6 +1870,7 @@ impl Session {
             slot_conflict,
             conflict_graph,
             graph_packages,
+            use_change_chains,
             blocked,
         }
     }
@@ -13042,15 +13049,23 @@ fn render_use_change_streams(
     let resolver = Resolver::new(&available, &installed, params.clone());
     for change in changes {
         let mut comment = Vec::new();
+        // _display_autounmask reads the chain from the graph it displays
+        // (`_get_dep_chain_as_comment(pkg, unsatisfied_dependency=True)`,
+        // depgraph.py:10950-10952), not from the run that recorded the
+        // change; the recorded one stands in when the walk met a SetArg.
+        let chain = resolved
+            .use_change_chains
+            .get(&change.cpv)
+            .unwrap_or(&change.chain);
         // _get_dep_chain(pkg): every node is a parent, named through
         // `patom.unevaluated_atom`.
-        for parent in &change.chain.parents {
+        for parent in &chain.parents {
             comment.push(format!(
                 "required by {}",
                 dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated, false)
             ));
         }
-        if let Some(target) = &change.chain.target {
+        if let Some(target) = &chain.target {
             comment.push(format!("required by {target} (argument)"));
         }
         problems.push_str(&format!("# {}\n", comment.join("\n# ")));

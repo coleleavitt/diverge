@@ -1,0 +1,81 @@
+[
+  {
+    "thread": "T1007",
+    "root_cause": "When several parents need the same autounmask USE change, Portage's _display_autounmask builds the '# required by' chain from the displayed graph's _parent_atoms (_get_dep_chain(pkg, unsatisfied_dependency=True), depgraph.py:6272-6470: drop atoms the package already matches, best_match_to_list over the remaining atoms, last parent of that atom unless an initial argument comes first), while the port printed the path of the first dependency that failed in the run that recorded the change, so it named a different (often shorter) parent chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "IUSE": "bar",
+          "RDEPEND": "dev-libs/b[foo] dev-libs/c[foo]"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "foo",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/b[foo]"
+        }
+      },
+      "installed": {
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "USE=\"bar\""
+        ],
+        "package.accept_keywords": [
+          "dev-libs/b"
+        ]
+      },
+      "args": [
+        "-pvt",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T1007",
+    "root_cause": "When several parents need the same autounmask USE change, Portage's _display_autounmask builds the '# required by' chain from the displayed graph's _parent_atoms (_get_dep_chain(pkg, unsatisfied_dependency=True), depgraph.py:6272-6470: drop atoms the package already matches, best_match_to_list over the remaining atoms, last parent of that atom unless an initial argument comes first), while the port printed the path of the first dependency that failed in the run that recorded the change, so it named a different (often shorter) parent chain.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[foo] dev-libs/c dev-libs/d"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": ">=dev-libs/b-1[foo]"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7",
+          "RDEPEND": "=dev-libs/b-1"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "app-misc/a"
+      ]
+    }
+  }
+]

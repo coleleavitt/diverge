@@ -1846,6 +1846,11 @@ pub struct ResolvePlanOutcome {
     /// (parent, atom) pairs and whether their dependencies were added. A USE
     /// change the session records for one of them is a [`LateUseChange`].
     pub graph_packages: Vec<GraphPackage>,
+    /// The `_get_dep_chain(pkg, unsatisfied_dependency=True)` chain of each
+    /// package with an autounmask USE change in this run's graph, which
+    /// `_display_autounmask` prints above its package.use line
+    /// (see [`GraphBuilder::use_change_chain`]).
+    pub use_change_chains: BTreeMap<String, MissingChain>,
     /// For a failure on unsolvable blockers: the tasks `_serialize_tasks`
     /// cached and the blockers `display_problems` shows.
     pub blocked: Option<BlockedSerialization>,
@@ -2076,6 +2081,7 @@ impl ResolvePlanOutcome {
             conflict_graph: None,
             trigger_reinstall_steps: 0,
             graph_packages: Vec::new(),
+            use_change_chains: BTreeMap::new(),
             blocked: None,
         }
     }
@@ -2103,6 +2109,7 @@ impl ResolvePlanOutcome {
             conflict_graph: None,
             trigger_reinstall_steps: 0,
             graph_packages: Vec::new(),
+            use_change_chains: BTreeMap::new(),
             blocked: None,
         }
     }
@@ -2142,6 +2149,7 @@ impl ResolvePlanOutcome {
         self.conflict_graph.clone_from(&trace.conflict_graph);
         self.selected_before_failure.clone_from(&trace.selected);
         self.use_changes_recorded = trace.all_use_changes();
+        self.use_change_chains.clone_from(&trace.use_change_chains);
         self.graph_packages = trace
             .tracker
             .all_parent_atoms()
@@ -2861,6 +2869,9 @@ struct VersionChoice {
 
 #[derive(Debug, Clone, Default)]
 struct SearchTrace {
+    /// `GraphBuilder::record_use_change_chains`: the dep chains
+    /// `_display_autounmask` prints for this pass's USE changes.
+    use_change_chains: BTreeMap<String, MissingChain>,
     choices: Vec<ChoicePoint>,
     versions: Vec<VersionChoice>,
     forced_rebuild_missing: bool,
@@ -3169,6 +3180,7 @@ enum PassResult {
         GraphInstalled,
         DisplayGraph,
         Vec<String>,
+        BTreeMap<String, MissingChain>,
     ),
     /// A cp+slot had conflicting selections and needs a narrower pin.
     Conflict {
@@ -6261,7 +6273,7 @@ impl<'a> Resolver<'a> {
                 merge_use_changes(&mut carried_use_changes, &recorded);
             }
             match result {
-                PassResult::Resolved(_, _, _, trigger_reinstalls)
+                PassResult::Resolved(_, _, _, trigger_reinstalls, _)
                     if !trigger_reinstalls.is_empty()
                         && self.params.allow_backtracking
                         && attempt < self.params.backtrack_limit =>
@@ -6272,9 +6284,16 @@ impl<'a> Resolver<'a> {
                     replace_installed.extend(trigger_reinstalls);
                     trigger_reinstall_steps += 1;
                 }
-                PassResult::Resolved(plan, graph_installed, display_graph, _) => {
+                PassResult::Resolved(
+                    plan,
+                    graph_installed,
+                    display_graph,
+                    _,
+                    use_change_chains,
+                ) => {
                     let mut outcome = ResolvePlanOutcome::success(plan);
                     outcome.display_graph = display_graph;
+                    outcome.use_change_chains = use_change_chains;
                     outcome.trigger_reinstall_steps = trigger_reinstall_steps;
                     outcome.masked_installed = self.masked_installed(&graph_installed.main);
                     outcome.masked_installed_complete =
@@ -7093,6 +7112,7 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        builder.record_use_change_chains();
         let mut trace = builder.trace.clone();
         let graph_installed = builder.graph_installed_packages();
         // Only display() under --tree reads it.
@@ -7107,6 +7127,7 @@ impl<'a> Resolver<'a> {
                 graph_installed,
                 display_graph,
                 trace.trigger_reinstalls,
+                trace.use_change_chains,
             ),
             Err((failure, mut blocked)) => {
                 if let Some(blocked) = &mut blocked {
@@ -9083,7 +9104,270 @@ impl GraphBuilder<'_> {
     /// (`record_conflict_graph`).
     fn take_trace(&mut self, processed: bool) -> SearchTrace {
         self.record_conflict_graph(processed);
+        self.record_use_change_chains();
         std::mem::take(&mut self.trace)
+    }
+
+    /// `_parent_atoms[pkg]`: the pairs the tracker recorded, plus the
+    /// `_iter_atoms_for_pkg` argument pairs `_add_pkg` records on every call
+    /// (`_emerge/depgraph.py:3789-3793`).
+    fn parent_atoms_with_arguments(
+        &self,
+        package: &PackageInstance,
+    ) -> Vec<crate::slot_conflict::ParentAtom> {
+        let mut entries = self.trace.tracker.parent_atoms(package).to_vec();
+        for (argument_atom, argument) in self.argument_parents_for(package) {
+            let parent = ConflictParent::Argument(argument);
+            if !entries
+                .iter()
+                .any(|entry| entry.parent == parent && entry.atom == argument_atom)
+            {
+                entries.push(crate::slot_conflict::ParentAtom {
+                    parent,
+                    atom: argument_atom.clone(),
+                    unevaluated: argument_atom,
+                });
+            }
+        }
+        entries
+    }
+
+    /// `_parent_atoms[pkg]` in the order Python iterates the set: hashed as
+    /// `(parent, atom)` tuples (`Package._hash_key`, `DependencyArg.__hash__`
+    /// and the atom string), added in the order `_add_parent_atom` met them.
+    fn parent_atom_set_order(
+        &self,
+        package: &PackageInstance,
+    ) -> Vec<crate::slot_conflict::ParentAtom> {
+        let eroot = self.resolver.params.eroot.as_str();
+        let package_hash = |package: &PackageInstance| {
+            let db = if package.installed {
+                self.resolver.installed
+            } else {
+                self.resolver.available
+            };
+            let metadata = db.metadata(&package.cpv);
+            crate::slot_conflict::package_hash(
+                eroot,
+                package,
+                !package.installed && metadata.is_some_and(PackageMetadata::is_binary),
+                metadata
+                    .and_then(|metadata| metadata.repo.as_deref())
+                    .unwrap_or_default(),
+            )
+        };
+        let mut set = crate::pyset::PySet::new();
+        for entry in self.parent_atoms_with_arguments(package) {
+            let hash = crate::pyset::tuple_hash(&[
+                crate::slot_conflict::parent_hash(eroot, &entry.parent, &package_hash),
+                crate::pyset::str_hash(&entry.atom.to_string()),
+            ]);
+            set.add(hash, entry);
+        }
+        set.iter().cloned().collect()
+    }
+
+    /// Records, for every package this run's graph holds with an autounmask
+    /// USE change, the chain `_display_autounmask` prints above its
+    /// package.use line (`_get_dep_chain_as_comment(pkg,
+    /// unsatisfied_dependency=True)`, `_emerge/depgraph.py:10950-10952`),
+    /// read from this run's `_parent_atoms` and digraph like Portage's.
+    fn record_use_change_chains(&mut self) {
+        let mut chains = BTreeMap::new();
+        for cpv in self.resolver.params.use_overrides.keys() {
+            let start = PackageInstance {
+                cpv: cpv.clone(),
+                installed: false,
+            };
+            // `if pkg in self._dynamic_config.digraph` (:10931).
+            if !self.trace.tracker.contains(&start) {
+                continue;
+            }
+            if let Some(chain) = self.use_change_chain(&start) {
+                chains.insert(cpv.clone(), chain);
+            }
+        }
+        self.trace.use_change_chains = chains;
+    }
+
+    /// `depgraph._get_dep_chain(start_node, unsatisfied_dependency=True)`
+    /// (`_emerge/depgraph.py:6272-6470`; target_atom is None, so the start
+    /// node itself is not listed). `digraph.parent_nodes(node)` is the order
+    /// `_add_pkg` first added each parent's edge, which it does together
+    /// with `_add_parent_atom` (:3784-3793), so the parents are read from
+    /// `_parent_atoms` in the order the pairs were recorded.
+    ///
+    /// None when the walk reaches a SetArg: `str(node)` and
+    /// `graph.parent_nodes(node)` of a SetArg (:6365-6370, :6462-6467) depend
+    /// on the nested set arguments `_expand_set_args` adds to the digraph
+    /// (:3320-3362), which this graph does not hold; the caller keeps the
+    /// chain of the run that recorded the change.
+    fn use_change_chain(&self, start: &PackageInstance) -> Option<MissingChain> {
+        #[derive(Clone, PartialEq)]
+        enum Node {
+            Package(PackageInstance),
+            Argument(ArgumentParent),
+        }
+        let node_of = |parent: &ConflictParent| match parent {
+            ConflictParent::Package(package) => Node::Package(package.clone()),
+            ConflictParent::Argument(argument) => Node::Argument(argument.clone()),
+        };
+        // `patom.match(start_node)`: the start node's own USE, without the
+        // autounmask change `_pkg_use_enabled` reports.
+        let matches_start = |entry: &crate::slot_conflict::ParentAtom| {
+            self.resolver
+                .parent_atom_matches(entry, &start.cpv, start.installed)
+        };
+        let start_set = self.parent_atom_set_order(start);
+        let mut chain = MissingChain::default();
+        let mut traversed: Vec<Node> = vec![Node::Package(start.clone())];
+        let mut node = Some(Node::Package(start.clone()));
+        let mut child = Node::Package(start.clone());
+
+        // start_node_parent_atoms (:6327-6333): a dict keyed by atom (equal
+        // atom strings share a key), each with its parents in set order.
+        let mut start_node_parent_atoms: Vec<(Atom, Vec<ConflictParent>)> = Vec::new();
+        for entry in start_set.iter().filter(|entry| !matches_start(entry)) {
+            match start_node_parent_atoms
+                .iter_mut()
+                .find(|(atom, _)| atom.to_string() == entry.atom.to_string())
+            {
+                Some((_, parents)) => parents.push(entry.parent.clone()),
+                None => {
+                    start_node_parent_atoms.push((entry.atom.clone(), vec![entry.parent.clone()]))
+                }
+            }
+        }
+        if !start_node_parent_atoms.is_empty() {
+            // Every `_parent_atoms` atom here is a package atom
+            // (`x.package`), so the SONAME filter (:6340-6345) keeps them
+            // all, and best_match_to_list picks the key (:6346-6347).
+            // `node.cpv` is a _pkg_str without `use`, so match_from_list
+            // skips the atoms' USE deps (portage/dep/__init__.py:3207-3211).
+            let metadata = self.resolver.available.metadata(&start.cpv);
+            let candidate = crate::matching::Candidate {
+                cpv: start.cpv.clone(),
+                slot: metadata.and_then(|metadata| metadata.slot.clone()),
+                sub_slot: metadata.and_then(|metadata| metadata.sub_slot.clone()),
+                repo: metadata.and_then(|metadata| metadata.repo.clone()),
+                use_enabled: BTreeSet::new(),
+                iuse: BTreeSet::new(),
+            };
+            let keys: Vec<Atom> = start_node_parent_atoms
+                .iter()
+                .map(|(atom, _)| atom.without_use())
+                .collect();
+            let best = crate::matching::best_match_to_list(&candidate, &keys)
+                .and_then(|best| keys.iter().position(|key| std::ptr::eq(key, best)))?;
+            child = Node::Package(start.clone());
+            // :6352-6356: the last parent, unless an initial argument comes
+            // first. A command-line AtomArg (greedy slot atoms included) is
+            // in `_initial_arg_list`.
+            for parent in &start_node_parent_atoms[best].1 {
+                node = Some(node_of(parent));
+                if matches!(parent, ConflictParent::Argument(ArgumentParent::Atom(_))) {
+                    break;
+                }
+            }
+        }
+
+        let mut atom: Option<crate::slot_conflict::ParentAtom> = None;
+        while let Some(current) = node.take() {
+            traversed.push(current.clone());
+            match &current {
+                Node::Package(package) => {
+                    // :6361-6363.
+                    if !self.trace.tracker.contains(package) {
+                        break;
+                    }
+                    if package != start {
+                        // :6373-6383: the first pair of `all_parents[child]`
+                        // from this parent (the atom of the previous node
+                        // stays when there is none).
+                        if let Node::Package(child_package) = &child {
+                            for entry in self.parent_atom_set_order(child_package) {
+                                if entry.parent != ConflictParent::Package(package.clone()) {
+                                    continue;
+                                }
+                                if child_package == start && matches_start(&entry) {
+                                    continue;
+                                }
+                                atom = Some(entry);
+                                break;
+                            }
+                        }
+                        let entry = atom.as_ref()?;
+                        chain.parents.push(ChainParent {
+                            cpv: package.cpv.clone(),
+                            atom: atom_to_request(&entry.atom),
+                            unevaluated: atom_to_request(&entry.unevaluated),
+                        });
+                    }
+                }
+                Node::Argument(ArgumentParent::Atom(argument)) => {
+                    // :6365-6370: an AtomArg has no parent nodes.
+                    chain.target = Some(argument.clone());
+                }
+                Node::Argument(ArgumentParent::Set(_)) => return None,
+            }
+            child = current.clone();
+            let Node::Package(package) = &current else {
+                // An AtomArg has no parents to walk (:6437).
+                break;
+            };
+            let mut selected_parent = None;
+            let mut parent_arg = None;
+            let mut parent_merge = None;
+            let mut parent_unsatisfied = None;
+            let mut seen: Vec<&ConflictParent> = Vec::new();
+            let entries = self.parent_atoms_with_arguments(package);
+            for entry in &entries {
+                if seen.contains(&&entry.parent) {
+                    continue;
+                }
+                seen.push(&entry.parent);
+                let parent = node_of(&entry.parent);
+                if traversed.contains(&parent) {
+                    continue;
+                }
+                match &entry.parent {
+                    ConflictParent::Argument(_) => parent_arg = Some(parent),
+                    ConflictParent::Package(parent_package) => {
+                        if !parent_package.installed {
+                            parent_merge = Some(parent.clone());
+                        }
+                        if package == start {
+                            // :6445-6453.
+                            if let Some(first) =
+                                start_set.iter().find(|pair| pair.parent == entry.parent)
+                                && !matches_start(first)
+                            {
+                                parent_unsatisfied = Some(parent);
+                            }
+                        } else {
+                            selected_parent = Some(parent);
+                        }
+                    }
+                }
+            }
+            // :6457-6469.
+            node = if parent_unsatisfied.is_some() {
+                parent_unsatisfied
+            } else if parent_merge.is_some() {
+                parent_merge
+            } else if let Some(Node::Argument(argument)) = parent_arg {
+                match argument {
+                    ArgumentParent::Atom(argument) => {
+                        chain.target = Some(argument);
+                        None
+                    }
+                    ArgumentParent::Set(_) => return None,
+                }
+            } else {
+                selected_parent
+            };
+        }
+        Some(chain)
     }
 
     /// Records in the trace the package tracker's slot conflicts with what
@@ -9104,21 +9388,7 @@ impl GraphBuilder<'_> {
             BTreeMap::new();
         for conflict in &conflicts {
             for package in &conflict.packages {
-                let mut entries = self.trace.tracker.parent_atoms(package).to_vec();
-                for (argument_atom, argument) in self.argument_parents_for(package) {
-                    let parent = ConflictParent::Argument(argument);
-                    if !entries
-                        .iter()
-                        .any(|entry| entry.parent == parent && entry.atom == argument_atom)
-                    {
-                        entries.push(crate::slot_conflict::ParentAtom {
-                            parent,
-                            atom: argument_atom.clone(),
-                            unevaluated: argument_atom,
-                        });
-                    }
-                }
-                parent_atoms.insert(package.clone(), entries);
+                parent_atoms.insert(package.clone(), self.parent_atoms_with_arguments(package));
             }
             if !processed {
                 continue;
