@@ -8701,9 +8701,16 @@ impl Session {
         session_environment: BTreeMap<String, String>,
     ) -> Option<BTreeMap<String, String>> {
         let phase = crate::executor::Phase::PkgSetup;
-        self.session_phase_environment(session_environment)
-            .configure(phase, &context.environment(phase))
-            .ok()
+        // The phases already computed PORTAGE_REPO_REVISIONS through the
+        // spawner's own RepoRevisions; a fresh one here would compute it again
+        // (and run the repository's git a second time). The log and elog
+        // settings this environment is read for do not depend on it.
+        crate::session_phase_env::SessionPhaseEnvironment {
+            repo_revisions: Default::default(),
+            ..self.session_phase_environment(session_environment)
+        }
+        .configure(phase, &context.environment(phase))
+        .ok()
     }
 
     fn fail_clean_enabled(&self, options: &EmergeOptions) -> bool {
