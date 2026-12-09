@@ -187,6 +187,22 @@ pub struct MergeReport {
     /// Each package the Scheduler built and installed or failed, in the
     /// order it finished.
     pub attempts: Vec<MergeAttempt>,
+    /// What each built package's phases wrote, by cpv: the build phases
+    /// (setup..install, shown after "Emerging") and the install task's
+    /// output (shown after "Installing"). Outside background mode the
+    /// phases write to emerge's stdout as they run (SpawnProcess with
+    /// PORTAGE_BACKGROUND unset copies the output to stdout and the log).
+    pub console: BTreeMap<String, PackageConsole>,
+}
+
+/// One package's phase output as a foreground emerge shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageConsole {
+    /// The build phases' output (EbuildBuild, before "Installing").
+    pub build: String,
+    /// The install task's output (EbuildMerge: pkg_preinst, the merge,
+    /// pkg_postinst), before "Completed".
+    pub install: String,
 }
 
 /// One package the Scheduler finished: merged, or failed with its build
@@ -467,6 +483,12 @@ struct SessionResolveOutcome {
     /// The packages this failed run's graph held
     /// (`ResolvePlanOutcome::graph_packages`).
     graph_packages: Vec<crate::depgraph::GraphPackage>,
+    /// The dep chain of each USE-changed package in this run's graph
+    /// (`ResolvePlanOutcome::use_change_chains`).
+    use_change_chains: BTreeMap<String, crate::depgraph::MissingChain>,
+    /// The tasks and unsolvable blockers of a run that failed on blockers
+    /// (`ResolvePlanOutcome::blocked`).
+    blocked: Option<crate::depgraph::BlockedSerialization>,
 }
 
 impl SessionResolveOutcome {
@@ -1059,11 +1081,19 @@ impl Session {
         {
             use_tokens.push("test".to_string());
         }
+        let autounmask = autounmask_params(&request.options);
         let mut params = ResolveParams::default()
             .with_eroot(&self.eroot)
             .with_arch(self.arch())
             .with_use_tokens(use_tokens)
             .with_update(request.options.update)
+            .with_excluded_installed(
+                self.installed
+                    .cpv_all()
+                    .into_iter()
+                    .filter(|cpv| self.package_matches_option_atoms(cpv, &request.options.exclude))
+                    .collect(),
+            )
             .with_update_if_installed(request.options.update_if_installed)
             // Portage create_depgraph_params: --newrepo, --reinstall,
             // --noreplace, --changed-deps and --changed-slot imply selective
@@ -1114,14 +1144,14 @@ impl Session {
                 request.options.complete_graph_if_new_ver != crate::cli::YesNo::No,
                 request.options.rebuild_if_new_slot != crate::cli::YesNo::No,
             )
-            .with_autounmask(request.options.autounmask != crate::cli::YesNo::No)
-            .with_autounmask_keep_keywords(autounmask_keep_keywords(&request.options))
-            .with_autounmask_keep_masks(autounmask_keep_masks(&request.options))
+            .with_autounmask(autounmask.autounmask)
+            .with_autounmask_keep_keywords(autounmask.keep_keywords)
+            .with_autounmask_keep_masks(autounmask.keep_masks)
             .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
-            .with_autounmask_use_changes(
-                request.options.autounmask != crate::cli::YesNo::No
-                    && request.options.autounmask_use != crate::cli::YesNo::No,
-            )
+            // _autounmask_levels yields the USE level only when
+            // `_autounmask is True` and `not autounmask_keep_use`
+            // (depgraph.py:7492-7507).
+            .with_autounmask_use_changes(autounmask.autounmask && !autounmask.keep_use)
             .with_session_backtracks_missing_deps(true)
             .with_accept_keywords(accept_keywords)
             .with_masks(masks)
@@ -1166,11 +1196,14 @@ impl Session {
         if let Some(profile) = &self.profile {
             protected_atoms.extend(sorted(profile.system_set.clone()));
         }
-        protected_atoms.extend(sorted(self.world_atoms()));
+        let selected_atoms = self.world_atoms();
+        protected_atoms.extend(sorted(selected_atoms.clone()));
         if let Some(profile) = &self.profile {
             protected_atoms.extend(sorted(profile.profile_set.clone()));
         }
-        params = params.with_protected_atoms(protected_atoms);
+        params = params
+            .with_protected_atoms(protected_atoms)
+            .with_selected_atoms(selected_atoms);
         if let Some(profile) = &self.profile {
             params = params.with_system_atoms(profile.system_set.clone());
         }
@@ -1562,10 +1595,10 @@ impl Session {
                     && !request.options.nodeps,
             );
         // need_config_change can only see USE changes autounmask records,
-        // which --autounmask=n / --autounmask-use=n turn off.
-        params.autounmask_halts_backtrack = !request.options.autounmask_backtrack.is_yes()
-            && request.options.autounmask != crate::cli::YesNo::No
-            && request.options.autounmask_use != crate::cli::YesNo::No;
+        // which autounmask_params turns off (--autounmask=n,
+        // --autounmask-use=n, --binpkg-respect-use=y).
+        params.autounmask_halts_backtrack =
+            !request.options.autounmask_backtrack.is_yes() && params.autounmask_use_changes;
         match policy_error {
             None => {}
             Some(error) => {
@@ -1596,6 +1629,8 @@ impl Session {
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                     graph_packages: Vec::new(),
+                    use_change_chains: BTreeMap::new(),
+                    blocked: None,
                 };
             }
         }
@@ -1641,6 +1676,8 @@ impl Session {
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
                     graph_packages: Vec::new(),
+                    use_change_chains: BTreeMap::new(),
+                    blocked: None,
                 };
             }
         };
@@ -1756,28 +1793,26 @@ impl Session {
         let slot_conflict = resolved.slot_conflict.clone();
         let conflict_graph = resolved.conflict_graph.clone();
         let graph_packages = resolved.graph_packages.clone();
+        let use_change_chains = resolved.use_change_chains.clone();
+        let blocked = resolved.blocked.clone();
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
-            let roots = targets
-                .targets
-                .iter()
-                .find(|target| target.atom == chain.argument)
-                .map(|target| target.roots.clone())
-                .filter(|roots| !roots.is_empty())
-                .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)]);
-            let use_atoms = if missing_chain
-                .parents
-                .iter()
-                .map(|parent| &parent.cpv)
-                .eq(chain.parents.iter())
-            {
-                missing_chain.parents.clone()
-            } else {
+            // `_get_dep_chain` prints no argument when its walk ended before
+            // reaching one.
+            let roots = if !chain.reached_argument {
                 Vec::new()
+            } else {
+                targets
+                    .targets
+                    .iter()
+                    .find(|target| target.atom == chain.argument)
+                    .map(|target| target.roots.clone())
+                    .filter(|roots| !roots.is_empty())
+                    .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)])
             };
             UnsatisfiedParents {
-                use_atoms,
+                use_atoms: chain.use_atoms,
                 packages: chain.parents,
                 roots,
                 atom: chain.atom,
@@ -1855,6 +1890,8 @@ impl Session {
             slot_conflict,
             conflict_graph,
             graph_packages,
+            use_change_chains,
+            blocked,
         }
     }
 
@@ -3698,6 +3735,29 @@ impl Session {
             };
             return (stdout, stderr, false);
         }
+        // display_problems: _show_unsatisfied_blockers shows the merge list
+        // `_serialize_tasks` cached before it raised, then the blocker
+        // report (depgraph.py:11277-11281), then the missing set arguments.
+        if let (Some(ResolveFailure::Blocked { .. }), Some(blocked)) =
+            (&resolved.outcome.error, &resolved.blocked)
+        {
+            let mut stdout = render_blocked_merge_list(
+                request,
+                self,
+                blocked,
+                &resolved.outcome.mergelist,
+                stats,
+            );
+            let mut stderr = render_unsatisfied_blockers(
+                request,
+                self,
+                blocked,
+                resolved.conflict_graph.as_ref(),
+            );
+            render_missing_set_targets(&mut stderr, request, &resolved.missing_targets);
+            stdout.push_str(&self.changed_deps_report(request));
+            return (stdout, stderr, true);
+        }
         let success = resolved.outcome.error.is_none();
         let (mut stdout, mut stderr) = render_plan_streams(
             request,
@@ -3718,6 +3778,10 @@ impl Session {
         );
         if success {
             stderr.push_str(&self.resolved_display_problems(request, &resolved).0);
+        } else if resolved.outcome.error == Some(ResolveFailure::SlotConflict) {
+            // display_problems after _show_slot_collision_notice: the
+            // `_masked_installed` report (depgraph.py:11414-11433).
+            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
@@ -3773,9 +3837,8 @@ impl Session {
         let mut needed: Vec<NeededUseChange> = Vec::new();
         let mut overrides = crate::depgraph::UseChanges::new();
         let mut late: BTreeMap<String, crate::depgraph::LateUseChange> = BTreeMap::new();
-        if request.options.autounmask == crate::cli::YesNo::No
-            || request.options.autounmask_use == crate::cli::YesNo::No
-        {
+        let autounmask = autounmask_params(&request.options);
+        if !autounmask.autounmask || autounmask.keep_use {
             return (needed, overrides);
         }
         // The USE reruns continue the run that recorded the change, so they
@@ -5525,24 +5588,77 @@ impl Session {
     /// The Scheduler's "Emerging", "Installing" and "Completed" lines of each
     /// merged package ("(i of total) cpv::repo"), with the world file update
     /// between the last two.
-    fn merged_progress_lines(&self, report: &MergeReport, total: usize) -> String {
+    fn merged_progress_lines(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+        total: usize,
+    ) -> String {
         let mut out = String::new();
         for (index, cpv) in report.merged.iter().enumerate() {
-            let repo = self.package_repo(cpv);
-            let n = index + 1;
-            out.push_str(&format!(">>> Emerging ({n} of {total}) {cpv}::{repo}\n"));
-            out.push_str(&format!(">>> Installing ({n} of {total}) {cpv}::{repo}\n"));
-            for (_, atom) in report
-                .world_recorded
-                .iter()
-                .filter(|(merged, _)| merged == cpv)
-            {
-                out.push_str(&format!(
-                    ">>> Recording {atom} in \"world\" favorites file...\n"
-                ));
-            }
-            out.push_str(&format!(">>> Completed ({n} of {total}) {cpv}::{repo}\n"));
+            out.push_str(&self.emerging_lines(request, report, cpv, index + 1, total));
+            out.push_str(&self.installed_lines(request, report, cpv, index + 1, total));
         }
+        out
+    }
+
+    /// MergeListItem's "Emerging (n of total) cpv::repo" status message
+    /// (MergeListItem.py:60-81), then what the build phases wrote, which
+    /// reaches stdout outside background mode.
+    fn emerging_lines(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+        cpv: &str,
+        n: usize,
+        total: usize,
+    ) -> String {
+        let repo = self.package_repo(cpv);
+        let mut out = status_msg(request, &format!("Emerging ({n} of {total}) {cpv}::{repo}"));
+        if !scheduler_background(&request.options)
+            && let Some(console) = report.console.get(cpv)
+        {
+            out.push_str(&console.build);
+        }
+        out
+    }
+
+    /// PackageMerge's "Installing" status message (PackageMerge.py:32-51),
+    /// the install task's output outside background mode, the world file
+    /// update (Scheduler._world_atom, Scheduler.py:2820-2825) and
+    /// "Completed" (PackageMerge.py:56-76).
+    fn installed_lines(
+        &self,
+        request: &EmergeRequest,
+        report: &MergeReport,
+        cpv: &str,
+        n: usize,
+        total: usize,
+    ) -> String {
+        let repo = self.package_repo(cpv);
+        let mut out = status_msg(
+            request,
+            &format!("Installing ({n} of {total}) {cpv}::{repo}"),
+        );
+        if !scheduler_background(&request.options)
+            && let Some(console) = report.console.get(cpv)
+        {
+            out.push_str(&console.install);
+        }
+        for (_, atom) in report
+            .world_recorded
+            .iter()
+            .filter(|(merged, _)| merged == cpv)
+        {
+            out.push_str(&status_msg(
+                request,
+                &format!("Recording {atom} in \"world\" favorites file..."),
+            ));
+        }
+        out.push_str(&status_msg(
+            request,
+            &format!("Completed ({n} of {total}) {cpv}::{repo}"),
+        ));
         out
     }
 
@@ -5575,9 +5691,8 @@ impl Session {
         out.push_str(&status_msg(request, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len());
-        out.push_str(&self.merged_progress_lines(report, total));
-        // The job status display ends with a newline.
-        out.push('\n');
+        out.push_str(&self.merged_progress_lines(request, report, total));
+        out.push_str(status_display_newline(&request.options));
         out.push_str(&self.render_post_emerge(report));
         out
     }
@@ -5639,12 +5754,6 @@ impl Session {
         let mut out = merge_preamble(request, report);
         out.push_str(&status_msg(request, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
-        let repo_of = |cpv: &str| {
-            self.available
-                .metadata(cpv)
-                .and_then(|metadata| metadata.repo.clone())
-                .unwrap_or_default()
-        };
         let params = self.resolve_params(request);
         let mut remaining = report.merge_order.clone();
         let mut total = remaining.len();
@@ -5657,40 +5766,26 @@ impl Session {
             index += 1;
             pass_open = true;
             remaining.retain(|cpv| *cpv != attempt.cpv);
-            let repo = repo_of(&attempt.cpv);
             let cpv = &attempt.cpv;
-            out.push_str(&format!(
-                ">>> Emerging ({index} of {total}) {cpv}::{repo}\n"
-            ));
+            out.push_str(&self.emerging_lines(request, report, cpv, index, total));
             let Some(build_log) = &attempt.failed else {
-                out.push_str(&format!(
-                    ">>> Installing ({index} of {total}) {cpv}::{repo}\n"
-                ));
-                for (_, atom) in report
-                    .world_recorded
-                    .iter()
-                    .filter(|(merged, _)| merged == cpv)
-                {
-                    out.push_str(&format!(
-                        ">>> Recording {atom} in \"world\" favorites file...\n"
-                    ));
-                }
-                out.push_str(&format!(
-                    ">>> Completed ({index} of {total}) {cpv}::{repo}\n"
-                ));
+                out.push_str(&self.installed_lines(request, report, cpv, index, total));
                 continue;
             };
             let log_path = locate_failure_log(build_log.as_deref());
-            out.push_str(&failed_pkg_msg(
+            let message = failed_pkg_msg(
                 cpv,
                 &crate::cli::program_name(),
                 "for",
                 &self.target_root(),
                 log_path,
-            ));
+            );
+            for line in message.lines() {
+                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+            }
             failed_all.push((cpv.clone(), log_path.map(Path::to_path_buf)));
             // The job status display ends the pass with a newline.
-            out.push('\n');
+            out.push_str(status_display_newline(&request.options));
             pass_open = false;
             // "if not mergelist: break"
             if remaining.is_empty() {
@@ -5750,7 +5845,7 @@ impl Session {
             }
         }
         if pass_open {
-            out.push('\n');
+            out.push_str(status_display_newline(&request.options));
         }
         // Scheduler.merge: with one failed package in background mode, its
         // whole log (:1541-1578).
@@ -5826,24 +5921,25 @@ impl Session {
         out.push_str(&status_msg(request, "Verifying ebuild manifests"));
         out.push_str(&self.render_pkg_pretend(request, report));
         let total = report.total.max(report.merged.len() + 1);
-        out.push_str(&self.merged_progress_lines(report, total));
+        out.push_str(&self.merged_progress_lines(request, report, total));
         if let Some(failed) = &report.failed {
             let n = report.merged.len() + 1;
-            let repo = self.package_repo(failed);
-            out.push_str(&format!(">>> Emerging ({n} of {total}) {failed}::{repo}\n"));
+            out.push_str(&self.emerging_lines(request, report, failed, n, total));
             let log_path = locate_failure_log(report.failed_log.as_deref());
             // Scheduler._build_exit: self._failed_pkg_msg(failed_pkg,
             // "emerge", "for"). The action is emerge's own name, which
             // program_name() reads from the usage banner.
-            out.push_str(&failed_pkg_msg(
+            let message = failed_pkg_msg(
                 failed,
                 &crate::cli::program_name(),
                 "for",
                 &self.target_root(),
                 log_path,
-            ));
-            // The job status display ends with a newline.
-            out.push('\n');
+            );
+            for line in message.lines() {
+                out.push_str(&status_msg(request, line.trim_start_matches(">>> ")));
+            }
+            out.push_str(status_display_newline(&request.options));
             // Scheduler.merge, with one failed package in background mode:
             //
             //     log_path = self._locate_failure_log(failed_pkg)
@@ -5980,7 +6076,7 @@ impl Session {
         &self,
         request: &mut EmergeRequest,
     ) -> Result<Option<String>, SessionError> {
-        if request.options.autounmask == crate::cli::YesNo::No
+        if !autounmask_params(&request.options).autounmask
             || (!request.options.autounmask_write.is_yes()
                 && !request.options.autounmask_continue.is_yes())
             || is_empty_resume_request(request)
@@ -6081,17 +6177,6 @@ impl Session {
     ) -> (String, String, Option<i32>) {
         if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
             return (stdout, stderr, Some(status));
-        }
-        // run_action sends --prune to action_depclean like --depclean, unless
-        // --nodeps is given (then action_uninstall handles it).
-        let prune = request.action == EmergeAction::Prune && !request.options.nodeps;
-        if prune
-            && request.options.pretend
-            && request.options.sync_submodule.is_empty()
-            && let Some(problem) = self.removal_set_configuration_problem()
-        {
-            // run_action's set check for prune comes before action_depclean.
-            return (String::new(), problem, Some(1));
         }
         if request.action.depclean_checks_arguments(&request.options) {
             // action_uninstall checks the arguments (ignore_missing_eq is
@@ -8388,6 +8473,9 @@ impl Session {
                         let mut scheduler = Scheduler::new(RunMode::BuildOnly, spawner);
                         scheduler.run(&build_mergelist, &plan)
                     };
+                    let ctx = crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
+                    report.console.entry(cpv.clone()).or_default().build =
+                        phase_console(&ctx, &crate::executor::phase::build_phases(&ctx.eapi));
                     if !schedule.is_complete() {
                         self.record_failed_build(
                             request,
@@ -8930,6 +9018,13 @@ impl Session {
                     continue;
                 }
                 pending.remove(&cpv);
+                if !binary_images.contains_key(&cpv) {
+                    let context = plan.phase_context(&cpv);
+                    report.console.entry(cpv.clone()).or_default().build = phase_console(
+                        &context,
+                        &crate::executor::phase::build_phases(&context.eapi),
+                    );
+                }
                 if !build_succeeded {
                     self.record_failed_build(request, report, unavailable_cpvs, &cpv, plan);
                     if !keep_going {
@@ -9497,11 +9592,21 @@ impl Session {
             crate::executor::Phase::PkgPreinst,
             &context.environment(crate::executor::Phase::PkgPreinst),
         );
+        report
+            .console
+            .entry(cpv.to_string())
+            .or_default()
+            .install
+            .push_str(&phase_console(
+                context,
+                &[crate::executor::Phase::PkgPreinst],
+            ));
         if !preinst.success {
             return Ok(false);
         }
         let cp = crate::version::split_cpv(cpv).0;
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
+        let symlinks = crate::executor::merge::image_symlinks_in_merge_order(image, &self.eprefix);
         // The image holds the files under ${D}${EPREFIX} (ED), which
         // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
@@ -9511,6 +9616,27 @@ impl Session {
             noconfmem,
             Some(&context.use_flags),
         )?;
+        // dblink.mergeme, once it merged a symlink (vartree.py:5676-5691):
+        //
+        //     if not (os.path.lexists(myrealto)
+        //             or os.path.lexists(join(srcroot, myabsto))):
+        //         self._eqawarn("preinst", [_("QA Notice: Symbolic link /%s "
+        //             "points to /%s which does not exist.") % (relative_path, myabsto)])
+        //
+        // myrealto is myabsto under destroot (ROOT). Every file of the image
+        // is merged (moved out of srcroot) before the symlinks whose target
+        // was missing, so after the merge only ROOT is left to look at.
+        // _elog writes the eqawarn line (" * <msg>") to the merge output.
+        let root = self.target_root();
+        let console = &mut report.console.entry(cpv.to_string()).or_default().install;
+        for symlink in symlinks {
+            if std::fs::symlink_metadata(root.join(&symlink.absto)).is_err() {
+                console.push_str(&format!(
+                    " * QA Notice: Symbolic link /{} points to /{} which does not exist.\n",
+                    symlink.relative_path, symlink.absto
+                ));
+            }
+        }
         report.merged.push(cpv.to_string());
         report.attempts.push(MergeAttempt {
             cpv: cpv.to_string(),
@@ -9523,6 +9649,15 @@ impl Session {
             crate::executor::Phase::PkgPostinst,
             &context.environment(crate::executor::Phase::PkgPostinst),
         );
+        report
+            .console
+            .entry(cpv.to_string())
+            .or_default()
+            .install
+            .push_str(&phase_console(
+                context,
+                &[crate::executor::Phase::PkgPostinst],
+            ));
         // elog_process after the merge: the messages the phases logged.
         if let Some(environment) = self.package_phase_environment(context, self.phase_environment())
         {
@@ -11200,30 +11335,84 @@ fn complete_graph_param(options: &EmergeOptions) -> bool {
         && !options.nodeps
 }
 
-/// create_depgraph_params' `autounmask_keep_keywords`: an explicit
-/// `--autounmask-keep-keywords` decides; left unset, keyword changes are only
-/// proposed under an explicit `--autounmask=y`. The default autounmask
-/// (no `--autounmask`, including `--autounmask-write`, `-only` and
-/// `-continue` on their own) only changes USE, so depgraph._autounmask_levels
-/// never yields its `allow_unstable_keywords` level.
-fn autounmask_keep_keywords(options: &EmergeOptions) -> bool {
-    match options.autounmask_keep_keywords {
-        crate::cli::YesNo::Yes => true,
-        crate::cli::YesNo::No => false,
-        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
-    }
+/// The autounmask params of create_depgraph_params
+/// (create_depgraph_params.py:47-95), the one place that decides them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutounmaskParams {
+    /// `myparams["autounmask"]`, depgraph's `_dynamic_config._autounmask`:
+    /// `_autounmask_levels` yields nothing unless it is True
+    /// (depgraph.py:7492-7493).
+    autounmask: bool,
+    /// `myparams["autounmask_keep_use"]`: no USE level (depgraph.py:7505).
+    keep_use: bool,
+    /// `myparams["autounmask_keep_keywords"]`.
+    keep_keywords: bool,
+    /// `myparams["autounmask_keep_masks"]`.
+    keep_masks: bool,
 }
 
-/// create_depgraph_params' `autounmask_keep_masks`, decided like
-/// [`autounmask_keep_keywords`]: an explicit `--autounmask-keep-masks`
-/// decides; left unset, package.mask changes (the `allow_package_masks`
-/// levels of depgraph._autounmask_levels) are only proposed under an
-/// explicit `--autounmask=y`.
-fn autounmask_keep_masks(options: &EmergeOptions) -> bool {
-    match options.autounmask_keep_masks {
-        crate::cli::YesNo::Yes => true,
-        crate::cli::YesNo::No => false,
-        crate::cli::YesNo::Unset => !options.autounmask.is_yes(),
+/// create_depgraph_params.py:47-95, line by line:
+///
+/// ```python
+/// binpkg_respect_use = myopts.get("--binpkg-respect-use")
+/// ...
+/// autounmask = myopts.get("--autounmask")
+/// autounmask_license = myopts.get(
+///     "--autounmask-license", "y" if autounmask is True else "n")
+/// autounmask_use = ("n" if myparams.get("binpkg_respect_use") == "y"
+///                   else myopts.get("--autounmask-use"))
+/// if autounmask == "n":
+///     autounmask = False
+/// else:
+///     if autounmask is None:
+///         if autounmask_use in (None, "y"): autounmask = True
+///         if autounmask_license in ("y",): autounmask = True
+///         if autounmask_keep_keywords is None: autounmask_keep_keywords = True
+///         if autounmask_keep_masks is None: autounmask_keep_masks = True
+///     else:
+///         autounmask = True
+/// myparams["autounmask_keep_use"] = True if autounmask_use == "n" else False
+/// myparams["autounmask_keep_keywords"] = (
+///     False if autounmask_keep_keywords in (None, "n") else True)
+/// ```
+///
+/// parse_opts stores `--autounmask=y` as True (main.py:834-835), so
+/// `autounmask is True` is an explicit yes. `--binpkg-respect-use=y` thus
+/// turns autounmask's USE changes off, and, with `--autounmask` unset and no
+/// `--autounmask-license=y`, autounmask itself; the default autounmask
+/// (no `--autounmask`) never yields the keyword or package.mask levels.
+fn autounmask_params(options: &EmergeOptions) -> AutounmaskParams {
+    use crate::cli::YesNo;
+    let autounmask_license = match options.autounmask_license {
+        YesNo::Unset if options.autounmask.is_yes() => YesNo::Yes,
+        YesNo::Unset => YesNo::No,
+        value => value,
+    };
+    let autounmask_use = if options.binpkg_respect_use.is_yes() {
+        YesNo::No
+    } else {
+        options.autounmask_use
+    };
+    let mut keep_keywords = options.autounmask_keep_keywords;
+    let mut keep_masks = options.autounmask_keep_masks;
+    let autounmask = match options.autounmask {
+        YesNo::No => false,
+        YesNo::Yes => true,
+        YesNo::Unset => {
+            if keep_keywords == YesNo::Unset {
+                keep_keywords = YesNo::Yes;
+            }
+            if keep_masks == YesNo::Unset {
+                keep_masks = YesNo::Yes;
+            }
+            autounmask_use != YesNo::No || autounmask_license.is_yes()
+        }
+    };
+    AutounmaskParams {
+        autounmask,
+        keep_use: autounmask_use == YesNo::No,
+        keep_keywords: keep_keywords.is_yes(),
+        keep_masks: keep_masks.is_yes(),
     }
 }
 
@@ -11321,6 +11510,18 @@ fn scheduler_background(options: &EmergeOptions) -> bool {
         && !(options.pretend || options.fetchonly || options.fetch_all_uri)
 }
 
+/// The newline JobStatusDisplay.reset writes when the Scheduler ends
+/// (Scheduler._main_loop_cleanup, Scheduler.py:1990), only after the
+/// display showed its job status line (`if self._displayed:`,
+/// JobStatusDisplay.py:180-182). display() returns at once while the
+/// display is quiet (:218-219), and Scheduler._background_mode makes it
+/// quiet outside background mode or under --quiet without --verbose
+/// (Scheduler.py:551-553).
+fn status_display_newline(options: &EmergeOptions) -> &'static str {
+    let quiet = !scheduler_background(options) || (options.quiet.is_yes() && !options.verbose);
+    if quiet { "" } else { "\n" }
+}
+
 /// Scheduler._locate_failure_log: the failed package's build log when it
 /// exists and is not empty.
 ///
@@ -11354,6 +11555,28 @@ fn status_msg(request: &EmergeRequest, msg: &str) -> String {
         "\n"
     };
     format!("{newline}>>> {msg}\n")
+}
+
+/// What `phases` of a package wrote, in order: each phase's combined
+/// stdout and stderr, which the spawner keeps in `${T}/<phase func>.log`.
+/// A phase that did not run left no log.
+fn phase_console(
+    context: &crate::executor::PhaseContext,
+    phases: &[crate::executor::Phase],
+) -> String {
+    phases
+        .iter()
+        .filter_map(|phase| {
+            std::fs::read(
+                context
+                    .dirs
+                    .temp_dir
+                    .join(format!("{}.log", phase.func_name())),
+            )
+            .ok()
+        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect()
 }
 
 /// Scheduler._failed_pkg_msg, as the status display prints each message
@@ -12437,58 +12660,10 @@ fn render_plan_streams(
     // action_build drops --tree under --nodeps.
     let tree_graph = display_graph.filter(|_| options.tree && !options.nodeps);
     if let (Some(plan), Some(graph)) = (plan, tree_graph) {
-        for (node, depth, ordered) in tree_display(plan, graph, options.unordered_display) {
-            match node {
-                TreeNode::Package(cpv) => {
-                    let installed = graph.installed.contains(&cpv);
-                    if !installed {
-                        session.record_display_aux_gets(request, &cpv);
-                    }
-                    display.package_line(
-                        &mut out,
-                        &cpv,
-                        session,
-                        &available,
-                        &params,
-                        options,
-                        TreePosition {
-                            depth,
-                            ordered,
-                            installed,
-                        },
-                    );
-                }
-                TreeNode::Uninstall(cpv) => {
-                    display.uninstall_line(&mut out, &cpv, session, options, depth);
-                }
-                TreeNode::Blocker(blocker) => {
-                    let parent = tree_blocker_parents(plan, &blocker)
-                        .first()
-                        .cloned()
-                        .unwrap_or_default();
-                    display.satisfied_blocker_line(&mut out, &blocker, &parent, options, depth);
-                }
-            }
-        }
+        display.tree_lines(&mut out, plan, graph, request, session, &available, &params);
     } else if let Some(plan) = plan.filter(|plan| !plan.is_empty() || outcome.error.is_none()) {
         // A failed run's list (a slot conflict's) has no plan, only its cpvs.
-        for item in plan {
-            match item {
-                ResolverPlanItem::Merge(item) => {
-                    session.record_display_aux_gets(request, &item.cpv);
-                    display.merge_line(&mut out, &item.cpv, session, &available, &params, options);
-                }
-                ResolverPlanItem::Uninstall {
-                    cpv,
-                    blocker,
-                    blocker_parent,
-                    ..
-                } => {
-                    display.uninstall_line(&mut out, cpv, session, options, 0);
-                    display.satisfied_blocker_line(&mut out, blocker, blocker_parent, options, 0);
-                }
-            }
-        }
+        display.plan_lines(&mut out, plan.iter(), request, session, &available, &params);
     } else {
         for cpv in &outcome.mergelist {
             session.record_display_aux_gets(request, cpv);
@@ -12512,6 +12687,321 @@ fn render_plan_streams(
     let mut problems = String::new();
     render_missing_set_targets(&mut problems, request, missing_targets);
     (out, problems)
+}
+
+/// `_show_merge_list` for a run `_serialize_tasks` stopped on unsolvable
+/// blockers (depgraph.py:10644-10650): `display(_serialized_tasks_cache)`
+/// after the resolution preamble. `Display.get_display_list` keeps the
+/// tasks in order and appends the unsatisfied blockers (resolver/output.py:
+/// 573-591), which `print_blockers` writes after the package lines, before
+/// the verbosity 3 counters (:878-882). `mergelist` is the run's merge list
+/// with the --onlydeps arguments taken out.
+fn render_blocked_merge_list(
+    request: &EmergeRequest,
+    session: &Session,
+    blocked: &crate::depgraph::BlockedSerialization,
+    mergelist: &[String],
+    stats: ResolutionStats,
+) -> String {
+    let options = &request.options;
+    let mut out = resolution_preamble(request, stats);
+    let params = session.resolve_params(request);
+    let available = session.resolver_available(request);
+    let mut display = MergeListDisplay::new(options);
+    let tasks: Vec<ResolverPlanItem> = blocked
+        .plan
+        .iter()
+        .filter(|item| match item {
+            ResolverPlanItem::Merge(item) => mergelist.contains(&item.cpv),
+            ResolverPlanItem::Uninstall { .. } => true,
+        })
+        .cloned()
+        .collect();
+    // action_build drops --tree under --nodeps; `_tree_display` walks the
+    // ordered nodes only (resolver/output.py:585-588).
+    if options.tree && !options.nodeps {
+        display.tree_lines(
+            &mut out,
+            &tasks,
+            &blocked.display_graph,
+            request,
+            session,
+            &available,
+            &params,
+        );
+    } else {
+        display.plan_lines(
+            &mut out,
+            tasks.iter(),
+            request,
+            session,
+            &available,
+            &params,
+        );
+    }
+    // depgraph.display reverses the whole list under --tree (depgraph.py:
+    // 10774-10775), the unsolvable blockers at its end included.
+    let blockers: Vec<&crate::depgraph::UnsolvableBlocker> = if options.tree {
+        blocked.blockers.iter().rev().collect()
+    } else {
+        blocked.blockers.iter().collect()
+    };
+    for blocker in blockers {
+        let parents: Vec<String> = blocker
+            .parents
+            .iter()
+            .map(|parent| parent.cpv.clone())
+            .collect();
+        display.unsatisfied_blocker_line(&mut out, &blocker.atom, &parents, options);
+    }
+    if display.verbosity == 3 {
+        out.push_str(&format!("\n{}\n", display.counters));
+    }
+    out
+}
+
+/// `depgraph._show_unsatisfied_blockers` after the merge list
+/// (depgraph.py:10652-10766): the wrapped error, each conflict package with
+/// the parents that pulled it in, then (unless --quiet) the blocker docs
+/// link.
+fn render_unsatisfied_blockers(
+    request: &EmergeRequest,
+    session: &Session,
+    blocked: &crate::depgraph::BlockedSerialization,
+    conflict_graph: Option<&crate::slot_conflict::ConflictGraph>,
+) -> String {
+    use crate::slot_conflict::{ArgumentParent, ConflictParent, PackageInstance};
+    let params = session.resolve_params(request);
+    let mut out = String::from("\n");
+    for line in crate::session_slot_conflict::textwrap(
+        "Error: The above package list contains packages which cannot be installed at the \
+         same time on the same system.",
+        70,
+    ) {
+        out.push_str(&format!(" * {line}\n"));
+    }
+
+    /// A `(parent, atom)` pair of `conflict_pkgs`: a `_parent_atoms` entry,
+    /// or `("@selected", atom)` from `_blocked_world_pkgs`, whose parent is
+    /// a plain string.
+    #[derive(Clone, PartialEq)]
+    enum Parent {
+        Graph(ConflictParent),
+        Selected,
+    }
+    #[derive(Clone, PartialEq)]
+    struct Pair {
+        parent: Parent,
+        atom: String,
+        unevaluated: String,
+    }
+    let root = crate::pyset::str_hash(&params.eroot);
+    // hash(pkg): Package._gen_hash_key (Package.py:276-325).
+    let package_hash = |package: &PackageInstance| {
+        let metadata = if package.installed {
+            session.installed.metadata(&package.cpv)
+        } else {
+            session.available.metadata(&package.cpv)
+        };
+        let binary =
+            !package.installed && metadata.is_some_and(crate::dbapi::PackageMetadata::is_binary);
+        let (type_name, operation, repo) = match (package.installed, binary) {
+            (true, _) => ("installed", "nomerge", "installed".to_string()),
+            (false, true) => ("binary", "merge", "binary".to_string()),
+            (false, false) => (
+                "ebuild",
+                "merge",
+                metadata
+                    .and_then(|metadata| metadata.repo.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        crate::pyset::tuple_hash(&[
+            crate::pyset::str_hash(type_name),
+            root,
+            crate::pyset::str_hash(&package.cpv),
+            crate::pyset::str_hash(operation),
+            crate::pyset::str_hash(&repo),
+        ])
+    };
+    // hash((parent, atom)); DependencyArg.__hash__ is hash((arg, root))
+    // (DependencyArg.py:31-32) and a str parent hashes as itself.
+    let pair_hash = |pair: &Pair| {
+        let parent = match &pair.parent {
+            Parent::Graph(ConflictParent::Package(package)) => package_hash(package),
+            Parent::Graph(ConflictParent::Argument(argument)) => {
+                crate::pyset::tuple_hash(&[crate::pyset::str_hash(&argument.arg()), root])
+            }
+            Parent::Selected => crate::pyset::str_hash("@selected"),
+        };
+        crate::pyset::tuple_hash(&[parent, crate::pyset::str_hash(&pair.atom)])
+    };
+    let slot_atom = |package: &PackageInstance| {
+        let metadata = if package.installed {
+            session.installed.metadata(&package.cpv)
+        } else {
+            session.available.metadata(&package.cpv)
+        };
+        let slot = metadata
+            .and_then(|metadata| metadata.slot.clone())
+            .unwrap_or_else(|| "0".to_string());
+        format!("{}:{slot}", crate::version::split_cpv(&package.cpv).0)
+    };
+
+    // conflict_pkgs: a dict in first-insertion order, each value the set of
+    // parent atoms.
+    let mut conflict_pkgs: Vec<(PackageInstance, Vec<Pair>)> = Vec::new();
+    for blocker in &blocked.blockers {
+        for package in blocker.blocked.iter().chain(&blocker.parents) {
+            // Packages directly in a slot conflict are left to the slot
+            // conflict display (bug #385391).
+            let is_slot_conflict_pkg = conflict_graph.is_some_and(|graph| {
+                graph
+                    .conflicts
+                    .iter()
+                    .any(|conflict| conflict.slot_atom == slot_atom(package))
+            });
+            if is_slot_conflict_pkg {
+                continue;
+            }
+            let mut pairs: Vec<Pair> = blocked
+                .parent_atoms
+                .get(package)
+                .into_iter()
+                .flatten()
+                .map(|entry| Pair {
+                    parent: Parent::Graph(entry.parent.clone()),
+                    atom: entry.atom.to_string(),
+                    unevaluated: entry.unevaluated.to_string(),
+                })
+                .collect();
+            if pairs.is_empty()
+                && let Some(atom) = package
+                    .installed
+                    .then(|| blocked.blocked_world.get(&package.cpv))
+                    .flatten()
+            {
+                pairs.push(Pair {
+                    parent: Parent::Selected,
+                    atom: atom.clone(),
+                    unevaluated: atom.clone(),
+                });
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+            let mut set = crate::pyset::PySet::new();
+            for pair in pairs {
+                set.add(pair_hash(&pair), pair);
+            }
+            let pairs: Vec<Pair> = set.iter().cloned().collect();
+            match conflict_pkgs.iter_mut().find(|(other, _)| other == package) {
+                Some((_, existing)) => *existing = pairs,
+                None => conflict_pkgs.push((package.clone(), pairs)),
+            }
+        }
+    }
+    let in_conflict = |conflict_pkgs: &[(PackageInstance, Vec<Pair>)], parent: &Parent| {
+        matches!(parent, Parent::Graph(ConflictParent::Package(package))
+            if conflict_pkgs.iter().any(|(other, _)| other == package))
+    };
+    // Prune the packages only other conflict packages pull in.
+    let pruned: Vec<PackageInstance> = conflict_pkgs
+        .iter()
+        .filter(|(_, pairs)| {
+            !pairs
+                .iter()
+                .any(|pair| !in_conflict(&conflict_pkgs, &pair.parent))
+        })
+        .map(|(package, _)| package.clone())
+        .collect();
+    conflict_pkgs.retain(|(package, _)| !pruned.contains(package));
+
+    if !conflict_pkgs.is_empty() {
+        out.push('\n');
+        let indent = "  ";
+        for (package, pairs) in &conflict_pkgs {
+            let mut preferred = crate::pyset::PySet::new();
+            for pair in pairs {
+                if !in_conflict(&conflict_pkgs, &pair.parent) {
+                    preferred.add(pair_hash(pair), pair.clone());
+                }
+            }
+            let mut ordered: Vec<Pair> = preferred.iter().cloned().collect();
+            if pairs.len() > ordered.len() {
+                let rest: Vec<Pair> = pairs
+                    .iter()
+                    .filter(|pair| !ordered.contains(pair))
+                    .cloned()
+                    .collect();
+                ordered.extend(rest);
+            }
+            let repr = package_repr(session, &package.cpv, package.installed, !package.installed);
+            out.push_str(&format!("{indent}{repr} pulled in by\n"));
+            for pair in &ordered {
+                out.push_str(indent);
+                out.push_str(indent);
+                let (parent, use_display) = match &pair.parent {
+                    Parent::Graph(ConflictParent::Argument(ArgumentParent::Atom(arg))) => {
+                        out.push_str(arg);
+                        out.push('\n');
+                        continue;
+                    }
+                    Parent::Graph(ConflictParent::Argument(argument)) => {
+                        (argument.arg(), String::new())
+                    }
+                    Parent::Graph(ConflictParent::Package(parent)) => {
+                        let repr =
+                            package_repr(session, &parent.cpv, parent.installed, !parent.installed);
+                        let use_display = if parent.installed {
+                            session.installed.metadata(&parent.cpv).map(|metadata| {
+                                let built: BTreeSet<String> =
+                                    metadata.use_enabled.iter().cloned().collect();
+                                pkg_use_display_with(
+                                    session,
+                                    &params,
+                                    &parent.cpv,
+                                    metadata,
+                                    &built,
+                                    request.options.alphabetical,
+                                )
+                            })
+                        } else {
+                            session.available.metadata(&parent.cpv).map(|metadata| {
+                                pkg_use_display(
+                                    session,
+                                    &params,
+                                    &parent.cpv,
+                                    metadata,
+                                    request.options.alphabetical,
+                                )
+                            })
+                        };
+                        (repr, use_display.unwrap_or_default())
+                    }
+                    Parent::Selected => ("@selected".to_string(), String::new()),
+                };
+                if pair.atom != pair.unevaluated {
+                    out.push_str(&format!(
+                        "{} ({}) required by {parent} {use_display}",
+                        pair.unevaluated, pair.atom
+                    ));
+                } else {
+                    out.push_str(&format!("{} required by {parent} {use_display}", pair.atom));
+                }
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    }
+    if !request.options.quiet.is_yes() {
+        out.push_str(
+            "\nFor more information about Blocked Packages, please refer to the following\n\
+             section of the Gentoo Linux x86 Handbook (architecture is irrelevant):\n\n\
+             https://wiki.gentoo.org/wiki/Handbook:X86/Working/Portage#Blocked_packages\n\n",
+        );
+    }
+    out
 }
 
 /// `_get_dep_chain`'s package node: `cpv::repo`, followed by the USE flags
@@ -12586,6 +13076,42 @@ fn dep_chain_package_name(
     name
 }
 
+/// The note `_display_autounmask` writes when `_autounmask_backtrack_disabled`
+/// is set (`_emerge/depgraph.py:11249-11258`).
+const AUTOUNMASK_BACKTRACK_DISABLED_NOTE: &str = "\n * In order to avoid wasting time, backtracking has terminated early\n \
+     * due to the above autounmask change(s). The --autounmask-backtrack=y\n \
+     * option can be used to force further backtracking, but there is no\n \
+     * guarantee that it will produce a solution.\n";
+
+/// Whether `depgraph.need_config_change` sets `_autounmask_backtrack_disabled`
+/// for a run that recorded autounmask changes and ended on a slot conflict:
+/// the slot conflict branch (`_emerge/depgraph.py:11849-11863`) returns True
+/// first when the handler suggests changes (no note), unless
+/// `_accept_blocker_conflicts()`; then the autounmask branch (:11865-11883)
+/// needs `_allow_backtracking`, `--autounmask-backtrack != y` and, under
+/// `--autounmask-continue`, `--autounmask-backtrack=n`.
+fn autounmask_backtrack_disabled_by_slot_conflict(
+    request: &EmergeRequest,
+    session: &Session,
+    graph: &crate::slot_conflict::ConflictGraph,
+) -> bool {
+    let options = &request.options;
+    if !accept_blocker_conflicts(request, graph)
+        && !crate::session_slot_conflict::conflict_report(session, request, graph)
+            .changes
+            .is_empty()
+    {
+        return false;
+    }
+    // `_allow_backtracking = max_retries > 0` (nodeps sets max_retries 0).
+    let allow_backtracking =
+        graph.allow_backtracking && options.backtrack != Some(0) && !options.nodeps;
+    if !allow_backtracking || options.autounmask_backtrack.is_yes() {
+        return false;
+    }
+    !(options.autounmask_continue.is_yes() && options.autounmask_backtrack != crate::cli::YesNo::No)
+}
+
 /// `depgraph._display_autounmask` for USE changes, then the rest of
 /// `display_problems`: the merge list when the graph is complete, otherwise
 /// the failure that stopped it (with backtracking cut short by the change).
@@ -12597,7 +13123,17 @@ fn render_use_change_streams(
     changes: &[NeededUseChange],
     stats: ResolutionStats,
 ) -> (String, String) {
-    let mut problems = String::new();
+    // display_problems runs _show_unsatisfied_blockers (depgraph.py:
+    // 11277-11281) before _display_autounmask (:11296).
+    let blocked = match (&resolved.outcome.error, &resolved.blocked) {
+        (Some(ResolveFailure::Blocked { .. }), Some(blocked)) => Some(blocked),
+        _ => None,
+    };
+    let mut problems = blocked
+        .map(|blocked| {
+            render_unsatisfied_blockers(request, session, blocked, resolved.conflict_graph.as_ref())
+        })
+        .unwrap_or_default();
     problems.push_str("\nThe following USE changes are necessary to proceed:\n");
     problems.push_str(" (see \"package.use\" in the portage(5) man page for more details)\n");
     let available = session.resolver_available(request);
@@ -12605,15 +13141,23 @@ fn render_use_change_streams(
     let resolver = Resolver::new(&available, &installed, params.clone());
     for change in changes {
         let mut comment = Vec::new();
+        // _display_autounmask reads the chain from the graph it displays
+        // (`_get_dep_chain_as_comment(pkg, unsatisfied_dependency=True)`,
+        // depgraph.py:10950-10952), not from the run that recorded the
+        // change; the recorded one stands in when the walk met a SetArg.
+        let chain = resolved
+            .use_change_chains
+            .get(&change.cpv)
+            .unwrap_or(&change.chain);
         // _get_dep_chain(pkg): every node is a parent, named through
         // `patom.unevaluated_atom`.
-        for parent in &change.chain.parents {
+        for parent in &chain.parents {
             comment.push(format!(
                 "required by {}",
                 dep_chain_package_name(session, params, &parent.cpv, &parent.unevaluated, false)
             ));
         }
-        if let Some(target) = &change.chain.target {
+        if let Some(target) = &chain.target {
             comment.push(format!("required by {target} (argument)"));
         }
         problems.push_str(&format!("# {}\n", comment.join("\n# ")));
@@ -12646,22 +13190,54 @@ fn render_use_change_streams(
             );
             (stdout, problems)
         }
+        Some(ResolveFailure::SlotConflict) => {
+            // _resolve still serialized the run (`self.altlist()`,
+            // depgraph.py:5695-5698) before returning False on the slot
+            // conflict (:5700-5705), and display_problems'
+            // _show_slot_collision_notice (:11274-11276) shows that list first
+            // (_show_merge_list, :1738); the caller writes the conflict itself
+            // ahead of these _display_autounmask (:11296) lines.
+            let (stdout, missing) = render_plan_streams(
+                request,
+                &resolved.outcome,
+                session,
+                &resolved.missing_targets,
+                Some(&resolved.plan),
+                stats,
+                None,
+                Some(params),
+                Some(&resolved.display_graph),
+            );
+            // need_config_change (:11849-11863) returns True without the
+            // note when the slot conflict handler suggests changes; otherwise
+            // its autounmask branch (:11865-11883) sets
+            // _autounmask_backtrack_disabled, which prints the note
+            // (:11249-11258).
+            if let Some(graph) = &resolved.conflict_graph
+                && autounmask_backtrack_disabled_by_slot_conflict(request, session, graph)
+            {
+                problems.push_str(AUTOUNMASK_BACKTRACK_DISABLED_NOTE);
+            }
+            problems.push_str(&missing);
+            (stdout, problems)
+        }
         Some(err) => {
             // `_autounmask_backtrack_disabled`: the failed run would have
             // backtracked on the missing dependency of a selected package.
-            if resolved
-                .unsatisfied_chain
-                .as_ref()
-                .is_some_and(|chain| !chain.packages.is_empty())
+            // A run failed on unsolvable blockers would backtrack too
+            // (_serialize_tasks raises _unknown_internal_error, depgraph.py:
+            // 10434-10445), so need_config_change sets the flag for it
+            // (:11865-11883).
+            let would_backtrack = blocked.is_some()
+                || resolved
+                    .unsatisfied_chain
+                    .as_ref()
+                    .is_some_and(|chain| !chain.packages.is_empty());
+            if would_backtrack
                 && request.options.backtrack != Some(0)
                 && !request.options.autounmask_backtrack.is_yes()
             {
-                problems.push_str(
-                    "\n * In order to avoid wasting time, backtracking has terminated early\n \
-                     * due to the above autounmask change(s). The --autounmask-backtrack=y\n \
-                     * option can be used to force further backtracking, but there is no\n \
-                     * guarantee that it will produce a solution.\n",
-                );
+                problems.push_str(AUTOUNMASK_BACKTRACK_DISABLED_NOTE);
             }
             match err {
                 ResolveFailure::Unsatisfied(target) => {
@@ -12691,10 +13267,21 @@ fn render_use_change_streams(
                     );
                     return (resolution_preamble(request, stats), problems);
                 }
+                ResolveFailure::Blocked { .. } if blocked.is_some() => {}
                 _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
             }
             render_missing_set_targets(&mut problems, request, &resolved.missing_targets);
-            (resolution_preamble(request, stats), problems)
+            let stdout = match blocked {
+                Some(blocked) => render_blocked_merge_list(
+                    request,
+                    session,
+                    blocked,
+                    &resolved.outcome.mergelist,
+                    stats,
+                ),
+                None => resolution_preamble(request, stats),
+            };
+            (stdout, problems)
         }
     }
 }
@@ -13357,6 +13944,117 @@ impl MergeListDisplay {
             Self::mask_space(options),
             " ".repeat(depth)
         ));
+    }
+
+    /// The --tree lines of `plan`'s tasks over `graph` (`_tree_display`).
+    #[allow(clippy::too_many_arguments)]
+    fn tree_lines(
+        &mut self,
+        out: &mut String,
+        plan: &[ResolverPlanItem],
+        graph: &crate::depgraph::DisplayGraph,
+        request: &EmergeRequest,
+        session: &Session,
+        available: &PackageDb,
+        params: &ResolveParams,
+    ) {
+        let options = &request.options;
+        for (node, depth, ordered) in tree_display(plan, graph, options.unordered_display) {
+            match node {
+                TreeNode::Package(cpv) => {
+                    let installed = graph.installed.contains(&cpv);
+                    if !installed {
+                        session.record_display_aux_gets(request, &cpv);
+                    }
+                    self.package_line(
+                        out,
+                        &cpv,
+                        session,
+                        available,
+                        params,
+                        options,
+                        TreePosition {
+                            depth,
+                            ordered,
+                            installed,
+                        },
+                    );
+                }
+                TreeNode::Uninstall(cpv) => {
+                    self.uninstall_line(out, &cpv, session, options, depth);
+                }
+                TreeNode::Blocker(blocker) => {
+                    let parent = tree_blocker_parents(plan, &blocker)
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    self.satisfied_blocker_line(out, &blocker, &parent, options, depth);
+                }
+            }
+        }
+    }
+
+    /// The flat (non --tree) lines of `plan`'s tasks: each merge, and each
+    /// uninstall followed by the blocker it solves.
+    fn plan_lines<'p>(
+        &mut self,
+        out: &mut String,
+        plan: impl Iterator<Item = &'p ResolverPlanItem>,
+        request: &EmergeRequest,
+        session: &Session,
+        available: &PackageDb,
+        params: &ResolveParams,
+    ) {
+        let options = &request.options;
+        for item in plan {
+            match item {
+                ResolverPlanItem::Merge(item) => {
+                    session.record_display_aux_gets(request, &item.cpv);
+                    self.merge_line(out, &item.cpv, session, available, params, options);
+                }
+                ResolverPlanItem::Uninstall {
+                    cpv,
+                    blocker,
+                    blocker_parent,
+                    ..
+                } => {
+                    self.uninstall_line(out, cpv, session, options, 0);
+                    self.satisfied_blocker_line(out, blocker, blocker_parent, options, 0);
+                }
+            }
+        }
+    }
+
+    /// `Display._blockers` for an unsatisfied blocker (resolver/output.py:
+    /// 75-123), which `print_blockers` writes after every package line:
+    /// `[blocks B     <mask>] atom ("atom" is soft blocking p1, p2)`, or
+    /// under --columns --quiet `B     <mask> atom (...)`. `get_display_list`
+    /// counts it in `blocks` but not in `blocks_satisfied` (:576-582).
+    /// `block_parents` is the set of the parents' cpv strings, joined in
+    /// Python's set order.
+    fn unsatisfied_blocker_line(
+        &mut self,
+        out: &mut String,
+        blocker: &str,
+        parents: &[String],
+        options: &crate::cli::EmergeOptions,
+    ) {
+        self.counters.blocks += 1;
+        let resolved = blocker.trim_start_matches('!');
+        let desc = if blocker.starts_with("!!") {
+            "hard blocking"
+        } else {
+            "soft blocking"
+        };
+        let addl = format!("B     {}", Self::mask_space(options));
+        let mut line = if options.columns && options.quiet.is_yes() {
+            format!("{addl} {resolved}")
+        } else {
+            format!("[blocks {addl}] {resolved}")
+        };
+        let block_parents = crate::pyset::str_set_order(parents).join(", ");
+        line.push_str(&format!(" (\"{resolved}\" is {desc} {block_parents})\n"));
+        out.push_str(&line);
     }
 
     /// One merge entry of `Display.__call__`: `[ebuild <attrs>] pkg_str
@@ -14198,6 +14896,8 @@ fn render_unsatisfied_target(
     };
     // `_show_unsatisfied_dep`'s `show_missing_use` branch lists the packages
     // a USE change or IUSE would let satisfy the atom.
+    // The dependency's `atom.unevaluated_atom` (an argument's atom is its
+    // own unevaluated form).
     let unevaluated = unsatisfied
         .and_then(|chain| chain.atom.as_deref())
         .unwrap_or(target);
@@ -14241,7 +14941,7 @@ fn render_unsatisfied_target(
     let masked = {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params).masked_report(requested)
+        Resolver::new(&available, &installed, report_params).masked_report(requested, unevaluated)
     };
     if let Some(candidates) = masked {
         out.truncate(message_start);

@@ -252,5 +252,185 @@
         "cat/b"
       ]
     }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Under --newuse, the port compared the selected ebuild with every installed package in that ebuild's slot. Portage compares it only with the same-cpv installed package and with the package that ends its descending installed walk, in any slot. So when a lower installed version in the ebuild's slot had different flags but the package ending the walk did not, the port merged the ebuild and Portage merged nothing (and the reverse).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "1"
+        },
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "2",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "app/b-0.5": {
+          "EAPI": "5",
+          "IUSE": "",
+          "USE": "",
+          "SLOT": "1"
+        },
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "USE": "",
+          "SLOT": "2"
+        }
+      },
+      "world": [
+        "app/b"
+      ],
+      "args": [
+        "--newuse",
+        "app/b"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Under --newuse, the port compared the selected ebuild with every installed package in that ebuild's slot. Portage compares it only with the same-cpv installed package and with the package that ends its descending installed walk, in any slot. So when a lower installed version in the ebuild's slot had different flags but the package ending the walk did not, the port merged the ebuild and Portage merged nothing (and the reverse).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b"
+        },
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "1"
+        },
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "2",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "app/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b"
+        },
+        "app/b-0.5": {
+          "EAPI": "5",
+          "IUSE": "",
+          "USE": "",
+          "SLOT": "1"
+        },
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "USE": "",
+          "SLOT": "2"
+        }
+      },
+      "world": [
+        "app/a"
+      ],
+      "args": [
+        "--newuse",
+        "--deep",
+        "app/a"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Under --newuse, the port compared the selected ebuild with every installed package in that ebuild's slot. Portage compares it only with the same-cpv installed package and with the package that ends its descending installed walk, in any slot. So when a lower installed version in the ebuild's slot had different flags but the package ending the walk did not, the port merged the ebuild and Portage merged nothing (and the reverse).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "1"
+        },
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "2",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "",
+          "USE": "",
+          "SLOT": "2"
+        }
+      },
+      "world": [
+        "app/b"
+      ],
+      "args": [
+        "--newuse",
+        "app/b"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "Under --newuse, the port compared the selected ebuild with every installed package in that ebuild's slot. Portage compares it only with the same-cpv installed package and with the package that ends its descending installed walk, in any slot. So when a lower installed version in the ebuild's slot had different flags but the package ending the walk did not, the port merged the ebuild and Portage merged nothing (and the reverse).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b"
+        },
+        "app/b-0.5": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "SLOT": "1"
+        }
+      },
+      "installed": {
+        "app/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b",
+          "KEYWORDS": "x86"
+        },
+        "app/b-0.5": {
+          "EAPI": "5",
+          "IUSE": "",
+          "USE": "",
+          "SLOT": "1",
+          "KEYWORDS": "x86"
+        },
+        "app/b-2": {
+          "EAPI": "5",
+          "IUSE": "bar",
+          "USE": "",
+          "SLOT": "2",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app/a"
+      ],
+      "args": [
+        "--update",
+        "--newuse",
+        "--deep",
+        "--exclude",
+        "app/b:2",
+        "app/a"
+      ]
+    }
   }
 ]

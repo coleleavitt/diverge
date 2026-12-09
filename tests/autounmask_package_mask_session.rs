@@ -238,6 +238,72 @@ fn a_world_atom_that_does_not_match_the_installed_package_keeps_it() {
     }
 }
 
+/// The `allow_missing_keywords` levels (depgraph._autounmask_levels
+/// :7517-7520 and :7531-7538) exist only when neither
+/// --autounmask-keep-keywords nor --autounmask-keep-masks is set. An ebuild
+/// keyworded for no form of the arch gets the `**` unmask hint
+/// (getmaskingstatus.py:143-144); `_pkg_visibility_check` records it in
+/// `_needed_unstable_keywords` (:7622-7625, :7670-7671). A `~arch` version
+/// wins at the earlier level (:7513-7515); a `-arch` keyword has no hint and
+/// is never unmasked.
+#[test]
+fn a_missing_keyword_is_unmasked_only_at_the_missing_keywords_levels() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path(), "");
+    add_ebuild(dir.path(), "app-misc/top-1", "amd64", "app-misc/lib");
+    add_ebuild(dir.path(), "app-misc/lib-1", "~x86", "");
+
+    for args in [
+        &["--autounmask=y"][..],
+        &["--autounmask-keep-masks=n", "--autounmask-keep-keywords=n"][..],
+    ] {
+        let mut args = args.to_vec();
+        args.push("app-misc/top");
+        let outcome = resolve(dir.path(), &args);
+        assert!(outcome.error.is_some(), "{args:?}: {outcome:?}");
+        assert_eq!(outcome.unstable_keywords, ["app-misc/lib-1"], "{args:?}");
+        assert!(outcome.p_mask_changes.is_empty(), "{args:?}");
+        assert_eq!(
+            outcome.mergelist,
+            ["app-misc/lib-1", "app-misc/top-1"],
+            "{args:?}"
+        );
+    }
+    // create_depgraph_params.py:77-83: without --autounmask=y an unset
+    // keep-keywords (or keep-masks) option defaults to y.
+    for args in [
+        &[][..],
+        &["--autounmask-keep-masks=n"][..],
+        &["--autounmask=y", "--autounmask-keep-masks=y"][..],
+        &["--autounmask=y", "--autounmask-keep-keywords=y"][..],
+    ] {
+        let mut args = args.to_vec();
+        args.push("app-misc/top");
+        let outcome = resolve(dir.path(), &args);
+        assert!(outcome.error.is_some(), "{args:?}: {outcome:?}");
+        assert!(
+            outcome.unstable_keywords.is_empty(),
+            "{args:?}: {outcome:?}"
+        );
+        assert!(outcome.mergelist.is_empty(), "{args:?}: {outcome:?}");
+    }
+
+    // ~arch (level 2) before missing keywords (level 3).
+    add_ebuild(dir.path(), "app-misc/lib-0", "~amd64", "");
+    let outcome = resolve(dir.path(), &["--autounmask=y", "app-misc/top"]);
+    assert_eq!(outcome.unstable_keywords, ["app-misc/lib-0"]);
+    assert_eq!(outcome.mergelist, ["app-misc/lib-0", "app-misc/top-1"]);
+
+    // `-arch` has no unmask hint.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path(), "");
+    add_ebuild(dir.path(), "app-misc/top-1", "amd64", "app-misc/lib");
+    add_ebuild(dir.path(), "app-misc/lib-1", "-amd64", "");
+    let outcome = resolve(dir.path(), &["--autounmask=y", "app-misc/top"]);
+    assert!(outcome.unstable_keywords.is_empty(), "{outcome:?}");
+    assert!(outcome.mergelist.is_empty(), "{outcome:?}");
+}
+
 /// A masked ~arch-only ebuild needs both changes (level 5): it is listed in
 /// unstable_keywords and p_mask_changes.
 #[test]
