@@ -1,0 +1,64 @@
+[
+  {
+    "thread": "T578",
+    "root_cause": "Without --update, an argument (command-line or set atom, e.g. under --noreplace) whose highest installed match is package.mask'ed (or license-masked/invalid) kept that installed package in the port, while Portage's avoid_update branch (depgraph.py:8503-8508) returns an installed package only if _pkg_visibility_check passes, so it falls through to portage.best(visible_matches) (:8518-8536) and merges the visible ebuild, even a downgrade.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {},
+        "dev-libs/B-2": {}
+      },
+      "installed": {
+        "dev-libs/B-2": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/B-2"
+        ]
+      },
+      "args": [
+        "--noreplace",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T578",
+    "root_cause": "Without --update, an argument (command-line or set atom, e.g. under --noreplace) whose highest installed match is package.mask'ed (or license-masked/invalid) kept that installed package in the port, while Portage's avoid_update branch (depgraph.py:8503-8508) returns an installed package only if _pkg_visibility_check passes, so it falls through to portage.best(visible_matches) (:8518-8536) and merges the visible ebuild, even a downgrade.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {},
+        "dev-libs/B-2": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "KEYWORDS": "x86",
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-2": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/A",
+        "dev-libs/B"
+      ],
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/B-2"
+        ]
+      },
+      "args": [
+        "-pv",
+        "--noreplace",
+        "@world"
+      ]
+    }
+  }
+]

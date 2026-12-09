@@ -3917,6 +3917,41 @@ impl<'a> Resolver<'a> {
         Ok(matches.pop())
     }
 
+    /// Whether `_wrapped_select_pkg_highest_available_imp` passes over the
+    /// installed match of an argument `atom` without --update. An argument
+    /// is selected with `parent=None` (depgraph._resolve), so the
+    /// `parent is not None and not self._want_update_pkg(parent, inst_pkg)`
+    /// return (depgraph.py:8496-8501) does not apply, and the installed
+    /// package is not visibility-checked while matching (`elif not
+    /// pkg.installed or (matched_packages and not avoid_update)`, :8024).
+    /// When an ebuild also matched (`len(matched_packages) > 1`, :8416),
+    /// the avoid_update branch (:8503-8508) returns the installed package
+    /// only if `_pkg_visibility_check` passes; a package.mask'ed (or
+    /// license-masked, invalid) installed package falls through to
+    /// `portage.best(visible_matches)` (:8518-8536), the visible ebuild.
+    /// The installed package considered is the first `_iter_match_pkgs`
+    /// yields from the vartree (descending, :7162-7164) that matches the
+    /// atom with its USE and IUSE (:8139-8213). With --update the installed
+    /// package's visibility is checked at :8035 instead, which
+    /// `wants_reinstall`'s _equiv_ebuild_visible check covers. When no
+    /// ebuild matches, `expand_atom` falls back to the installed package
+    /// (`matched_packages` holds only it and :8536 returns it).
+    fn avoid_update_passes_over_installed(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> bool {
+        !self.params.update
+            && self
+                .installed_matches_for(atom, required_iuse)
+                .last()
+                .is_some_and(|cpv| {
+                    self.installed
+                        .metadata(cpv)
+                        .is_some_and(|metadata| !self.installed_visible(cpv, metadata))
+                })
+    }
+
     fn installed_satisfies_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
         let key = (atom.clone(), required_iuse.clone());
         if let Some(satisfied) = self.installed_satisfied.borrow().get(&key) {
@@ -7882,6 +7917,10 @@ impl GraphBuilder<'_> {
                 || self.resolver.selective_target()
                 || self.resolver.params.installed_set_members.contains(atom))
             && !installed_rejected
+            && !(is_target
+                && self
+                    .resolver
+                    .avoid_update_passes_over_installed(atom, required_iuse))
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
                 || !self.wants_reinstall(atom, required_iuse))
     }
