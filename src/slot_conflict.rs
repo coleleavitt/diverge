@@ -22,6 +22,25 @@ pub struct PackageInstance {
     pub installed: bool,
 }
 
+impl PackageInstance {
+    /// The package of `cpv` selected from the available db (an ebuild, or a
+    /// binary package).
+    pub fn available(cpv: impl Into<String>) -> Self {
+        Self {
+            cpv: cpv.into(),
+            installed: false,
+        }
+    }
+
+    /// The installed package of `cpv`.
+    pub fn installed(cpv: impl Into<String>) -> Self {
+        Self {
+            cpv: cpv.into(),
+            installed: true,
+        }
+    }
+}
+
 /// A `DependencyArg` parent: an `AtomArg` for a command-line atom, or the
 /// `SetArg` of the package set an atom came from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

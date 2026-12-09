@@ -581,9 +581,13 @@ fn backtrack_zero_drops_the_backtrack_hint() {
 
 /// test_slot_collisions.py's dev-libs/A..D (bug 474264): the installed A-1
 /// (USE=foo) pulled in by C's `dev-libs/A[foo]` conflicts with the A-1
-/// ebuild; the handler's solution enables foo on A and D. Only stderr is
-/// compared: the merge list order of this graph (an installed and an ebuild
-/// instance of the same cpv) is not ported.
+/// ebuild; the handler's solution enables foo on A and D. The installed A-1
+/// and the A-1 ebuild are two digraph nodes (Package._hash_key holds the
+/// type name, Package.py:276-325): C-1's edge goes to the installed one,
+/// whose PDEPEND (USE=foo) pulls in B-1 once complete_if_new_use turns
+/// complete mode on (depgraph.py:8635-8692), so B-1 has two parents and
+/// cmp_merge_preference lists it first (depgraph.py:9330-9348), and C-1
+/// waits for the installed node, which waits for B-1.
 #[test]
 fn an_installed_instance_with_another_use_is_reported_next_to_the_ebuild() {
     let dir = FixedRoot::new("d96db4cca2ac2781");
@@ -665,7 +669,7 @@ fn an_installed_instance_with_another_use_is_reported_next_to_the_ebuild() {
             ),
         ],
     );
-    let (_, stderr) = streams(
+    let (stdout, stderr) = streams(
         dir.path(),
         &[
             "-p",
@@ -677,8 +681,98 @@ fn an_installed_instance_with_another_use_is_reported_next_to_the_ebuild() {
         ],
     );
     assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\nCalculating dependencies ... done!\nDependency resolution took ? s (backtrack: 0/20).\n\n[ebuild   R    ] dev-libs/B-1  USE=\"-foo*\" \n[ebuild   R    ] dev-libs/A-1  USE=\"-foo*\" \n[ebuild   R    ] dev-libs/D-1  USE=\"-foo*\" \n[ebuild   R    ] dev-libs/C-1 \n"
+    );
+    assert_eq!(
         stderr,
         "\n!!! Multiple package instances within a single package slot have been pulled\n!!! into the dependency graph, resulting in a slot conflict:\n\ndev-libs/A:0\n\n  (dev-libs/A-1:0/0::test_repo, ebuild scheduled for merge) USE=\"-foo\" pulled in by\n    dev-libs/A (Argument)\n    dev-libs/A[foo=] required by (dev-libs/D-1:0/0::test_repo, ebuild scheduled for merge) USE=\"-foo\"\n               ^^^^                                                                                   \n\n  (dev-libs/A-1:0/0::test_repo, installed) USE=\"foo\" pulled in by\n    dev-libs/A[foo] required by (dev-libs/C-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"\n               ^^^                                                                               \n\n\nIt might be possible to solve this slot collision\nby applying all of the following changes:\n   - dev-libs/A-1 (Change USE: +foo)\n   - dev-libs/D-1 (Change USE: +foo)\n\n"
+    );
+}
+
+/// test_slot_collisions.py's "Avoid duplicates" case (`--update
+/// --complete-graph sci-libs/P sci-libs/Q:2`): the installed Q-2 argument's
+/// PDEPEND `sci-libs/Q:1[bar?,foo?]` (built USE bar foo) keeps the installed
+/// Q-1, which P-1's `sci-libs/Q:1[foo=]` replaces with the Q-1 ebuild. Both
+/// Q-1 instances are in the graph, so the slot conflict `_resolve` fails on
+/// still has its merge list (`_serialized_tasks_cache`, depgraph.py:
+/// 10440-10449), the Q-1 reinstall before P-1.
+#[test]
+fn a_complete_graph_conflict_keeps_the_merge_list() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "sci-libs/Q-1",
+                &[
+                    ("SLOT", "1"),
+                    ("IUSE", "+bar foo"),
+                    ("EAPI", "1"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "sci-libs/Q-2",
+                &[
+                    ("SLOT", "2"),
+                    ("IUSE", "+bar +foo"),
+                    ("EAPI", "2"),
+                    ("PDEPEND", "sci-libs/Q:1[bar?,foo?]"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+            (
+                "sci-libs/P-1",
+                &[
+                    ("DEPEND", "sci-libs/Q:1[foo=]"),
+                    ("IUSE", "foo"),
+                    ("EAPI", "2"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                ],
+            ),
+        ],
+        &[
+            (
+                "sci-libs/Q-1",
+                &[
+                    ("SLOT", "1"),
+                    ("IUSE", "+bar +foo"),
+                    ("USE", "bar foo"),
+                    ("EAPI", "1"),
+                ],
+            ),
+            (
+                "sci-libs/Q-2",
+                &[
+                    ("SLOT", "2"),
+                    ("IUSE", "+bar +foo"),
+                    ("USE", "bar foo"),
+                    ("EAPI", "2"),
+                    ("PDEPEND", "sci-libs/Q:1[bar?,foo?]"),
+                ],
+            ),
+        ],
+    );
+    let (stdout, stderr) = streams(
+        dir.path(),
+        &[
+            "-p",
+            "--update",
+            "--complete-graph",
+            "--autounmask=n",
+            "sci-libs/P",
+            "sci-libs/Q:2",
+        ],
+    );
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\nCalculating dependencies ... done!\nDependency resolution took ? s (backtrack: 0/20).\n\n[ebuild   R    ] sci-libs/Q-1  USE=\"-foo*\" \n[ebuild  N     ] sci-libs/P-1  USE=\"-foo\" \n"
+    );
+    assert_eq!(
+        stderr,
+        "\n!!! Multiple package instances within a single package slot have been pulled\n!!! into the dependency graph, resulting in a slot conflict:\n\nsci-libs/Q:1\n\n  (sci-libs/Q-1:1/1::test_repo, ebuild scheduled for merge) USE=\"bar -foo\" pulled in by\n    sci-libs/Q:1[foo=] required by (sci-libs/P-1:0/0::test_repo, ebuild scheduled for merge) USE=\"-foo\"\n                 ^^^^                                                                                   \n\n  (sci-libs/Q-1:1/1::test_repo, installed) USE=\"bar foo\" pulled in by\n    sci-libs/Q:1[bar?,foo?] required by (sci-libs/Q-2:2/2::test_repo, installed) USE=\"bar foo\"\n                      ^^^^                                                                     \n\n\nIt might be possible to solve this slot collision\nby applying one of the following solutions:\n   - sci-libs/Q-1 (Change USE: +foo)\n   - sci-libs/P-1 (Change USE: +foo)\n\n"
     );
 }
 
