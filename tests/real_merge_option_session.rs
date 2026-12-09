@@ -47,6 +47,21 @@ fn failed_build_line(root: &std::path::Path, cpv: &str) -> String {
 const EMPTY_MERGE_OUTPUT: &str =
     "Calculating dependencies ... done!\nDependency resolution took 0.00 s (backtrack: 0/20).\n\n";
 
+/// Replaces the wall-clock figure in "Dependency resolution took N s" (it is
+/// 0.01 s instead of 0.00 s on a loaded machine), as the parity harness does.
+fn normalize_timing(stdout: &str) -> String {
+    let Some(start) = stdout.find("took ") else {
+        return stdout.to_string();
+    };
+    let rest = &stdout[start + 5..];
+    let end = rest.find(" s").unwrap();
+    format!("{}took ?{}", &stdout[..start], &rest[end..])
+}
+
+fn is_empty_merge_output(report: &str) -> bool {
+    normalize_timing(report) == normalize_timing(EMPTY_MERGE_OUTPUT)
+}
+
 fn write_package(repo: &Path, cpv: &str, extra: &str) {
     let (cp, version) = cpv.rsplit_once('-').unwrap();
     let package = cp.rsplit_once('/').unwrap().1;
@@ -744,7 +759,7 @@ fn parallel_jobs_empty_real_merge_is_wired_without_parallelism() {
     assert!(!report.contains("not yet wired"), "report: {report}");
     // Nothing to merge: action_build runs the Scheduler on the empty list
     // (actions.py:912-931), so only the resolution preamble is printed.
-    assert!(report == EMPTY_MERGE_OUTPUT, "report: {report}");
+    assert!(is_empty_merge_output(&report), "report: {report}");
 }
 
 #[test]
@@ -818,7 +833,7 @@ fn load_average_empty_real_merge_is_wired_without_scheduler_throttling() {
     let report = session.dispatch(&request);
 
     assert!(!report.contains("not yet wired"), "report: {report}");
-    assert!(report == EMPTY_MERGE_OUTPUT, "report: {report}");
+    assert!(is_empty_merge_output(&report), "report: {report}");
 }
 
 #[test]
@@ -834,7 +849,10 @@ fn update_with_nothing_to_merge_prints_only_the_resolution_preamble() {
 
     let session = diverge::session::Session::load(root, root).unwrap();
     let request = diverge::parse(["--oneshot", "--update", "app-misc/leaf"]).unwrap();
-    assert_eq!(session.dispatch(&request), EMPTY_MERGE_OUTPUT);
+    assert_eq!(
+        normalize_timing(&session.dispatch(&request)),
+        normalize_timing(EMPTY_MERGE_OUTPUT)
+    );
 
     // --quiet puts the spinner in QUIET mode (depgraph.py:12259-12260), so
     // nothing at all is printed.
@@ -856,7 +874,7 @@ fn complete_graph_empty_real_merge_is_wired_without_installed_graph_work() {
     let report = session.dispatch(&request);
 
     assert!(!report.contains("not yet wired"), "report: {report}");
-    assert!(report == EMPTY_MERGE_OUTPUT, "report: {report}");
+    assert!(is_empty_merge_output(&report), "report: {report}");
 }
 
 #[test]
