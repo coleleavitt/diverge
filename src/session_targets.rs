@@ -22,6 +22,25 @@ pub(crate) struct ExpandedTarget {
     /// typed (`"A" [argument]`), or the nested sets it came from
     /// (`"@selected" [set]`, `"@world" [argument]`).
     pub roots: Vec<String>,
+    /// Every `(arg, atom)` pair of `depgraph._resolve`'s argument walk that
+    /// names this target, in walk order.
+    pub arguments: Vec<ArgumentRef>,
+}
+
+/// One `(arg, atom)` pair `depgraph._resolve` walks (depgraph.py:5509-5516):
+/// the arguments in order, each SetArg (nested sets included, see
+/// `_expand_set_args`, :3286-3341) with its atoms sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArgumentRef {
+    /// The pair's position in that walk.
+    pub seq: usize,
+    /// What display_problems' package.provided warning shows for the
+    /// argument (depgraph.py:11351-11356): `arg.arg` as typed for an
+    /// atom argument, the atom itself for a SetArg.
+    pub shown: String,
+    /// The warning's parent name: `"args"` for an atom argument, else the
+    /// name of the (innermost) SetArg whose set lists the atom.
+    pub parent: String,
 }
 
 impl ExpandedTarget {
@@ -30,12 +49,17 @@ impl ExpandedTarget {
             atom,
             origins: BTreeSet::from([origin]),
             roots: Vec::new(),
+            arguments: Vec::new(),
         }
     }
 
     pub fn with_roots(mut self, roots: Vec<String>) -> Self {
         self.roots = roots;
         self
+    }
+
+    pub fn add_argument(&mut self, argument: ArgumentRef) {
+        self.arguments.push(argument);
     }
 
     pub fn add_origin(&mut self, origin: TargetOrigin) {
@@ -91,11 +115,42 @@ pub(crate) struct MissingSetTarget {
     pub world_file_entry: bool,
 }
 
+/// An argument atom listed in package.provided: one entry of
+/// `depgraph._dynamic_config._pprovided_args` (depgraph.py:5518-5522).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProvidedArgument {
+    pub atom: String,
+    pub argument: ArgumentRef,
+}
+
+/// The argument problems display_problems reports: `_missing_args`
+/// (depgraph.py:11306-11346), then `_pprovided_args` (:11348-11391).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ArgumentProblems {
+    /// The missing @selected/@world atoms in `_missing_args` order.
+    pub missing: Vec<MissingSetTarget>,
+    /// `_pprovided_args`, in `_resolve`'s walk order.
+    pub provided: Vec<ProvidedArgument>,
+}
+
+impl ArgumentProblems {
+    /// `_resolve` returns as soon as an argument fails (depgraph.py:5609-5616,
+    /// :5648-5653), so the arguments after it are never checked against
+    /// package.provided: keep only the entries walked before `stop_seq`.
+    pub fn stop_at(&mut self, stop_seq: usize) {
+        self.provided
+            .retain(|provided| provided.argument.seq < stop_seq);
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ResolutionTargets {
     pub targets: Vec<ExpandedTarget>,
     /// The missing @selected/@world atoms in `_missing_args` order.
     pub missing: Vec<MissingSetTarget>,
+    /// The argument atoms a package.provided entry satisfies
+    /// (`_pprovided_args`), in walk order.
+    pub provided: Vec<ProvidedArgument>,
     /// Every expanded target atom in `depgraph._resolve` order (arguments in
     /// order, each set's atoms sorted, see `SetRegistry::resolve_order`).
     pub resolve_order: Vec<String>,
@@ -129,6 +184,17 @@ impl ResolutionTargets {
                 world_file_entry,
             },
         );
+    }
+
+    /// Records each `(arg, atom)` pair of `target` in `_pprovided_args`
+    /// (depgraph.py:5518-5522), keeping the list in walk order.
+    pub fn push_provided(&mut self, target: &ExpandedTarget) {
+        self.provided
+            .extend(target.arguments.iter().map(|argument| ProvidedArgument {
+                atom: target.atom.clone(),
+                argument: argument.clone(),
+            }));
+        self.provided.sort_by_key(|provided| provided.argument.seq);
     }
 }
 

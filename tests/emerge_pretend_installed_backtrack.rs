@@ -317,10 +317,13 @@ fn an_update_masked_for_a_missing_dependency_is_reported_as_skipped() {
         &[("EAPI", "8"), ("COUNTER", "1")],
     );
 
+    // The tree is ROOT, so the slot atom gets `f" for {pkg.root}"`
+    // (`if pkg.root_config.settings["ROOT"] != "/"`).
+    let root = dir.path().display().to_string();
     let skipped = |kind: &str| {
         format!(
             "\n!!! The following update has been skipped due to unsatisfied dependencies:\n\n\
-             dev-libs/foo:0\n\n\
+             dev-libs/foo:0 for {root}/\n\n\
              \x20 selected: (dev-libs/foo-2:0/0::gentoo, installed)\n\
              \x20 skipped: (dev-libs/foo-3:0/0::gentoo, {kind}) (see unsatisfied dependency below)\n\n\
              emerge: there are no ebuilds to satisfy \"dev-libs/missing\".\n\

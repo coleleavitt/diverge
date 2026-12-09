@@ -527,7 +527,6 @@ pub struct UseReduceOptions<'a> {
 pub fn eapi_has_src_uri_arrows(eapi: &str) -> bool {
     !matches!(eapi, "0" | "1")
 }
-
 /// Matches Portage's permissive `_get_eapi_attrs(None)` default: empty
 /// any-of groups are not implicitly satisfied, and no flags are enabled.
 impl Default for UseReduceOptions<'_> {
