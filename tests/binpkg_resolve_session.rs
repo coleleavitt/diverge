@@ -71,9 +71,19 @@ fn root(
     }
     let mut index = format!("PACKAGES: {}\nVERSION: 0\n\n", binaries.len());
     for entry in binaries {
-        index.push_str(&format!(
-            "{entry}\nEAPI: 8\nKEYWORDS: x86\nSLOT: 0\nREPO: test_repo\n\n"
-        ));
+        index.push_str(entry);
+        index.push('\n');
+        for default in ["EAPI: 8", "KEYWORDS: x86", "SLOT: 0", "REPO: test_repo"] {
+            let key = default.split_once(':').unwrap().0;
+            if !entry
+                .lines()
+                .any(|line| line.starts_with(&format!("{key}:")))
+            {
+                index.push_str(default);
+                index.push('\n');
+            }
+        }
+        index.push('\n');
     }
     write(&root.join("var/cache/binpkgs/Packages"), &index);
     for (counter, (cpv, build_time)) in installed.iter().enumerate() {
@@ -315,5 +325,44 @@ fn binary_with_unsatisfied_built_slot_operator_dep_is_masked() {
     assert_eq!(
         merge_lines(&stdout),
         ["[ebuild  N     ] net-libs/webkit-1 "]
+    );
+}
+
+/// The masked-packages report walks the bintree after the porttree
+/// (depgraph.py:6535-6556): under --usepkgonly only the binary package, with
+/// its own KEYWORDS.
+#[test]
+fn usepkgonly_masked_report_lists_the_binary_package() {
+    let tmp = root(
+        &[("dev-libs/A-1", "")],
+        &["CPV: dev-libs/A-1\nKEYWORDS: ~x86"],
+        &[],
+        "",
+    );
+    let (_, stderr) = pretend(tmp.path(), &["-p", "--usepkgonly", "dev-libs/A"]);
+    assert_eq!(
+        stderr,
+        "\n!!! All binary packages that could satisfy \"dev-libs/A\" have been masked.\n!!! One of the following masked packages is required to complete your request:\n- dev-libs/A-1::test_repo (masked by: ~x86 keyword)\n\nFor more information, see the MASKED PACKAGES section in the emerge\nman page or refer to the Gentoo Handbook.\n\n"
+    );
+}
+
+/// `missing_use` holds every package of every db the walk met
+/// (depgraph.py:6623-6638): the ebuild, then the binary package of the same
+/// cpv, each listed.
+#[test]
+fn missing_use_report_lists_the_ebuild_and_the_binary_package() {
+    let tmp = root(
+        &[
+            ("dev-libs/A-1", "RDEPEND=\"dev-libs/B[foo]\"\n"),
+            ("dev-libs/B-1", ""),
+        ],
+        &["CPV: dev-libs/B-1"],
+        &[],
+        "",
+    );
+    let (_, stderr) = pretend(tmp.path(), &["-p", "--usepkg", "dev-libs/A"]);
+    assert_eq!(
+        stderr,
+        "\nemerge: there are no ebuilds built with USE flags to satisfy \"dev-libs/B[foo]\".\n!!! One of the following packages is required to complete your request:\n- dev-libs/B-1::test_repo (Missing IUSE: foo)\n- dev-libs/B-1::test_repo (Missing IUSE: foo)\n(dependency required by \"dev-libs/A-1::test_repo\" [ebuild])\n(dependency required by \"dev-libs/A\" [argument])\n"
     );
 }

@@ -2164,6 +2164,10 @@ pub struct UnsatisfiedChain {
     /// without one when every parent of the last package was already
     /// traversed (:6437-6469).
     pub reached_argument: bool,
+    /// The DependencyArg the walk ended at: `str(node)` names a
+    /// `_greedy_slots` atom's AtomArg by the argument as typed
+    /// (depgraph.py:6365-6370).
+    pub argument_parent: Option<crate::slot_conflict::ArgumentParent>,
 }
 
 /// One candidate line of Portage's "there are no ebuilds built with USE flags"
@@ -5035,17 +5039,47 @@ impl<'a> Resolver<'a> {
             crate::version::vercmp(&right, &left)
         });
         cpvs.dedup();
+        // `for db, ... in dbs` (depgraph.py:6535-6556): the porttree's
+        // ebuilds unless --usepkgonly, then every bintree instance under
+        // --usepkg, each newest first.
+        let binary = &self.params.binary;
+        let mut packages: Vec<(String, &PackageMetadata, bool)> = cpvs
+            .into_iter()
+            .filter(|_| binary.mode != BinarySelectionMode::Only)
+            .filter_map(|cpv| {
+                ebuild_metadata(self.available, &cpv).map(|metadata| (cpv, metadata, false))
+            })
+            .collect();
+        if binary.mode != BinarySelectionMode::Disabled {
+            let mut instances: Vec<&BinaryPackageCandidate> = binary
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.metadata.matches_atom(&candidate.cpv, &structural))
+                .collect();
+            instances.sort_by(|left, right| {
+                crate::version::cpv_cmp(&left.cpv, &right.cpv)
+                    .then_with(|| left.build_time().cmp(&right.build_time()))
+            });
+            packages.extend(
+                instances
+                    .into_iter()
+                    .rev()
+                    .map(|candidate| (candidate.cpv.clone(), &candidate.metadata, true)),
+            );
+        }
 
         let mut use_reasons: Vec<(String, MissingUseCandidate)> = Vec::new();
         let mut iuse_reasons: Vec<MissingUseCandidate> = Vec::new();
         let mut masked_with_iuse = false;
-        for cpv in cpvs {
-            let Some(metadata) = self.available.metadata(&cpv) else {
-                continue;
+        for (cpv, metadata, built) in packages {
+            let rejection = if built {
+                self.binary_metadata_policy_rejection(&cpv, metadata)
+            } else {
+                self.metadata_policy_rejection(&cpv, metadata)
             };
             let masked = !self.params.keyword_visible(&cpv, metadata)
-                || self.policy_rejection(&cpv).is_some()
-                || self.is_masked(&cpv);
+                || rejection.is_some()
+                || self.metadata_is_masked(&cpv, metadata);
             // show_missing_use: `pkg.iuse.get_missing_iuse(...)`, judged by
             // Package._iuse.is_valid_flag (IUSE plus implicit IUSE).
             let valid_iuse = self.params.valid_iuse_flags(metadata);
@@ -5060,10 +5094,7 @@ impl<'a> Resolver<'a> {
                 // skipped (`if pkg.invalid: ... continue`) before it can
                 // join masked_pkg_instances, so it never sets
                 // masked_with_iuse.
-                let invalid = matches!(
-                    self.policy_rejection(&cpv),
-                    Some(PolicyRejection::InvalidMetadata(_))
-                );
+                let invalid = matches!(rejection, Some(PolicyRejection::InvalidMetadata(_)));
                 masked_with_iuse |= !invalid && missing_iuse.is_empty();
                 continue;
             }
@@ -5079,7 +5110,12 @@ impl<'a> Resolver<'a> {
                 )));
                 continue;
             }
-            let enabled = self.effective_use_for(&cpv, metadata);
+            // `_pkg_use_enabled(pkg)`: a binary package's built USE.
+            let enabled = if built {
+                Rc::new(metadata.use_enabled.iter().cloned().collect())
+            } else {
+                self.effective_use_for(&cpv, metadata)
+            };
             let mut need_enable: Vec<&str> = Vec::new();
             let mut need_disable: Vec<&str> = Vec::new();
             for token in &tokens {
@@ -5206,9 +5242,7 @@ impl<'a> Resolver<'a> {
                 });
                 continue;
             }
-            let Some((reasons, mask_atom)) = self.get_masking_status(&cpv, metadata, false) else {
-                return None;
-            };
+            let (reasons, mask_atom) = self.get_masking_status(&cpv, metadata, false)?;
             if reasons.is_empty() {
                 // An unmasked match that fails the USE deps is a
                 // `missing_use` package, not a masked one.
@@ -8855,6 +8889,7 @@ impl<'a> Resolver<'a> {
                 installed: Vec::new(),
                 use_atoms: Vec::new(),
                 reached_argument: true,
+                argument_parent: None,
             });
         };
         let tracker = &trace.tracker;
@@ -8901,14 +8936,16 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
+        let mut argument_parent = None;
         while let Some(current) = node.take() {
             traversed.push(current.clone());
             let package = match &current {
-                ConflictParent::Argument(_) => {
+                ConflictParent::Argument(parent) => {
                     chain_argument = Some(
                         pulled_through(&child, &current)
                             .map_or_else(|| argument.clone(), |entry| atom_to_request(&entry.atom)),
                     );
+                    argument_parent = Some(parent.clone());
                     break;
                 }
                 ConflictParent::Package(package) => package.clone(),
@@ -8963,6 +9000,7 @@ impl<'a> Resolver<'a> {
             argument: chain_argument.unwrap_or(argument),
             atom,
             use_atoms,
+            argument_parent,
         })
     }
 
@@ -18705,7 +18743,8 @@ pub(crate) fn is_remote_binary(metadata: &PackageMetadata) -> bool {
     metadata.is_binary() && metadata.raw(BINARY_REMOTE_MARKER) == Some("1")
 }
 
-fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPackageSource {
+/// The package type `db` shows for `cpv`.
+pub(crate) fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPackageSource {
     let Some(metadata) = db.metadata(cpv) else {
         return ResolvedPackageSource::Source;
     };

@@ -605,8 +605,11 @@ fn internal_missed_candidates(resolved: &SessionResolveOutcome) -> Vec<MissedCan
 /// run skipped, the highest one per slot, reported by `_show_missed_update`.
 #[derive(Debug, Clone)]
 struct MissedUpdate {
-    /// The skipped ebuild.
+    /// The skipped package.
     cpv: String,
+    /// Its package type: the binary package instance or the ebuild
+    /// backtracking masked.
+    source: crate::depgraph::ResolvedPackageSource,
     /// The package the run selected in that slot.
     selected: String,
     selected_installed: bool,
@@ -905,6 +908,9 @@ struct UnsatisfiedParents {
     /// The dependency's parent is a SetArg, whose chain `_show_unsatisfied_dep`
     /// prints (it skips only an AtomArg parent).
     set_parent: bool,
+    /// The parents that are ebuilds where the depgraph's db shows a binary
+    /// package of their cpv (a binary instance backtracking masked).
+    ebuild_parents: Vec<String>,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -1493,9 +1499,25 @@ impl Session {
         for change in needed {
             crate::depgraph::add_use_change(&mut use_changes, change.cpv, change.changes);
         }
+        // A merge list `_serialize_tasks` cached before it failed (blockers)
+        // has no plan: its packages are the ones the depgraph's db shows.
+        let mut merge_sources = plan_merge_sources(&resolved.plan);
+        if resolved
+            .outcome
+            .mergelist
+            .iter()
+            .any(|entry| !merge_sources.contains_key(entry))
+        {
+            let available = self.resolver_available(request);
+            for entry in &resolved.outcome.mergelist {
+                merge_sources
+                    .entry(entry.clone())
+                    .or_insert_with(|| crate::depgraph::resolved_package_source(&available, entry));
+            }
+        }
         AutounmaskState {
             has_mergelist: resolved.has_mergelist,
-            merge_sources: plan_merge_sources(&resolved.plan),
+            merge_sources,
             outcome: resolved.outcome,
             use_changes,
         }
@@ -2004,7 +2026,9 @@ impl Session {
                     .is_ok_and(|parsed| !installed.match_atom(&parsed).is_empty());
             if kept_installed {
                 let target = targets.targets[index].clone();
-                if target.allows_missing_ebuild() {
+                // `and not usepkgonly` (depgraph.py:5561-5575): under
+                // --usepkgonly the kept installed package is not listed.
+                if target.allows_missing_ebuild() && !request.options.usepkgonly {
                     let world_file_entry = self.is_world_file_target(request, &target);
                     targets.push_missing(&target, world_file_entry);
                 }
@@ -2087,7 +2111,15 @@ impl Session {
                     .find(|target| target.atom == chain.argument)
                     .map(|target| target.roots.clone())
                     .filter(|roots| !roots.is_empty())
-                    .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)])
+                    .unwrap_or_else(|| {
+                        let argument = match &chain.argument_parent {
+                            Some(crate::slot_conflict::ArgumentParent::Atom(argument)) => {
+                                argument.clone()
+                            }
+                            _ => chain.argument.clone(),
+                        };
+                        vec![format!("\"{argument}\" [argument]")]
+                    })
             };
             UnsatisfiedParents {
                 use_atoms: chain.use_atoms,
@@ -2096,6 +2128,13 @@ impl Session {
                 atom: chain.atom,
                 installed: chain.installed,
                 set_parent: false,
+                // The failed parent's own package type (the ebuild where
+                // backtracking masked its binary package).
+                ebuild_parents: missing_parent
+                    .iter()
+                    .filter(|parent| !parent.installed && !parent.source.is_binary())
+                    .map(|parent| parent.cpv.clone())
+                    .collect(),
             }
         });
         let mut plan = resolved.plan;
@@ -2500,7 +2539,7 @@ impl Session {
             // `for mask_type, parent_atoms in mask_reasons.items(): if not
             // parent_atoms: continue`: an entry without parent atoms is
             // never kept.
-            let (cpv, reason) = match candidate {
+            let (cpv, source, reason) = match candidate {
                 MissedCandidate::MissingDependency {
                     mask,
                     atom: Some(atom),
@@ -2516,6 +2555,7 @@ impl Session {
                             });
                     (
                         &mask.cpv,
+                        mask.source.clone(),
                         MissedReason::MissingDependency {
                             atom: atom.clone(),
                             backtrack_masked,
@@ -2527,6 +2567,7 @@ impl Session {
                 {
                     (
                         &update.package.cpv,
+                        crate::depgraph::ResolvedPackageSource::Source,
                         MissedReason::SlotConflict(update.clone()),
                     )
                 }
@@ -2564,6 +2605,7 @@ impl Session {
             }
             let entry = MissedUpdate {
                 cpv: cpv.clone(),
+                source,
                 selected,
                 selected_installed,
                 reason,
@@ -3051,7 +3093,7 @@ impl Session {
     /// show them: [`Self::resolver_ebuilds`] with each binary package the
     /// depgraph takes under --usepkg in place of its ebuild (see
     /// `Resolver::binary_available`).
-    fn resolver_available(&self, request: &EmergeRequest) -> PackageDb {
+    pub(crate) fn resolver_available(&self, request: &EmergeRequest) -> PackageDb {
         let ebuilds = self.resolver_ebuilds(request);
         if !request.options.usepkg {
             return ebuilds;
@@ -6659,8 +6701,9 @@ impl Session {
                 err.push_str(&format!(" * {line}\n"));
             }
             err.push_str(" * \n");
+            let available = self.resolver_available(request);
             for (cpv, log_path) in &failed_all {
-                let mut line = format!(" {}", package_repr(self, cpv, false, true));
+                let mut line = format!(" {}", package_repr(self, &available, cpv, false, true));
                 if log_path.is_some() {
                     line.push_str(", Log file:");
                 }
@@ -13761,6 +13804,7 @@ fn render_unsatisfied_blockers(
 ) -> String {
     use crate::slot_conflict::{ArgumentParent, ConflictParent, PackageInstance};
     let params = session.resolve_params(request);
+    let available = session.resolver_available(request);
     let mut out = String::from("\n");
     for line in crate::session_slot_conflict::textwrap(
         "Error: The above package list contains packages which cannot be installed at the \
@@ -13925,7 +13969,13 @@ fn render_unsatisfied_blockers(
                     .collect();
                 ordered.extend(rest);
             }
-            let repr = package_repr(session, &package.cpv, package.installed, !package.installed);
+            let repr = package_repr(
+                session,
+                &available,
+                &package.cpv,
+                package.installed,
+                !package.installed,
+            );
             out.push_str(&format!("{indent}{repr} pulled in by\n"));
             for pair in &ordered {
                 out.push_str(indent);
@@ -13940,8 +13990,13 @@ fn render_unsatisfied_blockers(
                         (argument.arg(), String::new())
                     }
                     Parent::Graph(ConflictParent::Package(parent)) => {
-                        let repr =
-                            package_repr(session, &parent.cpv, parent.installed, !parent.installed);
+                        let repr = package_repr(
+                            session,
+                            &available,
+                            &parent.cpv,
+                            parent.installed,
+                            !parent.installed,
+                        );
                         let use_display = if parent.installed {
                             session.installed.metadata(&parent.cpv).map(|metadata| {
                                 let built: BTreeSet<String> =
@@ -15979,15 +16034,16 @@ fn render_abi_rebuild_info(
         return;
     }
     out.push_str("\nThe following packages are causing rebuilds:\n\n");
+    let available = session.resolver_available(request);
     for rebuild in forced_rebuilds {
         out.push_str(&format!(
             "  {} causes rebuilds for:\n",
-            package_repr(session, &rebuild.child, false, true)
+            package_repr(session, &available, &rebuild.child, false, true)
         ));
         for parent in &rebuild.parents {
             out.push_str(&format!(
                 "    {}\n",
-                package_repr(session, parent, false, true)
+                package_repr(session, &available, parent, false, true)
             ));
         }
     }
@@ -16163,11 +16219,19 @@ fn render_ignored_binaries(
     }
 }
 
-pub(crate) fn package_repr(session: &Session, cpv: &str, installed: bool, merge: bool) -> String {
+/// `available` is the db the depgraph chose from (binary packages included,
+/// `Session::resolver_available`), which tells a binary package's type.
+pub(crate) fn package_repr(
+    session: &Session,
+    available: &PackageDb,
+    cpv: &str,
+    installed: bool,
+    merge: bool,
+) -> String {
     let metadata = if installed {
         session.installed.metadata(cpv)
     } else {
-        session.available.metadata(cpv)
+        available.metadata(cpv)
     };
     let slot = metadata
         .and_then(|metadata| metadata.slot.clone())
@@ -16259,6 +16323,8 @@ fn render_missed_updates(
         request.options.onlydeps && request.targets.iter().any(|atom| atom.cp() == cp)
     };
     let arguments = AtomArguments::new(session, request);
+    let available = session.resolver_available(request);
+    let ebuilds = session.resolver_ebuilds(request);
     for (update, atom, backtrack_masked) in &unsatisfied {
         // The check_backtrack pass of _show_unsatisfied_dep runs for every
         // update, the backtrack-masked ones included, before the report.
@@ -16273,11 +16339,27 @@ fn render_missed_updates(
         out.push_str("\n\n");
         out.push_str(&format!(
             "  selected: {}\n",
-            package_repr(session, &update.selected, update.selected_installed, true)
+            package_repr(
+                session,
+                &available,
+                &update.selected,
+                update.selected_installed,
+                true
+            )
         ));
         out.push_str(&format!(
             "  skipped: {} (see unsatisfied dependency below)\n",
-            package_repr(session, &update.cpv, false, !onlydeps_argument(&update.cpv))
+            package_repr(
+                session,
+                if update.source.is_binary() {
+                    &available
+                } else {
+                    &ebuilds
+                },
+                &update.cpv,
+                false,
+                !onlydeps_argument(&update.cpv)
+            )
         ));
         let chain = UnsatisfiedParents {
             use_atoms: Vec::new(),
@@ -16286,6 +16368,11 @@ fn render_missed_updates(
             atom: Some(atom.to_string()),
             installed: Vec::new(),
             set_parent: false,
+            ebuild_parents: if update.source.is_binary() {
+                Vec::new()
+            } else {
+                vec![update.cpv.clone()]
+            },
         };
         render_unsatisfied_target(
             out,
@@ -16329,14 +16416,21 @@ fn render_missed_update_slot_conflicts(
         return;
     }
     let indent = "  ";
+    let available = session.resolver_available(request);
     // `str(pkg)` and `pkg_use_display(pkg, myopts, modified_use=...)`.
     let with_use = |update: &crate::slot_conflict::ConflictMissedUpdate,
                     package: &crate::depgraph::PackageInstance| {
-        let repr = package_repr(session, &package.cpv, package.installed, !package.installed);
+        let repr = package_repr(
+            session,
+            &available,
+            &package.cpv,
+            package.installed,
+            !package.installed,
+        );
         let metadata = if package.installed {
             session.installed.metadata(&package.cpv)
         } else {
-            session.available.metadata(&package.cpv)
+            available.metadata(&package.cpv)
         };
         let use_display = match (metadata, update.packages.get(package)) {
             (Some(metadata), Some(info)) => pkg_use_display_with(
@@ -16617,6 +16711,7 @@ fn render_unsatisfied_set_members(
             atom: None,
             installed: Vec::new(),
             set_parent: true,
+            ebuild_parents: Vec::new(),
         };
         render_unsatisfied_target(
             out,
@@ -17019,12 +17114,17 @@ fn render_unsatisfied_parents(
         return;
     }
     let available = session.resolver_available(request);
+    let ebuilds = (!chain.ebuild_parents.is_empty()).then(|| session.resolver_ebuilds(request));
     for (index, cpv) in chain.packages.iter().enumerate() {
         let installed = chain.installed.contains(cpv);
+        let db = match &ebuilds {
+            Some(ebuilds) if chain.ebuild_parents.contains(cpv) => ebuilds,
+            _ => &available,
+        };
         let metadata = if installed {
             session.installed.metadata(cpv)
         } else {
-            available.metadata(cpv)
+            db.metadata(cpv)
         };
         let repo = metadata
             .and_then(|metadata| metadata.repo.clone())
@@ -17053,7 +17153,7 @@ fn render_unsatisfied_parents(
             })
             .or_else(|| (index == 0).then_some(chain.atom.as_deref()).flatten());
         let name = match atom {
-            Some(atom) => dep_chain_package_name(session, &available, params, cpv, atom, installed),
+            Some(atom) => dep_chain_package_name(session, db, params, cpv, atom, installed),
             None => format!("{cpv}::{repo}"),
         };
         out.push_str(&format!(
