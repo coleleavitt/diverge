@@ -464,6 +464,9 @@ struct SessionResolveOutcome {
     /// The slot conflicts left in this run's graph
     /// (`ResolvePlanOutcome::conflict_graph`).
     conflict_graph: Option<crate::slot_conflict::ConflictGraph>,
+    /// The packages this failed run's graph held
+    /// (`ResolvePlanOutcome::graph_packages`).
+    graph_packages: Vec<crate::depgraph::GraphPackage>,
 }
 
 impl SessionResolveOutcome {
@@ -1496,9 +1499,32 @@ impl Session {
         allow_backtracking: bool,
         cache: &ResolutionCache,
     ) -> SessionResolveOutcome {
+        self.resolve_with_late_use_changes(
+            request,
+            runtime_masks,
+            use_overrides,
+            &BTreeMap::new(),
+            allow_backtracking,
+            cache,
+        )
+    }
+
+    /// [`Self::resolve_with_use_overrides`] where the `late` overrides were
+    /// recorded while their package was already in the graph
+    /// ([`crate::depgraph::LateUseChange`]).
+    fn resolve_with_late_use_changes(
+        &self,
+        request: &EmergeRequest,
+        runtime_masks: &[RuntimeMask],
+        use_overrides: &crate::depgraph::UseChanges,
+        late: &BTreeMap<String, crate::depgraph::LateUseChange>,
+        allow_backtracking: bool,
+        cache: &ResolutionCache,
+    ) -> SessionResolveOutcome {
         let (params, policy_error) = self.cached_resolve_params(request, cache);
         let mut params = params
             .with_use_overrides(use_overrides)
+            .with_late_use_changes(late)
             // `allow_backtracking = max_retries > 0`, where `max_retries = 0
             // if nodeps else myopts.get("--backtrack", 20)`.
             .with_allow_backtracking(
@@ -1540,6 +1566,7 @@ impl Session {
                     display_graph: crate::depgraph::DisplayGraph::default(),
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
+                    graph_packages: Vec::new(),
                 };
             }
         }
@@ -1578,6 +1605,7 @@ impl Session {
                     display_graph: crate::depgraph::DisplayGraph::default(),
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
+                    graph_packages: Vec::new(),
                 };
             }
         };
@@ -1690,6 +1718,7 @@ impl Session {
         }
         let slot_conflict = resolved.slot_conflict.clone();
         let conflict_graph = resolved.conflict_graph.clone();
+        let graph_packages = resolved.graph_packages.clone();
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
@@ -1788,6 +1817,7 @@ impl Session {
             backtrack_steps: 0,
             slot_conflict,
             conflict_graph,
+            graph_packages,
         }
     }
 
@@ -3749,6 +3779,7 @@ impl Session {
     ) -> (Vec<NeededUseChange>, crate::depgraph::UseChanges) {
         let mut needed: Vec<NeededUseChange> = Vec::new();
         let mut overrides = crate::depgraph::UseChanges::new();
+        let mut late: BTreeMap<String, crate::depgraph::LateUseChange> = BTreeMap::new();
         if request.options.autounmask == crate::cli::YesNo::No
             || request.options.autounmask_use == crate::cli::YesNo::No
         {
@@ -3799,6 +3830,24 @@ impl Session {
             {
                 break;
             }
+            // The failed run is the one that records the change; when its
+            // graph already held the package, the pairs that selected it and
+            // the dependencies it added keep the USE it had (LateUseChange).
+            if !late.contains_key(&cpv)
+                && let Some(package) = resolved
+                    .graph_packages
+                    .iter()
+                    .find(|package| package.cpv == cpv)
+            {
+                late.insert(
+                    cpv.clone(),
+                    crate::depgraph::LateUseChange {
+                        previous: entry.clone(),
+                        parent_atoms: package.parent_atoms.clone(),
+                        deps_added: package.deps_added,
+                    },
+                );
+            }
             entry.extend(changes.clone());
             if let Some(existing) = needed.iter_mut().find(|change| change.cpv == cpv) {
                 existing.changes.extend(changes);
@@ -3810,8 +3859,14 @@ impl Session {
                 });
             }
             let mut carried = std::mem::take(&mut resolved.use_changes_recorded);
-            *resolved =
-                self.resolve_with_use_overrides(request, &runtime_masks, &overrides, true, cache);
+            *resolved = self.resolve_with_late_use_changes(
+                request,
+                &runtime_masks,
+                &overrides,
+                &late,
+                true,
+                cache,
+            );
             self.finish_backtracked_run(request, resolved, &masks, steps);
             crate::depgraph::merge_use_changes(&mut carried, &resolved.use_changes_recorded);
             resolved.use_changes_recorded = carried;

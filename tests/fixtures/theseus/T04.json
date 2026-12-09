@@ -249,5 +249,67 @@
         "cat/a"
       ]
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "When autounmask recorded a USE change for a package already in the graph (lib[-foo] selected lib-1, then a later lib[foo] needs +foo), the session reran the whole graph with the change from the start, so the earlier lib[-foo] failed, the loop flipped the flag back and the result had no merge list, while Portage's _pkg_use_enabled only records the change (depgraph.py:7816) and never re-matches the pairs already in _parent_atoms.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/parent-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/lib[-foo] app-misc/sibling"
+        },
+        "app-misc/sibling-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( app-misc/extra )"
+        },
+        "app-misc/extra-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/parent"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "When autounmask recorded a USE change for a package already in the graph (lib[-foo] selected lib-1, then a later lib[foo] needs +foo), the session reran the whole graph with the change from the start, so the earlier lib[-foo] failed, the loop flipped the flag back and the result had no merge list, while Portage's _pkg_use_enabled only records the change (depgraph.py:7816) and never re-matches the pairs already in _parent_atoms.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/parent-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/sibling dev-libs/lib[-foo]"
+        },
+        "app-misc/sibling-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( app-misc/extra )"
+        },
+        "app-misc/extra-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "app-misc/parent"
+      ]
+    }
   }
 ]

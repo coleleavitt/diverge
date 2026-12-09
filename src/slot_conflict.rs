@@ -161,6 +161,13 @@ impl PackageTracker {
             .unwrap_or_default()
     }
 
+    /// Every package with `_parent_atoms` entries, with its pairs.
+    pub fn all_parent_atoms(&self) -> impl Iterator<Item = (&PackageInstance, &[ParentAtom])> {
+        self.parent_atoms
+            .iter()
+            .map(|(package, entries)| (package, entries.as_slice()))
+    }
+
     /// `PackageTracker.slot_conflicts()`: for each cp of `_multi_pkgs`, its
     /// packages grouped by slot (a dict, so in first-seen order), each slot
     /// with more than one package.

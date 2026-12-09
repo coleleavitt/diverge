@@ -19,7 +19,7 @@
 //!   `test_or_choices.py`, `test_blocker.py`, `test_merge_order.py`
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency, UseDep};
@@ -484,6 +484,40 @@ pub struct ResolveParams {
     /// --autounmask=n or --autounmask-use=n.
     pub autounmask_use_changes: bool,
     use_overrides: BTreeMap<String, BTreeMap<String, bool>>,
+    /// The `use_overrides` entries recorded while their package was already
+    /// in the graph (see [`LateUseChange`]), per cpv.
+    late_use_changes: BTreeMap<String, LateUseChange>,
+}
+
+/// An autounmask USE change `_pkg_use_enabled` recorded for a package that
+/// was already in the graph (`_emerge/depgraph.py:7709-7825`). Recording it
+/// only stores `_needed_use_config_changes[pkg]` (:7816); the (parent, atom)
+/// pairs already in `_parent_atoms[pkg]` are not matched again
+/// (`want_restart_for_use_change`, :7747-7787, only sets `_need_restart`),
+/// and dependencies `_add_pkg_deps` already added keep the USE they were
+/// reduced with. The session reruns the graph with the change as an
+/// override, so the rerun replays what happened before the change with the
+/// USE the package had then.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LateUseChange {
+    /// The package's `use_overrides` entry before the change.
+    pub previous: BTreeMap<String, bool>,
+    /// The (parent, atom) pairs that selected the package before the change,
+    /// with the USE it had then.
+    pub parent_atoms: HashSet<(ConflictParent, Atom)>,
+    /// `_add_pkg_deps` had added the package's dependencies before the change.
+    pub deps_added: bool,
+}
+
+/// A package the graph held when a run ended (`_package_tracker`), with
+/// what a later USE change on it leaves as it was (see [`LateUseChange`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphPackage {
+    pub cpv: String,
+    /// `_parent_atoms[pkg]`: every (parent, atom) pair that selected it.
+    pub parent_atoms: HashSet<(ConflictParent, Atom)>,
+    /// Whether `_add_pkg_deps` had added its dependencies.
+    pub deps_added: bool,
 }
 
 impl Default for ResolveParams {
@@ -556,6 +590,7 @@ impl Default for ResolveParams {
             autounmask_backtrack: false,
             autounmask_use_changes: true,
             use_overrides: BTreeMap::new(),
+            late_use_changes: BTreeMap::new(),
         }
     }
 }
@@ -571,6 +606,13 @@ impl ResolveParams {
                     .map(|(flag, enabled)| (flag.clone(), *enabled)),
             );
         }
+        self
+    }
+
+    /// Marks the `use_overrides` entries recorded while their package was
+    /// already in the graph (see [`LateUseChange`]).
+    pub fn with_late_use_changes(mut self, late: &BTreeMap<String, LateUseChange>) -> Self {
+        self.late_use_changes.clone_from(late);
         self
     }
 
@@ -1580,6 +1622,10 @@ pub struct ResolvePlanOutcome {
     /// The `_slot_operator_trigger_reinstalls` backtracks this resolution
     /// took (counted in `_backtrack_depgraph`'s `backtracked`).
     pub trigger_reinstall_steps: usize,
+    /// For a failure: the ebuilds the failed run's graph held, with their
+    /// (parent, atom) pairs and whether their dependencies were added. A USE
+    /// change the session records for one of them is a [`LateUseChange`].
+    pub graph_packages: Vec<GraphPackage>,
 }
 
 pub use crate::slot_conflict::{
@@ -1791,6 +1837,7 @@ impl ResolvePlanOutcome {
             slot_conflict: Vec::new(),
             conflict_graph: None,
             trigger_reinstall_steps: 0,
+            graph_packages: Vec::new(),
         }
     }
 
@@ -1816,6 +1863,7 @@ impl ResolvePlanOutcome {
             slot_conflict: Vec::new(),
             conflict_graph: None,
             trigger_reinstall_steps: 0,
+            graph_packages: Vec::new(),
         }
     }
 
@@ -1850,6 +1898,19 @@ impl ResolvePlanOutcome {
         self.conflict_graph.clone_from(&trace.conflict_graph);
         self.selected_before_failure.clone_from(&trace.selected);
         self.use_changes_recorded = trace.all_use_changes();
+        self.graph_packages = trace
+            .tracker
+            .all_parent_atoms()
+            .filter(|(package, _)| !package.installed)
+            .map(|(package, entries)| GraphPackage {
+                cpv: package.cpv.clone(),
+                parent_atoms: entries
+                    .iter()
+                    .map(|entry| (entry.parent.clone(), entry.atom.clone()))
+                    .collect(),
+                deps_added: trace.deps_added.contains(&package.cpv),
+            })
+            .collect();
         self.unsatisfied_chain = match (&trace.missing_argument, trace.missing_chain_broken) {
             (Some(argument), false) => Some(UnsatisfiedChain {
                 parents: trace.missing_chain.clone(),
@@ -2290,8 +2351,9 @@ pub struct Resolver<'a> {
     /// `installed_dependency_metadata` per installed cpv.
     dynamic_metadata: RefCell<HashMap<String, Option<Rc<PackageMetadata>>>>,
     /// `GraphBuilder::dependency_parts` per (cpv, whether it is the
-    /// installed package, whether argument test deps are included).
-    dependency_parts: RefCell<HashMap<(String, bool, bool), Rc<DependencyPartsResult>>>,
+    /// installed package, whether argument test deps are included, whether
+    /// the USE before a LateUseChange reduces it).
+    dependency_parts: RefCell<HashMap<(String, bool, bool, bool), Rc<DependencyPartsResult>>>,
     /// `equiv_ebuild_visible` per installed cpv.
     equiv_visible: RefCell<HashMap<String, bool>>,
     /// `installed_satisfies_for` per (atom, required IUSE).
@@ -2567,6 +2629,9 @@ struct SearchTrace {
     /// `_resolve` serializes the graph (`altlist`) before it fails on the
     /// conflict, and `_show_slot_collision_notice` shows that list.
     conflict_mergelist: Option<Vec<String>>,
+    /// The ebuilds whose dependencies `_add_pkg_deps` added in this pass
+    /// (see [`LateUseChange::deps_added`]).
+    deps_added: BTreeSet<String>,
 }
 
 impl SearchTrace {
@@ -5071,11 +5136,29 @@ impl<'a> Resolver<'a> {
     }
 
     fn required_use_failure(&self, cpv: &str) -> Option<ResolveFailure> {
-        let (tree, required_use) = self.required_use_tree(cpv)?;
+        let metadata = self.available.metadata(cpv)?;
+        self.required_use_failure_with(cpv, &self.effective_use_for(cpv, metadata))
+    }
+
+    /// [`Self::required_use_failure`] for `selected_use`, the USE
+    /// `_pkg_use_enabled(pkg)` returns at the `_add_pkg` call that checks it.
+    fn required_use_failure_with(
+        &self,
+        cpv: &str,
+        selected_use: &BTreeSet<String>,
+    ) -> Option<ResolveFailure> {
+        let (tree, required_use) = self.required_use_tree_with(cpv, selected_use)?;
         (!tree.satisfied()).then(|| ResolveFailure::RequiredUseUnsatisfied {
             cpv: cpv.to_string(),
             required_use: required_use.to_string(),
         })
+    }
+
+    /// The USE `cpv` had before its [`LateUseChange`], if it has one.
+    fn use_before_late_change(&self, cpv: &str) -> Option<BTreeSet<String>> {
+        let late = self.params.late_use_changes.get(cpv)?;
+        let metadata = self.available.metadata(cpv)?;
+        Some(self.effective_use_with_overrides(cpv, metadata, Some(&late.previous)))
     }
 
     /// `check_required_use(...).tounicode()` for an ebuild whose REQUIRED_USE
@@ -5088,12 +5171,20 @@ impl<'a> Resolver<'a> {
 
     fn required_use_tree(&self, cpv: &str) -> Option<(crate::dep::RequiredUseTree, &str)> {
         let metadata = self.available.metadata(cpv)?;
+        self.required_use_tree_with(cpv, &self.effective_use_for(cpv, metadata))
+    }
+
+    fn required_use_tree_with(
+        &self,
+        cpv: &str,
+        selected_use: &BTreeSet<String>,
+    ) -> Option<(crate::dep::RequiredUseTree, &str)> {
+        let metadata = self.available.metadata(cpv)?;
         let required_use = metadata.deps.get("REQUIRED_USE")?;
         if required_use.trim().is_empty() {
             return None;
         }
         let iuse: BTreeSet<&str> = metadata.iuse.iter().map(String::as_str).collect();
-        let selected_use = self.effective_use_for(cpv, metadata);
         let enabled: Vec<&str> = selected_use
             .iter()
             .map(String::as_str)
@@ -7414,18 +7505,28 @@ impl GraphBuilder<'_> {
         // `Dependency.child` set by _minimize_children (`minimize_packages`):
         // `_add_dep` takes that package instead of selecting one.
         let forced_installed = dep.child.is_some_and(|child| child.installed);
+        // A (parent, atom) pair that selected a package before a later
+        // autounmask USE change on it stays in `_parent_atoms` as it was
+        // matched (see LateUseChange): the rerun selects that package again,
+        // with the USE it had then.
+        let grandfathered = if dep.child.is_none() {
+            self.grandfathered_selection(atom, dep)
+        } else {
+            None
+        };
         // _wrapped_select_pkg_highest_available_imp's find_existing_node
         // pass (depgraph.py:7885-8260) returns the graph node in the slot of
         // the highest visible ebuild before the installed packages are
         // looked at. When the installed match the port would keep sits in
         // another slot, that node is the selection.
-        let existing_node = if dep.child.is_none() {
+        let existing_node = if dep.child.is_none() && grandfathered.is_none() {
             self.existing_node_in_other_slot(atom, required_iuse)
         } else {
             None
         };
         if forced_installed
             || (dep.child.is_none()
+                && grandfathered.is_none()
                 && existing_node.is_none()
                 && self.keeps_installed(atom, required_iuse, is_target, depth))
         {
@@ -7471,7 +7572,11 @@ impl GraphBuilder<'_> {
             &self.pins,
             &self.rejected_versions,
         );
-        let forced = dep.child.map(|child| child.cpv.clone()).or(existing_node);
+        let forced = dep
+            .child
+            .map(|child| child.cpv.clone())
+            .or_else(|| grandfathered.clone())
+            .or(existing_node);
         let Some(cpv) = forced.or_else(|| self.select_with_iuse(atom, required_iuse)) else {
             // If an installed package satisfies it, accept that silently,
             // unless Portage's autounmask pass would select a higher ebuild
@@ -7516,18 +7621,20 @@ impl GraphBuilder<'_> {
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };
 
-        if self.resolver.use_dep_met_only_by_override(&cpv, atom) {
+        let before_change = grandfathered.is_some();
+        if !before_change && self.resolver.use_dep_met_only_by_override(&cpv, atom) {
             let changes = self.resolver.use_override_changes(&cpv);
             self.record_use_change(UseChangeKind::Selected, cpv.clone(), changes);
         }
         let slot_key = package_slot_key(self.resolver.available, &cpv);
-        self.track_package(
+        self.track_package_at(
             PackageInstance {
                 cpv: cpv.clone(),
                 installed: false,
             },
             atom,
             dep,
+            before_change,
         );
         self.trace.versions.push(VersionChoice {
             atom: atom.clone(),
@@ -7543,7 +7650,44 @@ impl GraphBuilder<'_> {
                 required_iuse: required_iuse.clone(),
             },
         );
-        self.expand_cpv(&cpv, is_target, depth)
+        self.expand_cpv_at(&cpv, is_target, depth, before_change)
+    }
+
+    /// The package a [`LateUseChange`] grandfathered for (`dep.parent`,
+    /// `atom`): the pair was in `_parent_atoms[pkg]` before the change was
+    /// recorded, matched with the USE the package had then.
+    fn grandfathered_selection(&self, atom: &Atom, dep: DepParent<'_>) -> Option<String> {
+        let key = (dep.parent.clone(), atom.clone());
+        self.resolver
+            .params
+            .late_use_changes
+            .iter()
+            .find(|(_, late)| late.parent_atoms.contains(&key))
+            .map(|(cpv, _)| cpv.clone())
+    }
+
+    /// The REQUIRED_USE failure of the `_add_pkg` call that adds ebuild
+    /// `cpv`: `check_required_use(..., self._pkg_use_enabled(pkg), ...)`
+    /// (depgraph.py:3641-3651) runs on every call, with the USE the package
+    /// has at that moment. `before_change`: the call replays a selection made
+    /// before the package's [`LateUseChange`], so the USE is the one it had
+    /// then; every other call sees the change.
+    fn required_use_failure_at_add(
+        &self,
+        cpv: &str,
+        before_change: bool,
+    ) -> Option<ResolveFailure> {
+        let metadata = self.resolver.available.metadata(cpv)?;
+        if metadata.is_binary() {
+            return None;
+        }
+        match before_change
+            .then(|| self.resolver.use_before_late_change(cpv))
+            .flatten()
+        {
+            Some(selected_use) => self.resolver.required_use_failure_with(cpv, &selected_use),
+            None => self.resolver.required_use_failure(cpv),
+        }
     }
 
     /// Whether `_select_package` keeps the installed package for `atom`
@@ -7903,6 +8047,18 @@ impl GraphBuilder<'_> {
     ///   `_iter_atoms_for_pkg(pkg)` it adds too are only read for a
     ///   conflicting package, so `record_conflict_graph` adds them there.
     fn track_package(&mut self, package: PackageInstance, atom: &Atom, dep: DepParent<'_>) {
+        self.track_package_at(package, atom, dep, false);
+    }
+
+    /// [`Self::track_package`], whose REQUIRED_USE check sees the USE of
+    /// [`Self::required_use_failure_at_add`].
+    fn track_package_at(
+        &mut self,
+        package: PackageInstance,
+        atom: &Atom,
+        dep: DepParent<'_>,
+        before_change: bool,
+    ) {
         let db = if package.installed {
             self.resolver.installed
         } else {
@@ -7910,10 +8066,9 @@ impl GraphBuilder<'_> {
         };
         let (cp, slot) = package_slot_key(db, &package.cpv);
         let required_use_failed = !package.installed
-            && db
-                .metadata(&package.cpv)
-                .is_some_and(|metadata| !metadata.is_binary())
-            && self.resolver.required_use_failure(&package.cpv).is_some();
+            && self
+                .required_use_failure_at_add(&package.cpv, before_change)
+                .is_some();
         let entry = crate::slot_conflict::ParentAtom {
             parent: dep.parent.clone(),
             atom: atom.clone(),
@@ -8130,6 +8285,18 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> Result<(), ResolveFailure> {
+        self.expand_cpv_at(cpv, is_target, depth, false)
+    }
+
+    /// [`Self::expand_cpv`] for an `_add_pkg` call whose REQUIRED_USE check
+    /// sees the USE of [`Self::required_use_failure_at_add`].
+    fn expand_cpv_at(
+        &mut self,
+        cpv: &str,
+        is_target: bool,
+        depth: usize,
+        before_change: bool,
+    ) -> Result<(), ResolveFailure> {
         if is_target && !self.roots.iter().any(|root| root == cpv) {
             self.roots.push(cpv.to_string());
         }
@@ -8138,6 +8305,16 @@ impl GraphBuilder<'_> {
             .get(cpv)
             .is_some_and(|expanded_depth| *expanded_depth <= depth)
         {
+            // `_add_pkg` checks REQUIRED_USE on every call, also for a
+            // package already in the graph (depgraph.py:3641-3673). Within a
+            // run a package's USE only changes through a LateUseChange, so
+            // only such a package can fail a later call after passing the
+            // first.
+            if self.resolver.params.late_use_changes.contains_key(cpv)
+                && let Some(failure) = self.required_use_failure_at_add(cpv, before_change)
+            {
+                return Err(failure);
+            }
             return Ok(());
         }
         self.expanded_selected.insert(cpv.to_string(), depth);
@@ -8148,13 +8325,7 @@ impl GraphBuilder<'_> {
         self.edges.entry(cpv.to_string()).or_default();
         // depgraph._add_pkg checks an unbuilt package's REQUIRED_USE before
         // adding its dependencies; an unmet one fails the run right there.
-        if self
-            .resolver
-            .available
-            .metadata(cpv)
-            .is_some_and(|metadata| !metadata.is_binary())
-            && let Some(failure) = self.resolver.required_use_failure(cpv)
-        {
+        if let Some(failure) = self.required_use_failure_at_add(cpv, before_change) {
             return Err(failure);
         }
         if let Some(deferred) = self.deferred.as_mut() {
@@ -8219,10 +8390,21 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> Result<(), ResolveFailure> {
+        self.trace.deps_added.insert(cpv.to_string());
+        // `_add_pkg_deps` reduces the dependency strings with
+        // `_pkg_use_enabled(pkg)` as it is when the package is popped
+        // (depgraph.py:4179): the USE before a LateUseChange when the
+        // dependencies were added before it was recorded.
+        let before_change = self
+            .resolver
+            .params
+            .late_use_changes
+            .get(cpv)
+            .is_some_and(|late| late.deps_added);
         let (dep_atoms, disjunctions) = match self.resolver.available.metadata(cpv) {
             Some(metadata) => {
                 let argument_package = self.is_argument_package(cpv, false);
-                self.dependency_parts(cpv, metadata, false, argument_package)?
+                self.dependency_parts_at(cpv, metadata, false, argument_package, before_change)?
             }
             None => (Vec::new(), Vec::new()),
         };
@@ -9445,10 +9627,35 @@ impl GraphBuilder<'_> {
         installed: bool,
         argument_package: bool,
     ) -> DependencyPartsResult {
-        let key = (cpv.to_string(), installed, argument_package);
+        self.dependency_parts_at(cpv, metadata, installed, argument_package, false)
+    }
+
+    /// [`Self::dependency_parts`]; `before_change` reduces an ebuild's
+    /// strings with the USE it had before its [`LateUseChange`].
+    fn dependency_parts_at(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        installed: bool,
+        argument_package: bool,
+        before_change: bool,
+    ) -> DependencyPartsResult {
+        let key = (cpv.to_string(), installed, argument_package, before_change);
         let cached = self.resolver.dependency_parts.borrow().get(&key).cloned();
         let parts = cached.unwrap_or_else(|| {
-            let parts = Rc::new(self.compute_dependency_parts(cpv, metadata, argument_package));
+            let selected_use = if metadata.is_binary() {
+                Rc::new(metadata.use_enabled.iter().cloned().collect())
+            } else {
+                match before_change
+                    .then(|| self.resolver.use_before_late_change(cpv))
+                    .flatten()
+                {
+                    Some(previous) => Rc::new(previous),
+                    None => self.resolver.effective_use_for(cpv, metadata),
+                }
+            };
+            let parts =
+                Rc::new(self.compute_dependency_parts(metadata, argument_package, &selected_use));
             self.resolver
                 .dependency_parts
                 .borrow_mut()
@@ -9460,15 +9667,10 @@ impl GraphBuilder<'_> {
 
     fn compute_dependency_parts(
         &self,
-        cpv: &str,
         metadata: &PackageMetadata,
         argument_package: bool,
+        selected_use: &BTreeSet<String>,
     ) -> DependencyPartsResult {
-        let selected_use = if metadata.is_binary() {
-            Rc::new(metadata.use_enabled.iter().cloned().collect())
-        } else {
-            self.resolver.effective_use_for(cpv, metadata)
-        };
         let use_list: Vec<&str> = selected_use.iter().map(String::as_str).collect();
         let options = UseReduceOptions {
             uselist: &use_list,
@@ -9519,7 +9721,7 @@ impl GraphBuilder<'_> {
                 .iter()
                 .map(|(atom, _)| (atom_required_iuse(atom), atom_to_request(atom)))
                 .collect();
-            bind_parent_use_deps(&mut key_atoms, &selected_use)?;
+            bind_parent_use_deps(&mut key_atoms, selected_use)?;
             atoms.extend(key_atoms.into_iter().zip(key_required_iuse).map(
                 |((atom, blocker), (required_iuse, unevaluated))| DependencyAtom {
                     disjunctive: atom.category == "virtual",
@@ -9539,7 +9741,7 @@ impl GraphBuilder<'_> {
                         .iter()
                         .map(|(atom, _)| (atom_required_iuse(atom), atom_to_request(atom)))
                         .collect();
-                    bind_parent_use_deps(&mut branch, &selected_use)?;
+                    bind_parent_use_deps(&mut branch, selected_use)?;
                     bound_branches.push(
                         branch
                             .into_iter()
