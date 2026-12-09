@@ -2947,6 +2947,10 @@ struct CompleteWalk {
     /// Each (parent, child, kind, satisfied) dependency edge it records
     /// from a traversed installed package.
     edges: Vec<(String, String, DependencyKind, bool)>,
+    /// `_unsatisfied_deps`: each (installed parent, unevaluated atom, atom)
+    /// runtime dependency no graph package satisfies, in the order
+    /// `_add_dep` appends them.
+    unsatisfied: Vec<(String, String, Atom)>,
 }
 
 /// The graph `_serialize_tasks` orders (`GraphBuilder::ordering_graph`).
@@ -5268,15 +5272,20 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // _select_pkg_highest_available_imp compares the ebuild's flags with
-        // the installed package of its own slot (vardb.match_pkgs on
-        // pkg.slot_atom), not with installed versions in other slots.
-        let available_slot = package_slot_key(self.available, &available_cpv);
+        // _wrapped_select_pkg_highest_available_imp walks the installed db
+        // highest version first and stops at its first package
+        // (depgraph.py:8385 `break`): with `reinstall_use` (--newuse,
+        // --reinstall=changed-use) that installed package is compared with
+        // `myeb`, the highest visible ebuild already matched, whatever its
+        // slot (:8302-8331), and dropped when _reinstall_for_flags finds a
+        // change, so the ebuild is selected. Lower installed versions are
+        // never compared; an ebuild of the installed cpv is compared with
+        // that same package (:8354-8373), the same pair.
         if self.params.newuse
-            && installed
+            && let Some(highest_installed) = installed
                 .iter()
-                .filter(|inst| package_slot_key(self.installed, inst) == available_slot)
-                .any(|inst| self.reinstall_for_flags(inst, &available_cpv))
+                .max_by(|left, right| crate::version::cpv_cmp(left, right))
+            && self.reinstall_for_flags(highest_installed, &available_cpv)
         {
             return true;
         }
@@ -5942,16 +5951,43 @@ impl<'a> Resolver<'a> {
                     // Portage's _add_dep does not record "missing dependency"
                     // backtrack info (so no older parent is tried) when the
                     // unsatisfied atom fails only on its USE deps.
-                    if self.records_missing_dep_mask(&failure)
-                        && may_backtrack(attempt, &trace)
-                        && let Some(masked) = self.retry_parent_version(
-                            &trace,
-                            &mut pins,
-                            &mut rejected_versions,
-                            &mut rejected_choices,
-                            true,
-                        )
-                    {
+                    //
+                    // A dependency _add_dep recorded with its parent
+                    // (`_backtrack_infos["missing dependency"] = dep`,
+                    // depgraph.py:3517) gets `Backtracker._feedback_missing_dep`
+                    // (backtracking.py): it masks exactly `dep.parent`,
+                    // whether or not another version can replace it, and the
+                    // next run's own failure decides the next step. An
+                    // installed parent's instance is masked by the session
+                    // (`Session::portage_backtrack`).
+                    let masked = match &trace.missing_parent {
+                        Some(parent) => (!parent.installed
+                            && self.records_missing_dep_mask(&failure)
+                            && may_backtrack(attempt, &trace))
+                        .then(|| {
+                            self.mask_missing_dep_parent(
+                                &trace,
+                                &parent.cpv,
+                                &mut pins,
+                                &mut rejected_versions,
+                                &mut rejected_choices,
+                            )
+                        })
+                        .flatten(),
+                        None => (self.records_missing_dep_mask(&failure)
+                            && may_backtrack(attempt, &trace))
+                        .then(|| {
+                            self.retry_parent_version(
+                                &trace,
+                                &mut pins,
+                                &mut rejected_versions,
+                                &mut rejected_choices,
+                                true,
+                            )
+                        })
+                        .flatten(),
+                    };
+                    if let Some(masked) = masked {
                         if let ResolveFailure::Unsatisfied(atom) = &failure {
                             missing_dep_masks.push((masked, atom.clone()));
                         }
@@ -6000,7 +6036,9 @@ impl<'a> Resolver<'a> {
                     // the session's Backtracker replays them from the root
                     // run's failure and explores the conflict from there.
                     if shared.is_none() {
-                        let mask_steps = attempt - pin_steps;
+                        // The `_slot_operator_trigger_reinstalls` reruns are
+                        // config restarts (`_feedback_config`), no mask step.
+                        let mask_steps = attempt - pin_steps - trigger_reinstall_steps;
                         if !self.params.allow_backtracking {
                             // get_best_run's rerun: the unsolved conflict
                             // stays and `_resolve` fails on it.
@@ -6560,6 +6598,7 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        builder.add_broken_complete_graph_deps();
         if self.params.soname_deps
             && let Some((slot_key, constraint)) = builder.first_broken_installed_constraint()
         {
@@ -6842,6 +6881,33 @@ impl<'a> Resolver<'a> {
         pins.remove(slot_key);
         rejected_choices.clear();
         true
+    }
+
+    /// `Backtracker._feedback_missing_dep` for an ebuild parent: masks the
+    /// version `parent` of the dependency `_add_dep` recorded as missing
+    /// (`runtime_pkg_mask[dep.parent]["missing dependency"]`), even when no
+    /// other version of its slot is left, so the next pass selects without
+    /// it. None when this pass recorded no version choice for `parent`.
+    fn mask_missing_dep_parent(
+        &self,
+        trace: &SearchTrace,
+        parent: &str,
+        pins: &mut BTreeMap<SlotKey, String>,
+        rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
+        rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
+    ) -> Option<String> {
+        let choice = trace
+            .versions
+            .iter()
+            .rev()
+            .find(|choice| choice.selected == parent)?;
+        rejected_versions
+            .entry(choice.slot_key.clone())
+            .or_default()
+            .insert(choice.selected.clone());
+        pins.remove(&choice.slot_key);
+        rejected_choices.clear();
+        Some(choice.selected.clone())
     }
 
     fn retry_parent_version(
@@ -11237,6 +11303,83 @@ impl GraphBuilder<'_> {
             )
     }
 
+    /// `_complete_graph`'s last step (depgraph.py:8799-8837): every
+    /// dependency the complete-mode walk left in `_unsatisfied_deps` is
+    /// popped (last first); one no installed package satisfies is only
+    /// initially unsatisfied, but for one an installed package satisfied
+    /// before, "a scheduled installation broke a deep dependency": the
+    /// highest installed match is added to the graph (`_add_pkg`) "so that
+    /// it will be appropriately reported as a slot collision (possibly
+    /// solvable via backtracking)". Here it joins the package tracker with
+    /// its (parent, atom) and is kept as an installed constraint, so
+    /// `installed_slot_conflict` ends the pass on that slot conflict.
+    ///
+    /// A built slot-operator atom (`:slot/sub-slot=`, `dep.atom.package
+    /// and dep.atom.slot_operator_built`) of a package `_want_installed_pkg`
+    /// refuses is first given to `_slot_operator_update_probe` when
+    /// backtracking is allowed (:8816-8832); the port leaves such a
+    /// dependency out instead of adding the installed package.
+    fn add_broken_complete_graph_deps(&mut self) {
+        if !self.complete_mode() {
+            return;
+        }
+        let main = self.graph_installed_packages().main;
+        let walk = self.complete_mode_walk(&main);
+        for (parent, unevaluated, atom) in walk.unsatisfied.into_iter().rev() {
+            let Some(pkg) = self.resolver.installed_matches(&atom).last().cloned() else {
+                continue;
+            };
+            let slot_operator_built =
+                atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
+            if self.resolver.params.allow_backtracking
+                && slot_operator_built
+                && !self
+                    .resolver
+                    .want_installed_pkg(&pkg, &self.greedy_argument_atoms, &|atom| {
+                        self.visible_packages(atom)
+                    })
+            {
+                continue;
+            }
+            // The packages the port's slot-operator steps select in the same
+            // pass (apply_slot_operator_update_probes / _rebuilds) stand for
+            // Portage's run after a `slot_operator_replace_installed` config
+            // restart and are not in the package tracker, so the slot
+            // collision `_add_pkg` would report has no other side here; the
+            // pass keeps its earlier handling of that dependency.
+            let (cp, _) = crate::version::split_cpv(&pkg);
+            let slot = package_slot_key(self.resolver.installed, &pkg).1;
+            if !self
+                .trace
+                .tracker
+                .in_slot(&cp, &slot)
+                .any(|tracked| !tracked.installed)
+            {
+                continue;
+            }
+            let parent = ConflictParent::Package(PackageInstance {
+                cpv: parent,
+                installed: true,
+            });
+            self.track_package(
+                PackageInstance {
+                    cpv: pkg,
+                    installed: true,
+                },
+                &atom,
+                DepParent {
+                    parent: &parent,
+                    unevaluated: &unevaluated,
+                    child: None,
+                },
+            );
+            self.installed_constraints.push(InstalledConstraint {
+                atom,
+                stale_owner: None,
+            });
+        }
+    }
+
     /// The installed packages `_complete_graph` adds to the digraph
     /// (depgraph.py:8696-8797), with the dependency edges it records from
     /// every installed package it traverses. `main` holds the installed
@@ -11360,6 +11503,14 @@ impl GraphBuilder<'_> {
                         continue;
                     }
                     let Some(child) = best(&atom) else {
+                        // `_add_dep` with `allow_unsatisfied=True`
+                        // (depgraph.py:3410-3421): an unsatisfied runtime
+                        // dependency goes to `_unsatisfied_deps`; a built
+                        // package's build-time dependencies are optional
+                        // (:4209-4221) and return before that.
+                        if matches!(kind, DependencyKind::Rdepend | DependencyKind::Pdepend) {
+                            walk.unsatisfied.push((cpv.clone(), token.clone(), atom));
+                        }
                         continue;
                     };
                     if !self.selected.contains(&child) && !installed_node(&child) {

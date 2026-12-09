@@ -1,0 +1,269 @@
+//! `emerge --pretend` cases of thread T02 where diverge resolved what
+//! Portage fails on, or kept what Portage replaces. Each case was checked
+//! against emerge 3.0.83 with `theseus check`.
+
+use std::fs;
+use std::path::Path;
+
+use diverge::cli::EmergeRequest;
+use diverge::session::Session;
+
+fn write(path: &Path, c: &str) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(path, c).unwrap();
+}
+
+fn base(root: &Path) {
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
+    write(
+        &root.join("var/db/repos/gentoo/profiles/repo_name"),
+        "gentoo\n",
+    );
+    write(
+        &root.join("var/db/repos/gentoo/profiles/categories"),
+        "dev-libs\nmedia-libs\nsys-apps\n",
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!(
+            "[gentoo]\nlocation = {}\n",
+            root.join("var/db/repos/gentoo").display()
+        ),
+    );
+}
+
+/// An ebuild with the given metadata lines (`KEY="value"`).
+fn ebuild(root: &Path, cpv: &str, lines: &[(&str, &str)]) {
+    let (cp, ver) = cpv.rsplit_once('-').unwrap();
+    let (cp, ver) = if ver.starts_with('r') {
+        let (cp2, v2) = cp.rsplit_once('-').unwrap();
+        (cp2, format!("{v2}-{ver}"))
+    } else {
+        (cp, ver.to_string())
+    };
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    // EAPI is set first, as in any ebuild (the lines start with it).
+    let mut text = String::new();
+    for (key, value) in lines {
+        text.push_str(&format!("{key}=\"{value}\"\n"));
+    }
+    if !lines.iter().any(|(key, _)| *key == "SLOT") {
+        text.push_str("SLOT=\"0\"\n");
+    }
+    text.push_str("KEYWORDS=\"amd64\"\n");
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &text,
+    );
+}
+
+/// An installed package: its vdb entry, with the given files.
+fn installed(root: &Path, cpv: &str, files: &[(&str, &str)]) {
+    let dir = root.join("var/db/pkg").join(cpv);
+    let has = |name: &str| files.iter().any(|(key, _)| *key == name);
+    for (key, value) in files {
+        write(&dir.join(key), &format!("{value}\n"));
+    }
+    if !has("SLOT") {
+        write(&dir.join("SLOT"), "0\n");
+    }
+    if !has("repository") {
+        write(&dir.join("repository"), "gentoo\n");
+    }
+    if !has("KEYWORDS") {
+        write(&dir.join("KEYWORDS"), "amd64\n");
+    }
+    write(&dir.join("CONTENTS"), "");
+    write(&dir.join("BUILD_TIME"), "0\n");
+    let pf = cpv.rsplit_once('/').unwrap().1;
+    let ebuild: String = files
+        .iter()
+        .map(|(key, value)| format!("{key}=\"{value}\"\n"))
+        .collect();
+    write(&dir.join(format!("{pf}.ebuild")), &ebuild);
+}
+
+fn normalize_timing(stdout: &str) -> String {
+    let Some(start) = stdout.find("took ") else {
+        return stdout.to_string();
+    };
+    let rest = &stdout[start + 5..];
+    let end = rest.find(" s ").unwrap();
+    format!("{}took ?{}", &stdout[..start], &rest[end..])
+}
+
+fn streams(root: &Path, args: &[&str]) -> (String, String) {
+    let session = Session::load(root, root).unwrap();
+    let (stdout, stderr) =
+        session.pretend_streams(&EmergeRequest::parse(args.iter().copied()).unwrap());
+    (normalize_timing(&stdout), stderr)
+}
+
+fn backtracks(stdout: &str) -> &str {
+    let start = stdout.find("(backtrack: ").expect(stdout) + "(backtrack: ".len();
+    let end = stdout[start..].find('/').unwrap();
+    &stdout[start..start + end]
+}
+
+#[test]
+fn missing_dependency_masks_only_the_parent_that_added_it() {
+    // Backtracker._feedback_missing_dep (_emerge/resolver/backtracking.py)
+    // masks exactly `dep.parent` of the "missing dependency" _add_dep
+    // recorded (depgraph.py:3517): baz-1, not the bar-2 above it. The rerun
+    // picks util[-qt] for bar-2's || ( ), which fails only on its USE deps,
+    // so _add_dep records no backtrack info ("Do not backtrack if only USE
+    // have to be changed") and get_best_run's root run is shown.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "dev-libs/bar-1", &[("EAPI", "8")]);
+    ebuild(
+        dir.path(),
+        "dev-libs/bar-2",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", "|| ( dev-libs/baz dev-libs/util[-qt] )"),
+        ],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/baz-1",
+        &[("EAPI", "8"), ("PDEPEND", "=dev-libs/foo-1.5")],
+    );
+    ebuild(
+        dir.path(),
+        "dev-libs/util-1",
+        &[("EAPI", "8"), ("IUSE", "gtk")],
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/bar"]);
+    assert_eq!(backtracks(&stdout), "1", "{stdout}");
+    assert!(!stdout.contains("[ebuild"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "emerge: there are no ebuilds to satisfy \"=dev-libs/foo-1.5\".\n\
+             (dependency required by \"dev-libs/baz-1::gentoo\" [ebuild])\n\
+             (dependency required by \"dev-libs/bar-2::gentoo\" [ebuild])\n\
+             (dependency required by \"dev-libs/bar\" [argument])\n"
+        ),
+        "{stderr}"
+    );
+}
+
+/// Installed util-3 needs `<dev-libs/foo-2`; installed foo-1, available
+/// foo-1 and foo-2.
+fn broken_deep_dependency_tree(root: &Path, util_keywords_unstable: bool) {
+    base(root);
+    let mut util = vec![("EAPI", "8"), ("RDEPEND", "<dev-libs/foo-2")];
+    if util_keywords_unstable {
+        util.push(("KEYWORDS", "~amd64"));
+    }
+    ebuild(root, "dev-libs/util-3", &util);
+    ebuild(root, "dev-libs/foo-1", &[("EAPI", "8")]);
+    ebuild(root, "dev-libs/foo-2", &[("EAPI", "8")]);
+    installed(
+        root,
+        "dev-libs/util-3",
+        &[
+            ("EAPI", "8"),
+            ("RDEPEND", "<dev-libs/foo-2"),
+            ("COUNTER", "1"),
+        ],
+    );
+    installed(root, "dev-libs/foo-1", &[("EAPI", "8"), ("COUNTER", "2")]);
+    write(
+        &root.join("var/lib/portage/world"),
+        "dev-libs/foo\ndev-libs/util\n",
+    );
+}
+
+#[test]
+fn complete_mode_reports_a_broken_deep_dependency_as_a_slot_conflict() {
+    // _complete_graph (depgraph.py:8635-8691): the foo-2 upgrade is a
+    // version change, so complete mode walks @world. util-3's `<foo-2` is
+    // unsatisfied in the graph but the installed foo-1 satisfied it, so
+    // "a scheduled installation broke a deep dependency" and foo-1 is added
+    // to the graph (:8803-8837). The slot conflict masks foo-2, and the
+    // argument gets foo-1 again.
+    let dir = tempfile::tempdir().unwrap();
+    broken_deep_dependency_tree(dir.path(), false);
+
+    let (stdout, _) = streams(dir.path(), &["-p", "dev-libs/foo"]);
+    assert!(
+        stdout.contains("[ebuild   R    ] dev-libs/foo-1 "),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("dev-libs/foo-2"), "{stdout}");
+}
+
+#[test]
+fn complete_mode_leaves_an_initially_unsatisfied_dependency_alone() {
+    // The same walk: a dependency no installed package satisfied before is
+    // only `_initially_unsatisfied_deps` (depgraph.py:8806-8809), so the
+    // upgrade stays.
+    let dir = tempfile::tempdir().unwrap();
+    broken_deep_dependency_tree(dir.path(), false);
+    fs::remove_dir_all(dir.path().join("var/db/pkg/dev-libs/foo-1")).unwrap();
+    ebuild(
+        dir.path(),
+        "dev-libs/bar-1",
+        &[("EAPI", "8"), ("RDEPEND", "dev-libs/foo")],
+    );
+    installed(
+        dir.path(),
+        "dev-libs/foo-0",
+        &[("EAPI", "8"), ("COUNTER", "3")],
+    );
+    write(
+        &dir.path()
+            .join("var/db/repos/gentoo/dev-libs/util/util-3.ebuild"),
+        "EAPI=\"8\"\nRDEPEND=\"<dev-libs/foo-0\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\n",
+    );
+
+    let (stdout, _) = streams(dir.path(), &["-p", "dev-libs/foo"]);
+    assert!(
+        stdout.contains("[ebuild     U  ] dev-libs/foo-2 [0]"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn newuse_compares_the_highest_installed_package_with_the_best_ebuild() {
+    // _wrapped_select_pkg_highest_available_imp: with --newuse the first
+    // (highest) installed package is compared with `myeb`, the best ebuild
+    // matched, whatever its slot (depgraph.py:8302-8331); qux-3's IUSE
+    // differs from the installed qux-1's, so qux-1 is dropped and qux-3 is
+    // pulled in. --noreplace does not compare flags and keeps qux-1.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "sys-apps/qux-1",
+        &[("EAPI", "8"), ("IUSE", "static-libs")],
+    );
+    ebuild(
+        dir.path(),
+        "sys-apps/qux-3",
+        &[("EAPI", "8"), ("IUSE", "+doc"), ("SLOT", "2")],
+    );
+    installed(
+        dir.path(),
+        "sys-apps/qux-1",
+        &[("EAPI", "8"), ("IUSE", "static-libs"), ("COUNTER", "1")],
+    );
+
+    let (stdout, _) = streams(dir.path(), &["-p", "--newuse", "sys-apps/qux"]);
+    assert!(
+        stdout.contains("[ebuild  NS    ] sys-apps/qux-3 [1]"),
+        "{stdout}"
+    );
+    let (stdout, _) = streams(dir.path(), &["-p", "--noreplace", "sys-apps/qux"]);
+    assert!(!stdout.contains("[ebuild"), "{stdout}");
+}

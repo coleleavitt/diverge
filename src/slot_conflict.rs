@@ -117,15 +117,24 @@ impl PackageTracker {
     /// installed=False))`: the lowest version in the slot (`match` sorts
     /// with a stable `vercmp` sort).
     pub fn lowest_in_slot(&self, cp: &str, slot: &str) -> Option<&PackageInstance> {
-        let mut in_slot: Vec<&PackageInstance> = self
-            .cp_pkgs
-            .get(cp)?
-            .iter()
-            .filter(|(_, other_slot)| other_slot == slot)
-            .map(|(package, _)| package)
-            .collect();
+        let mut in_slot: Vec<&PackageInstance> = self.in_slot(cp, slot).collect();
         in_slot.sort_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv));
         in_slot.first().copied()
+    }
+
+    /// The packages added in `cp`'s `slot`, in add order.
+    pub fn in_slot<'s>(
+        &'s self,
+        cp: &str,
+        slot: &str,
+    ) -> impl Iterator<Item = &'s PackageInstance> {
+        let slot = slot.to_string();
+        self.cp_pkgs
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .filter(move |(_, other_slot)| *other_slot == slot)
+            .map(|(package, _)| package)
     }
 
     /// `PackageTracker.add_pkg`.
