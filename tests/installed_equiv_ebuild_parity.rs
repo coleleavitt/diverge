@@ -376,3 +376,111 @@ fn a_dependency_minimized_to_an_installed_child_orders_no_ebuild() {
     assert!(outcome.error.is_some());
     assert_eq!(outcome.mergelist, ["app-misc/zlib-2", "sys-apps/glib-2-r1"]);
 }
+
+fn ebuild(root: &Path, cpv: &str, body: &str) {
+    let (cp, ver) = cpv.rsplit_once('-').unwrap();
+    let (cp, ver) = if ver.starts_with('r') && cp.contains('-') {
+        let (cp, base) = cp.rsplit_once('-').unwrap();
+        (cp, format!("{base}-{ver}"))
+    } else {
+        (cp, ver.to_string())
+    };
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!("EAPI=\"8\"\nSLOT=\"0\"\n{body}"),
+    );
+}
+
+/// `_add_pkg_deps` reduces a built package's dependencies with
+/// `self._pkg_use_enabled(pkg)` (depgraph.py:4179, 4508-4515), its built USE.
+/// The installed libpng was built without `test`, so `!test? ( bar:1 )`
+/// holds and nothing satisfies it: `_add_dep` records a "missing dependency"
+/// for the installed parent (:3517), and the next run replaces it with the
+/// ebuild, whose configured USE enables `test`.
+#[test]
+fn installed_dependencies_are_read_with_the_built_use() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    write(
+        &dir.path().join("etc/portage/make.conf"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nUSE=\"test\"\n",
+    );
+    let deps = "IUSE=\"-test\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"!test? ( media-libs/bar:1 )\"\n";
+    ebuild(dir.path(), "sys-apps/libpng-2-r1", deps);
+    add_installed(
+        dir.path(),
+        "sys-apps/libpng-2-r1",
+        "0",
+        "!test? ( media-libs/bar:1 )",
+    );
+    let installed = dir.path().join("var/db/pkg/sys-apps/libpng-2-r1");
+    write(&installed.join("IUSE"), "-test\n");
+    write(&installed.join("USE"), "\n");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "sys-apps/libpng\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--update", "--deep", "@world"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.mergelist, ["sys-apps/libpng-2-r1"]);
+}
+
+/// `_select_pkg_highest_available_imp` (depgraph.py:7543-7586) tries the
+/// autounmask levels only when the plain selection found nothing or an
+/// installed package `_want_installed_pkg` (:7308-7330) refuses. With
+/// glib-2 masked by backtracking and glib-2-r1 keyword-masked, the plain
+/// walk returns the installed glib-1.5; under --update ("selective") it is
+/// wanted and kept. Without --update the argument is not wanted installed,
+/// and the keyword change for glib-2-r1 is needed.
+#[test]
+fn a_wanted_installed_package_is_kept_before_autounmask_levels() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(
+        dir.path(),
+        "media-libs/glib-2",
+        "KEYWORDS=\"amd64\"\nDEPEND=\"sys-apps/foo\"\n",
+    );
+    ebuild(dir.path(), "media-libs/glib-2-r1", "KEYWORDS=\"~amd64\"\n");
+    add_installed(dir.path(), "media-libs/glib-1.5", "0", "");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "media-libs/glib\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--update", "--autounmask=y", "@world"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+
+    let outcome = resolve(dir.path(), &["--autounmask=y", "media-libs/glib"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.unstable_keywords, ["media-libs/glib-2-r1"]);
+}
+
+/// A dependency the installed bar-1 satisfies is selected as that installed
+/// package (the plain selection, depgraph.py:7543-7547), so no keyword
+/// change is recorded for the keyword-masked bar-1 ebuild, and the missing
+/// BDEPEND of foo-2-r1 backtracks to foo-2 ("missing dependency", :3517).
+#[test]
+fn an_installed_dependency_records_no_keyword_change() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    ebuild(dir.path(), "app-misc/bar-1", "KEYWORDS=\"~amd64\"\n");
+    add_installed(dir.path(), "app-misc/bar-1", "0", "");
+    ebuild(dir.path(), "sys-apps/foo-2", "KEYWORDS=\"amd64\"\n");
+    ebuild(
+        dir.path(),
+        "sys-apps/foo-2-r1",
+        "KEYWORDS=\"amd64\"\nIUSE=\"+qt\"\nBDEPEND=\"qt? ( sys-apps/zlib:1 )\"\nRDEPEND=\"<app-misc/bar-1.5:=\"\n",
+    );
+
+    let outcome = resolve(dir.path(), &["--autounmask=y", "sys-apps/foo"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.unstable_keywords.is_empty());
+    assert_eq!(outcome.mergelist, ["sys-apps/foo-2"]);
+}

@@ -8221,6 +8221,26 @@ impl GraphBuilder<'_> {
         add_use_change(into, cpv, changes);
     }
 
+    /// Whether `_select_package` returns the installed package for `atom`
+    /// where this (keyword-relaxed autounmask) resolver selects an ebuild.
+    /// _select_pkg_highest_available_imp (depgraph.py:7543-7586) tries the
+    /// autounmask levels only when the plain selection returned nothing or
+    /// an installed package `_want_installed_pkg` refuses. With no ebuild
+    /// selectable without a keyword or package.mask change, the plain walk
+    /// returns the installed package (no ebuild matched, so its visibility
+    /// is not checked, :8024), and a wanted one is kept: no keyword or
+    /// package.mask change is recorded for the atom.
+    fn plain_selection_keeps_installed(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> bool {
+        self.resolver
+            .select_available_search_for(atom, required_iuse, &self.pins, &self.rejected_versions)
+            .is_some_and(|cpv| self.resolver.selected_by_autounmask(&cpv))
+            && self.installed_wanted_for_argument(atom, required_iuse)
+    }
+
     /// `Resolver::wants_reinstall` under this pass's pins and rejected
     /// versions, once per (atom, required IUSE, argument, depth). An
     /// argument is selected with no parent; a dependency at `depth` asks
@@ -8235,6 +8255,10 @@ impl GraphBuilder<'_> {
         let key = ((atom.clone(), required_iuse.clone()), is_target, depth);
         if let Some(wanted) = self.reinstalls.borrow().get(&key) {
             return *wanted;
+        }
+        if self.plain_selection_keeps_installed(atom, required_iuse) {
+            self.reinstalls.borrow_mut().insert(key, false);
+            return false;
         }
         let want_update = |inst: &str| is_target || self.want_update_at(depth, inst, true);
         let wanted = self.resolver.wants_reinstall(
@@ -9846,6 +9870,10 @@ impl GraphBuilder<'_> {
                 } else if !selectable {
                     missing_in_string = true;
                     first.push(dependency.clone());
+                } else if self
+                    .plain_selection_keeps_installed(&dependency.atom, &dependency.required_iuse)
+                {
+                    rest.push(dependency.clone());
                 } else if let Some(cpv) = self.select_dependency(dependency) {
                     // `_select_package` has picked it: in an earlier
                     // string, and in the failing one before its first
@@ -10635,7 +10663,11 @@ impl GraphBuilder<'_> {
         let key = (cpv.to_string(), installed, argument_package, before_change);
         let cached = self.resolver.dependency_parts.borrow().get(&key).cloned();
         let parts = cached.unwrap_or_else(|| {
-            let selected_use = if metadata.is_binary() {
+            // A built package (installed or binary) is reduced with its built
+            // USE: `_add_pkg_deps` passes `myuse=self._pkg_use_enabled(pkg)`
+            // (depgraph.py:4179, 4508-4515), which for a built package is
+            // `pkg.use.enabled`, the USE it was built with.
+            let selected_use = if installed || metadata.is_binary() {
                 Rc::new(metadata.use_enabled.iter().cloned().collect())
             } else {
                 match before_change
