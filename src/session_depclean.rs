@@ -7,13 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::atom::Atom;
 use crate::cli::{EmergeAction, EmergeRequest};
 use crate::dep::{Dep, UseReduceOptions, use_reduce};
-use crate::depgraph::{
-    ChoiceBin,
-    ChoiceFacts,
-    Resolver,
-    promote_preferred_choices,
-    select_depclean_choice_atoms,
-};
+use crate::depgraph::{ChoiceBin, ChoiceFacts, Resolver, promote_preferred_choices};
 use crate::session::*;
 
 impl Session {
@@ -292,7 +286,7 @@ impl Session {
             if !quiet {
                 out.push_str(">>> Calculating removal order...\n");
             }
-            let (order, ordered) = self.depclean_removal_order(&cleanlist, &resolver);
+            let (order, ordered) = self.depclean_removal_order(&cleanlist, &db, &graph.required);
             let entries: Vec<Vec<String>> = order.iter().map(|cpv| vec![cpv.clone()]).collect();
             let (preview, problems) =
                 self.unmerge_preview_with_header(&entries, ordered, quiet, options.pretend);
@@ -544,69 +538,69 @@ impl Session {
         installed
     }
 
-    /// `_calc_depclean`'s removal order: a digraph of the dependencies
-    /// between the packages being removed. With no edge, `unmerge` groups
-    /// them by cat/pn (`ordered = False`); otherwise nodes are sorted by
-    /// their parent count and popped as root nodes over the ignore levels
-    /// `[None] + range(UnmergeDepPriority.MIN, MAX + 1)`, one node at a
-    /// time once a level was ignored.
-    ///
-    /// The order the graph starts from (Portage iterates `clean_set`) and
-    /// how ties between root nodes are broken are not ported here: they
-    /// belong to the removal-order thread (T58). This walks the clean list
-    /// in the order `create_cleanlist` built it.
+    /// `_calc_depclean`'s removal order (actions.py:1879-2018): a digraph of
+    /// the dependencies between the packages being removed, each package's
+    /// dependency strings selected by `resolver._select_atoms` (the
+    /// remove-mode chooser over the final graph) and every `vardb.match_pkgs`
+    /// match in the clean set an edge, a package's own dependency on itself
+    /// dropped (bug 916135). With no edge, `unmerge` groups the packages by
+    /// cat/pn (`ordered = False`); otherwise the nodes are sorted by their
+    /// parent count and popped as root nodes over the ignore levels
+    /// `[None] + list(range(UnmergeDepPriority.MIN, UnmergeDepPriority.MAX +
+    /// 1))`, `nodes.sort(reverse=True)` (Package.__lt__: cp, then version)
+    /// "for deterministic results", and only the first once a level was
+    /// ignored.
     pub(crate) fn depclean_removal_order(
         &self,
         cleanlist: &[String],
-        resolver: &Resolver<'_>,
+        db: &RemoveModeDb<'_, '_>,
+        required: &BTreeSet<String>,
     ) -> (Vec<String>, bool) {
         let clean: HashSet<&str> = cleanlist.iter().map(String::as_str).collect();
+        let in_graph = |cpv: &str| required.contains(cpv);
         let mut order: Vec<String> = Vec::new();
-        // child -> parent -> highest priority of the edges between them.
+        // child -> parent -> the priorities of the edges between them.
         let mut parents: HashMap<String, BTreeMap<String, Vec<i32>>> = HashMap::new();
         for node in cleanlist {
             if !order.contains(node) {
                 order.push(node.clone());
             }
-            let Some(metadata) = resolver.installed_dependency_metadata(node) else {
+            let Some(metadata) = db.resolver.installed_dependency_metadata(node) else {
                 continue;
             };
+            let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             let use_list: Vec<&str> = metadata.use_enabled.iter().map(String::as_str).collect();
             let reduce_options = UseReduceOptions {
                 uselist: &use_list,
                 ..UseReduceOptions::default()
             };
+            // `for dep_type in Package._dep_keys` (BDEPEND, DEPEND, IDEPEND,
+            // PDEPEND, RDEPEND).
             for key in ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"] {
                 let Some(value) = metadata.raw(key) else {
                     continue;
                 };
-                let Ok(nodes) = use_reduce(value, &reduce_options) else {
+                let Ok(reduced) = use_reduce(value, &reduce_options) else {
                     continue;
                 };
-                let mut tokens = Vec::new();
-                select_depclean_choice_atoms(&nodes, &mut tokens, &|token, _| {
-                    dependency_token_satisfied(token, &self.installed)
-                });
-                for token in tokens {
-                    let Ok(atom) =
-                        Atom::parse_with_options(&token, SESSION_DEPENDENCY_ATOM_OPTIONS)
-                    else {
-                        continue;
-                    };
+                let nodes = DepNode::from_reduced(&reduced, &use_enabled);
+                for dep in db.dep_check(&nodes, &in_graph) {
+                    let atom = &dep.atom;
                     if atom.blocker.is_some() {
                         continue;
                     }
                     let built = atom.slot_operator() == Some("=") && atom.sub_slot().is_some();
-                    // UnmergeDepPriority.__int__.
+                    // UnmergeDepPriority.__int__ (_emerge/UnmergeDepPriority.py):
+                    // installtime 0, runtime_slot_op -1, runtime -2,
+                    // runtime_post -3, buildtime -4.
                     let priority = match key {
                         "IDEPEND" => 0,
-                        "RDEPEND" if built => 0,
-                        "RDEPEND" => -1,
-                        "PDEPEND" => -2,
-                        _ => -3,
+                        "RDEPEND" if built => -1,
+                        "RDEPEND" => -2,
+                        "PDEPEND" => -3,
+                        _ => -4,
                     };
-                    for child in self.installed.match_atom(&atom) {
-                        // A package's dependency on itself adds no edge.
+                    for child in db.match_pkgs(&dep) {
                         if !clean.contains(child.as_str()) || child == *node {
                             continue;
                         }
@@ -633,7 +627,7 @@ impl Session {
         while !remaining.is_empty() {
             let mut picked = Vec::new();
             let mut ignored = false;
-            for level in [None, Some(-3), Some(-2), Some(-1), Some(0)] {
+            for level in [None, Some(-4), Some(-3), Some(-2), Some(-1), Some(0)] {
                 picked = remaining
                     .iter()
                     .filter(|node| {
@@ -659,6 +653,7 @@ impl Session {
             if picked.is_empty() {
                 unreachable!("no root nodes at UnmergeDepPriority.MAX");
             }
+            picked.sort_by(|left, right| package_order(right, left));
             if ignored {
                 picked.truncate(1);
             }
@@ -1659,4 +1654,16 @@ fn queue_disjunctive_deps(
             DepNode::Atom(_) => plain.push(node),
         }
     }
+}
+
+/// `Package.__lt__` (_emerge/Package.py:846-854) between two installed
+/// packages: by cp, then by version.
+fn package_order(left: &str, right: &str) -> std::cmp::Ordering {
+    let (left_cp, right_cp) = (
+        crate::version::split_cpv(left).0,
+        crate::version::split_cpv(right).0,
+    );
+    left_cp
+        .cmp(&right_cp)
+        .then_with(|| crate::version::cpv_cmp(left, right))
 }
