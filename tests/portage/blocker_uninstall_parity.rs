@@ -1557,3 +1557,34 @@ fn a_blocker_unsolved_for_one_parent_is_not_also_listed_as_solved() {
         ["sys-apps/util-3", "sys-apps/baz-3", "!sys-apps/util"]
     );
 }
+
+/// The installed zlib-3's `!media-libs/bar` blocks the bar merge. The first,
+/// incomplete serialization schedules zlib-3's uninstall task (zlib is in no
+/// world atom), so `_serialize_tasks` turns complete mode on and serializes
+/// again (depgraph.py:10400-10416); the completed graph holds zlib-3 with a
+/// parent (the world package baz), so the blocker is unresolved and has no
+/// task (:9259-9267). Nothing waits for an uninstall, and bar-2-r1 merges
+/// first in digraph order.
+#[test]
+fn an_uninstall_task_of_the_first_serialization_goes_away_in_complete_mode() {
+    let installed = db(&[
+        ("media-libs/baz-1", pkg(&[("RDEPEND", "media-libs/zlib")])),
+        ("media-libs/zlib-3", pkg(&[("RDEPEND", "!media-libs/bar")])),
+    ]);
+    let available = db(&[
+        ("media-libs/bar-2-r1", pkg(&[])),
+        ("media-libs/core-1", pkg(&[])),
+    ]);
+    let params = ResolveParams::default().with_protected_atoms(["media-libs/baz"]);
+    let outcome = Resolver::new(&available, &installed, params)
+        .resolve(&["media-libs/bar", "media-libs/core"]);
+    assert!(outcome.error.is_some());
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "media-libs/bar-2-r1",
+            "media-libs/core-1",
+            "!media-libs/bar"
+        ]
+    );
+}

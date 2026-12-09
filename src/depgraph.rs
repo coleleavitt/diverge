@@ -1086,17 +1086,21 @@ impl ResolveParams {
         self
     }
 
-    /// Sets the required-set atoms, all of them members of `@selected`.
+    /// Sets the required-set atoms, all of them members of `@selected`, and
+    /// the `@selected` atoms themselves, as `Session` sets both from the
+    /// world file.
     pub fn with_protected_atoms<I, S>(self, atoms: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let atoms: Vec<String> = atoms.into_iter().map(Into::into).collect();
         self.with_required_set_atoms(
             atoms
-                .into_iter()
-                .map(|atom| ("selected".to_string(), atom.into())),
+                .iter()
+                .map(|atom| ("selected".to_string(), atom.clone())),
         )
+        .with_selected_atoms(atoms)
     }
 
     /// Sets the required-set atoms as `(set name, atom)` pairs, in the
@@ -13003,9 +13007,24 @@ impl GraphBuilder<'_> {
         // recomputed once against the order they produce.
         let mut serialized = None;
         if !resolution.tasks.is_empty() {
-            let order = self.merge_steps(&resolution.tasks)?.packages();
+            let order = self.merge_steps(&resolution.tasks, false)?.packages();
             resolution = self.blocker_uninstalls(&order)?;
-            serialized = Some(self.merge_steps(&resolution.tasks)?);
+            // After `_serialize_tasks_retry` (see `retried_complete`) the
+            // graph is serialized again in complete mode: the installed
+            // packages only that mode keeps have no uninstall task, so
+            // nothing waits for one.
+            let retried = self.retried_complete(
+                merge_blocked.is_some(),
+                &resolution.tasks,
+                &resolution.unsolved,
+            );
+            let tasks: Vec<UninstallTask> = resolution
+                .tasks
+                .iter()
+                .filter(|task| !(retried && task.retried_away()))
+                .cloned()
+                .collect();
+            serialized = Some(self.merge_steps(&tasks, retried)?);
         }
         let Serialized { steps, dropped } = serialized.unwrap_or_else(|| Serialized {
             steps: order.into_iter().map(OrderStep::Package).collect(),
@@ -13080,30 +13099,9 @@ impl GraphBuilder<'_> {
             // _parent_atoms as _show_unsatisfied_blockers reads it: the main
             // pass's pairs, then those _complete_graph adds in complete mode
             // (altlist() runs _resolve_conflicts -> _complete_graph before
-            // each _serialize_tasks, :9352-9361). Complete mode is on from
-            // the start (`complete_mode`), or _serialize_tasks turned it on:
-            // `if have_uninstall_task and not complete and not
-            // unsolvable_blockers: self._dynamic_config.myparams["complete"]
-            // = True ... raise self._serialize_tasks_retry("")`
-            // (:10400-10416). That retry happened when the first,
-            // incomplete serialization scheduled an uninstall and left no
-            // blocker unsolved, i.e. every unsolved blocker is one whose
-            // installed package only the completed graph keeps (an uninstall
-            // task refused as `World(None)`, see `serialize_refusal`).
-            let retried_complete = !between_merges
-                && !unsolved.is_empty()
-                && unsolved.iter().all(|entry| {
-                    let installed = if entry.blocked.installed {
-                        &entry.blocked
-                    } else {
-                        &entry.owner
-                    };
-                    installed.installed
-                        && tasks.iter().any(|task| {
-                            matches!(&task.refusal,
-                                Some((cpv, Refusal::World(None))) if *cpv == installed.cpv)
-                        })
-                });
+            // each _serialize_tasks, :9352-9361), from the start
+            // (`complete_mode`) or after the retry (`retried_complete`).
+            let retried_complete = self.retried_complete(between_merges, &tasks, &unsolved);
             let complete_parent_atoms = if self.complete_mode() || retried_complete {
                 self.ordering_graph_in(true).complete_parent_atoms
             } else {
@@ -13141,18 +13139,24 @@ impl GraphBuilder<'_> {
     }
 
     fn merge_order(&self) -> Result<Vec<String>, SerializeFailure> {
-        Ok(self.merge_steps(&[])?.packages())
+        Ok(self.merge_steps(&[], false)?.packages())
     }
 
     /// The merge order with the blocker uninstall `tasks` placed where
     /// `_serialize_tasks` selects them, and the tasks it dropped.
-    fn merge_steps(&self, tasks: &[UninstallTask]) -> Result<Serialized, SerializeFailure> {
+    /// `retried_complete` serializes the graph `_complete_graph` completed
+    /// after `_serialize_tasks_retry` (depgraph.py:10400-10416).
+    fn merge_steps(
+        &self,
+        tasks: &[UninstallTask],
+        retried_complete: bool,
+    ) -> Result<Serialized, SerializeFailure> {
         let OrderingGraph {
             nomerge,
             edges,
             complete,
             ..
-        } = self.ordering_graph();
+        } = self.ordering_graph_in(self.complete_mode() || retried_complete);
         let insertion = self.serialization_order(&nomerge, &edges, &complete);
         let mut nodes = self.selected.clone();
         nodes.extend(nomerge.iter().cloned());
@@ -14838,12 +14842,7 @@ impl GraphBuilder<'_> {
     /// with a parent stay and order that parent after their own
     /// dependencies. The edges to and from them are added here (as
     /// satisfied, so cycle breaking may drop them).
-    fn ordering_graph(&self) -> OrderingGraph {
-        self.ordering_graph_in(self.complete_mode())
-    }
-
-    /// [`Self::ordering_graph`], with or without what `_complete_graph`
-    /// adds in complete mode.
+    /// `complete_mode` adds what `_complete_graph` adds in complete mode.
     fn ordering_graph_in(&self, complete_mode: bool) -> OrderingGraph {
         // An installed package a selected package replaces in its slot, or
         // that a selected package blocks, is not kept as a nomerge node.
@@ -16904,6 +16903,37 @@ impl GraphBuilder<'_> {
         })
     }
 
+    /// Whether `_serialize_tasks` turned complete mode on and serialized
+    /// again: `if have_uninstall_task and not complete and not
+    /// unsolvable_blockers: self._dynamic_config.myparams["complete"] = True
+    /// ... raise self._serialize_tasks_retry("")` (depgraph.py:10400-10416).
+    /// That retry happened when the first, incomplete serialization
+    /// scheduled an uninstall and left no blocker unsolved, i.e. every
+    /// unsolved blocker is one whose installed package only the completed
+    /// graph keeps (an uninstall task refused as `World(None)`, see
+    /// `serialize_refusal`).
+    fn retried_complete(
+        &self,
+        between_merges: bool,
+        tasks: &[UninstallTask],
+        unsolved: &[UnsolvedBlocker],
+    ) -> bool {
+        !self.complete_mode()
+            && !between_merges
+            && !unsolved.is_empty()
+            && unsolved.iter().all(|entry| {
+                let installed = if entry.blocked.installed {
+                    &entry.blocked
+                } else {
+                    &entry.owner
+                };
+                installed.installed
+                    && tasks
+                        .iter()
+                        .any(|task| task.retried_away_for(&installed.cpv))
+            })
+    }
+
     /// The tracked merge in the slot of the installed package `installed`,
     /// the package that replaces it.
     fn slot_replacement(&self, installed: &str) -> Option<&String> {
@@ -18221,6 +18251,7 @@ struct EdgePriority {
 /// dep": `digraph.addnode(uninst_task, inst_task,
 /// priority=BlockerDepPriority.instance)`), recorded in
 /// `_blocker_uninstalls` in blocker order.
+#[derive(Clone)]
 struct UninstallTask {
     /// Where the blocker that created the task stands in
     /// `_blocker_parents`: (owner is an installed package outside the
@@ -18259,6 +18290,18 @@ struct BlockerUninstalls {
     tasks: Vec<UninstallTask>,
     /// The unsolvable blockers, with the failure each one reports.
     unsolved: Vec<UnsolvedBlocker>,
+}
+
+impl UninstallTask {
+    /// A task the first serialization would schedule for a package only the
+    /// completed graph keeps (see `GraphBuilder::retried_complete`).
+    fn retried_away(&self) -> bool {
+        matches!(&self.refusal, Some((_, Refusal::World(None))))
+    }
+
+    fn retried_away_for(&self, installed: &str) -> bool {
+        matches!(&self.refusal, Some((cpv, Refusal::World(None))) if cpv == installed)
+    }
 }
 
 /// One entry of the serialized merge list.
