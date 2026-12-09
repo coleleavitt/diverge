@@ -16429,20 +16429,24 @@ impl GraphBuilder<'_> {
     /// Tests `cpv` alone, the answer matching_available would give for it,
     /// without reading the other versions of the blocked package.
     fn merge_matches_blocker(&self, cpv: &str, blocker: &Atom) -> bool {
-        let mut structural = blocker.clone();
-        structural.blocker = None;
-        structural.use_deps = None;
-        if !self.resolver.available.cpv_matches_atom(cpv, &structural) {
+        self.merge_matches_blocker_atoms(cpv, &BlockerAtoms::new(blocker))
+    }
+
+    /// [`Self::merge_matches_blocker`] with the blocker's atoms prepared.
+    fn merge_matches_blocker_atoms(&self, cpv: &str, blocker: &BlockerAtoms) -> bool {
+        if !self
+            .resolver
+            .available
+            .cpv_matches_atom(cpv, &blocker.structural)
+        {
             return false;
         }
-        if blocker.use_deps.is_none() {
+        let Some(bare) = &blocker.with_use else {
             return true;
-        }
-        let mut bare = blocker.clone();
-        bare.blocker = None;
+        };
         self.resolver
             .selected_use(cpv)
-            .is_some_and(|use_enabled| self.resolver.matches_with_use(cpv, &bare, &use_enabled))
+            .is_some_and(|use_enabled| self.resolver.matches_with_use(cpv, bare, &use_enabled))
     }
 
     /// Every package selected for merge that the blocker leaves unresolved
@@ -16466,9 +16470,10 @@ impl GraphBuilder<'_> {
             return Vec::new();
         }
         let weak = blocker.blocker != Some(Blocker::Strong);
+        let atoms = BlockerAtoms::new(blocker);
         self.tracked_merges()
             .filter(|cpv| {
-                self.merge_matches_blocker(cpv, blocker)
+                self.merge_matches_blocker_atoms(cpv, &atoms)
                     && !(weak && package_slot_key(self.resolver.available, cpv) == owner_slot)
             })
             .collect()
@@ -17868,6 +17873,27 @@ impl Serialized {
                 OrderStep::Uninstall(_) => None,
             })
             .collect()
+    }
+}
+
+/// A blocker's atom without its `!` and USE deps (what a package must
+/// match before its USE is read), and without its `!` only, when it has USE
+/// deps.
+struct BlockerAtoms {
+    structural: Atom,
+    with_use: Option<Atom>,
+}
+
+impl BlockerAtoms {
+    fn new(blocker: &Atom) -> Self {
+        let mut bare = blocker.clone();
+        bare.blocker = None;
+        let mut structural = bare.clone();
+        structural.use_deps = None;
+        Self {
+            structural,
+            with_use: blocker.use_deps.is_some().then_some(bare),
+        }
     }
 }
 
