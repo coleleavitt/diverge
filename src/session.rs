@@ -4118,24 +4118,34 @@ impl Session {
         }
         // display_problems: _show_unsatisfied_blockers shows the merge list
         // `_serialize_tasks` cached before it raised, then the blocker
-        // report (depgraph.py:11277-11281), then the missing set arguments.
-        if let (Some(ResolveFailure::Blocked { .. }), Some(blocked)) =
-            (&resolved.outcome.error, &resolved.blocked)
+        // report (depgraph.py:11277-11281), the ABI rebuild info
+        // (:11288-11290), then the missing set arguments and the masked
+        // installed packages (:11332-11346, :11414-11433). A run left with
+        // slot conflicts raised on its unsolvable blockers first (:10434-
+        // 10445); _show_slot_collision_notice (:11274-11276) already
+        // displayed that merge list, which _show_merge_list does not repeat
+        // (:10644-10650).
+        if let (
+            Some(ResolveFailure::Blocked { .. } | ResolveFailure::SlotConflict),
+            Some(blocked),
+        ) = (&resolved.outcome.error, &resolved.blocked)
         {
-            let mut stdout = render_blocked_merge_list(
-                request,
-                self,
-                blocked,
-                &resolved.outcome.mergelist,
-                stats,
-            );
+            let mut stdout =
+                render_blocked_merge_list(request, self, blocked, &resolved.outcome, stats);
             let mut stderr = render_unsatisfied_blockers(
                 request,
                 self,
                 blocked,
                 resolved.conflict_graph.as_ref(),
             );
+            render_abi_rebuild_info(
+                &mut stdout,
+                request,
+                self,
+                &resolved.outcome.forced_rebuilds,
+            );
             render_argument_problems(&mut stderr, request, &resolved.argument_problems);
+            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
             stdout.push_str(&self.changed_deps_report(request));
             return (stdout, stderr, true);
         }
@@ -13196,14 +13206,16 @@ fn render_blocked_merge_list(
     request: &EmergeRequest,
     session: &Session,
     blocked: &crate::depgraph::BlockedSerialization,
-    mergelist: &[String],
+    outcome: &ResolveOutcome,
     stats: ResolutionStats,
 ) -> String {
     let options = &request.options;
+    let mergelist = &outcome.mergelist;
     let mut out = resolution_preamble(request, stats);
     let params = session.resolve_params(request);
     let available = session.resolver_available(request);
     let mut display = MergeListDisplay::new(options);
+    display.force_reinstall.clone_from(&outcome.force_reinstall);
     let tasks: Vec<ResolverPlanItem> = blocked
         .plan
         .iter()
@@ -13768,13 +13780,9 @@ fn render_use_change_streams(
             }
             render_argument_problems(&mut problems, request, &resolved.argument_problems);
             let stdout = match blocked {
-                Some(blocked) => render_blocked_merge_list(
-                    request,
-                    session,
-                    blocked,
-                    &resolved.outcome.mergelist,
-                    stats,
-                ),
+                Some(blocked) => {
+                    render_blocked_merge_list(request, session, blocked, &resolved.outcome, stats)
+                }
                 None => resolution_preamble(request, stats),
             };
             (stdout, problems)
@@ -14004,6 +14012,7 @@ fn tree_blocker_parents(plan: &[ResolverPlanItem], blocker: &str) -> Vec<String>
         | ResolverPlanItem::SolvedBlocker {
             blocker: other,
             blocker_parent,
+            ..
         }) = item
         else {
             continue;
@@ -14102,7 +14111,38 @@ impl TreeGraph {
                 }
             }
         }
-        for (blocker, uninstalled, upgrade) in &graph.upgrade_blockers {
+        // A blocker whose uninstall task the merge in its slot replaced: the
+        // task did not run, so "display Blocker -> Upgrade edges" hangs that
+        // merge under the blocker (output_helpers.py:389-398), which hangs
+        // under its parents like any task's blocker (:381-388).
+        let solved: Vec<(String, String, String)> = plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::SolvedBlocker {
+                    blocker,
+                    uninstalled,
+                    replacement,
+                    ..
+                } => Some((blocker.clone(), uninstalled.clone(), replacement.clone())),
+                _ => None,
+            })
+            .collect();
+        for (blocker, uninstalled, _) in &solved {
+            let blocker_node = TreeNode::Blocker(blocker.clone());
+            for parent in tree_blocker_parents(plan, blocker) {
+                if parent != *uninstalled {
+                    add(
+                        &mut parents,
+                        &mut order,
+                        blocker_node.clone(),
+                        TreeNode::Package(parent),
+                    );
+                }
+            }
+        }
+        let upgrade_blockers: Vec<&(String, String, String)> =
+            graph.upgrade_blockers.iter().chain(&solved).collect();
+        for &(blocker, uninstalled, upgrade) in &upgrade_blockers {
             let blocker = TreeNode::Blocker(blocker.clone());
             parents.entry(blocker.clone()).or_insert_with(|| {
                 order.push(blocker.clone());
@@ -14149,7 +14189,7 @@ impl TreeGraph {
                     .push(node.clone());
             }
         }
-        for (blocker, _, upgrade) in &graph.upgrade_blockers {
+        for (blocker, _, upgrade) in upgrade_blockers {
             let list = children
                 .entry(TreeNode::Blocker(blocker.clone()))
                 .or_default();
@@ -14568,6 +14608,7 @@ impl MergeListDisplay {
                 ResolverPlanItem::SolvedBlocker {
                     blocker,
                     blocker_parent,
+                    ..
                 } => {
                     self.satisfied_blocker_line(out, blocker, blocker_parent, options, 0);
                 }

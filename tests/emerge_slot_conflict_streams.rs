@@ -1223,3 +1223,343 @@ fn prune_rebuilds_restarts_a_run_with_missed_updates_and_rebuilds_again() {
         "{stdout}"
     );
 }
+
+/// A slot conflict whose graph also holds an unsolvable blocker:
+/// `_serialize_tasks` raises on the blocker first (depgraph.py:10434-10445)
+/// with `_serialized_tasks_cache` holding the tasks and the blocker, which
+/// `_show_slot_collision_notice` displays (`[blocks B]` from
+/// resolver/output.py `_blockers`, :75-123), and `display_problems` writes
+/// `_show_unsatisfied_blockers` after the notice (:11274-11281) without
+/// repeating the merge list (`_show_merge_list`, :10644-10650). The
+/// installed app-misc/plug-1 stays in the digraph (a @selected argument
+/// pulls it in), so `_validate_blockers` gives its blocker no uninstall
+/// (:9259-9267).
+#[test]
+fn slot_conflict_with_an_unsolvable_blocker_lists_it_and_reports_it_after_the_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "app-misc/base-1",
+                &[("EAPI", "8"), ("SLOT", "0"), ("KEYWORDS", "x86")],
+            ),
+            (
+                "app-misc/base-2",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "!<app-misc/plug-2"),
+                ],
+            ),
+            (
+                "app-misc/plug-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-1"),
+                ],
+            ),
+            (
+                "app-misc/plug-2",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-2"),
+                ],
+            ),
+            (
+                "app-misc/top-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", ">=app-misc/base-2"),
+                ],
+            ),
+        ],
+        &[
+            (
+                "app-misc/base-1",
+                &[("EAPI", "8"), ("SLOT", "0"), ("COUNTER", "1")],
+            ),
+            (
+                "app-misc/plug-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("RDEPEND", "~app-misc/base-1"),
+                    ("COUNTER", "2"),
+                ],
+            ),
+        ],
+    );
+    write(&dir.path().join("var/lib/portage/world"), "app-misc/plug\n");
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--oneshot", "app-misc/top"]);
+    assert_eq!(
+        stdout,
+        "
+These are the packages that would be merged, in order:
+
+Calculating dependencies ... done!
+Dependency resolution took ? s (backtrack: 4/20).
+
+[ebuild     U  ] app-misc/base-2 [1]
+[ebuild  N     ] app-misc/top-1 
+[blocks B      ] <app-misc/plug-2 (\"<app-misc/plug-2\" is soft blocking app-misc/base-2)
+"
+    );
+    assert_eq!(
+        stderr,
+        "
+!!! Multiple package instances within a single package slot have been pulled
+!!! into the dependency graph, resulting in a slot conflict:
+
+app-misc/base:0
+
+  (app-misc/base-2:0/0::test_repo, ebuild scheduled for merge) USE=\"\" pulled in by
+    >=app-misc/base-2 required by (app-misc/top-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"
+    ^^              ^                                                                                
+
+  (app-misc/base-1:0/0::test_repo, installed) USE=\"\" pulled in by
+    ~app-misc/base-1 required by (app-misc/plug-1:0/0::test_repo, installed) USE=\"\"
+    ^              ^                                                                
+
+
+It may be possible to solve this problem by using package.mask to
+prevent one of those packages from being selected. However, it is also
+possible that conflicting dependencies exist such that they are
+impossible to satisfy simultaneously.  If such a conflict exists in
+the dependencies of two different packages, then those packages can
+not be installed simultaneously. You may want to try a larger value of
+the --backtrack option, such as --backtrack=30, in order to see if
+that will solve this conflict automatically.
+
+For more information, see MASKED PACKAGES section in the emerge man
+page or refer to the Gentoo Handbook.
+
+
+ * Error: The above package list contains packages which cannot be
+ * installed at the same time on the same system.
+
+  (app-misc/plug-1:0/0::test_repo, installed) pulled in by
+    app-misc/plug required by @selected 
+
+
+For more information about Blocked Packages, please refer to the following
+section of the Gentoo Linux x86 Handbook (architecture is irrelevant):
+
+https://wiki.gentoo.org/wiki/Handbook:X86/Working/Portage#Blocked_packages
+
+"
+    );
+}
+
+/// Slot conflicts left after backtracking, where base-2 blocks the older
+/// modules: the installed instances stay digraph nodes (blocked or not),
+/// so `_validate_blockers` leaves their blockers unsolved without an
+/// uninstall task ("Make sure we don't unmerge any package that have been
+/// pulled into the graph", depgraph.py:9259-9267), and the merge list is
+/// `_serialize_tasks`' order over that graph (:9487-10453) with the
+/// unsolvable blockers appended (:10425).
+#[test]
+fn slot_conflicts_with_blocked_installed_instances_keep_them_in_the_graph() {
+    let dir = FixedRoot::new("eed44f984e6fb541");
+    tree(
+        dir.path(),
+        &[
+            (
+                "app-misc/base-1",
+                &[("EAPI", "8"), ("SLOT", "0"), ("KEYWORDS", "x86")],
+            ),
+            (
+                "app-misc/base-2",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    (
+                        "RDEPEND",
+                        "!<app-misc/tool-2 !<app-misc/mod-2 !<app-misc/compat-2",
+                    ),
+                ],
+            ),
+            (
+                "app-misc/tool-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-1"),
+                ],
+            ),
+            (
+                "app-misc/tool-2",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-2"),
+                ],
+            ),
+            (
+                "app-misc/mod-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-1"),
+                ],
+            ),
+            (
+                "app-misc/mod-2",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-2"),
+                ],
+            ),
+            (
+                "app-misc/compat-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "~app-misc/base-1 ~app-misc/mod-1"),
+                ],
+            ),
+            (
+                "app-misc/app-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", ">=app-misc/base-2 >=app-misc/mod-2"),
+                    ("BDEPEND", "app-misc/tool"),
+                ],
+            ),
+        ],
+        &[
+            (
+                "app-misc/base-1",
+                &[("EAPI", "8"), ("SLOT", "0"), ("COUNTER", "1")],
+            ),
+            (
+                "app-misc/tool-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("RDEPEND", "~app-misc/base-1"),
+                    ("COUNTER", "2"),
+                ],
+            ),
+            (
+                "app-misc/mod-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("RDEPEND", "~app-misc/base-1"),
+                    ("COUNTER", "3"),
+                ],
+            ),
+            (
+                "app-misc/compat-1",
+                &[
+                    ("EAPI", "8"),
+                    ("SLOT", "0"),
+                    ("RDEPEND", "~app-misc/base-1 ~app-misc/mod-1"),
+                    ("COUNTER", "4"),
+                ],
+            ),
+        ],
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "app-misc/compat\napp-misc/tool\n",
+    );
+
+    let (stdout, stderr) = streams(dir.path(), &["-p", "--oneshot", "app-misc/app"]);
+    assert_eq!(
+        stdout,
+        "
+These are the packages that would be merged, in order:
+
+Calculating dependencies ... done!
+Dependency resolution took ? s (backtrack: 4/20).
+
+[ebuild     U  ] app-misc/base-2 [1]
+[ebuild     U  ] app-misc/mod-2 [1]
+[ebuild  N     ] app-misc/app-1 
+[blocks B      ] <app-misc/tool-2 (\"<app-misc/tool-2\" is soft blocking app-misc/base-2)
+[blocks B      ] <app-misc/mod-2 (\"<app-misc/mod-2\" is soft blocking app-misc/base-2)
+[blocks B      ] <app-misc/compat-2 (\"<app-misc/compat-2\" is soft blocking app-misc/base-2)
+"
+    );
+    assert_eq!(
+        stderr,
+        "
+!!! Multiple package instances within a single package slot have been pulled
+!!! into the dependency graph, resulting in a slot conflict:
+
+app-misc/mod:0
+
+  (app-misc/mod-2:0/0::test_repo, ebuild scheduled for merge) USE=\"\" pulled in by
+    >=app-misc/mod-2 required by (app-misc/app-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"
+    ^^             ^                                                                                
+
+  (app-misc/mod-1:0/0::test_repo, installed) USE=\"\" pulled in by
+    ~app-misc/mod-1 required by (app-misc/compat-1:0/0::test_repo, installed) USE=\"\"
+    ^             ^                                                                  
+
+app-misc/base:0
+
+  (app-misc/base-2:0/0::test_repo, ebuild scheduled for merge) USE=\"\" pulled in by
+    >=app-misc/base-2 required by (app-misc/app-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"
+    ^^              ^                                                                                
+    ~app-misc/base-2 required by (app-misc/mod-2:0/0::test_repo, ebuild scheduled for merge) USE=\"\"
+    ^              ^                                                                                
+
+  (app-misc/base-1:0/0::test_repo, installed) USE=\"\" pulled in by
+    ~app-misc/base-1 required by (app-misc/compat-1:0/0::test_repo, installed) USE=\"\"
+    ^              ^                                                                  
+    (and 2 more with the same problem)
+
+NOTE: Use the '--verbose-conflicts' option to display parents omitted above
+
+It may be possible to solve this problem by using package.mask to
+prevent one of those packages from being selected. However, it is also
+possible that conflicting dependencies exist such that they are
+impossible to satisfy simultaneously.  If such a conflict exists in
+the dependencies of two different packages, then those packages can
+not be installed simultaneously. You may want to try a larger value of
+the --backtrack option, such as --backtrack=30, in order to see if
+that will solve this conflict automatically.
+
+For more information, see MASKED PACKAGES section in the emerge man
+page or refer to the Gentoo Handbook.
+
+
+ * Error: The above package list contains packages which cannot be
+ * installed at the same time on the same system.
+
+  (app-misc/tool-1:0/0::test_repo, installed) pulled in by
+    app-misc/tool required by (app-misc/app-1:0/0::test_repo, ebuild scheduled for merge) USE=\"\"
+    app-misc/tool required by @selected 
+
+  (app-misc/compat-1:0/0::test_repo, installed) pulled in by
+    app-misc/compat required by @selected 
+
+
+For more information about Blocked Packages, please refer to the following
+section of the Gentoo Linux x86 Handbook (architecture is irrelevant):
+
+https://wiki.gentoo.org/wiki/Handbook:X86/Working/Portage#Blocked_packages
+
+"
+    );
+}

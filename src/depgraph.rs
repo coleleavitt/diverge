@@ -1893,6 +1893,10 @@ pub enum ResolverPlanItem {
         blocker: String,
         /// The package whose dependencies hold `blocker`.
         blocker_parent: String,
+        /// The installed package of the uninstall task.
+        uninstalled: String,
+        /// The merge in its slot that replaced the task.
+        replacement: String,
     },
 }
 
@@ -2214,6 +2218,23 @@ fn unavailable_choice<'a>(
     .or_else(|| choices.first())
 }
 
+/// The `_serialized_tasks_cache` of a pass that ended on a slot conflict
+/// (`_serialize_tasks` fills it before it raises, depgraph.py:10425-10451),
+/// with what `display_problems` reads of that graph besides the conflict.
+#[derive(Debug, Clone)]
+struct ConflictSerialization {
+    /// The tasks: merges, uninstalls and the blockers they solve.
+    plan: Vec<ResolverPlanItem>,
+    /// The unsolvable blockers when `_serialize_tasks` raised on them first
+    /// (:10434-10445, `_unsatisfied_blockers_for_display`).
+    blocked: Option<BlockedSerialization>,
+    /// The merges a `force_reinstall` argument matches (output.py:813-817).
+    force_reinstall: BTreeSet<String>,
+    /// `_forced_rebuilds` of the graph (`_compute_abi_rebuild_info`, which
+    /// display_problems runs whatever the conflicts, :11288-11290).
+    forced_rebuilds: Vec<ForcedRebuild>,
+}
+
 /// The failure of a run left with a slot conflict: the conflicts of its
 /// graph (`trace.conflict_graph`), the merge list `_resolve` serialized
 /// before failing on them (`altlist()` runs before the
@@ -2227,7 +2248,26 @@ fn slot_conflict_outcome(
 ) -> ResolvePlanOutcome {
     let mut outcome =
         ResolvePlanOutcome::failure(ResolveFailure::SlotConflict).with_conflict_graph(trace);
-    outcome.outcome.mergelist = trace.conflict_mergelist.clone().unwrap_or_default();
+    if let Some(serialization) = &trace.conflict_serialization {
+        outcome.outcome.mergelist = match &serialization.blocked {
+            Some(blocked) => blocked.mergelist(),
+            None => plan_mergelist(&serialization.plan),
+        };
+        // Like a run that failed on blockers alone, a blocked run keeps its
+        // tasks in `blocked`.
+        if serialization.blocked.is_none() {
+            outcome.plan.clone_from(&serialization.plan);
+        }
+        outcome.blocked.clone_from(&serialization.blocked);
+        outcome
+            .outcome
+            .force_reinstall
+            .clone_from(&serialization.force_reinstall);
+        outcome
+            .outcome
+            .forced_rebuilds
+            .clone_from(&serialization.forced_rebuilds);
+    }
     outcome.use_changes_recorded = trace.all_use_changes();
     outcome.masked_installed = masked_installed;
     outcome
@@ -3215,10 +3255,10 @@ struct SearchTrace {
     /// recorded its backtrack info (`altlist` runs `_resolve_conflicts`
     /// first, depgraph.py:9352-9361).
     conflicts_processed: bool,
-    /// The merge list of a pass that ended on a slot conflict:
-    /// `_resolve` serializes the graph (`altlist`) before it fails on the
-    /// conflict, and `_show_slot_collision_notice` shows that list.
-    conflict_mergelist: Option<Vec<String>>,
+    /// What a pass that ended on a slot conflict serialized: `_resolve`
+    /// serializes the graph (`altlist`) before it fails on the conflict,
+    /// and `_show_slot_collision_notice` shows that list.
+    conflict_serialization: Option<ConflictSerialization>,
     /// The ebuilds whose dependencies `_add_pkg_deps` added in this pass
     /// (see [`LateUseChange::deps_added`]).
     deps_added: BTreeSet<String>,
@@ -9335,19 +9375,17 @@ impl GraphBuilder<'_> {
 
     /// The graph node find_existing_node returns (depgraph.py:8223-8260:
     /// the highest node in the slot of the highest visible match, when it
-    /// matches the atom), if the installed match `keeps_installed` would
-    /// keep (the highest one) is in another slot.
+    /// matches the atom), when an installed match `keeps_installed` would
+    /// keep exists: the first pass returns that merge before the installed
+    /// packages are looked at, whichever slot the installed match is in.
     fn existing_node_in_other_slot(
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
     ) -> Option<String> {
-        let installed = self.resolver.installed_matches(atom).last().cloned()?;
+        self.resolver.installed_matches(atom).last()?;
         let best = self.select_with_iuse(atom, required_iuse)?;
         let slot = package_slot_key(self.resolver.available, &best);
-        if package_slot_key(self.resolver.installed, &installed) == slot {
-            return None;
-        }
         self.selected
             .iter()
             .filter(|cpv| package_slot_key(self.resolver.available, cpv) == slot)
@@ -9558,12 +9596,7 @@ impl GraphBuilder<'_> {
         let mut bare = atom.clone();
         bare.blocker = None;
         let child = self
-            .resolver
-            .available_matches(&bare)
-            .iter()
-            .filter(|candidate| self.selected.contains(*candidate))
-            .max_by(|left, right| crate::version::cpv_cmp(left, right))
-            .cloned()
+            .selected_match(&bare)
             .or_else(|| self.resolver.installed_matches(&bare).last().cloned());
         let child = child?;
         if child == owner {
@@ -9571,6 +9604,16 @@ impl GraphBuilder<'_> {
         }
         self.push_ordering_child(owner, kind, &child);
         Some(child)
+    }
+
+    /// The highest selected package matching `atom`.
+    fn selected_match(&self, atom: &Atom) -> Option<String> {
+        self.resolver
+            .available_matches(atom)
+            .iter()
+            .filter(|candidate| self.selected.contains(*candidate))
+            .max_by(|left, right| crate::version::cpv_cmp(left, right))
+            .cloned()
     }
 
     /// Expands a single atom: select a package, record it, and recurse into its
@@ -11062,30 +11105,16 @@ impl GraphBuilder<'_> {
             // A child _minimize_children chose (`Dependency.child`) is the
             // package `_add_dep` adds the edge to (depgraph.py:4586-4594);
             // an installed (nomerge) child orders no ebuild.
+            // Without a chosen child, the edge goes to the package
+            // `_select_pkg_highest_available` returns: a graph node of the
+            // atom's slot (`find_existing_node`, depgraph.py:8223-8260),
+            // known once the atom is expanded below, else the highest
+            // visible match.
             let edge_child = match &dependency.child {
                 Some(child) if child.installed => None,
                 Some(child) => Some(child.cpv.clone()),
                 None => self.select_dependency(dependency),
             };
-            if let Some(dep_cpv) = edge_child {
-                let direct_runtime_self = dep_cpv == cpv
-                    && !dependency.priority_kind().is_build()
-                    && dependency.atom.category != "virtual";
-                if !direct_runtime_self {
-                    let satisfied = self.installed_satisfies(&dependency.atom, &dep_cpv);
-                    self.add_edge(
-                        cpv.to_string(),
-                        dep_cpv,
-                        DependencyPriority {
-                            kind: dependency.priority_kind(),
-                            satisfied,
-                            // buildtime_slot_op / runtime_slot_op: `if
-                            // atom.slot_operator == "="` (depgraph.py:4553-4557).
-                            slot_operator: dependency.atom.slot_operator() == Some("="),
-                        },
-                    );
-                }
-            }
             self.expansion_path.push((
                 cpv.to_string(),
                 dependency.atom.clone(),
@@ -11115,6 +11144,31 @@ impl GraphBuilder<'_> {
                 self.deferred = outer;
                 self.note_dependency_failure(cpv, dependency, &failure, false);
                 return Err(failure);
+            }
+            let edge_child = match edge_child {
+                Some(target) if dependency.child.is_none() && !self.selected.contains(&target) => {
+                    self.selected_match(&dependency.atom).or(Some(target))
+                }
+                edge_child => edge_child,
+            };
+            if let Some(dep_cpv) = edge_child {
+                let direct_runtime_self = dep_cpv == cpv
+                    && !dependency.priority_kind().is_build()
+                    && dependency.atom.category != "virtual";
+                if !direct_runtime_self {
+                    let satisfied = self.installed_satisfies(&dependency.atom, &dep_cpv);
+                    self.add_edge(
+                        cpv.to_string(),
+                        dep_cpv,
+                        DependencyPriority {
+                            kind: dependency.priority_kind(),
+                            satisfied,
+                            // buildtime_slot_op / runtime_slot_op: `if
+                            // atom.slot_operator == "="` (depgraph.py:4553-4557).
+                            slot_operator: dependency.atom.slot_operator() == Some("="),
+                        },
+                    );
+                }
             }
             if let Some(child) =
                 self.record_ordering_child(cpv, dependency.priority_kind(), &dependency.atom)
@@ -13235,10 +13289,12 @@ impl GraphBuilder<'_> {
                     // another parent left it in `_unsolvable_blockers`, it is
                     // not a solved blocker (depgraph.py:10376-10377).
                     if let Some(ResolverPlanItem::Uninstall {
+                        cpv,
                         blocker,
                         blocker_parent,
                         ..
                     }) = &tasks[index].item
+                        && let Some(replacement) = &tasks[index].replaced_by
                         && !unsolved.iter().any(|entry| {
                             entry.text == *blocker
                                 && entry.eapi == self.blocker_eapi(blocker_parent)
@@ -13247,6 +13303,8 @@ impl GraphBuilder<'_> {
                         plan.push(ResolverPlanItem::SolvedBlocker {
                             blocker: blocker.clone(),
                             blocker_parent: blocker_parent.clone(),
+                            uninstalled: cpv.clone(),
+                            replacement: replacement.clone(),
                         });
                     }
                 }
@@ -13677,6 +13735,24 @@ impl GraphBuilder<'_> {
                 nodes.push(cpv);
             }
         }
+        // An installed package the main pass put in the package tracker
+        // next to the merge of its slot is a digraph node too, and its
+        // dependencies wait in `_ignored_deps` like those of any installed
+        // node (depgraph.py:8792-8796), in the order the slot conflicts
+        // formed.
+        if with_conflicts {
+            for package in self
+                .trace
+                .tracker
+                .slot_conflicts()
+                .into_iter()
+                .flat_map(|conflict| conflict.packages)
+            {
+                if package.installed && seen.insert(package.cpv.clone()) {
+                    nodes.push(package.cpv);
+                }
+            }
+        }
         nodes
     }
 
@@ -13913,6 +13989,7 @@ impl GraphBuilder<'_> {
         // (`_add_pkg`, then `_create_graph` walks their dependencies).
         for cpv in &self.complete_added {
             if walk.seen.insert(cpv.clone()) {
+                walk.nodes.push(cpv.clone());
                 stack.push(cpv.clone());
             }
         }
@@ -14004,7 +14081,10 @@ impl GraphBuilder<'_> {
                         let in_graph = in_graph.pop();
                         if let Some(child) = &in_graph {
                             // `_select_pkg_from_graph` returns it, and
-                            // `_add_pkg` records the pair in `_parent_atoms`.
+                            // `_add_pkg` records the pair in `_parent_atoms`
+                            // and `_add_parent_atom`s the digraph edge to that
+                            // node, whose own dependencies `_create_graph`
+                            // walks when it first joins the graph.
                             walk.parent_atoms.push((
                                 PackageInstance {
                                     cpv: child.clone(),
@@ -14019,6 +14099,11 @@ impl GraphBuilder<'_> {
                                     unevaluated: unevaluated.clone(),
                                 },
                             ));
+                            walk.edges.push((cpv.clone(), child.clone(), *kind, true));
+                            if seen.insert(child.clone()) {
+                                walk.nodes.push(child.clone());
+                                stack.push(child.clone());
+                            }
                         }
                         let in_graph = in_graph.is_some();
                         // `_add_dep`: `if dep.collapsed_priority.optional or
@@ -14034,7 +14119,16 @@ impl GraphBuilder<'_> {
                         }
                         continue;
                     };
-                    if !self.selected.contains(&child) && !installed_node(&child) {
+                    // An installed package `_add_pkg` put in the package
+                    // tracker next to a merge of its slot (a slot conflict)
+                    // is a graph node too.
+                    let node = installed_node(&child)
+                        || (!self.selected.contains(&child)
+                            && self.trace.tracker.contains(&PackageInstance {
+                                cpv: child.clone(),
+                                installed: true,
+                            }));
+                    if !self.selected.contains(&child) && !node {
                         continue;
                     }
                     walk.parent_atoms.push((
@@ -14054,7 +14148,7 @@ impl GraphBuilder<'_> {
                         .get_or_init(|| !self.resolver.installed_matches(atom).is_empty());
                     walk.edges
                         .push((cpv.clone(), child.clone(), *kind, satisfied));
-                    if installed_node(&child) && seen.insert(child.clone()) {
+                    if node && seen.insert(child.clone()) {
                         walk.nodes.push(child.clone());
                         stack.push(child);
                     }
@@ -14569,18 +14663,31 @@ impl GraphBuilder<'_> {
         instances: Vec<PackageInstance>,
         skip_installed_constraints: bool,
     ) -> PassResult {
+        // `_process_slot_conflicts` runs `_solve_non_slot_operator_slot_conflicts`
+        // first (depgraph.py:2131), then `_process_slot_conflict` adds each
+        // slot's matching parent atoms (:2183-2197).
+        let (solution, broken) = self.solve_non_slot_operator_slot_conflicts();
+        self.trace.conflict_solution = solution;
+        self.rewalk_after_conflict_solution(&broken);
         self.record_conflict_graph(true);
-        self.trace.conflict_solution = self.solve_non_slot_operator_slot_conflicts();
         self.slot_conflict_backtrack_abi(false);
         self.skip_installed_constraints = skip_installed_constraints;
         let graph_installed = self.conflict_graph_installed();
         let mut trace = self.trace.clone();
-        trace.conflict_mergelist = Some(match self.finish() {
-            Ok(plan) => plan_mergelist(&plan),
-            Err(failure) => failure
-                .blocked
-                .map(|blocked| blocked.mergelist())
-                .unwrap_or_default(),
+        let force_reinstall = self.force_reinstall_merges();
+        let forced_rebuilds = self.abi_rebuild_info();
+        let (plan, blocked) = match self.finish() {
+            Ok(plan) => (plan, None),
+            Err(failure) => match failure.blocked {
+                Some(blocked) => (blocked.plan.clone(), Some(*blocked)),
+                None => (Vec::new(), None),
+            },
+        };
+        trace.conflict_serialization = Some(ConflictSerialization {
+            plan,
+            blocked,
+            force_reinstall,
+            forced_rebuilds,
         });
         PassResult::Conflict {
             slot_key,
@@ -14605,7 +14712,9 @@ impl GraphBuilder<'_> {
     /// order, which only changes the result when two `or_tuple`s are both
     /// unforced and choosing one's first package (`nodes[0]`, :2029)
     /// forces the other's.
-    fn solve_non_slot_operator_slot_conflicts(&self) -> Vec<SolvedSlotConflict> {
+    fn solve_non_slot_operator_slot_conflicts(
+        &self,
+    ) -> (Vec<SolvedSlotConflict>, Vec<PackageInstance>) {
         let replace_installed: BTreeSet<String> = self
             .resolver
             .auto_replace_atoms
@@ -14623,7 +14732,7 @@ impl GraphBuilder<'_> {
             .filter(|conflict| !replace_installed.contains(&conflict.slot_atom))
             .collect();
         if conflicts.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut children: BTreeMap<PackageInstance, Vec<PackageInstance>> = BTreeMap::new();
         for (child, entries) in self.trace.tracker.all_parent_atoms() {
@@ -14827,7 +14936,31 @@ impl GraphBuilder<'_> {
                 }
             }
         }
-        conflicts
+        // `non_forced = {pkg for pkg in conflict_pkgs if pkg not in
+        // forced}`; the Package parents of their `_parent_atoms` outside
+        // `non_forced` are broken (:2047, :2073-2080), and with `forced`
+        // they are "Process[ed] the dependencies of ... again" when the
+        // package tracker still holds them (:2082-2100).
+        let mut broken: Vec<PackageInstance> = Vec::new();
+        for package in conflict_pkgs
+            .iter()
+            .filter(|package| !forced.contains(package))
+        {
+            for entry in parents_of(package) {
+                if let ConflictParent::Package(parent) = &entry.parent
+                    && (forced.contains(parent) || !conflict_pkgs.contains(parent))
+                    && !broken.contains(parent)
+                {
+                    broken.push(parent.clone());
+                }
+            }
+        }
+        for package in &forced {
+            if !broken.contains(package) {
+                broken.push(package.clone());
+            }
+        }
+        let solved = conflicts
             .into_iter()
             .map(|conflict| {
                 let kept = conflict
@@ -14838,7 +14971,59 @@ impl GraphBuilder<'_> {
                     .collect();
                 SolvedSlotConflict { conflict, kept }
             })
-            .collect()
+            .collect();
+        (solved, broken)
+    }
+
+    /// `_solve_non_slot_operator_slot_conflicts`' `_create_graph()` over
+    /// the broken and forced packages (depgraph.py:2082-2100):
+    /// `_add_pkg_deps` walks each one's dependencies again, and every
+    /// dependency `_select_package` now resolves to a package of the graph
+    /// adds its (parent, atom) pair to that package's `_parent_atoms`
+    /// (`_add_pkg`, :3784-3793). In complete mode the selection is
+    /// `_select_pkg_from_graph` (:8705-8710), so an installed parent's
+    /// dependency on an installed package a later `_add_pkg` put in the
+    /// tracker (after the parent's first walk dropped it as unsatisfied)
+    /// records the pair now. A merge's dependencies were selected by
+    /// `_select_pkg_highest_available`, whose `find_existing_node` pass
+    /// returns the same graph node again (:8223-8260), so its pairs are
+    /// already recorded.
+    fn rewalk_after_conflict_solution(&mut self, packages: &[PackageInstance]) {
+        if !self.complete_mode() {
+            return;
+        }
+        let installed: Vec<String> = packages
+            .iter()
+            .filter(|package| package.installed && self.trace.tracker.contains(package))
+            .map(|package| package.cpv.clone())
+            .rev()
+            .collect();
+        if installed.is_empty() {
+            return;
+        }
+        let mut seen: BTreeSet<String> = self
+            .complete_walk
+            .as_ref()
+            .map(|walk| walk.seen.clone())
+            .unwrap_or_default();
+        seen.extend(
+            self.trace
+                .tracker
+                .all_parent_atoms()
+                .map(|(package, _)| package)
+                .filter(|package| package.installed && self.trace.tracker.contains(package))
+                .map(|package| package.cpv.clone()),
+        );
+        let mut walk = CompleteWalk {
+            seen,
+            ..CompleteWalk::default()
+        };
+        self.continue_complete_walk(&mut walk, installed);
+        for (package, entry) in walk.parent_atoms {
+            if self.trace.tracker.contains(&package) {
+                self.trace.tracker.add_parent_atom(&package, entry);
+            }
+        }
     }
 
     /// `_want_installed_pkg(inst_pkg)` as `_solve_non_slot_operator_slot_conflicts`
@@ -15120,9 +15305,19 @@ impl GraphBuilder<'_> {
                 cpv: inst_cpv,
                 installed: true,
             };
-            let Some(reinst_pkg) = in_graph_replacement(&inst_pkg) else {
+            // `_select_pkg_from_installed`'s `in_graph`:
+            // `next(_package_tracker.match(root, pkg.slot_atom,
+            // installed=False))` (depgraph.py:8596-8601), the lowest version
+            // of the slot among the graph's packages, an installed one in
+            // the graph included (package_tracker.py:230-258); `if inst_pkg
+            // is reinst_pkg or reinst_pkg is None: continue` (:968-969).
+            let (cp, slot) = package_slot_key(self.resolver.vardb, &inst_pkg.cpv);
+            let Some(reinst_pkg) = self.trace.tracker.lowest_in_slot(&cp, &slot).cloned() else {
                 continue;
             };
+            if reinst_pkg == inst_pkg {
+                continue;
+            }
             let built_slot_op_atoms: Vec<Atom> = self
                 .select_atoms_probe(&inst_pkg)
                 .iter()
@@ -15471,8 +15666,11 @@ impl GraphBuilder<'_> {
     /// satisfied, so cycle breaking may drop them).
     /// `complete_mode` adds what `_complete_graph` adds in complete mode.
     fn ordering_graph_in(&self, complete_mode: bool) -> OrderingGraph {
-        // An installed package a selected package replaces in its slot, or
-        // that a selected package blocks, is not kept as a nomerge node.
+        // An installed package a selected package replaces in its slot is
+        // not kept as a nomerge node. One a selected package blocks is: a
+        // dependency `_add_dep` resolved to it put it in the digraph, and
+        // `_validate_blockers` leaves such a blocker unsolved
+        // (depgraph.py:9259-9267).
         let selected_slots: BTreeSet<SlotKey> = self
             .selected
             .iter()
@@ -15489,25 +15687,11 @@ impl GraphBuilder<'_> {
             .filter(|package| package.installed)
             .map(|package| package.cpv)
             .collect();
-        // The installed packages a selected package's blocker matches.
-        let blocked: HashSet<String> = self
-            .blockers
-            .iter()
-            .filter(|(_, owner, owner_installed)| {
-                !*owner_installed && self.selected.contains(owner)
-            })
-            .flat_map(|(blocker, _, _)| {
-                let mut bare = blocker.clone();
-                bare.blocker = None;
-                self.resolver.installed_matches(&bare).to_vec()
-            })
-            .collect();
         let keeps = |cpv: &String| {
             !self.selected.contains(cpv)
                 && self.resolver.installed.metadata(cpv).is_some()
-                && (!selected_slots.contains(&package_slot_key(self.resolver.installed, cpv))
-                    || conflict_instances.contains(cpv))
-                && !blocked.contains(cpv)
+                && (conflict_instances.contains(cpv)
+                    || !selected_slots.contains(&package_slot_key(self.resolver.installed, cpv)))
         };
         let mut nomerge: BTreeSet<String> = BTreeSet::new();
         let mut stack: Vec<&String> = Vec::new();
@@ -16053,6 +16237,25 @@ impl GraphBuilder<'_> {
                 // The same slot's merge replaces it ("except through
                 // replacement"); a task for another slot's package is checked
                 // by heuristic_overlap.
+                // "Make sure we don't unmerge any package that have been
+                // pulled into the graph" (depgraph.py:9259-9267): a slot
+                // conflict keeps the installed package in the package
+                // tracker, and so in the digraph, next to the merge of its
+                // slot; the blocker stays unsolved and gets no task.
+                if same_slot
+                    && self.trace.tracker.contains(&PackageInstance {
+                        cpv: installed.clone(),
+                        installed: true,
+                    })
+                {
+                    unsolved.push(self.unsolved_blocker(
+                        blocker.to_string(),
+                        owner,
+                        &installed,
+                        true,
+                    ));
+                    continue;
+                }
                 let essential =
                     self.portage_essential(&installed, &self.blocking_owners(&installed));
                 if !same_slot && (essential || self.final_graph_needs(&installed)?) {
