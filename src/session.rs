@@ -1178,21 +1178,25 @@ impl Session {
         // and pops them last in, first out (depgraph.py:3311-3357), and
         // `_complete_graph` adds each one's atoms `sorted(...,  key=str)`
         // (:8779): @system, then @selected, then @profile.
-        let sorted = |mut atoms: Vec<String>| {
+        // Each atom's parent there is the SetArg of its nested set (:8780-8786).
+        let sorted = |set: &str, mut atoms: Vec<String>| {
             atoms.sort();
             atoms
+                .into_iter()
+                .map(|atom| (set.to_string(), atom))
+                .collect::<Vec<_>>()
         };
         let mut protected_atoms = Vec::new();
         if let Some(profile) = &self.profile {
-            protected_atoms.extend(sorted(profile.system_set.clone()));
+            protected_atoms.extend(sorted("system", profile.system_set.clone()));
         }
         let selected_atoms = self.world_atoms();
-        protected_atoms.extend(sorted(selected_atoms.clone()));
+        protected_atoms.extend(sorted("selected", selected_atoms.clone()));
         if let Some(profile) = &self.profile {
-            protected_atoms.extend(sorted(profile.profile_set.clone()));
+            protected_atoms.extend(sorted("profile", profile.profile_set.clone()));
         }
         params = params
-            .with_protected_atoms(protected_atoms)
+            .with_required_set_atoms(protected_atoms)
             .with_selected_atoms(selected_atoms);
         if let Some(profile) = &self.profile {
             params = params.with_system_atoms(profile.system_set.clone());

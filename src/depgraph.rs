@@ -558,8 +558,9 @@ pub struct ResolveParams {
     /// `@profile`). The package each one puts in the graph, and everything
     /// it needs, cannot be uninstalled to resolve a blocker. In the order
     /// `_complete_graph` adds them: @system, @selected, @profile, each
-    /// sorted.
-    pub protected_atoms: Vec<String>,
+    /// sorted. Each atom comes with the name (without the `@`) of the
+    /// nested set whose `SetArg` is its parent there.
+    pub protected_atoms: Vec<(String, String)>,
     /// Atoms of `@system` (`root_config.sets["system"]`): an installed
     /// package any of them matches is never uninstalled to resolve a blocker.
     pub system_atoms: Vec<String>,
@@ -1035,12 +1036,26 @@ impl ResolveParams {
         self
     }
 
-    pub fn with_protected_atoms<I, S>(mut self, atoms: I) -> Self
+    /// Sets the required-set atoms, all of them members of `@selected`.
+    pub fn with_protected_atoms<I, S>(self, atoms: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.protected_atoms = atoms.into_iter().map(Into::into).collect();
+        self.with_required_set_atoms(
+            atoms
+                .into_iter()
+                .map(|atom| ("selected".to_string(), atom.into())),
+        )
+    }
+
+    /// Sets the required-set atoms as `(set name, atom)` pairs, in the
+    /// order `_complete_graph` adds them (see `protected_atoms`).
+    pub fn with_required_set_atoms<I>(mut self, atoms: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        self.protected_atoms = atoms.into_iter().collect();
         self
     }
 
@@ -3102,6 +3117,12 @@ struct CompleteWalk {
     /// Each (parent, child, kind, satisfied) dependency edge it records
     /// from a traversed installed package.
     edges: Vec<(String, String, DependencyKind, bool)>,
+    /// The (parent, atom) pairs `_add_pkg` adds to `_parent_atoms` of each
+    /// package a required-set atom or a traversed installed package's
+    /// dependency selects (`_add_dep` -> `_add_pkg`, depgraph.py:3784-3793:
+    /// `self._add_parent_atom(pkg, (dep.parent, dep.atom))`, also when an
+    /// existing node is reused), merges included.
+    parent_atoms: Vec<(PackageInstance, crate::slot_conflict::ParentAtom)>,
 }
 
 /// The graph `_serialize_tasks` orders (`GraphBuilder::ordering_graph`).
@@ -3112,6 +3133,8 @@ struct OrderingGraph {
     /// The nomerge nodes complete mode added, in the order they joined the
     /// digraph (after every node of the main graph).
     complete: Vec<String>,
+    /// The `_parent_atoms` pairs complete mode adds (`CompleteWalk`).
+    complete_parent_atoms: Vec<(PackageInstance, crate::slot_conflict::ParentAtom)>,
 }
 
 /// `_add_pkg_deps`' dependency order (depgraph.py:4268-4306): RDEPEND,
@@ -11972,6 +11995,7 @@ impl GraphBuilder<'_> {
                 OrderStep::Uninstall(index) => plan.extend(tasks[index].item.clone()),
             }
         }
+        let between_merges = merge_blocked.is_some();
         let failure = merge_blocked.or_else(|| unsolved.first().map(|entry| entry.failure.clone()));
         if let Some(failure) = failure {
             let blocked_world = tasks
@@ -11984,14 +12008,52 @@ impl GraphBuilder<'_> {
                 })
                 .collect();
             let blockers = self.unsolvable_blocker_order(&unsolved);
-            let mut parent_atoms = BTreeMap::new();
+            // _parent_atoms as _show_unsatisfied_blockers reads it: the main
+            // pass's pairs, then those _complete_graph adds in complete mode
+            // (altlist() runs _resolve_conflicts -> _complete_graph before
+            // each _serialize_tasks, :9352-9361). Complete mode is on from
+            // the start (`complete_mode`), or _serialize_tasks turned it on:
+            // `if have_uninstall_task and not complete and not
+            // unsolvable_blockers: self._dynamic_config.myparams["complete"]
+            // = True ... raise self._serialize_tasks_retry("")`
+            // (:10400-10416). That retry happened when the first,
+            // incomplete serialization scheduled an uninstall and left no
+            // blocker unsolved, i.e. every unsolved blocker is one whose
+            // installed package only the completed graph keeps (an uninstall
+            // task refused as `World(None)`, see `serialize_refusal`).
+            let retried_complete = !between_merges
+                && !unsolved.is_empty()
+                && unsolved.iter().all(|entry| {
+                    let installed = if entry.blocked.installed {
+                        &entry.blocked
+                    } else {
+                        &entry.owner
+                    };
+                    installed.installed
+                        && tasks.iter().any(|task| {
+                            matches!(&task.refusal,
+                                Some((cpv, Refusal::World(None))) if *cpv == installed.cpv)
+                        })
+                });
+            let complete_parent_atoms = if self.complete_mode() || retried_complete {
+                self.ordering_graph_in(true).complete_parent_atoms
+            } else {
+                Vec::new()
+            };
+            let mut parent_atoms: BTreeMap<PackageInstance, Vec<crate::slot_conflict::ParentAtom>> =
+                BTreeMap::new();
             for package in blockers
                 .iter()
                 .flat_map(|blocker| blocker.blocked.iter().chain(&blocker.parents))
             {
-                let entries = self.trace.tracker.parent_atoms(package);
+                let mut entries = self.trace.tracker.parent_atoms(package).to_vec();
+                for (child, entry) in &complete_parent_atoms {
+                    if child == package && !entries.contains(entry) {
+                        entries.push(entry.clone());
+                    }
+                }
                 if !entries.is_empty() {
-                    parent_atoms.insert(package.clone(), entries.to_vec());
+                    parent_atoms.insert(package.clone(), entries);
                 }
             }
             return Err((
@@ -12023,6 +12085,7 @@ impl GraphBuilder<'_> {
             nomerge,
             edges,
             complete,
+            ..
         } = self.ordering_graph();
         let insertion = self.serialization_order(&nomerge, &edges, &complete);
         let mut nodes = self.selected.clone();
@@ -12485,12 +12548,33 @@ impl GraphBuilder<'_> {
         let mut seen: BTreeSet<String> = main.iter().cloned().collect();
         let mut walk = CompleteWalk::default();
         let mut stack: Vec<String> = Vec::new();
-        for text in &self.resolver.params.protected_atoms {
-            if let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS)
-                && let Some(cpv) = best(&atom, &seen)
-                && installed_node(&cpv)
-                && seen.insert(cpv.clone())
-            {
+        // The graph instance a selected child is: the merge, else the
+        // installed node.
+        let instance = |cpv: &String| PackageInstance {
+            cpv: cpv.clone(),
+            installed: !self.selected.contains(cpv),
+        };
+        for (set, text) in &self.resolver.params.protected_atoms {
+            let Ok(atom) = Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS) else {
+                continue;
+            };
+            let Some(cpv) = best(&atom, &seen) else {
+                continue;
+            };
+            if !self.selected.contains(&cpv) && !installed_node(&cpv) {
+                continue;
+            }
+            // Dependency(atom=atom, parent=arg) for the set's SetArg
+            // (depgraph.py:8778-8786).
+            walk.parent_atoms.push((
+                instance(&cpv),
+                crate::slot_conflict::ParentAtom {
+                    parent: ConflictParent::Argument(ArgumentParent::Set(set.clone())),
+                    atom: atom.clone(),
+                    unevaluated: atom,
+                },
+            ));
+            if installed_node(&cpv) && seen.insert(cpv.clone()) {
                 walk.nodes.push(cpv.clone());
                 stack.push(cpv);
             }
@@ -12574,6 +12658,21 @@ impl GraphBuilder<'_> {
                     if !self.selected.contains(&child) && !installed_node(&child) {
                         continue;
                     }
+                    if let Ok(unevaluated) =
+                        Atom::parse_with_options(&token, DEPENDENCY_ATOM_OPTIONS)
+                    {
+                        walk.parent_atoms.push((
+                            instance(&child),
+                            crate::slot_conflict::ParentAtom {
+                                parent: ConflictParent::Package(PackageInstance {
+                                    cpv: cpv.clone(),
+                                    installed: true,
+                                }),
+                                atom: atom.clone(),
+                                unevaluated,
+                            },
+                        ));
+                    }
                     // _add_pkg_dep_string: `mypriority.satisfied` is set
                     // when the vardb has a match for the atom.
                     let satisfied = !self.resolver.installed.match_atom(&atom).is_empty();
@@ -12599,6 +12698,12 @@ impl GraphBuilder<'_> {
     /// dependencies. The edges to and from them are added here (as
     /// satisfied, so cycle breaking may drop them).
     fn ordering_graph(&self) -> OrderingGraph {
+        self.ordering_graph_in(self.complete_mode())
+    }
+
+    /// [`Self::ordering_graph`], with or without what `_complete_graph`
+    /// adds in complete mode.
+    fn ordering_graph_in(&self, complete_mode: bool) -> OrderingGraph {
         // An installed package a selected package replaces in its slot, or
         // that a selected package blocks, is not kept as a nomerge node.
         let selected_slots: BTreeSet<SlotKey> = self
@@ -12670,15 +12775,16 @@ impl GraphBuilder<'_> {
                     });
             }
         }
-        let complete = if self.complete_mode() {
+        let (complete, complete_parent_atoms) = if complete_mode {
             self.add_complete_mode_nodes(&mut nomerge, &mut edges, &keeps)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         OrderingGraph {
             nomerge,
             edges,
             complete,
+            complete_parent_atoms,
         }
     }
 
@@ -12691,17 +12797,23 @@ impl GraphBuilder<'_> {
     /// removed_nodes.add(node)`, repeated until no root is installed, so an
     /// installed package stays only while a merge or a remaining installed
     /// package (e.g. one in a cycle) depends on it. Returns the remaining
-    /// added packages in the order they joined the digraph.
+    /// added packages in the order they joined the digraph, and the
+    /// `_parent_atoms` pairs the walk recorded (pruning a root node leaves
+    /// `_parent_atoms` alone).
     fn add_complete_mode_nodes(
         &self,
         nomerge: &mut BTreeSet<String>,
         edges: &mut DependencyEdges,
         keeps: &dyn Fn(&String) -> bool,
-    ) -> Vec<String> {
+    ) -> (
+        Vec<String>,
+        Vec<(PackageInstance, crate::slot_conflict::ParentAtom)>,
+    ) {
         let insertion = self.digraph_insertion_order();
         let mut main: Vec<String> = nomerge.iter().cloned().collect();
         main.sort_by_key(|cpv| insertion.get(cpv).copied().unwrap_or(usize::MAX));
         let walk = self.complete_mode_walk(&main);
+        let parent_atoms = walk.parent_atoms;
         let mut added: Vec<String> = Vec::new();
         for cpv in walk.nodes {
             if keeps(&cpv) && nomerge.insert(cpv.clone()) {
@@ -12768,7 +12880,7 @@ impl GraphBuilder<'_> {
         }
         nomerge.retain(|cpv| !removed.contains(cpv));
         added.retain(|cpv| nomerge.contains(cpv));
-        added
+        (added, parent_atoms)
     }
 
     /// `_find_deep_system_runtime_deps(mygraph)` with the default "deep"
@@ -13618,7 +13730,7 @@ impl GraphBuilder<'_> {
             .params
             .protected_atoms
             .iter()
-            .filter_map(|text| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok());
+            .filter_map(|(_, text)| Atom::parse_with_options(text, DEPENDENCY_ATOM_OPTIONS).ok());
         // An argument atom puts the one package it selects in the graph, not
         // every installed slot it matches: the package selected for merge, or,
         // when the argument is satisfied without a merge (selective mode,

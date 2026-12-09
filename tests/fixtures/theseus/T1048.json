@@ -1,0 +1,103 @@
+[
+  {
+    "thread": "T1048",
+    "root_cause": "When an unsolvable blocker hit an installed package that only _complete_graph's world traversal keeps (complete mode from a version change, or from _serialize_tasks' uninstall-task retry), Portage's _show_unsatisfied_blockers lists it with the (parent, atom) pairs complete mode added to _parent_atoms, but the port's complete-mode walk recorded only edges, so the package (and its 'required by' lines) was missing from stderr.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/b"
+        },
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "RDEPEND": "!app-misc/c",
+          "KEYWORDS": "~x86"
+        },
+        "app-misc/c-1": {
+          "EAPI": "7"
+        },
+        "app-misc/w-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( app-misc/c )"
+        }
+      },
+      "installed": {
+        "app-misc/a-0": {
+          "EAPI": "7",
+          "USE": ""
+        },
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "USE": ""
+        },
+        "app-misc/w-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "USE": "foo",
+          "RDEPEND": "foo? ( app-misc/c )"
+        }
+      },
+      "world": [
+        "app-misc/a",
+        "app-misc/w"
+      ],
+      "user_config": {
+        "package.accept_keywords": [
+          "app-misc/b ~x86"
+        ]
+      },
+      "args": [
+        "-pvt",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T1048",
+    "root_cause": "When an unsolvable blocker hit an installed package that only _complete_graph's world traversal keeps (complete mode from a version change, or from _serialize_tasks' uninstall-task retry), Portage's _show_unsatisfied_blockers lists it with the (parent, atom) pairs complete mode added to _parent_atoms, but the port's complete-mode walk recorded only edges, so the package (and its 'required by' lines) was missing from stderr.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/b-1": {
+          "EAPI": "7",
+          "RDEPEND": "!app-misc/c",
+          "KEYWORDS": "~x86"
+        },
+        "app-misc/c-1": {
+          "EAPI": "7"
+        },
+        "app-misc/w-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "foo? ( app-misc/c )"
+        }
+      },
+      "installed": {
+        "app-misc/c-1": {
+          "EAPI": "7",
+          "USE": ""
+        },
+        "app-misc/w-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "USE": "foo",
+          "RDEPEND": "foo? ( app-misc/c )"
+        }
+      },
+      "world": [
+        "app-misc/w"
+      ],
+      "user_config": {
+        "package.accept_keywords": [
+          "app-misc/b ~x86"
+        ]
+      },
+      "args": [
+        "-pvt",
+        "app-misc/b"
+      ]
+    }
+  }
+]
