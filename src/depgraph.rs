@@ -1265,6 +1265,28 @@ impl ResolveParams {
         metadata: &crate::dbapi::PackageMetadata,
         built: bool,
     ) -> Vec<InvalidMetadata> {
+        self.validate_metadata(metadata, built, false)
+    }
+
+    /// [`Self::invalid_metadata`] for an installed package.
+    /// `Package._validate_deps` (`_emerge/Package.py:336-342`): "Ignore
+    /// EAPI.incompatible and conditionals missing from IUSE for installed
+    /// packages", so the dependency keys are reduced with `dep_eapi = None`
+    /// (every EAPI feature, `_get_eapi_attrs(None)`) and
+    /// `dep_valid_flag = None`.
+    pub(crate) fn installed_invalid_metadata(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Vec<InvalidMetadata> {
+        self.validate_metadata(metadata, true, true)
+    }
+
+    fn validate_metadata(
+        &self,
+        metadata: &crate::dbapi::PackageMetadata,
+        built: bool,
+        installed: bool,
+    ) -> Vec<InvalidMetadata> {
         let declared = self.valid_iuse_flags(metadata);
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         // Portage versions._pkg_str: a SLOT that fails _get_slot_re for the
@@ -1298,10 +1320,17 @@ impl ResolveParams {
             return init_invalid;
         }
         let is_valid_flag = |flag: &str| declared.contains(flag);
-        let token_class = |token: &str| portage_atom_check(eapi, token, &is_valid_flag);
+        let dep_eapi = if installed { PORTAGE_EAPI } else { eapi };
+        // Atom(..., is_valid_flag=None) checks no USE dep flag against IUSE.
+        let any_flag = |_: &str| true;
+        let token_class = |token: &str| {
+            let atom_valid_flag: &dyn Fn(&str) -> bool =
+                if installed { &any_flag } else { &is_valid_flag };
+            portage_atom_check(dep_eapi, token, atom_valid_flag)
+        };
         let options = UseReduceOptions {
             matchall: true,
-            is_valid_flag: Some(&is_valid_flag),
+            is_valid_flag: (!installed).then_some(&is_valid_flag as &dyn Fn(&str) -> bool),
             token_class: Some(&token_class),
             ..UseReduceOptions::default()
         };
@@ -1822,6 +1851,14 @@ pub struct UnsatisfiedChain {
     pub atom: Option<String>,
     /// The parents traversed as installed (nomerge) packages.
     pub installed: Vec<String>,
+    /// Each package of `parents` with the atom that led from it toward the
+    /// failure (the failed atom for the first); empty when the first is not
+    /// known.
+    pub use_atoms: Vec<ChainParent>,
+    /// Whether the walk ended at the argument. `_get_dep_chain` stops
+    /// without one when every parent of the last package was already
+    /// traversed (:6437-6469).
+    pub reached_argument: bool,
 }
 
 /// One candidate line of Portage's "there are no ebuilds built with USE flags"
@@ -2046,7 +2083,11 @@ impl ResolvePlanOutcome {
 
     /// The failure chain, USE changes and slot conflicts `trace`'s pass
     /// recorded.
-    fn with_unsatisfied_chain(mut self, trace: &SearchTrace) -> Self {
+    fn with_unsatisfied_chain(
+        mut self,
+        trace: &SearchTrace,
+        chain: Option<UnsatisfiedChain>,
+    ) -> Self {
         self.conflict_graph.clone_from(&trace.conflict_graph);
         self.selected_before_failure.clone_from(&trace.selected);
         self.use_changes_recorded = trace.all_use_changes();
@@ -2063,15 +2104,7 @@ impl ResolvePlanOutcome {
                 deps_added: trace.deps_added.contains(&package.cpv),
             })
             .collect();
-        self.unsatisfied_chain = match (&trace.missing_argument, trace.missing_chain_broken) {
-            (Some(argument), false) => Some(UnsatisfiedChain {
-                parents: trace.missing_chain.clone(),
-                argument: argument.clone(),
-                atom: trace.missing_atom.clone(),
-                installed: trace.missing_chain_installed.clone(),
-            }),
-            _ => None,
-        };
+        self.unsatisfied_chain = chain;
         self
     }
 }
@@ -4115,19 +4148,31 @@ impl<'a> Resolver<'a> {
     /// USE change win: the newest one besides the parent, then the parent.
     /// Otherwise the unmasked ones missing IUSE are listed, unless a masked
     /// version has all the IUSE.
+    ///
+    /// `unevaluated` is `atom.unevaluated_atom`: the branch needs it to have
+    /// a USE dependency (`if atom.package and atom.unevaluated_atom.use`),
+    /// and a flag it requires that the package's IUSE lacks is "Missing
+    /// IUSE" ("Use the unevaluated atom here, because some flags might have
+    /// gone lost during evaluation", depgraph.py:6623-6649, 6738-6749).
     pub fn missing_use_report(
         &self,
         atom: &str,
+        unevaluated: &str,
         parent: Option<&str>,
     ) -> Option<Vec<MissingUseCandidate>> {
         let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
+        let unevaluated = Atom::parse_with_options(unevaluated, DEPENDENCY_ATOM_OPTIONS).ok()?;
         if atom.blocker.is_some() {
             return None;
         }
-        let tokens = atom.parsed_use_deps()?.tokens;
-        if tokens.is_empty() {
+        let unevaluated_tokens = unevaluated.parsed_use_deps()?.tokens;
+        if unevaluated_tokens.is_empty() {
             return None;
         }
+        let tokens = atom
+            .parsed_use_deps()
+            .map(|deps| deps.tokens)
+            .unwrap_or_default();
         let mut structural = atom.clone();
         structural.use_deps = None;
         let mut cpvs = self.available.match_atom(&structural);
@@ -4151,8 +4196,9 @@ impl<'a> Resolver<'a> {
             // show_missing_use: `pkg.iuse.get_missing_iuse(...)`, judged by
             // Package._iuse.is_valid_flag (IUSE plus implicit IUSE).
             let valid_iuse = self.params.valid_iuse_flags(metadata);
-            let missing_iuse: Vec<&str> = tokens
+            let missing_iuse: Vec<&str> = unevaluated_tokens
                 .iter()
+                .filter(|token| token.default.is_none())
                 .map(|token| token.name.as_str())
                 .filter(|flag| !valid_iuse.contains(flag))
                 .collect();
@@ -4229,8 +4275,11 @@ impl<'a> Resolver<'a> {
     /// Every ebuild matching the atom without its USE deps, newest first,
     /// with its `get_masking_status` reasons in Portage's order:
     /// `package.mask`, the KEYWORDS reason, then `invalid: ...` metadata.
-    pub fn masked_report(&self, atom: &str) -> Option<Vec<MaskedCandidate>> {
+    /// `unevaluated` is `atom.unevaluated_atom`, whose required flags an
+    /// unmasked match must have as IUSE (depgraph.py:6623-6638).
+    pub fn masked_report(&self, atom: &str, unevaluated: &str) -> Option<Vec<MaskedCandidate>> {
         let atom = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS).ok()?;
+        let unevaluated = Atom::parse_with_options(unevaluated, DEPENDENCY_ATOM_OPTIONS).ok()?;
         if atom.blocker.is_some() {
             return None;
         }
@@ -4329,12 +4378,12 @@ impl<'a> Resolver<'a> {
                 // default that Package._iuse.is_valid_flag rejects (neither
                 // IUSE nor implicit IUSE) counts too.
                 let valid_iuse = self.params.valid_iuse_flags(metadata);
-                let missing_required_iuse = atom.parsed_use_deps().is_some_and(|deps| {
+                let missing_required_iuse = unevaluated.parsed_use_deps().is_some_and(|deps| {
                     deps.tokens.iter().any(|token| {
                         token.default.is_none() && !valid_iuse.contains(token.name.as_str())
                     })
                 });
-                let fails_use = atom.use_deps.is_some()
+                let fails_use = unevaluated.use_deps.is_some()
                     && (missing_required_iuse
                         || self.selected_use(&cpv).is_some_and(|use_enabled| {
                             !self.matches_with_use(&cpv, &atom, &use_enabled)
@@ -4490,7 +4539,10 @@ impl<'a> Resolver<'a> {
         } else {
             self.effective_use_for(cpv, metadata)
         };
-        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, metadata.is_binary())
+        let invalid = self
+            .params
+            .invalid_metadata_for(metadata, metadata.is_binary());
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, invalid)
     }
 
     fn binary_metadata_policy_rejection(
@@ -4499,7 +4551,52 @@ impl<'a> Resolver<'a> {
         metadata: &PackageMetadata,
     ) -> Option<PolicyRejection> {
         let use_flags = metadata.use_enabled.iter().cloned().collect();
-        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, true)
+        let invalid = self.params.invalid_metadata_for(metadata, true);
+        self.metadata_policy_rejection_with_use(cpv, metadata, &use_flags, invalid)
+    }
+
+    /// dep_zapdeps' `all_use_unmasked` test for one atom (dep_check.py:
+    /// 500-523): of the flags `atom.violated_conditionals(pkg_use_enabled(
+    /// avail_pkg), avail_pkg.iuse.is_valid_flag)` keeps, one the atom needs
+    /// enabled is in the package's use.mask, or one it needs disabled is in
+    /// its use.force and not masked.
+    pub(crate) fn use_change_masked_for(
+        &self,
+        cpv: &str,
+        metadata: &PackageMetadata,
+        current: &BTreeSet<String>,
+        atom: &Atom,
+    ) -> bool {
+        let valid_iuse = self.params.valid_iuse_flags(metadata);
+        let Some(use_dep) = atom.use_dep() else {
+            return false;
+        };
+        let violated =
+            use_dep.violated_conditionals(current, |flag| valid_iuse.contains(flag), None);
+        let policy = self.package_use_policy(cpv, metadata);
+        let (force, mask) = (&policy.force, &policy.masked);
+        violated.enabled.iter().any(|flag| mask.contains(flag))
+            || violated
+                .disabled
+                .iter()
+                .any(|flag| force.contains(flag) && !mask.contains(flag))
+    }
+
+    /// True when an installed package's `Package.masks` is not False
+    /// (`Package._eval_masks`, `_emerge/Package.py:443-496`): invalid
+    /// metadata (validated as installed, `installed_invalid_metadata`),
+    /// CHOST, an unsupported or deprecated EAPI, missing KEYWORDS,
+    /// PROPERTIES, RESTRICT, package.mask or LICENSE. Unlike
+    /// [`Self::installed_visible`] (`_eval_visibility`) this counts the masks
+    /// an installed package's visibility ignores.
+    pub(crate) fn installed_has_masks(&self, cpv: &str, metadata: &PackageMetadata) -> bool {
+        let use_flags = metadata.use_enabled.iter().cloned().collect();
+        let invalid = self.params.installed_invalid_metadata(metadata);
+        !self.params.keyword_visible(cpv, metadata)
+            || self.package_mask_matches(cpv, metadata)
+            || self
+                .metadata_policy_rejection_with_use(cpv, metadata, &use_flags, invalid)
+                .is_some()
     }
 
     fn metadata_policy_rejection_with_use(
@@ -4507,7 +4604,7 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         metadata: &PackageMetadata,
         use_flags: &BTreeSet<String>,
-        built: bool,
+        invalid: Vec<InvalidMetadata>,
     ) -> Option<PolicyRejection> {
         let other = |reason: String| Some(PolicyRejection::Other(reason));
         let accept_properties = package_acceptance(
@@ -4524,7 +4621,6 @@ impl<'a> Resolver<'a> {
         );
         let accept_license = self.accepted_licenses(cpv, metadata);
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
-        let invalid = self.params.invalid_metadata_for(metadata, built);
         if !SUPPORTED_EAPIS.contains(&eapi) {
             other(format!("unsupported EAPI {eapi}"))
         } else if DEPRECATED_EAPIS.contains(&eapi) {
@@ -4611,7 +4707,7 @@ impl<'a> Resolver<'a> {
         let eapi = metadata.eapi.as_deref().unwrap_or("0").trim();
         let use_flags: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
         SUPPORTED_EAPIS.contains(&eapi)
-            && self.params.invalid_metadata_for(metadata, true).is_empty()
+            && self.params.installed_invalid_metadata(metadata).is_empty()
             && !self.metadata_is_masked(cpv, metadata)
             && license_policy_rejection(
                 metadata,
@@ -5438,7 +5534,7 @@ impl<'a> Resolver<'a> {
     /// The visibility check is the keyword, package.mask and metadata check
     /// of this resolver's params, which include ~arch in the relaxed
     /// resolver try_autounmask runs (the unstable autounmask level).
-    fn equiv_ebuild_visible(&self, installed_cpv: &str) -> bool {
+    pub(crate) fn equiv_ebuild_visible(&self, installed_cpv: &str) -> bool {
         if let Some(visible) = self.equiv_visible.borrow().get(installed_cpv) {
             return *visible;
         }
@@ -6007,11 +6103,12 @@ impl<'a> Resolver<'a> {
                         && matches!(&failure, ResolveFailure::Unsatisfied(_))
                     {
                         let chain = trace.chain_for(&failure);
+                        let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
                         first_missing_failure = Some(
                             ResolvePlanOutcome::failure(failure.clone())
                                 .with_missing_parent(trace.missing_parent.clone())
                                 .with_missing_chain(chain)
-                                .with_unsatisfied_chain(&trace),
+                                .with_unsatisfied_chain(&trace, shown_chain),
                         );
                     }
                     if trace.forced_soname_rebuild_missing
@@ -6039,8 +6136,9 @@ impl<'a> Resolver<'a> {
                     // _required_use_unsatisfied, so need_config_change() holds
                     // and _backtrack_depgraph returns this run as it is.
                     if matches!(&failure, ResolveFailure::RequiredUseUnsatisfied { .. }) {
-                        let mut outcome =
-                            ResolvePlanOutcome::failure(failure).with_unsatisfied_chain(&trace);
+                        let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
+                        let mut outcome = ResolvePlanOutcome::failure(failure)
+                            .with_unsatisfied_chain(&trace, shown_chain);
                         outcome.use_changes_recorded = carried_use_changes;
                         return outcome.halted_on_config_change(&missing_dep_masks);
                     }
@@ -6056,9 +6154,10 @@ impl<'a> Resolver<'a> {
                         ) {
                             return first;
                         }
+                        let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
                         let mut outcome = ResolvePlanOutcome::failure(failure)
                             .with_missing_parent(missing_parent)
-                            .with_unsatisfied_chain(&trace);
+                            .with_unsatisfied_chain(&trace, shown_chain);
                         if recorded_autounmask_change(&trace) {
                             outcome = outcome.halted_on_config_change(&missing_dep_masks);
                         }
@@ -6118,10 +6217,11 @@ impl<'a> Resolver<'a> {
                         return first;
                     }
                     let chain = trace.chain_for(&failure);
+                    let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
                     let mut outcome = ResolvePlanOutcome::failure(failure)
                         .with_missing_parent(missing_parent)
                         .with_missing_chain(chain)
-                        .with_unsatisfied_chain(&trace);
+                        .with_unsatisfied_chain(&trace, shown_chain);
                     outcome.use_changes_recorded = carried_use_changes;
                     if recorded_autounmask_change(&trace) {
                         return outcome.halted_on_config_change(&missing_dep_masks);
@@ -6998,6 +7098,236 @@ impl<'a> Resolver<'a> {
         pins.remove(slot_key);
         rejected_choices.clear();
         true
+    }
+
+    /// The `(dependency required by ...)` chain `_show_unsatisfied_dep`
+    /// prints for a failed dependency: `depgraph._get_dep_chain(myparent,
+    /// atom)` (depgraph.py:6272-6470) over this run's `_parent_atoms`
+    /// (`trace.tracker`), from the package whose dependency failed:
+    ///
+    /// - The first step takes the parents of the `best_match_to_list` atom
+    ///   among the start package's parent atoms, a set
+    ///   ([`Self::parent_atoms_set_order`]), the last of them unless an
+    ///   argument comes first (:6327-6356).
+    /// - Each later step walks `digraph.parent_nodes(node)` (the parents in
+    ///   the order their edges were added, which `_add_pkg` adds with each
+    ///   parent atom) and prefers a parent in the merge list (bug #354747),
+    ///   then an argument, then the last package parent (:6428-6469).
+    /// - Each package is shown with the first atom, in that set's order, it
+    ///   pulled its child in through (`patom.unevaluated_atom`, :6373-6383).
+    ///
+    /// The walk ends at an argument; the session prints it and the sets it is
+    /// nested in. `None` when the failure has no argument or passed through a
+    /// package whose dependencies the run does not record.
+    fn unsatisfied_dep_chain(
+        &self,
+        trace: &SearchTrace,
+        failure: &ResolveFailure,
+    ) -> Option<UnsatisfiedChain> {
+        let argument = trace.missing_argument.clone()?;
+        if trace.missing_chain_broken {
+            return None;
+        }
+        let atom = trace.missing_atom.clone();
+        // `_show_unsatisfied_dep(myparent=dep.parent)`: the innermost package
+        // of the failure (also for an unmet REQUIRED_USE, which records no
+        // missing_parent).
+        let failed = trace.missing_chain.first().map(|cpv| FailedParent {
+            cpv: cpv.clone(),
+            installed: trace.missing_chain_installed.contains(cpv),
+        });
+        let Some(failed) = &failed else {
+            return Some(UnsatisfiedChain {
+                parents: Vec::new(),
+                argument,
+                atom,
+                installed: Vec::new(),
+                use_atoms: Vec::new(),
+                reached_argument: true,
+            });
+        };
+        let tracker = &trace.tracker;
+        let start = PackageInstance {
+            cpv: failed.cpv.clone(),
+            installed: failed.installed,
+        };
+        let mut parents = vec![start.clone()];
+        let mut use_atoms: Vec<ChainParent> = trace
+            .chain_for(failure)
+            .parents
+            .into_iter()
+            .take(1)
+            .filter(|parent| parent.cpv == start.cpv)
+            .collect();
+        let mut chain_argument: Option<String> = None;
+        let mut traversed: Vec<ConflictParent> = vec![ConflictParent::Package(start.clone())];
+        // The parent atoms of `child` through which `parent` pulled it in.
+        let pulled_through = |child: &PackageInstance, parent: &ConflictParent| {
+            self.parent_atoms_set_order(tracker, child)
+                .into_iter()
+                .find(|entry| entry.parent == *parent)
+                .cloned()
+        };
+        let mut child = start.clone();
+        let start_atoms = self.parent_atoms_set_order(tracker, &start);
+        let mut node: Option<ConflictParent> = Some(ConflictParent::Package(start.clone()));
+        if !start_atoms.is_empty() {
+            let mut atoms: Vec<Atom> = Vec::new();
+            for entry in &start_atoms {
+                if !atoms.contains(&entry.atom) {
+                    atoms.push(entry.atom.clone());
+                }
+            }
+            let best = self
+                .chain_candidate(&start)
+                .and_then(|candidate| crate::matching::best_match_to_list(&candidate, &atoms))
+                .unwrap_or(&atoms[0])
+                .clone();
+            for entry in start_atoms.iter().filter(|entry| entry.atom == best) {
+                node = Some(entry.parent.clone());
+                if matches!(entry.parent, ConflictParent::Argument(_)) {
+                    break;
+                }
+            }
+        }
+        while let Some(current) = node.take() {
+            traversed.push(current.clone());
+            let package = match &current {
+                ConflictParent::Argument(_) => {
+                    chain_argument = Some(
+                        pulled_through(&child, &current)
+                            .map_or_else(|| argument.clone(), |entry| atom_to_request(&entry.atom)),
+                    );
+                    break;
+                }
+                ConflictParent::Package(package) => package.clone(),
+            };
+            if package != start {
+                if let Some(entry) = pulled_through(&child, &current) {
+                    use_atoms.push(ChainParent {
+                        cpv: package.cpv.clone(),
+                        atom: atom_to_request(&entry.atom),
+                        unevaluated: atom_to_request(&entry.unevaluated),
+                    });
+                }
+                parents.push(package.clone());
+            }
+            let mut parent_nodes: Vec<&ConflictParent> = Vec::new();
+            for entry in tracker.parent_atoms(&package) {
+                if !parent_nodes.contains(&&entry.parent) {
+                    parent_nodes.push(&entry.parent);
+                }
+            }
+            let mut selected = None;
+            let mut parent_arg = None;
+            let mut parent_merge = None;
+            for parent in parent_nodes {
+                if traversed.contains(parent) {
+                    continue;
+                }
+                match parent {
+                    ConflictParent::Argument(_) => parent_arg = Some(parent.clone()),
+                    ConflictParent::Package(candidate) => {
+                        if !candidate.installed {
+                            parent_merge = Some(parent.clone());
+                        }
+                        selected = Some(parent.clone());
+                    }
+                }
+            }
+            child = package;
+            node = parent_merge.or(parent_arg).or(selected);
+        }
+        if use_atoms.len() != parents.len() {
+            use_atoms.clear();
+        }
+        Some(UnsatisfiedChain {
+            installed: parents
+                .iter()
+                .filter(|package| package.installed)
+                .map(|package| package.cpv.clone())
+                .collect(),
+            parents: parents.into_iter().map(|package| package.cpv).collect(),
+            reached_argument: chain_argument.is_some(),
+            argument: chain_argument.unwrap_or(argument),
+            atom,
+            use_atoms,
+        })
+    }
+
+    /// `_parent_atoms[pkg]` as Python iterates it: `_add_parent_atom` adds
+    /// each (parent, atom) pair to a set, so its order follows the pair
+    /// hashes, `hash((parent, atom))` with `Package.__hash__` =
+    /// `hash(_hash_key)` (Package.py:276-325) and `DependencyArg.__hash__` =
+    /// `hash((self.arg, self.root_config.root))`, and `Atom.__hash__` the
+    /// hash of its string.
+    fn parent_atoms_set_order<'t>(
+        &self,
+        tracker: &'t crate::slot_conflict::PackageTracker,
+        package: &PackageInstance,
+    ) -> Vec<&'t crate::slot_conflict::ParentAtom> {
+        use crate::pyset::{str_hash, tuple_hash};
+        let root = str_hash(&self.params.eroot);
+        let package_hash = |package: &PackageInstance| {
+            let (type_name, operation, repo) = if package.installed {
+                ("installed", "nomerge", "installed".to_string())
+            } else {
+                let metadata = self.available.metadata(&package.cpv);
+                if metadata.is_some_and(PackageMetadata::is_binary) {
+                    ("binary", "merge", "binary".to_string())
+                } else {
+                    let repo = metadata
+                        .and_then(|metadata| metadata.repo.clone())
+                        .unwrap_or_default();
+                    ("ebuild", "merge", repo)
+                }
+            };
+            tuple_hash(&[
+                str_hash(type_name),
+                root,
+                str_hash(&package.cpv),
+                str_hash(operation),
+                str_hash(&repo),
+            ])
+        };
+        let entries = tracker.parent_atoms(package);
+        let mut set = crate::pyset::PySet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let parent = match &entry.parent {
+                ConflictParent::Package(parent) => package_hash(parent),
+                ConflictParent::Argument(argument) => {
+                    tuple_hash(&[str_hash(&argument.arg()), root])
+                }
+            };
+            set.add(
+                tuple_hash(&[parent, str_hash(&entry.atom.to_string())]),
+                index,
+            );
+        }
+        set.iter().map(|index| &entries[*index]).collect()
+    }
+
+    /// The matcher view of a graph package, for `best_match_to_list`.
+    fn chain_candidate(&self, package: &PackageInstance) -> Option<crate::matching::Candidate> {
+        let db = if package.installed {
+            self.installed
+        } else {
+            self.available
+        };
+        let metadata = db.metadata(&package.cpv)?;
+        let use_enabled = if package.installed || metadata.is_binary() {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            (*self.effective_use_for(&package.cpv, metadata)).clone()
+        };
+        Some(crate::matching::Candidate {
+            cpv: package.cpv.clone(),
+            slot: metadata.slot.clone(),
+            sub_slot: metadata.sub_slot.clone(),
+            repo: metadata.repo.clone(),
+            use_enabled,
+            iuse: metadata.iuse.iter().cloned().collect(),
+        })
     }
 
     fn retry_parent_version(
@@ -10361,7 +10691,23 @@ impl GraphBuilder<'_> {
         };
         // dep_check runs `_overlap_dnf` on the dependency string and passes
         // `minimize_slots=dnf` (dnf: the string was rewritten) to dep_zapdeps.
-        let (groups, minimize_slots) = overlap_dnf(or_choices);
+        let (groups, minimize_slots) = overlap_dnf(
+            or_choices,
+            |dependency| {
+                if dependency.blocker.is_none() {
+                    vec![dependency.atom.cp()]
+                } else {
+                    Vec::new()
+                }
+            },
+            |dependency| {
+                format!(
+                    "{:?}{}",
+                    dependency.blocker,
+                    atom_to_request(&dependency.atom)
+                )
+            },
+        );
         for (index, branches) in &groups {
             // The group's place among all of the owner's groups (see
             // `dependency_parts`; a DNF group takes its first group's), so a
@@ -10880,19 +11226,8 @@ impl GraphBuilder<'_> {
             return false;
         };
         let current = self.resolver.effective_use_for(cpv, metadata);
-        let valid_iuse = self.resolver.params.valid_iuse_flags(metadata);
-        let Some(use_dep) = atom.use_dep() else {
-            return false;
-        };
-        let violated =
-            use_dep.violated_conditionals(&current, |flag| valid_iuse.contains(flag), None);
-        let policy = self.resolver.package_use_policy(cpv, metadata);
-        let (force, mask) = (&policy.force, &policy.masked);
-        violated.enabled.iter().any(|flag| mask.contains(flag))
-            || violated
-                .disabled
-                .iter()
-                .any(|flag| force.contains(flag) && !mask.contains(flag))
+        self.resolver
+            .use_change_masked_for(cpv, metadata, &current, atom)
     }
 
     /// dep_zapdeps' `installed_downgrade` for a choice of `owner`'s `||`
@@ -13956,7 +14291,9 @@ fn portage_atom_check(
     Ok(())
 }
 
-fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
+/// The flags `atom`'s USE dependency names without a `(+)`/`(-)` default
+/// (`atom.use.required`).
+pub(crate) fn atom_required_iuse(atom: &Atom) -> BTreeSet<String> {
     atom.parsed_use_deps()
         .into_iter()
         .flat_map(|deps| deps.tokens)
@@ -13985,7 +14322,10 @@ pub(crate) fn bind_parent_use_deps(
 /// token.evaluate_conditionals(uselist)`, :984-985): the parent's USE turns
 /// each conditional USE dep (`flag?`, `!flag?`, `flag=`, `!flag=`) into a
 /// plain one or drops it. None when the USE dep does not parse.
-fn evaluate_use_conditionals(atom: &Atom, parent_use: &BTreeSet<String>) -> Option<Atom> {
+pub(crate) fn evaluate_use_conditionals(
+    atom: &Atom,
+    parent_use: &BTreeSet<String>,
+) -> Option<Atom> {
     let Some(raw) = atom.use_deps.as_deref() else {
         return Some(atom.clone());
     };
@@ -14040,7 +14380,7 @@ pub(crate) fn reinstall_flags(
 /// test in depgraph's package selection: every flag the atom references
 /// must be valid IUSE. A built (installed or binary) package also accepts
 /// the flags recorded in its USE (`PackageMetadata::valid_iuse`).
-fn metadata_has_required_iuse(
+pub(crate) fn metadata_has_required_iuse(
     metadata: &PackageMetadata,
     required_iuse: &BTreeSet<String>,
     built: bool,
@@ -14347,22 +14687,17 @@ pub(crate) fn unavailable_choice_bin<'a>(
 /// component has two groups the string is returned unchanged, and the bool
 /// (dep_check's `dnf = mysplit is not orig_split`, passed to dep_zapdeps as
 /// `minimize_slots`) is false.
-fn overlap_dnf(
-    groups: &[Vec<Vec<DependencyAtom>>],
-) -> (Vec<(usize, Vec<Vec<DependencyAtom>>)>, bool) {
+pub(crate) fn overlap_dnf<T: Clone>(
+    groups: &[Vec<Vec<T>>],
+    cps_of: impl Fn(&T) -> Vec<String>,
+    repr_of: impl Fn(&T) -> String,
+) -> (Vec<(usize, Vec<Vec<T>>)>, bool) {
     let unchanged = || groups.iter().cloned().enumerate().collect::<Vec<_>>();
     let group_cps: Vec<Vec<String>> = groups
         .iter()
-        .map(|group| {
-            group
-                .iter()
-                .flatten()
-                .filter(|dependency| dependency.blocker.is_none())
-                .map(|dependency| dependency.atom.cp())
-                .collect()
-        })
+        .map(|group| group.iter().flatten().flat_map(&cps_of).collect())
         .collect();
-    let mut result: Vec<(usize, Vec<Vec<DependencyAtom>>)> = Vec::new();
+    let mut result: Vec<(usize, Vec<Vec<T>>)> = Vec::new();
     let mut cp_order: Vec<&str> = Vec::new();
     let mut cp_groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (index, cps) in group_cps.iter().enumerate() {
@@ -14378,15 +14713,10 @@ fn overlap_dnf(
             entry.push(index);
         }
     }
-    let text = |index: usize| -> Vec<Vec<(Option<bool>, String)>> {
+    let text = |index: usize| -> Vec<Vec<String>> {
         groups[index]
             .iter()
-            .map(|branch| {
-                branch
-                    .iter()
-                    .map(|dependency| (dependency.blocker, atom_to_request(&dependency.atom)))
-                    .collect()
-            })
+            .map(|branch| branch.iter().map(&repr_of).collect())
             .collect()
     };
     let mut traversed: BTreeSet<&str> = BTreeSet::new();
@@ -14427,7 +14757,7 @@ fn overlap_dnf(
             result.push((unique[0], groups[unique[0]].clone()));
             continue;
         }
-        let mut product: Vec<Vec<DependencyAtom>> = vec![Vec::new()];
+        let mut product: Vec<Vec<T>> = vec![Vec::new()];
         for index in &unique {
             product = product
                 .iter()

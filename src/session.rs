@@ -1772,25 +1772,21 @@ impl Session {
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
-            let roots = targets
-                .targets
-                .iter()
-                .find(|target| target.atom == chain.argument)
-                .map(|target| target.roots.clone())
-                .filter(|roots| !roots.is_empty())
-                .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)]);
-            let use_atoms = if missing_chain
-                .parents
-                .iter()
-                .map(|parent| &parent.cpv)
-                .eq(chain.parents.iter())
-            {
-                missing_chain.parents.clone()
-            } else {
+            // `_get_dep_chain` prints no argument when its walk ended before
+            // reaching one.
+            let roots = if !chain.reached_argument {
                 Vec::new()
+            } else {
+                targets
+                    .targets
+                    .iter()
+                    .find(|target| target.atom == chain.argument)
+                    .map(|target| target.roots.clone())
+                    .filter(|roots| !roots.is_empty())
+                    .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)])
             };
             UnsatisfiedParents {
-                use_atoms,
+                use_atoms: chain.use_atoms,
                 packages: chain.parents,
                 roots,
                 atom: chain.atom,
@@ -6132,17 +6128,6 @@ impl Session {
     ) -> (String, String, Option<i32>) {
         if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
             return (stdout, stderr, Some(status));
-        }
-        // run_action sends --prune to action_depclean like --depclean, unless
-        // --nodeps is given (then action_uninstall handles it).
-        let prune = request.action == EmergeAction::Prune && !request.options.nodeps;
-        if prune
-            && request.options.pretend
-            && request.options.sync_submodule.is_empty()
-            && let Some(problem) = self.removal_set_configuration_problem()
-        {
-            // run_action's set check for prune comes before action_depclean.
-            return (String::new(), problem, Some(1));
         }
         if request.action.depclean_checks_arguments(&request.options) {
             // action_uninstall checks the arguments (ignore_missing_eq is
@@ -14800,11 +14785,19 @@ fn render_unsatisfied_target(
     };
     // `_show_unsatisfied_dep`'s `show_missing_use` branch lists the packages
     // a USE change or IUSE would let satisfy the atom.
+    // The dependency's `atom.unevaluated_atom` (an argument's atom is its
+    // own unevaluated form).
+    let unevaluated = unsatisfied
+        .and_then(|chain| chain.atom.as_deref())
+        .unwrap_or(target);
     let missing_use = unsatisfied.and_then(|_| {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params.clone())
-            .missing_use_report(target, parent)
+        Resolver::new(&available, &installed, report_params.clone()).missing_use_report(
+            target,
+            unevaluated,
+            parent,
+        )
     });
     let requested = target;
     // It names a package's dependency by `atom.unevaluated_atom`, its USE
@@ -14837,7 +14830,7 @@ fn render_unsatisfied_target(
     let masked = {
         let available = session.resolver_available(request);
         let installed = session.resolver_installed(request);
-        Resolver::new(&available, &installed, report_params).masked_report(requested)
+        Resolver::new(&available, &installed, report_params).masked_report(requested, unevaluated)
     };
     if let Some(candidates) = masked {
         out.truncate(message_start);
