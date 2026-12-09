@@ -12581,7 +12581,8 @@ impl GraphBuilder<'_> {
             }
             self.check_complete_graph()?;
         }
-        let order = self.merge_order(&BTreeSet::new())?;
+        let graph = self.serialize_graph();
+        let order = self.merge_steps(&graph, &BTreeSet::new(), &[])?.packages();
         let mut resolution = self.blocker_uninstalls(&order)?;
         // _validate_blockers adds each uninstall task to the digraph as a
         // child of the packages it waits for, and _serialize_tasks schedules
@@ -12591,10 +12592,11 @@ impl GraphBuilder<'_> {
         let mut serialized = None;
         if !resolution.tasks.is_empty() || !resolution.before.is_empty() {
             let order = self
-                .merge_steps(&resolution.deferred(&self), &resolution.tasks)?
+                .merge_steps(&graph, &resolution.deferred(&self), &resolution.tasks)?
                 .packages();
             resolution = self.blocker_uninstalls(&order)?;
-            serialized = Some(self.merge_steps(&resolution.deferred(&self), &resolution.tasks)?);
+            serialized =
+                Some(self.merge_steps(&graph, &resolution.deferred(&self), &resolution.tasks)?);
         }
         let Serialized { steps, dropped } = serialized.unwrap_or_else(|| Serialized {
             steps: order.into_iter().map(OrderStep::Package).collect(),
@@ -12677,7 +12679,10 @@ impl GraphBuilder<'_> {
                                 Some((cpv, Refusal::World(None))) if *cpv == installed.cpv)
                         })
                 });
-            let complete_parent_atoms = if self.complete_mode() || retried_complete {
+            // `graph.ordering` is `ordering_graph_in(self.complete_mode())`.
+            let complete_parent_atoms = if self.complete_mode() {
+                graph.ordering.complete_parent_atoms
+            } else if retried_complete {
                 self.ordering_graph_in(true).complete_parent_atoms
             } else {
                 Vec::new()
@@ -12713,54 +12718,33 @@ impl GraphBuilder<'_> {
         Ok(plan)
     }
 
-    fn merge_order(&self, deferred: &BTreeSet<String>) -> Result<Vec<String>, SerializeFailure> {
-        Ok(self.merge_steps(deferred, &[])?.packages())
-    }
-
     /// The merge order with the blocker uninstall `tasks` placed where
     /// `_serialize_tasks` selects them, and the tasks it dropped.
     fn merge_steps(
         &self,
+        graph: &SerializeGraph,
         deferred: &BTreeSet<String>,
         tasks: &[UninstallTask],
     ) -> Result<Serialized, SerializeFailure> {
-        let OrderingGraph {
-            nomerge,
-            edges,
-            complete,
-            ..
-        } = self.ordering_graph();
-        let insertion = self.serialization_order(&nomerge, &edges, &complete);
-        let mut nodes = self.selected.clone();
-        nodes.extend(nomerge.iter().cloned());
-        let built: BTreeSet<String> = nomerge
-            .iter()
-            .cloned()
-            .chain(
-                self.selected
-                    .iter()
-                    .filter(|cpv| {
-                        self.resolver
-                            .available
-                            .metadata(cpv)
-                            .is_some_and(PackageMetadata::is_binary)
-                    })
-                    .cloned(),
-            )
-            .collect();
-        let hashes = self.package_hashes(&nodes, &nomerge);
+        let SerializeGraph {
+            ordering: OrderingGraph { nomerge, edges, .. },
+            insertion,
+            nodes,
+            built,
+            hashes,
+        } = graph;
         let ordered = topological_order(
-            &nodes,
-            &edges,
+            nodes,
+            edges,
             deferred,
             tasks,
             &SerializeInputs {
-                insertion: &insertion,
+                insertion,
                 tree_mode: self.resolver.params.tree_mode,
                 cross: self.resolver.params.cross_root,
-                built: &built,
-                nomerge: &nomerge,
-                hashes: &hashes,
+                built,
+                nomerge,
+                hashes,
             },
         )
         .map(|mut serialized| {
@@ -12784,6 +12768,41 @@ impl GraphBuilder<'_> {
                 })
             }
             result => result,
+        }
+    }
+
+    /// The graph `_serialize_tasks` orders and what it reads about each
+    /// node. It does not depend on the uninstall tasks, so `finish` builds
+    /// it once for every serialization it runs.
+    fn serialize_graph(&self) -> SerializeGraph {
+        let ordering = self.ordering_graph();
+        let insertion =
+            self.serialization_order(&ordering.nomerge, &ordering.edges, &ordering.complete);
+        let mut nodes = self.selected.clone();
+        nodes.extend(ordering.nomerge.iter().cloned());
+        let built: BTreeSet<String> = ordering
+            .nomerge
+            .iter()
+            .cloned()
+            .chain(
+                self.selected
+                    .iter()
+                    .filter(|cpv| {
+                        self.resolver
+                            .available
+                            .metadata(cpv)
+                            .is_some_and(PackageMetadata::is_binary)
+                    })
+                    .cloned(),
+            )
+            .collect();
+        let hashes = self.package_hashes(&nodes, &ordering.nomerge);
+        SerializeGraph {
+            ordering,
+            insertion,
+            nodes,
+            built,
+            hashes,
         }
     }
 
@@ -17728,102 +17747,205 @@ enum UninstallState {
     Gone,
 }
 
-/// The part of the merge graph `_serialize_tasks` still has to pop.
-struct OrderGraph<'a> {
-    edges: &'a DependencyEdges,
-    remaining: BTreeSet<String>,
-    uninstalls: &'a [UninstallTask],
-    uninstall_state: Vec<UninstallState>,
-    /// The built packages (installed nomerge nodes and binary packages):
-    /// their build-time edges are optional.
-    built: &'a BTreeSet<String>,
-    /// depgraph._cross(pkg.root) of the resolved root.
-    cross: bool,
+/// The number of distinct `IgnoreLevel`s `_serialize_tasks` reads: NONE,
+/// DepPriorityNormalRange 1..=MEDIUM and DepPrioritySatisfiedRange
+/// 1..=MEDIUM.
+const IGNORE_LEVELS: usize = 11;
+
+/// The bit of an edge's kept-levels mask that stands for `ignore`.
+fn ignore_level_bit(ignore: IgnoreLevel) -> usize {
+    match ignore {
+        None => 0,
+        Some((PriorityRange::Normal, level)) => level,
+        Some((PriorityRange::Satisfied, level)) => PriorityRange::Normal.medium() + level,
+    }
 }
 
-impl OrderGraph<'_> {
-    /// The DepPriority of one of the owner's edges to `dependency`.
-    fn priority(&self, owner: &str, priority: &DependencyPriority) -> EdgePriority {
-        let buildtime = priority.kind.is_build();
-        let runtime = priority.kind == DependencyKind::Rdepend;
-        EdgePriority {
-            buildtime,
-            buildtime_slot_op: buildtime && priority.slot_operator,
-            runtime,
-            runtime_post: priority.kind == DependencyKind::Pdepend,
-            runtime_slot_op: runtime && priority.slot_operator,
-            optional: buildtime && self.built.contains(owner),
-            satisfied: priority.satisfied,
-            cross: self.cross,
+/// Every `IgnoreLevel` with its bit, NONE first.
+fn ignore_levels() -> impl Iterator<Item = IgnoreLevel> {
+    std::iter::once(None)
+        .chain((1..=PriorityRange::Normal.medium()).map(|index| PriorityRange::Normal.level(index)))
+        .chain(
+            (1..=PriorityRange::Satisfied.medium())
+                .map(|index| PriorityRange::Satisfied.level(index)),
+        )
+}
+
+/// The part of the merge graph `_serialize_tasks` still has to pop.
+///
+/// Nodes are numbered in `BTreeSet` order of their cpvs, so iterating ids
+/// in ascending order is iterating the cpvs in order. Each edge carries the
+/// set of ignore levels that keep it (`digraph.child_nodes(node,
+/// ignore_priority)` keeps an edge when any of its priorities is not
+/// ignored), and `kept_children` counts, per node and level, the kept
+/// children still remaining, which is what `leaf_nodes` tests.
+struct OrderGraph<'a> {
+    names: Vec<&'a String>,
+    /// Each node's children among the nodes (a self edge included), in id
+    /// order, with the mask of levels that keep the edge.
+    children: Vec<Vec<(usize, u16)>>,
+    /// Each node's parents among the nodes, in id order, with the same mask.
+    parents: Vec<Vec<(usize, u16)>>,
+    remaining: Vec<bool>,
+    remaining_count: usize,
+    /// Per node and level: the remaining children the level keeps.
+    kept_children: Vec<[u32; IGNORE_LEVELS]>,
+    uninstalls: &'a [UninstallTask],
+    /// Each task's owners that are nodes.
+    uninstall_owners: Vec<Vec<usize>>,
+    uninstall_state: Vec<UninstallState>,
+}
+
+impl<'a> OrderGraph<'a> {
+    fn new(
+        nodes: &'a BTreeSet<String>,
+        edges: &DependencyEdges,
+        uninstalls: &'a [UninstallTask],
+        inputs: &SerializeInputs<'_>,
+    ) -> Self {
+        let names: Vec<&String> = nodes.iter().collect();
+        let ids: HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(id, cpv)| (cpv.as_str(), id))
+            .collect();
+        let levels: Vec<IgnoreLevel> = ignore_levels().collect();
+        let mut children: Vec<Vec<(usize, u16)>> = vec![Vec::new(); names.len()];
+        let mut parents: Vec<Vec<(usize, u16)>> = vec![Vec::new(); names.len()];
+        for (owner, owner_name) in names.iter().enumerate() {
+            for (dependency, priorities) in edges.get(*owner_name).into_iter().flatten() {
+                let Some(&child) = ids.get(dependency.as_str()) else {
+                    continue;
+                };
+                let mut mask = 0u16;
+                for ignore in &levels {
+                    let kept = priorities.iter().any(|priority| {
+                        ignore.is_none_or(|(range, level)| {
+                            !range.ignores(level, &edge_priority(owner_name, priority, inputs))
+                        })
+                    });
+                    if kept {
+                        mask |= 1 << ignore_level_bit(*ignore);
+                    }
+                }
+                if mask != 0 {
+                    children[owner].push((child, mask));
+                    parents[child].push((owner, mask));
+                }
+            }
+        }
+        for list in &mut parents {
+            list.sort_unstable();
+        }
+        let kept_children = children
+            .iter()
+            .map(|list| {
+                let mut counts = [0u32; IGNORE_LEVELS];
+                for (_, mask) in list {
+                    for (bit, count) in counts.iter_mut().enumerate() {
+                        *count += u32::from(mask >> bit & 1);
+                    }
+                }
+                counts
+            })
+            .collect();
+        let uninstall_owners = uninstalls
+            .iter()
+            .map(|task| {
+                task.owners
+                    .iter()
+                    .filter_map(|owner| ids.get(owner.as_str()).copied())
+                    .collect()
+            })
+            .collect();
+        Self {
+            remaining: vec![true; names.len()],
+            remaining_count: names.len(),
+            names,
+            children,
+            parents,
+            kept_children,
+            uninstalls,
+            uninstall_owners,
+            uninstall_state: vec![UninstallState::Pending; uninstalls.len()],
         }
     }
 
-    fn kept(&self, owner: &str, dependency: &str, ignore: IgnoreLevel) -> bool {
-        self.edges
-            .get(owner)
-            .and_then(|dependencies| dependencies.get(dependency))
-            .is_some_and(|priorities| {
-                priorities.iter().any(|priority| {
-                    ignore.is_none_or(|(range, level)| {
-                        !range.ignores(level, &self.priority(owner, priority))
-                    })
-                })
-            })
+    /// Takes the node out of the graph (`mygraph.remove(node)`).
+    fn remove(&mut self, id: usize) {
+        if !std::mem::replace(&mut self.remaining[id], false) {
+            return;
+        }
+        self.remaining_count -= 1;
+        for &(parent, mask) in &self.parents[id] {
+            for (bit, count) in self.kept_children[parent].iter_mut().enumerate() {
+                *count -= u32::from(mask >> bit & 1);
+            }
+        }
+    }
+
+    fn kept(&self, owner: usize, dependency: usize, ignore: IgnoreLevel) -> bool {
+        let bit = ignore_level_bit(ignore);
+        self.children[owner]
+            .binary_search_by_key(&dependency, |(child, _)| *child)
+            .is_ok_and(|index| self.children[owner][index].1 >> bit & 1 == 1)
     }
 
     /// `mygraph.child_nodes(node, ignore_priority)` among `within` (a
     /// self edge, as in a virtual's own cycle, included).
-    fn children(&self, cpv: &str, ignore: IgnoreLevel, within: &BTreeSet<String>) -> Vec<String> {
-        self.edges
-            .get(cpv)
-            .into_iter()
-            .flatten()
-            .map(|(dependency, _)| dependency)
-            .filter(|dependency| within.contains(*dependency) && self.kept(cpv, dependency, ignore))
-            .cloned()
+    fn children(
+        &self,
+        id: usize,
+        ignore: IgnoreLevel,
+        within: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let bit = ignore_level_bit(ignore);
+        self.children[id]
+            .iter()
+            .filter(|(child, mask)| mask >> bit & 1 == 1 && within(*child))
+            .map(|(child, _)| *child)
             .collect()
+    }
+
+    /// No remaining child is kept at `ignore`.
+    fn is_leaf(&self, id: usize, ignore: IgnoreLevel) -> bool {
+        self.kept_children[id][ignore_level_bit(ignore)] == 0
     }
 
     /// `mygraph.parent_nodes(node, ignore_priority)`. A scheduled uninstall
     /// is the parent of its owners (its BlockerDepPriority edges are never
     /// ignored).
-    fn has_parent(&self, cpv: &str, ignore: IgnoreLevel) -> bool {
-        self.remaining
+    fn has_parent(&self, id: usize, ignore: IgnoreLevel) -> bool {
+        let bit = ignore_level_bit(ignore);
+        self.parents[id]
             .iter()
-            .any(|owner| self.kept(owner, cpv, ignore))
+            .any(|(parent, mask)| self.remaining[*parent] && mask >> bit & 1 == 1)
             || self
-                .uninstalls
+                .uninstall_owners
                 .iter()
                 .zip(&self.uninstall_state)
-                .any(|(task, state)| {
-                    *state == UninstallState::Scheduled && task.owners.iter().any(|o| o == cpv)
-                })
+                .any(|(owners, state)| *state == UninstallState::Scheduled && owners.contains(&id))
     }
 
     /// The package still has a pending uninstall task as a child. Its
     /// BlockerDepPriority edge is no plain DepPriority, so no level of
     /// DepPriorityNormalRange or DepPrioritySatisfiedRange ignores it.
-    fn waits_for_uninstall(&self, cpv: &str) -> bool {
-        self.uninstalls
+    fn waits_for_uninstall(&self, id: usize) -> bool {
+        self.uninstall_owners
             .iter()
             .zip(&self.uninstall_state)
-            .any(|(task, state)| {
-                *state == UninstallState::Pending && task.owners.iter().any(|o| o == cpv)
-            })
+            .any(|(owners, state)| *state == UninstallState::Pending && owners.contains(&id))
     }
 
     /// The scheduled uninstall tasks whose owners are all merged.
     fn ready_uninstalls(&self) -> Vec<usize> {
-        self.uninstalls
+        self.uninstall_owners
             .iter()
             .zip(&self.uninstall_state)
             .enumerate()
-            .filter(|(_, (task, state))| {
+            .filter(|(_, (owners, state))| {
                 **state == UninstallState::Scheduled
-                    && !task
-                        .owners
-                        .iter()
-                        .any(|owner| self.remaining.contains(owner))
+                    && !owners.iter().any(|owner| self.remaining[*owner])
             })
             .map(|(index, _)| index)
             .collect()
@@ -17849,20 +17971,19 @@ impl OrderGraph<'_> {
             if *state != UninstallState::Pending || task.item.is_none() {
                 continue;
             }
-            let mut parent_deps: BTreeSet<String> = BTreeSet::new();
+            let mut parent_deps: BTreeSet<usize> = BTreeSet::new();
             let mut mergeable_parent = false;
             let mut no_better = false;
-            for owner in task
-                .owners
+            for &owner in self.uninstall_owners[index]
                 .iter()
-                .filter(|owner| self.remaining.contains(*owner))
+                .filter(|owner| self.remaining[**owner])
             {
-                parent_deps.extend(self.children(owner, medium_soft, &self.remaining));
+                parent_deps.extend(self.children(owner, medium_soft, |id| self.remaining[id]));
                 if best.is_some_and(|(_, min)| 1 + parent_deps.len() >= min) {
                     no_better = true;
                     break;
                 }
-                if self.children(owner, medium, &self.remaining).is_empty() {
+                if self.is_leaf(owner, medium) {
                     mergeable_parent = true;
                 }
             }
@@ -17879,6 +18000,48 @@ impl OrderGraph<'_> {
         }
         best.map(|(index, _)| index)
     }
+
+    /// The remaining nodes, as cpvs.
+    fn remaining_names(&self) -> BTreeSet<String> {
+        (0..self.names.len())
+            .filter(|id| self.remaining[*id])
+            .map(|id| self.names[id].clone())
+            .collect()
+    }
+}
+
+/// The DepPriority of one of the owner's edges to a dependency.
+fn edge_priority(
+    owner: &str,
+    priority: &DependencyPriority,
+    inputs: &SerializeInputs<'_>,
+) -> EdgePriority {
+    let buildtime = priority.kind.is_build();
+    let runtime = priority.kind == DependencyKind::Rdepend;
+    EdgePriority {
+        buildtime,
+        buildtime_slot_op: buildtime && priority.slot_operator,
+        runtime,
+        runtime_post: priority.kind == DependencyKind::Pdepend,
+        runtime_slot_op: runtime && priority.slot_operator,
+        optional: buildtime && inputs.built.contains(owner),
+        satisfied: priority.satisfied,
+        cross: inputs.cross,
+    }
+}
+
+/// The graph `_serialize_tasks` orders (`GraphBuilder::serialize_graph`).
+struct SerializeGraph {
+    ordering: OrderingGraph,
+    /// See `GraphBuilder::serialization_order`.
+    insertion: BTreeMap<String, usize>,
+    /// The selected packages and the nomerge nodes.
+    nodes: BTreeSet<String>,
+    /// The built packages: the nomerge nodes and the selected binary
+    /// packages.
+    built: BTreeSet<String>,
+    /// See `GraphBuilder::package_hashes`.
+    hashes: BTreeMap<String, i64>,
 }
 
 /// What `_serialize_tasks` reads besides the graph: the order `leaf_nodes`
@@ -17893,6 +18056,42 @@ struct SerializeInputs<'a> {
     /// The installed (nomerge) nodes.
     nomerge: &'a BTreeSet<String>,
     hashes: &'a BTreeMap<String, i64>,
+}
+
+/// Each node's place in the order `leaf_nodes` lists nodes in: by
+/// `insertion` rank, then by cpv (a node without a rank goes last).
+struct NodeRanks {
+    /// Per id, its `insertion` rank.
+    rank: Vec<usize>,
+    /// Per id, its position in `by_rank`.
+    position: Vec<usize>,
+    /// The ids in that order.
+    by_rank: Vec<usize>,
+}
+
+impl NodeRanks {
+    fn new(graph: &OrderGraph<'_>, inputs: &SerializeInputs<'_>) -> Self {
+        let rank: Vec<usize> = graph
+            .names
+            .iter()
+            .map(|cpv| inputs.insertion.get(*cpv).copied().unwrap_or(usize::MAX))
+            .collect();
+        let mut by_rank: Vec<usize> = (0..graph.names.len()).collect();
+        by_rank.sort_by_key(|id| (rank[*id], *id));
+        let mut position = vec![0; by_rank.len()];
+        for (index, id) in by_rank.iter().enumerate() {
+            position[*id] = index;
+        }
+        Self {
+            rank,
+            position,
+            by_rank,
+        }
+    }
+
+    fn sort(&self, ids: &mut [usize]) {
+        ids.sort_by_key(|id| self.position[*id]);
+    }
 }
 
 /// Orders the merge graph the way `depgraph._serialize_tasks` pops it
@@ -17926,61 +18125,55 @@ fn topological_order(
     uninstalls: &[UninstallTask],
     inputs: &SerializeInputs<'_>,
 ) -> Result<Serialized, SerializeFailure> {
-    let rank = |cpv: &String| inputs.insertion.get(cpv).copied().unwrap_or(usize::MAX);
-    let sort_by_rank = |nodes: &mut Vec<String>| {
-        nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
-    };
-    let mut graph = OrderGraph {
-        edges,
-        remaining: nodes.clone(),
-        uninstalls,
-        uninstall_state: vec![UninstallState::Pending; uninstalls.len()],
-        built: inputs.built,
-        cross: inputs.cross,
-    };
+    if let Some(cycle) = virtual_runtime_cycle(nodes, edges) {
+        return Err(ResolveFailure::CircularDependency(cycle).into());
+    }
+    let mut graph = OrderGraph::new(nodes, edges, uninstalls, inputs);
+    let ranks = NodeRanks::new(&graph, inputs);
+    let deferred: Vec<bool> = graph
+        .names
+        .iter()
+        .map(|cpv| deferred.contains(*cpv))
+        .collect();
     // get_nodes: mygraph.leaf_nodes(ignore_priority) in digraph order. A
     // package with a pending uninstall task as a child is no leaf. The
     // owners of the `deferred` (strong) uninstalls wait while another node
     // is ready.
     let get_nodes = |graph: &OrderGraph, ignore: IgnoreLevel| {
-        let mut leaves: Vec<String> = graph
-            .remaining
+        let mut leaves: Vec<usize> = ranks
+            .by_rank
             .iter()
-            .filter(|cpv| {
-                graph.children(cpv, ignore, &graph.remaining).is_empty()
-                    && !graph.waits_for_uninstall(cpv)
+            .copied()
+            .filter(|id| {
+                graph.remaining[*id]
+                    && graph.is_leaf(*id, ignore)
+                    && !graph.waits_for_uninstall(*id)
             })
-            .cloned()
             .collect();
-        if leaves.iter().any(|cpv| !deferred.contains(cpv)) {
-            leaves.retain(|cpv| !deferred.contains(cpv));
+        if leaves.iter().any(|id| !deferred[*id]) {
+            leaves.retain(|id| !deferred[*id]);
         }
-        sort_by_rank(&mut leaves);
         leaves
     };
-    if let Some(cycle) = virtual_runtime_cycle(nodes, edges) {
-        return Err(ResolveFailure::CircularDependency(cycle).into());
-    }
     let satisfied_medium_soft =
         PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
 
     let mut emitted = Vec::new();
     let mut dropped = Vec::new();
-    let mut asap_nodes: Vec<String> = Vec::new();
+    let mut asap_nodes: Vec<usize> = Vec::new();
     let mut prefer_asap = true;
     let mut drop_satisfied = false;
 
-    while !graph.remaining.is_empty() || graph.uninstall_state.contains(&UninstallState::Scheduled)
-    {
+    while graph.remaining_count > 0 || graph.uninstall_state.contains(&UninstallState::Scheduled) {
         let asap_range = prefer_asap && !asap_nodes.is_empty();
         let priority_range = if asap_range {
             PriorityRange::Satisfied
         } else {
             PriorityRange::Normal
         };
-        let mut selected: Vec<String> = Vec::new();
+        let mut selected: Vec<usize> = Vec::new();
         let mut ignore_priority: IgnoreLevel = None;
-        let mut cycle_group: Option<BTreeSet<String>> = None;
+        let mut cycle_group: Option<BTreeSet<usize>> = None;
 
         // A scheduled uninstall whose owners are merged is a leaf at every
         // level; at NONE "If there is a mixture of merges and uninstalls, do
@@ -17998,15 +18191,11 @@ fn topological_order(
 
         if asap_range {
             // "ASAP nodes are merged before their soft deps."
-            asap_nodes.retain(|cpv| graph.remaining.contains(cpv));
+            asap_nodes.retain(|id| graph.remaining[*id]);
             'levels: for index in priority_range.soft()..=priority_range.medium_soft() {
                 ignore_priority = priority_range.level(index);
-                for (position, cpv) in asap_nodes.iter().enumerate() {
-                    if graph
-                        .children(cpv, ignore_priority, &graph.remaining)
-                        .is_empty()
-                        && !graph.waits_for_uninstall(cpv)
-                    {
+                for (position, id) in asap_nodes.iter().enumerate() {
+                    if graph.is_leaf(*id, ignore_priority) && !graph.waits_for_uninstall(*id) {
                         selected = vec![asap_nodes.remove(position)];
                         break 'levels;
                     }
@@ -18030,20 +18219,21 @@ fn topological_order(
                 // "For optimal merge order: Only pop one node. Removing a
                 // root node (node without a parent) will not produce a leaf
                 // node, so avoid it."
-                let asap_parent = |cpv: &String| {
-                    graph.remaining.iter().any(|parent| {
-                        asap_nodes.contains(parent)
-                            && graph.kept(parent, cpv, satisfied_medium_soft)
+                let asap_parent = |id: usize| {
+                    graph.parents[id].iter().any(|(parent, _)| {
+                        graph.remaining[*parent]
+                            && asap_nodes.contains(parent)
+                            && graph.kept(*parent, id, satisfied_medium_soft)
                     })
                 };
                 let chosen = if asap_nodes.is_empty() {
                     None
                 } else {
-                    nodes.iter().find(|cpv| asap_parent(cpv))
+                    nodes.iter().find(|id| asap_parent(**id))
                 }
-                .or_else(|| nodes.iter().find(|cpv| graph.has_parent(cpv, None)));
+                .or_else(|| nodes.iter().find(|id| graph.has_parent(**id, None)));
                 if let Some(chosen) = chosen {
-                    selected = vec![chosen.clone()];
+                    selected = vec![*chosen];
                     break;
                 }
             }
@@ -18058,20 +18248,23 @@ fn topological_order(
                 ranges.push(PriorityRange::Satisfied);
             }
             for local_range in ranges {
-                let mergeable: BTreeSet<String> =
-                    get_nodes(&graph, local_range.level(local_range.medium()))
-                        .into_iter()
-                        .collect();
+                let mergeable = get_nodes(&graph, local_range.level(local_range.medium()));
                 if mergeable.is_empty() {
                     continue;
                 }
                 let starts = if prefer_asap && !asap_nodes.is_empty() {
                     asap_nodes.clone()
                 } else {
-                    mergeable.iter().cloned().collect()
+                    let mut starts = mergeable.clone();
+                    starts.sort_unstable();
+                    starts
                 };
+                let mut is_mergeable = vec![false; graph.names.len()];
+                for id in &mergeable {
+                    is_mergeable[*id] = true;
+                }
                 let (group, ignore) =
-                    find_smallest_cycle(&graph, &mergeable, starts, local_range, &rank);
+                    find_smallest_cycle(&graph, &is_mergeable, starts, local_range, &ranks);
                 ignore_priority = ignore;
                 if let Some(group) = group {
                     cycle_group = Some(group);
@@ -18089,13 +18282,14 @@ fn topological_order(
                 Some(group) => {
                     // "runtime cycle leaf": a leaf of the cycle's own
                     // subgraph is selected alone.
-                    let mut members: Vec<String> = group.iter().cloned().collect();
-                    sort_by_rank(&mut members);
-                    selected = match members
-                        .iter()
-                        .find(|cpv| graph.children(cpv, None, group).is_empty())
-                    {
-                        Some(leaf) => vec![leaf.clone()],
+                    let mut members: Vec<usize> = group.iter().copied().collect();
+                    ranks.sort(&mut members);
+                    selected = match members.iter().find(|id| {
+                        graph
+                            .children(**id, None, |child| group.contains(&child))
+                            .is_empty()
+                    }) {
+                        Some(leaf) => vec![*leaf],
                         None => members,
                     };
                 }
@@ -18106,7 +18300,7 @@ fn topological_order(
             // "Try to merge neglected medium_post deps as soon as possible if
             // they're not satisfied by installed packages" (bug #180045).
             for node in &selected {
-                for child in medium_post_children(&graph, node, inputs, &rank) {
+                for child in medium_post_children(&graph, *node, inputs, &ranks) {
                     if selected.contains(&child) || asap_nodes.contains(&child) {
                         continue;
                     }
@@ -18119,7 +18313,7 @@ fn topological_order(
         if selected.len() > 1
             && let Some(group) = &cycle_group
         {
-            selected = order_runtime_cycle(&graph, group, inputs, &rank);
+            selected = order_runtime_cycle(&graph, group, inputs, &ranks);
         }
 
         if selected.is_empty() {
@@ -18172,20 +18366,20 @@ fn topological_order(
                 drop_satisfied = false;
                 continue;
             }
-            let cycle = shortest_cycle(&graph.remaining, edges)
+            let cycle = shortest_cycle(&graph.remaining_names(), edges)
                 .expect("a finite dependency graph without leaves contains a cycle");
             return Err(SerializeFailure {
                 failure: ResolveFailure::CircularDependency(cycle),
                 blocked: None,
-                circular_dependency: Some(circular_dependency_feedback(&graph, inputs, &rank)),
+                circular_dependency: Some(circular_dependency_feedback(&graph, inputs, &ranks)),
             });
         }
 
         prefer_asap = true;
         drop_satisfied = false;
-        for cpv in selected {
-            graph.remaining.remove(&cpv);
-            emitted.push(OrderStep::Package(cpv));
+        for id in selected {
+            graph.remove(id);
+            emitted.push(OrderStep::Package(graph.names[id].clone()));
         }
     }
 
@@ -18210,28 +18404,31 @@ fn topological_order(
 fn circular_dependency_feedback(
     graph: &OrderGraph,
     inputs: &SerializeInputs<'_>,
-    rank: &dyn Fn(&String) -> usize,
+    ranks: &NodeRanks,
 ) -> CircularDependency {
     let ignore = PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_soft());
     // `child_nodes` in the order the edges joined the digraph, which follows
     // the order the nodes joined it.
-    let children_of = |cpv: &String| {
-        let mut children = graph.children(cpv, ignore, &graph.remaining);
-        children.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
+    let children_of = |id: usize| {
+        let mut children = graph.children(id, ignore, |child| graph.remaining[child]);
+        ranks.sort(&mut children);
         children
     };
-    let node_of = |cpv: &String| CircularNode {
-        cpv: cpv.clone(),
-        installed: inputs.nomerge.contains(cpv),
+    let hashes: Vec<i64> = graph
+        .names
+        .iter()
+        .map(|cpv| inputs.hashes.get(*cpv).copied().unwrap_or_default())
+        .collect();
+    let node_of = |id: usize| CircularNode {
+        cpv: graph.names[id].clone(),
+        installed: inputs.nomerge.contains(graph.names[id]),
     };
-    let mut nodes: Vec<&String> = graph.remaining.iter().collect();
-    nodes.sort_by(|left, right| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right)));
     let mut recorded = CircularDependency::new();
-    for node in nodes {
+    for &node in ranks.by_rank.iter().filter(|id| graph.remaining[**id]) {
         let mut shortest: Option<usize> = None;
-        let mut candidates: Vec<Vec<String>> = Vec::new();
+        let mut candidates: Vec<Vec<usize>> = Vec::new();
         for child in children_of(node) {
-            let Some(path) = bfs_shortest_path(&child, node, &children_of, inputs.hashes) else {
+            let Some(path) = bfs_shortest_path(child, node, &children_of, &hashes) else {
                 continue;
             };
             // `if not shortest_path or len(shortest_path) >= len(path)`
@@ -18246,12 +18443,12 @@ fn circular_dependency_feedback(
         for cycle in candidates.iter().filter(|path| path.len() == length) {
             for (index, member) in cycle.iter().enumerate() {
                 let circular_child = if index == 0 {
-                    &cycle[cycle.len() - 1]
+                    cycle[cycle.len() - 1]
                 } else {
-                    &cycle[index - 1]
+                    cycle[index - 1]
                 };
                 recorded
-                    .entry(node_of(member))
+                    .entry(node_of(*member))
                     .or_default()
                     .insert(node_of(circular_child));
             }
@@ -18265,35 +18462,34 @@ fn circular_dependency_feedback(
 /// `end`. `bfs` enqueues `new = set(self.child_nodes_iter(n,
 /// ignore_priority)) - enqueued` in that set's iteration order, which
 /// [`crate::pyset::PySet`] replays from each Package's `hash(_hash_key)`
-/// (`hashes`, see `GraphBuilder::package_hashes`).
+/// (`hashes`, by node id, see `GraphBuilder::package_hashes`).
 fn bfs_shortest_path(
-    start: &str,
-    end: &str,
-    children_of: &dyn Fn(&String) -> Vec<String>,
-    hashes: &BTreeMap<String, i64>,
-) -> Option<Vec<String>> {
-    let mut paths: HashMap<String, Vec<String>> = HashMap::new();
-    let mut queue: std::collections::VecDeque<(Option<String>, String)> =
-        std::collections::VecDeque::from([(None, start.to_string())]);
-    let mut enqueued: HashSet<String> = HashSet::from([start.to_string()]);
+    start: usize,
+    end: usize,
+    children_of: &dyn Fn(usize) -> Vec<usize>,
+    hashes: &[i64],
+) -> Option<Vec<usize>> {
+    let mut paths: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut queue: std::collections::VecDeque<(Option<usize>, usize)> =
+        std::collections::VecDeque::from([(None, start)]);
+    let mut enqueued: HashSet<usize> = HashSet::from([start]);
     while let Some((parent, node)) = queue.pop_front() {
         // `paths[child] = paths[parent] + [child]`
         let mut path = parent
             .and_then(|parent| paths.get(&parent).cloned())
             .unwrap_or_default();
-        path.push(node.clone());
+        path.push(node);
         if node == end {
             return Some(path);
         }
-        paths.insert(node.clone(), path);
+        paths.insert(node, path);
         let mut children = crate::pyset::PySet::new();
-        for child in children_of(&node) {
-            let hash = hashes.get(&child).copied().unwrap_or_default();
-            children.add(hash, child);
+        for child in children_of(node) {
+            children.add(hashes[child], child);
         }
         let new = children.difference_order(enqueued.len(), |child| enqueued.contains(child));
-        enqueued.extend(new.iter().cloned());
-        queue.extend(new.into_iter().map(|child| (Some(node.clone()), child)));
+        enqueued.extend(new.iter().copied());
+        queue.extend(new.into_iter().map(|child| (Some(node), child)));
     }
     None
 }
@@ -18307,39 +18503,39 @@ fn bfs_shortest_path(
 /// smallest closure, the first on ties, at the lowest level that has one.
 fn find_smallest_cycle(
     graph: &OrderGraph,
-    mergeable: &BTreeSet<String>,
-    mut starts: Vec<String>,
+    mergeable: &[bool],
+    mut starts: Vec<usize>,
     local_range: PriorityRange,
-    rank: &dyn Fn(&String) -> usize,
-) -> (Option<BTreeSet<String>>, IgnoreLevel) {
+    ranks: &NodeRanks,
+) -> (Option<BTreeSet<usize>>, IgnoreLevel) {
     starts.sort_by(|left, right| {
-        let (left_cp, left_version) = crate::version::split_cpv(left);
-        let (right_cp, right_version) = crate::version::split_cpv(right);
+        let (left_cp, left_version) = crate::version::split_cpv(graph.names[*left]);
+        let (right_cp, right_version) = crate::version::split_cpv(graph.names[*right]);
         left_cp
             .cmp(&right_cp)
             .then_with(|| match (left_version, right_version) {
                 (Some(left), Some(right)) => crate::version::vercmp(&left, &right),
                 _ => std::cmp::Ordering::Equal,
             })
-            .then_with(|| rank(left).cmp(&rank(right)))
+            .then_with(|| ranks.rank[*left].cmp(&ranks.rank[*right]))
     });
     for index in local_range.medium_post()..=local_range.medium_soft() {
         let ignore = local_range.level(index);
-        let closure = |start: &String| {
+        let closure = |start: usize| {
             let mut group = BTreeSet::new();
-            let mut stack = vec![start.clone()];
+            let mut stack = vec![start];
             while let Some(node) = stack.pop() {
-                if !mergeable.contains(&node) {
+                if !mergeable[node] {
                     return None;
                 }
-                if group.insert(node.clone()) {
-                    stack.extend(graph.children(&node, ignore, &graph.remaining));
+                if group.insert(node) {
+                    stack.extend(graph.children(node, ignore, |child| graph.remaining[child]));
                 }
             }
             Some(group)
         };
-        let mut smallest: Option<BTreeSet<String>> = None;
-        for start in &starts {
+        let mut smallest: Option<BTreeSet<usize>> = None;
+        for &start in &starts {
             if !graph.has_parent(start, None) {
                 continue;
             }
@@ -18365,28 +18561,33 @@ fn find_smallest_cycle(
 /// iterates that set (Package `__hash__`, children added in digraph order).
 fn medium_post_children(
     graph: &OrderGraph,
-    node: &str,
+    node: usize,
     inputs: &SerializeInputs<'_>,
-    rank: &dyn Fn(&String) -> usize,
-) -> Vec<String> {
+    ranks: &NodeRanks,
+) -> Vec<usize> {
     let medium_post_satisfied = PriorityRange::Satisfied.level(2);
     let medium_post = PriorityRange::Satisfied.level(PriorityRange::Satisfied.medium_post());
-    let mut children = graph.children(node, None, &graph.remaining);
-    children.sort_by_key(|child| rank(child));
+    let mut children = graph.children(node, None, |child| graph.remaining[child]);
+    ranks.sort(&mut children);
     let mut set = crate::pyset::PySet::new();
     for child in &children {
         set.add(
-            inputs.hashes.get(child).copied().unwrap_or_default(),
-            child.clone(),
+            inputs
+                .hashes
+                .get(graph.names[*child])
+                .copied()
+                .unwrap_or_default(),
+            *child,
         );
     }
-    let kept: Vec<&String> = children
+    let kept: Vec<usize> = children
         .iter()
-        .filter(|child| graph.kept(node, child, medium_post))
+        .copied()
+        .filter(|child| graph.kept(node, *child, medium_post))
         .collect();
-    set.difference_order(kept.len(), |child| kept.contains(&child))
+    set.difference_order(kept.len(), |child| kept.contains(child))
         .into_iter()
-        .filter(|child| graph.kept(node, child, medium_post_satisfied))
+        .filter(|child| graph.kept(node, *child, medium_post_satisfied))
         .collect()
 }
 
@@ -18398,10 +18599,10 @@ fn medium_post_children(
 /// order; installed leaves first (bug 917259).
 fn order_runtime_cycle(
     graph: &OrderGraph,
-    group: &BTreeSet<String>,
+    group: &BTreeSet<usize>,
     inputs: &SerializeInputs<'_>,
-    rank: &dyn Fn(&String) -> usize,
-) -> Vec<String> {
+    ranks: &NodeRanks,
+) -> Vec<usize> {
     let levels: Vec<IgnoreLevel> = (1..=PriorityRange::Normal.medium())
         .map(|index| PriorityRange::Normal.level(index))
         .chain(
@@ -18409,32 +18610,40 @@ fn order_runtime_cycle(
                 .map(|index| PriorityRange::Satisfied.level(index)),
         )
         .collect();
-    let mut order: Vec<String> = group.iter().cloned().collect();
-    order.sort_by_key(|cpv| rank(cpv));
+    let mut order: Vec<usize> = group.iter().copied().collect();
+    ranks.sort(&mut order);
     let mut pending = group.clone();
     let mut ordered = Vec::new();
     while !pending.is_empty() {
-        let members: Vec<&String> = order.iter().filter(|cpv| pending.contains(*cpv)).collect();
-        let mut leaves: Vec<&String> = levels
+        let members: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|id| pending.contains(id))
+            .collect();
+        let mut leaves: Vec<usize> = levels
             .iter()
             .map(|ignore| {
                 members
                     .iter()
                     .copied()
-                    .filter(|cpv| graph.children(cpv, *ignore, &pending).is_empty())
+                    .filter(|id| {
+                        graph
+                            .children(*id, *ignore, |child| pending.contains(&child))
+                            .is_empty()
+                    })
                     .collect::<Vec<_>>()
             })
             .find(|leaves| !leaves.is_empty())
             .unwrap_or_else(|| members.last().copied().into_iter().collect());
-        let installed: Vec<&String> = leaves
+        let installed: Vec<usize> = leaves
             .iter()
             .copied()
-            .filter(|cpv| inputs.nomerge.contains(*cpv))
+            .filter(|id| inputs.nomerge.contains(graph.names[*id]))
             .collect();
         if !installed.is_empty() {
             leaves = installed;
         }
-        let next = leaves[0].clone();
+        let next = leaves[0];
         pending.remove(&next);
         ordered.push(next);
     }
@@ -19070,48 +19279,29 @@ mod circular_feedback_tests {
     #[test]
     fn shortest_path_ties_follow_python_set_order() {
         // s -> p -> e and s -> q -> e: two shortest paths of one length.
-        let tie_children = |cpv: &String| match cpv.as_str() {
-            "x/s-1" => vec!["x/p-1".to_string(), "x/q-1".to_string()],
-            "x/p-1" | "x/q-1" => vec!["x/e-1".to_string()],
+        // Nodes by id: s = 0, p = 1, q = 2, e = 3.
+        let (s, p, q, e) = (0, 1, 2, 3);
+        let tie_children = |node: usize| match node {
+            0 => vec![p, q],
+            1 | 2 => vec![e],
             _ => Vec::new(),
         };
-        let start = "x/s-1".to_string();
-        let end = "x/e-1".to_string();
-        let hashes = |p: i64, q: i64| -> BTreeMap<String, i64> {
-            [
-                ("x/s-1".to_string(), 0),
-                ("x/p-1".to_string(), p),
-                ("x/q-1".to_string(), q),
-                ("x/e-1".to_string(), 3),
-            ]
-            .into()
-        };
+        let hashes = |p_hash: i64, q_hash: i64| [0, p_hash, q_hash, 3];
         assert_eq!(
-            bfs_shortest_path(&start, &end, &tie_children, &hashes(5, 2)),
-            Some(vec![
-                "x/s-1".to_string(),
-                "x/q-1".to_string(),
-                "x/e-1".to_string()
-            ])
+            bfs_shortest_path(s, e, &tie_children, &hashes(5, 2)),
+            Some(vec![s, q, e])
         );
         assert_eq!(
-            bfs_shortest_path(&start, &end, &tie_children, &hashes(2, 5)),
-            Some(vec![
-                "x/s-1".to_string(),
-                "x/p-1".to_string(),
-                "x/e-1".to_string()
-            ])
+            bfs_shortest_path(s, e, &tie_children, &hashes(2, 5)),
+            Some(vec![s, p, e])
         );
         // shortest_path(n, n) is [n] (a self edge's cycle), and an
         // unreachable end gives None.
         assert_eq!(
-            bfs_shortest_path(&start, &start, &tie_children, &hashes(5, 2)),
-            Some(vec!["x/s-1".to_string()])
+            bfs_shortest_path(s, s, &tie_children, &hashes(5, 2)),
+            Some(vec![s])
         );
-        assert_eq!(
-            bfs_shortest_path(&end, &start, &tie_children, &hashes(5, 2)),
-            None
-        );
+        assert_eq!(bfs_shortest_path(e, s, &tie_children, &hashes(5, 2)), None);
     }
 }
 
