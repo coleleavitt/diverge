@@ -1387,20 +1387,26 @@ impl ResolveParams {
                 message: format!("SLOT: invalid value: '{slot}'"),
             });
         }
-        // Portage eapi.py: iuse_defaults is false only for EAPI 0, so a
-        // `+flag`/`-flag` IUSE token there makes the ebuild invalid. Checked
-        // with emerge: such an ebuild is reported with this reason alone.
-        if eapi == "0"
+        // Package.__init__ (_emerge/Package.py:168-173): `if (self.iuse.enabled
+        // or self.iuse.disabled) and not eapi_attrs.iuse_defaults: if not
+        // self.installed: self._invalid_metadata("EAPI.incompatible", ...)`.
+        // eapi.py:305 iuse_defaults is `eapi >= Eapi("1")`, so only EAPI 0
+        // lacks it, and an installed package is never marked.
+        if !installed
+            && eapi == "0"
             && metadata.raw("IUSE").is_some_and(|iuse| {
                 iuse.split_whitespace()
                     .any(|token| token.starts_with(['+', '-']))
             })
         {
             init_invalid.push(InvalidMetadata {
-                category: "IUSE.invalid",
+                category: "EAPI.incompatible",
                 message: "IUSE contains defaults, but EAPI doesn't allow them".to_string(),
             });
         }
+        // The `invalid` property (Package.py:227-232) runs _validate_deps
+        // only while `self._invalid is None`, so an entry recorded by
+        // __init__ leaves every other check unrun.
         if !init_invalid.is_empty() {
             return init_invalid;
         }
@@ -1454,18 +1460,25 @@ impl ResolveParams {
                 }
                 Err(error) => error,
             };
-            // _metadata_exception: qacat is "dependency.syntax" for a key
-            // ending in DEPEND (every key here), k + ".syntax" otherwise.
-            if error.errors.is_empty() {
-                recorded.push(InvalidMetadata {
-                    category: "dependency.syntax",
-                    message: format!("{key}: {}", error.message),
-                });
-            } else {
-                recorded.extend(error.errors.into_iter().map(|error| InvalidMetadata {
-                    category: error.category,
-                    message: format!("{key}: {}", error.message),
-                }));
+            record_metadata_exception(&mut recorded, installed, key, "dependency.syntax", error);
+        }
+        // Package._validate_deps (Package.py:377-386): `for k in
+        // self._use_conditional_misc_keys` (LICENSE, PROPERTIES, RESTRICT),
+        // `use_reduce(v, eapi=dep_eapi, matchall=True,
+        // is_valid_flag=dep_valid_flag)` with no token_class, and an error
+        // goes through `_metadata_exception(k, e)` (qacat k + ".syntax").
+        let misc_options = UseReduceOptions {
+            matchall: true,
+            is_valid_flag: (!installed).then_some(&is_valid_flag as &dyn Fn(&str) -> bool),
+            eapi: Some(dep_eapi),
+            ..UseReduceOptions::default()
+        };
+        for (key, qacat) in USE_CONDITIONAL_MISC_KEYS {
+            let Some(expression) = metadata.raw(key).filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            if let Err(error) = use_reduce_checked(expression, &misc_options) {
+                record_metadata_exception(&mut recorded, installed, key, qacat, error);
             }
         }
         // Package._validate_deps: an unbuilt package's REQUIRED_USE needs an
@@ -1492,6 +1505,10 @@ impl ResolveParams {
                 });
             }
         }
+        // Package._validate_deps' SRC_URI check (Package.py:402-415) starts
+        // with `v = self._metadata.get(k); if v:`, and the depgraph builds
+        // every Package from `Package.metadata_keys` (Package.py:83-111),
+        // which has no SRC_URI, so that check never sees a value there.
         // Package.invalid is a dict of lists: one entry per category, in the
         // order each category was first recorded.
         let mut grouped: Vec<InvalidMetadata> = Vec::with_capacity(recorded.len());
@@ -4680,6 +4697,22 @@ impl<'a> Resolver<'a> {
             let mask_atom = self.mask_atom_for(&cpv, metadata);
             if mask_atom.is_some() {
                 reasons.push("package.mask".to_string());
+            }
+            // _getmaskingstatus (getmaskingstatus.py:146-185): _getMissingLicenses,
+            // _getMissingProperties and _getMissingRestrict each start with
+            // `use_reduce(v, matchall=1, flat=True)` (LicenseManager.py:188,
+            // config.py:2557, :2610), and its InvalidDependString becomes
+            // `_MaskReason("invalid", "KEY: " + str(e))`, after package.mask
+            // and before the KEYWORDS reason.
+            for (key, _) in USE_CONDITIONAL_MISC_KEYS {
+                let value = metadata.raw(key).unwrap_or_default();
+                let options = UseReduceOptions {
+                    matchall: true,
+                    ..UseReduceOptions::default()
+                };
+                if let Err(error) = use_reduce_checked(value, &options) {
+                    reasons.push(format!("{key}: {}", error.message));
+                }
             }
             if !self.params.keyword_visible(&cpv, metadata) {
                 reasons.push(self.params.keyword_mask_reason(metadata));
@@ -15189,6 +15222,43 @@ fn collect_dep_check_atoms(
 /// Dependency keys Portage's `Package._dep_keys` validates.
 const VALIDATED_DEP_KEYS: [&str; 5] = ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
 
+/// Portage `Package._use_conditional_misc_keys` (`_emerge/Package.py:116`),
+/// each with the qacat `_metadata_exception` gives a key that does not end
+/// in DEPEND (`k + ".syntax"`, Package.py:550-553).
+const USE_CONDITIONAL_MISC_KEYS: [(&str, &str); 3] = [
+    ("LICENSE", "LICENSE.syntax"),
+    ("PROPERTIES", "PROPERTIES.syntax"),
+    ("RESTRICT", "RESTRICT.syntax"),
+];
+
+/// Portage `Package._metadata_exception(k, e)` (`_emerge/Package.py:549-572`)
+/// with `qacat` already chosen for `k`. Not installed: every categorized
+/// error of `e.errors` is filed under its own category as "k: error", and
+/// without one the whole error goes under `qacat` as "k: e". Installed: the
+/// whole error goes under `qacat`; Portage appends " in '<vdb path of k>'"
+/// to the message, which no caller of an installed package's entries
+/// prints (they only test `Package.invalid` for emptiness: installed_has_masks
+/// and the FakeVartree visibility check), so the path is left out.
+fn record_metadata_exception(
+    recorded: &mut Vec<InvalidMetadata>,
+    installed: bool,
+    key: &str,
+    qacat: &'static str,
+    error: crate::dep::InvalidDependString,
+) {
+    if !installed && !error.errors.is_empty() {
+        recorded.extend(error.errors.into_iter().map(|error| InvalidMetadata {
+            category: error.category,
+            message: format!("{key}: {}", error.message),
+        }));
+    } else {
+        recorded.push(InvalidMetadata {
+            category: qacat,
+            message: format!("{key}: {}", error.message),
+        });
+    }
+}
+
 /// Portage `Atom.slot_operator_built`: a dependency atom carrying a
 /// sub-slot together with the `=` slot operator (`:slot/sub=`; a plain
 /// `:slot=` is not "built").
@@ -17379,6 +17449,72 @@ mod conditional_use_dep_tests {
             syntax("Invalid atom (Invalid use dep: 'dup(-)?'), token 1")
         );
         assert_eq!(invalid_reason(&["dup"], "app-misc/d[dup,-dup,dup=]"), None);
+    }
+
+    // Portage Package._validate_deps (_emerge/Package.py:377-386) reduces
+    // LICENSE, PROPERTIES and RESTRICT (_use_conditional_misc_keys) with
+    // use_reduce(v, eapi=dep_eapi, matchall=True, is_valid_flag=dep_valid_flag)
+    // after the dependency keys, and _metadata_exception (:549-572) files a
+    // categorized error (IUSE.missing) under its category and an
+    // uncategorized one under "KEY.syntax". An installed package gets
+    // dep_valid_flag=None, so a conditional outside IUSE is accepted there,
+    // and Package.__init__ (:168-173) only marks EAPI 0 IUSE defaults of a
+    // package that is not installed.
+    #[test]
+    fn misc_use_conditional_keys_are_validated_like_package_validate_deps() {
+        let metadata = PackageMetadata {
+            eapi: Some("7".to_string()),
+            iuse: vec!["x".to_string()],
+            deps: BTreeMap::from([
+                ("DEPEND".to_string(), "y? ( app-misc/e )".to_string()),
+                ("LICENSE".to_string(), "GPL-2 ( BSD".to_string()),
+                ("PROPERTIES".to_string(), "w? ( interactive )".to_string()),
+                ("RESTRICT".to_string(), "x? ( test )".to_string()),
+                ("RDEPEND".to_string(), "q? ( app-misc/e )".to_string()),
+            ]),
+            ..PackageMetadata::default()
+        };
+        let params = ResolveParams::default();
+        let reasons = |entries: Vec<InvalidMetadata>| {
+            entries
+                .into_iter()
+                .map(|entry| format!("{}: {}", entry.category, entry.message))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reasons(params.invalid_metadata(&metadata)),
+            vec![
+                "IUSE.missing: DEPEND: USE flag 'y' referenced in conditional 'y?' is not in IUSE"
+                    .to_string(),
+                "IUSE.missing: RDEPEND: USE flag 'q' referenced in conditional 'q?' is not in IUSE"
+                    .to_string(),
+                "IUSE.missing: PROPERTIES: USE flag 'w' referenced in conditional 'w?' is not in IUSE"
+                    .to_string(),
+                "LICENSE.syntax: LICENSE: Missing ')' at end of string".to_string(),
+            ]
+        );
+        // Installed: only the uncategorized LICENSE syntax error remains.
+        assert_eq!(
+            reasons(params.installed_invalid_metadata(&metadata)),
+            vec!["LICENSE.syntax: LICENSE: Missing ')' at end of string".to_string()]
+        );
+        let eapi0_defaults = PackageMetadata {
+            eapi: Some("0".to_string()),
+            deps: BTreeMap::from([("IUSE".to_string(), "+foo".to_string())]),
+            ..PackageMetadata::default()
+        };
+        assert_eq!(
+            reasons(params.invalid_metadata(&eapi0_defaults)),
+            vec![
+                "EAPI.incompatible: IUSE contains defaults, but EAPI doesn't allow them"
+                    .to_string()
+            ]
+        );
+        assert!(
+            params
+                .installed_invalid_metadata(&eapi0_defaults)
+                .is_empty()
+        );
     }
 
     // Portage Package._metadata_exception(k, e) files an error with no
