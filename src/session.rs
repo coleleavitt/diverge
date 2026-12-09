@@ -1740,25 +1740,21 @@ impl Session {
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
         let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
-            let roots = targets
-                .targets
-                .iter()
-                .find(|target| target.atom == chain.argument)
-                .map(|target| target.roots.clone())
-                .filter(|roots| !roots.is_empty())
-                .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)]);
-            let use_atoms = if missing_chain
-                .parents
-                .iter()
-                .map(|parent| &parent.cpv)
-                .eq(chain.parents.iter())
-            {
-                missing_chain.parents.clone()
-            } else {
+            // `_get_dep_chain` prints no argument when its walk ended before
+            // reaching one.
+            let roots = if !chain.reached_argument {
                 Vec::new()
+            } else {
+                targets
+                    .targets
+                    .iter()
+                    .find(|target| target.atom == chain.argument)
+                    .map(|target| target.roots.clone())
+                    .filter(|roots| !roots.is_empty())
+                    .unwrap_or_else(|| vec![format!("\"{}\" [argument]", chain.argument)])
             };
             UnsatisfiedParents {
-                use_atoms,
+                use_atoms: chain.use_atoms,
                 packages: chain.parents,
                 roots,
                 atom: chain.atom,

@@ -1823,6 +1823,14 @@ pub struct UnsatisfiedChain {
     pub atom: Option<String>,
     /// The parents traversed as installed (nomerge) packages.
     pub installed: Vec<String>,
+    /// Each package of `parents` with the atom that led from it toward the
+    /// failure (the failed atom for the first); empty when the first is not
+    /// known.
+    pub use_atoms: Vec<ChainParent>,
+    /// Whether the walk ended at the argument. `_get_dep_chain` stops
+    /// without one when every parent of the last package was already
+    /// traversed (:6437-6469).
+    pub reached_argument: bool,
 }
 
 /// One candidate line of Portage's "there are no ebuilds built with USE flags"
@@ -2045,7 +2053,11 @@ impl ResolvePlanOutcome {
 
     /// The failure chain, USE changes and slot conflicts `trace`'s pass
     /// recorded.
-    fn with_unsatisfied_chain(mut self, trace: &SearchTrace) -> Self {
+    fn with_unsatisfied_chain(
+        mut self,
+        trace: &SearchTrace,
+        chain: Option<UnsatisfiedChain>,
+    ) -> Self {
         self.conflict_graph.clone_from(&trace.conflict_graph);
         self.selected_before_failure.clone_from(&trace.selected);
         self.use_changes_recorded = trace.all_use_changes();
@@ -2062,15 +2074,7 @@ impl ResolvePlanOutcome {
                 deps_added: trace.deps_added.contains(&package.cpv),
             })
             .collect();
-        self.unsatisfied_chain = match (&trace.missing_argument, trace.missing_chain_broken) {
-            (Some(argument), false) => Some(UnsatisfiedChain {
-                parents: trace.missing_chain.clone(),
-                argument: argument.clone(),
-                atom: trace.missing_atom.clone(),
-                installed: trace.missing_chain_installed.clone(),
-            }),
-            _ => None,
-        };
+        self.unsatisfied_chain = chain;
         self
     }
 }
@@ -5954,11 +5958,12 @@ impl<'a> Resolver<'a> {
                         && matches!(&failure, ResolveFailure::Unsatisfied(_))
                     {
                         let chain = trace.chain_for(&failure);
+                        let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
                         first_missing_failure = Some(
                             ResolvePlanOutcome::failure(failure.clone())
                                 .with_missing_parent(trace.missing_parent.clone())
                                 .with_missing_chain(chain)
-                                .with_unsatisfied_chain(&trace),
+                                .with_unsatisfied_chain(&trace, shown_chain),
                         );
                     }
                     if trace.forced_soname_rebuild_missing
@@ -5986,8 +5991,9 @@ impl<'a> Resolver<'a> {
                     // _required_use_unsatisfied, so need_config_change() holds
                     // and _backtrack_depgraph returns this run as it is.
                     if matches!(&failure, ResolveFailure::RequiredUseUnsatisfied { .. }) {
-                        let mut outcome =
-                            ResolvePlanOutcome::failure(failure).with_unsatisfied_chain(&trace);
+                        let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
+                        let mut outcome = ResolvePlanOutcome::failure(failure)
+                            .with_unsatisfied_chain(&trace, shown_chain);
                         outcome.use_changes_recorded = carried_use_changes;
                         return outcome.halted_on_config_change(&missing_dep_masks);
                     }
@@ -6003,9 +6009,10 @@ impl<'a> Resolver<'a> {
                         ) {
                             return first;
                         }
+                        let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
                         let mut outcome = ResolvePlanOutcome::failure(failure)
                             .with_missing_parent(missing_parent)
-                            .with_unsatisfied_chain(&trace);
+                            .with_unsatisfied_chain(&trace, shown_chain);
                         if recorded_autounmask_change(&trace) {
                             outcome = outcome.halted_on_config_change(&missing_dep_masks);
                         }
@@ -6061,10 +6068,11 @@ impl<'a> Resolver<'a> {
                         return first;
                     }
                     let chain = trace.chain_for(&failure);
+                    let shown_chain = self.unsatisfied_dep_chain(&trace, &failure);
                     let mut outcome = ResolvePlanOutcome::failure(failure)
                         .with_missing_parent(missing_parent)
                         .with_missing_chain(chain)
-                        .with_unsatisfied_chain(&trace);
+                        .with_unsatisfied_chain(&trace, shown_chain);
                     outcome.use_changes_recorded = carried_use_changes;
                     if recorded_autounmask_change(&trace) {
                         return outcome.halted_on_config_change(&missing_dep_masks);
@@ -6934,6 +6942,236 @@ impl<'a> Resolver<'a> {
         pins.remove(slot_key);
         rejected_choices.clear();
         true
+    }
+
+    /// The `(dependency required by ...)` chain `_show_unsatisfied_dep`
+    /// prints for a failed dependency: `depgraph._get_dep_chain(myparent,
+    /// atom)` (depgraph.py:6272-6470) over this run's `_parent_atoms`
+    /// (`trace.tracker`), from the package whose dependency failed:
+    ///
+    /// - The first step takes the parents of the `best_match_to_list` atom
+    ///   among the start package's parent atoms, a set
+    ///   ([`Self::parent_atoms_set_order`]), the last of them unless an
+    ///   argument comes first (:6327-6356).
+    /// - Each later step walks `digraph.parent_nodes(node)` (the parents in
+    ///   the order their edges were added, which `_add_pkg` adds with each
+    ///   parent atom) and prefers a parent in the merge list (bug #354747),
+    ///   then an argument, then the last package parent (:6428-6469).
+    /// - Each package is shown with the first atom, in that set's order, it
+    ///   pulled its child in through (`patom.unevaluated_atom`, :6373-6383).
+    ///
+    /// The walk ends at an argument; the session prints it and the sets it is
+    /// nested in. `None` when the failure has no argument or passed through a
+    /// package whose dependencies the run does not record.
+    fn unsatisfied_dep_chain(
+        &self,
+        trace: &SearchTrace,
+        failure: &ResolveFailure,
+    ) -> Option<UnsatisfiedChain> {
+        let argument = trace.missing_argument.clone()?;
+        if trace.missing_chain_broken {
+            return None;
+        }
+        let atom = trace.missing_atom.clone();
+        // `_show_unsatisfied_dep(myparent=dep.parent)`: the innermost package
+        // of the failure (also for an unmet REQUIRED_USE, which records no
+        // missing_parent).
+        let failed = trace.missing_chain.first().map(|cpv| FailedParent {
+            cpv: cpv.clone(),
+            installed: trace.missing_chain_installed.contains(cpv),
+        });
+        let Some(failed) = &failed else {
+            return Some(UnsatisfiedChain {
+                parents: Vec::new(),
+                argument,
+                atom,
+                installed: Vec::new(),
+                use_atoms: Vec::new(),
+                reached_argument: true,
+            });
+        };
+        let tracker = &trace.tracker;
+        let start = PackageInstance {
+            cpv: failed.cpv.clone(),
+            installed: failed.installed,
+        };
+        let mut parents = vec![start.clone()];
+        let mut use_atoms: Vec<ChainParent> = trace
+            .chain_for(failure)
+            .parents
+            .into_iter()
+            .take(1)
+            .filter(|parent| parent.cpv == start.cpv)
+            .collect();
+        let mut chain_argument: Option<String> = None;
+        let mut traversed: Vec<ConflictParent> = vec![ConflictParent::Package(start.clone())];
+        // The parent atoms of `child` through which `parent` pulled it in.
+        let pulled_through = |child: &PackageInstance, parent: &ConflictParent| {
+            self.parent_atoms_set_order(tracker, child)
+                .into_iter()
+                .find(|entry| entry.parent == *parent)
+                .cloned()
+        };
+        let mut child = start.clone();
+        let start_atoms = self.parent_atoms_set_order(tracker, &start);
+        let mut node: Option<ConflictParent> = Some(ConflictParent::Package(start.clone()));
+        if !start_atoms.is_empty() {
+            let mut atoms: Vec<Atom> = Vec::new();
+            for entry in &start_atoms {
+                if !atoms.contains(&entry.atom) {
+                    atoms.push(entry.atom.clone());
+                }
+            }
+            let best = self
+                .chain_candidate(&start)
+                .and_then(|candidate| crate::matching::best_match_to_list(&candidate, &atoms))
+                .unwrap_or(&atoms[0])
+                .clone();
+            for entry in start_atoms.iter().filter(|entry| entry.atom == best) {
+                node = Some(entry.parent.clone());
+                if matches!(entry.parent, ConflictParent::Argument(_)) {
+                    break;
+                }
+            }
+        }
+        while let Some(current) = node.take() {
+            traversed.push(current.clone());
+            let package = match &current {
+                ConflictParent::Argument(_) => {
+                    chain_argument = Some(
+                        pulled_through(&child, &current)
+                            .map_or_else(|| argument.clone(), |entry| atom_to_request(&entry.atom)),
+                    );
+                    break;
+                }
+                ConflictParent::Package(package) => package.clone(),
+            };
+            if package != start {
+                if let Some(entry) = pulled_through(&child, &current) {
+                    use_atoms.push(ChainParent {
+                        cpv: package.cpv.clone(),
+                        atom: atom_to_request(&entry.atom),
+                        unevaluated: atom_to_request(&entry.unevaluated),
+                    });
+                }
+                parents.push(package.clone());
+            }
+            let mut parent_nodes: Vec<&ConflictParent> = Vec::new();
+            for entry in tracker.parent_atoms(&package) {
+                if !parent_nodes.contains(&&entry.parent) {
+                    parent_nodes.push(&entry.parent);
+                }
+            }
+            let mut selected = None;
+            let mut parent_arg = None;
+            let mut parent_merge = None;
+            for parent in parent_nodes {
+                if traversed.contains(parent) {
+                    continue;
+                }
+                match parent {
+                    ConflictParent::Argument(_) => parent_arg = Some(parent.clone()),
+                    ConflictParent::Package(candidate) => {
+                        if !candidate.installed {
+                            parent_merge = Some(parent.clone());
+                        }
+                        selected = Some(parent.clone());
+                    }
+                }
+            }
+            child = package;
+            node = parent_merge.or(parent_arg).or(selected);
+        }
+        if use_atoms.len() != parents.len() {
+            use_atoms.clear();
+        }
+        Some(UnsatisfiedChain {
+            installed: parents
+                .iter()
+                .filter(|package| package.installed)
+                .map(|package| package.cpv.clone())
+                .collect(),
+            parents: parents.into_iter().map(|package| package.cpv).collect(),
+            reached_argument: chain_argument.is_some(),
+            argument: chain_argument.unwrap_or(argument),
+            atom,
+            use_atoms,
+        })
+    }
+
+    /// `_parent_atoms[pkg]` as Python iterates it: `_add_parent_atom` adds
+    /// each (parent, atom) pair to a set, so its order follows the pair
+    /// hashes, `hash((parent, atom))` with `Package.__hash__` =
+    /// `hash(_hash_key)` (Package.py:276-325) and `DependencyArg.__hash__` =
+    /// `hash((self.arg, self.root_config.root))`, and `Atom.__hash__` the
+    /// hash of its string.
+    fn parent_atoms_set_order<'t>(
+        &self,
+        tracker: &'t crate::slot_conflict::PackageTracker,
+        package: &PackageInstance,
+    ) -> Vec<&'t crate::slot_conflict::ParentAtom> {
+        use crate::pyset::{str_hash, tuple_hash};
+        let root = str_hash(&self.params.eroot);
+        let package_hash = |package: &PackageInstance| {
+            let (type_name, operation, repo) = if package.installed {
+                ("installed", "nomerge", "installed".to_string())
+            } else {
+                let metadata = self.available.metadata(&package.cpv);
+                if metadata.is_some_and(PackageMetadata::is_binary) {
+                    ("binary", "merge", "binary".to_string())
+                } else {
+                    let repo = metadata
+                        .and_then(|metadata| metadata.repo.clone())
+                        .unwrap_or_default();
+                    ("ebuild", "merge", repo)
+                }
+            };
+            tuple_hash(&[
+                str_hash(type_name),
+                root,
+                str_hash(&package.cpv),
+                str_hash(operation),
+                str_hash(&repo),
+            ])
+        };
+        let entries = tracker.parent_atoms(package);
+        let mut set = crate::pyset::PySet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let parent = match &entry.parent {
+                ConflictParent::Package(parent) => package_hash(parent),
+                ConflictParent::Argument(argument) => {
+                    tuple_hash(&[str_hash(&argument.arg()), root])
+                }
+            };
+            set.add(
+                tuple_hash(&[parent, str_hash(&entry.atom.to_string())]),
+                index,
+            );
+        }
+        set.iter().map(|index| &entries[*index]).collect()
+    }
+
+    /// The matcher view of a graph package, for `best_match_to_list`.
+    fn chain_candidate(&self, package: &PackageInstance) -> Option<crate::matching::Candidate> {
+        let db = if package.installed {
+            self.installed
+        } else {
+            self.available
+        };
+        let metadata = db.metadata(&package.cpv)?;
+        let use_enabled = if package.installed || metadata.is_binary() {
+            metadata.use_enabled.iter().cloned().collect()
+        } else {
+            (*self.effective_use_for(&package.cpv, metadata)).clone()
+        };
+        Some(crate::matching::Candidate {
+            cpv: package.cpv.clone(),
+            slot: metadata.slot.clone(),
+            sub_slot: metadata.sub_slot.clone(),
+            repo: metadata.repo.clone(),
+            use_enabled,
+            iuse: metadata.iuse.iter().cloned().collect(),
+        })
     }
 
     fn retry_parent_version(
