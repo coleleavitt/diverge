@@ -3488,11 +3488,86 @@ impl<'a> Resolver<'a> {
     /// that matches `atom` once its USE flags change, with those changes
     /// (flag -> enabled). Built packages cannot change USE, flags outside IUSE
     /// cannot be changed, and masked/forced flags defeat the change.
+    ///
+    /// `_autounmask_levels` (depgraph.py:7503-7538) mutates one
+    /// `_AutounmaskLevel`, so `allow_use_changes` stays on at every later
+    /// level: when no ebuild visible without unmasking takes the change, the
+    /// unstable-keyword, missing-keyword and package.mask levels are tried in
+    /// that order (`_select_pkg_highest_available_imp`'s loop stops at the
+    /// first level that selects a package, :7558-7560), and the package they
+    /// select carries the USE change too. On the relaxed resolver itself
+    /// (whose visible set spans those levels) the same level order holds.
     pub fn use_change_candidate(&self, atom: &Atom) -> Option<(String, BTreeMap<String, bool>)> {
-        let tokens = atom.parsed_use_deps()?.tokens;
         let mut structural = atom.clone();
         structural.use_deps = None;
-        let mut candidates = self.matching_visible(&structural);
+        if self.params.autounmask_strict_accept_keywords.is_some() {
+            return self.unmask_levels_use_change(atom, &structural);
+        }
+        let candidates = self.matching_visible(&structural);
+        if let Some(found) = self.use_change_among(atom, candidates) {
+            return Some(found);
+        }
+        self.autounmask_resolver()?
+            .unmask_levels_use_change(atom, &structural)
+    }
+
+    /// [`Self::use_change_candidate`] on the relaxed autounmask resolver:
+    /// the "USE" level first (candidates visible without unmasking), then
+    /// each unmasking level in `_autounmask_levels` order.
+    fn unmask_levels_use_change(
+        &self,
+        atom: &Atom,
+        structural: &Atom,
+    ) -> Option<(String, BTreeMap<String, bool>)> {
+        let relaxed = self;
+        let candidates = relaxed.matching_visible(structural);
+        let stable: Vec<String> = candidates
+            .iter()
+            .filter(|cpv| relaxed.autounmask_level_needed(cpv) == AutounmaskLevel::None)
+            .cloned()
+            .collect();
+        if let Some(found) = relaxed.use_change_among(atom, stable) {
+            return Some(found);
+        }
+        let mut levels: Vec<AutounmaskLevel> = candidates
+            .iter()
+            .map(|cpv| relaxed.autounmask_level_needed(cpv))
+            .filter(|level| *level != AutounmaskLevel::None)
+            .collect();
+        levels.sort();
+        levels.dedup();
+        for level in levels {
+            // The level's walk takes the highest candidate it makes visible
+            // that matches, with or without a USE change: one that already
+            // matches needs no change (the relaxed run selects it as is).
+            for cpv in candidates
+                .iter()
+                .rev()
+                .filter(|cpv| relaxed.autounmask_level_needed(cpv) == level)
+            {
+                if relaxed
+                    .selected_use(cpv)
+                    .is_some_and(|use_enabled| relaxed.matches_with_use(cpv, atom, &use_enabled))
+                {
+                    return None;
+                }
+                if let Some(found) = relaxed.use_change_among(atom, vec![cpv.clone()]) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// The best of `candidates` (ascending) that matches `atom` once its USE
+    /// changes, with those changes: one `_wrapped_select_pkg_highest_available_imp`
+    /// walk with `allow_use_changes`.
+    fn use_change_among(
+        &self,
+        atom: &Atom,
+        mut candidates: Vec<String>,
+    ) -> Option<(String, BTreeMap<String, bool>)> {
+        let tokens = atom.parsed_use_deps()?.tokens;
         while let Some(cpv) = candidates.pop() {
             let Some(metadata) = self.available.metadata(&cpv) else {
                 continue;
@@ -3889,6 +3964,25 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The first `_autounmask_levels` level at which one of `cpvs` is
+    /// visible: the least level any of them needs.
+    fn first_selecting_level<'c>(&self, cpvs: impl Iterator<Item = &'c String>) -> AutounmaskLevel {
+        cpvs.map(|cpv| self.autounmask_level_needed(cpv))
+            .min()
+            .unwrap_or(AutounmaskLevel::None)
+    }
+
+    /// Whether `cpv` is visible at `level`. The levels share one mutated
+    /// `_AutounmaskLevel` (depgraph.py:7503-7538): package.mask alone
+    /// ("4. USE + license + masks") turns the unstable keywords off again,
+    /// and the last levels allow both.
+    fn visible_at_level(&self, cpv: &str, level: AutounmaskLevel) -> bool {
+        let needed = self.autounmask_level_needed(cpv);
+        needed == AutounmaskLevel::None
+            || needed == level
+            || level == AutounmaskLevel::UnstableKeywordsAndPackageMasks
+    }
+
     /// Whether autounmask can change `cpv`'s USE to satisfy `use_deps`
     /// (`_wrapped_select_pkg_highest_available_imp`, depgraph.py:8139-8213):
     /// an unbuilt ebuild, and every flag in IUSE, or outside it with a
@@ -4023,12 +4117,25 @@ impl<'a> Resolver<'a> {
             .into_iter()
             .filter(candidate_allowed)
             .collect();
-        let Some(adjustable) = self
+        let adjustable: Vec<String> = self
             .matching_visible_for(&structural, required_iuse)
             .into_iter()
             .filter(candidate_allowed)
             .filter(|cpv| !use_matching.contains(cpv))
             .filter(|cpv| self.use_adjustable(cpv, &use_deps))
+            .collect();
+        // On the relaxed resolver the candidates span several
+        // `_autounmask_levels`; `_select_pkg_highest_available_imp` stops at
+        // the first level that selects a package (depgraph.py:7558-7560), so
+        // only the packages visible at that level compete.
+        let at_level = self.first_selecting_level(use_matching.iter().chain(adjustable.iter()));
+        let use_matching: BTreeSet<String> = use_matching
+            .into_iter()
+            .filter(|cpv| self.visible_at_level(cpv, at_level))
+            .collect();
+        let Some(adjustable) = adjustable
+            .into_iter()
+            .filter(|cpv| self.visible_at_level(cpv, at_level))
             .max_by(|left, right| crate::version::cpv_cmp(left, right))
         else {
             return false;
