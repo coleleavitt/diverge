@@ -1373,6 +1373,111 @@ fn file_name(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
 }
 
+/// A symlink of an install image, as dblink.mergeme sees it: its path
+/// relative to `D` (`relative_path`) and the path its target resolves to,
+/// relative to `D` as well (`myabsto`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSymlink {
+    pub relative_path: String,
+    pub absto: String,
+}
+
+/// The symlinks under `${D}/<eprefix>` in the order dblink.mergeme walks
+/// them on its first pass (vartree.py:5476-5488): `os.listdir` of each
+/// directory, items popped from the end of that list, and a directory
+/// merged (recursively) as soon as it is popped (:5714-5830). A symlink
+/// whose target is missing is put on the "second hand" list in this order
+/// (:5654-5659), and _merge_contents' later passes (:5373-5399) merge what
+/// is still missing in that same order, so the "does not exist" QA
+/// notices follow it. `read_dir` returns the directory's entries in
+/// readdir order, as os.listdir does.
+pub fn image_symlinks_in_merge_order(image: &Path, eprefix: &str) -> Vec<ImageSymlink> {
+    let start = eprefix.trim_start_matches('/');
+    let mut out = Vec::new();
+    walk_image_symlinks(image, start, &mut out);
+    out
+}
+
+/// One mergeme call on the directory `directory` (its `stufftomerge`).
+fn walk_image_symlinks(image: &Path, directory: &str, out: &mut Vec<ImageSymlink>) {
+    let Ok(entries) = std::fs::read_dir(image.join(directory)) else {
+        return;
+    };
+    // mergelist = [join(stufftomerge, child) for child in os.listdir(...)]
+    let mut mergelist: Vec<(String, std::fs::FileType)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative = if directory.is_empty() {
+                name
+            } else {
+                format!("{directory}/{name}")
+            };
+            entry.file_type().ok().map(|kind| (relative, kind))
+        })
+        .collect();
+    // while mergelist: relative_path = mergelist.pop()
+    while let Some((relative_path, kind)) = mergelist.pop() {
+        if kind.is_symlink() {
+            let Ok(target) = std::fs::read_link(image.join(&relative_path)) else {
+                continue;
+            };
+            out.push(ImageSymlink {
+                absto: image_symlink_absto(image, &relative_path, &target.to_string_lossy()),
+                relative_path,
+            });
+        } else if kind.is_dir() {
+            walk_image_symlinks(image, &relative_path, out);
+        }
+    }
+}
+
+/// `myabsto` (vartree.py:5609-5612): abssymlink(mysrc, target=myto), with
+/// the `srcroot` prefix and leading slashes removed. abssymlink
+/// (portage/__init__.py) joins a relative target to the link's directory
+/// and normalizes the result with os.path.normpath.
+fn image_symlink_absto(image: &Path, relative_path: &str, target: &str) -> String {
+    // srcroot = normalize_path(srcroot).rstrip(sep) + sep (:5468)
+    let srcroot = format!(
+        "{}/",
+        normpath(&image.to_string_lossy()).trim_end_matches('/')
+    );
+    let mysrc = format!("{srcroot}{relative_path}");
+    let joined = if target.starts_with('/') {
+        target.to_string()
+    } else {
+        let dir = mysrc.rsplit_once('/').map_or("", |(dir, _)| dir);
+        format!("{dir}/{target}")
+    };
+    let absto = normpath(&joined);
+    absto
+        .strip_prefix(&srcroot)
+        .unwrap_or(&absto)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+/// os.path.normpath for an absolute path (one leading slash kept).
+fn normpath(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    if path.starts_with('/') {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
 fn new_backup_path(path: &Path) -> Result<PathBuf, MergeError> {
     for counter in 0..10_000 {
         let mut candidate = path.as_os_str().to_os_string();

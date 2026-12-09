@@ -307,7 +307,7 @@ fn render_explanation(explanation: &Explanation) -> String {
 /// Python's `textwrap.wrap(text, width)` for text without long words: the
 /// words and the whitespace between them are kept as written, whitespace
 /// is dropped at the start and end of each line.
-fn textwrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn textwrap(text: &str, width: usize) -> Vec<String> {
     let mut chunks: Vec<&str> = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {

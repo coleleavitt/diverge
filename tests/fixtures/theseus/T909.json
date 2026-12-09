@@ -1,0 +1,50 @@
+[
+  {
+    "thread": "T909",
+    "root_cause": "Outside background mode (no --jobs>1, --quiet or --quiet-build=y), emerge writes each status message after a newline, shows what the build/install phases print and dblink's broken-symlink QA notices, and adds no status-display newline at the end, while the port printed only the bare background-style status lines.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-alternatives/sh-0": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "MISC_CONTENT": "ALTERNATIVES=(\n\t\"bash:app-shells/bash\"\n\t\"dash:app-shells/dash\"\n)\n\ninherit app-alternatives\n\nDESCRIPTION=\"/bin/sh (POSIX shell) symlink\"\nS=${WORKDIR}\n\nsrc_install() {\n\tlocal alt=$(get_alternative)\n\tdosym \"${alt}\" /bin/sh\n\tnewman - sh.1 <<<\".so ${alt}.1\"\n}\n"
+        }
+      },
+      "eclasses": {
+        "app-alternatives": "case ${EAPI} in\n\t8) ;;\n\t*) die \"${ECLASS}: EAPI ${EAPI:-0} not supported\" ;;\nesac\n\nif [[ ! ${_APP_ALTERNATIVES_ECLASS} ]]; then\n_APP_ALTERNATIVES_ECLASS=1\n\n_app-alternatives_set_globals() {\n\tlocal alt flag dep\n\tfor alt in \"${ALTERNATIVES[@]}\"; do\n\t\tflag=${alt%%:*}\n\t\tdep=${alt#*:}\n\t\tREQUIRED_USE+=\" ${flag}\"\n\t\tIUSE+=\" ${flag}\"\n\t\tRDEPEND+=\" ${flag}? ( ${dep} )\"\n\tdone\n\tREQUIRED_USE=\"^^ (${REQUIRED_USE} )\"\n}\n_app-alternatives_set_globals\nunset -f _app-alternatives_set_globals\n\nget_alternative() {\n\tlocal alt\n\tfor alt in \"${ALTERNATIVES[@]}\"; do\n\t\tif use \"${alt%%:*}\"; then\n\t\t\techo \"${alt%%:*}\"\n\t\t\treturn\n\t\tfi\n\tdone\n\tdie \"${FUNCNAME}: no alternative enabled\"\n}\n\nfi\n"
+      },
+      "user_config": {
+        "make.conf": [
+          "USE=\"dash\""
+        ]
+      },
+      "args": [
+        "--nodeps",
+        "--oneshot",
+        "app-alternatives/sh"
+      ]
+    }
+  },
+  {
+    "thread": "T909",
+    "root_cause": "Outside background mode (no --jobs>1, --quiet or --quiet-build=y), emerge writes each status message after a newline, shows what the build/install phases print and dblink's broken-symlink QA notices, and adds no status-display newline at the end, while the port printed only the bare background-style status lines.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-alternatives/sh-0": {
+          "EAPI": "8",
+          "SLOT": "0",
+          "KEYWORDS": "x86",
+          "MISC_CONTENT": "S=${WORKDIR}\nsrc_install() {\n\techo hi\n\tdie \"boom\"\n}\n"
+        }
+      },
+      "args": [
+        "--nodeps",
+        "--oneshot",
+        "app-alternatives/sh"
+      ]
+    }
+  }
+]

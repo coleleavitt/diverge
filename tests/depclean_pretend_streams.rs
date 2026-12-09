@@ -166,10 +166,17 @@ fn an_argument_matching_nothing_selects_nothing() {
     assert_eq!(status, Some(1));
 }
 
-/// dep_zapdeps in the remove-mode graph: an || ( ) choice already in the graph
-/// wins over an earlier installed one, which is then removed.
+/// dep_zapdeps in the remove-mode graph asks `_dep_check_composite_db`
+/// whether a choice is available (_emerge/depgraph.py:806-811): these
+/// installed packages carry a KEYWORDS mask and have no ebuild
+/// (`_equiv_ebuild_visible` fails, :12054-12072), so no choice is available
+/// and the first choice of the first bin, other_installed, is taken
+/// (portage/dep/dep_check.py:713-736, 812-816): beta stays. Checked with
+/// emerge on this tree (no ebuilds): nothing is removed.
+/// tests/depclean_remove_mode_graph.rs covers the in-graph choice with
+/// visible ebuilds.
 #[test]
-fn an_any_of_choice_in_the_graph_keeps_the_other_choice_removable() {
+fn without_ebuilds_the_first_any_of_choice_is_kept() {
     let dir = tree(&["app-text/alpha", "app-text/delta"]);
     installed(
         dir.path(),
@@ -180,12 +187,7 @@ fn an_any_of_choice_in_the_graph_keeps_the_other_choice_removable() {
     installed(dir.path(), "app-text/gamma-1", "");
     installed(dir.path(), "app-text/delta-1", "app-text/gamma");
     let (stdout, _, _) = run(dir.path(), &["--depclean", "--pretend", "--quiet"]);
-    assert_eq!(
-        stdout,
-        "app-text/beta: 1 none none \n\nAll selected packages: =app-text/beta-1\n\
-         Packages installed:   4\nPackages in world:    2\nPackages in system:   0\n\
-         Required packages:    3\nNumber to remove:     1\n"
-    );
+    assert_eq!(stdout, "");
 }
 
 /// The removal order of dependent removals (ordered unmerge, one block per

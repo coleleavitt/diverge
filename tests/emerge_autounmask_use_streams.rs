@@ -408,6 +408,108 @@ fn a_use_change_overrides_the_users_package_use() {
     }
 }
 
+/// Portage `depgraph._resolve` serializes the graph (`self.altlist()`,
+/// `_emerge/depgraph.py:5695-5698`) before it returns False on a slot
+/// conflict (:5700-5705), so a run that recorded a USE change and ended on a
+/// slot conflict still has a merge list: `_show_slot_collision_notice`
+/// shows it (:1738) and the conflict's USE strings are `_pkg_use_enabled`'s,
+/// with the recorded change (:7707-7716). `need_config_change` prints the
+/// backtracking note only when the slot conflict handler suggests no
+/// changes (:11849-11883).
+#[test]
+fn a_use_change_with_a_slot_conflict_still_shows_the_merge_list() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        "dev-libs/G:0[foo] dev-libs/C",
+    );
+    add_ebuild(dir.path(), "dev-libs/C-1", "", "<dev-libs/G-2");
+    add_ebuild(dir.path(), "dev-libs/G-2", "foo", "");
+    add_ebuild(dir.path(), "dev-libs/G-1", "foo", "");
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let (out, err) = session.pretend_streams(&EmergeRequest::parse(["-pv", "dev-libs/A"]).unwrap());
+    assert!(
+        out.contains(
+            "[ebuild  N     ] dev-libs/G-2::gentoo  USE=\"foo\" 0 KiB\n\
+             [ebuild  N     ] dev-libs/G-1::gentoo  USE=\"-foo\" 0 KiB\n\
+             [ebuild  N     ] dev-libs/C-1::gentoo  0 KiB\n\
+             [ebuild  N     ] dev-libs/A-1::gentoo  0 KiB\n\
+             \n\
+             Total: 4 packages (4 new), Size of downloads: 0 KiB\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        err.contains(
+            "(dev-libs/G-2:0/0::gentoo, ebuild scheduled for merge) USE=\"foo\" pulled in by"
+        ),
+        "{err}"
+    );
+    // G-1 with +foo satisfies both parents, so the slot conflict handler
+    // has changes and need_config_change returns before the note.
+    assert!(
+        err.ends_with(&format!(
+            "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             >=dev-libs/G-2 foo\n"
+        )),
+        "{err}"
+    );
+
+    // A version conflict no USE change solves: the handler has no changes,
+    // so the autounmask branch sets _autounmask_backtrack_disabled.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        ">=dev-libs/G-2:0[foo] dev-libs/C",
+    );
+    add_ebuild(dir.path(), "dev-libs/C-1", "", "<dev-libs/G-2");
+    add_ebuild(dir.path(), "dev-libs/G-2", "foo", "");
+    add_ebuild(dir.path(), "dev-libs/G-1", "foo", "");
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let (out, err) = session.pretend_streams(&EmergeRequest::parse(["-pv", "dev-libs/A"]).unwrap());
+    assert!(out.contains("Total: 4 packages (4 new)"), "{out}");
+    assert!(
+        err.ends_with(&format!(
+            "{USE_HEADER}# required by dev-libs/A-1::gentoo\n\
+             # required by dev-libs/A (argument)\n\
+             >=dev-libs/G-2 foo\n\
+             {BACKTRACK_NOTE}"
+        )),
+        "{err}"
+    );
+
+    // Two USE-dep parents that G-1 satisfies with a USE change: no note.
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(
+        dir.path(),
+        "dev-libs/A-1",
+        "",
+        "dev-libs/G:0[foo] dev-libs/C",
+    );
+    add_ebuild(dir.path(), "dev-libs/C-1", "", "dev-libs/G:0[bar]");
+    add_ebuild(dir.path(), "dev-libs/G-2", "foo", "");
+    add_ebuild(dir.path(), "dev-libs/G-1", "foo bar", "");
+
+    let session = Session::load(dir.path(), dir.path()).unwrap();
+    let (out, err) = session.pretend_streams(&EmergeRequest::parse(["-pv", "dev-libs/A"]).unwrap());
+    assert!(
+        out.contains("[ebuild  N     ] dev-libs/G-1::gentoo  USE=\"bar -foo\" 0 KiB\n"),
+        "{out}"
+    );
+    assert!(err.contains(USE_HEADER), "{err}");
+    assert!(!err.contains(BACKTRACK_NOTE), "{err}");
+}
+
 fn add_installed_with_use(root: &Path, cat_pkg_ver: &str, iuse: &str, use_flags: &str) {
     let pkg = root.join("var/db/pkg").join(cat_pkg_ver);
     write(&pkg.join("SLOT"), "0\n");
