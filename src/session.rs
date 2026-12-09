@@ -3680,6 +3680,10 @@ impl Session {
         );
         if success {
             stderr.push_str(&self.resolved_display_problems(request, &resolved).0);
+        } else if resolved.outcome.error == Some(ResolveFailure::SlotConflict) {
+            // display_problems after _show_slot_collision_notice: the
+            // `_masked_installed` report (depgraph.py:11414-11433).
+            render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         }
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
