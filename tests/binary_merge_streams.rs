@@ -396,3 +396,78 @@ fn buildpkgonly_refuses_build_dependencies_still_to_merge() {
     );
     assert_eq!(status, Some(1));
 }
+
+// Binpkg._unpack_metadata puts the package's metadata in its build-info
+// (Binpkg.py:327-373) and its phases run build-info/<PF>.ebuild
+// (:81-83), so a binary package merges without its ebuild; its vdb entry
+// is that metadata, the repository and USE it was built with.
+#[cfg(unix)]
+#[test]
+fn a_binary_package_merges_from_its_own_metadata() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _allow = UnsafeEbuild::enable();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    let metadata = "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=ssl\n";
+    let ebuild = repo.join("app-misc/dep/dep-1.ebuild");
+    write(&ebuild, &format!("{metadata}S=\"${{WORKDIR}}\"\n"));
+    write(
+        &repo.join("metadata/md5-cache/app-misc/dep-1"),
+        &format!("{metadata}DEFINED_PHASES=-\n"),
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    let make_conf = |use_flags: &str| {
+        write(
+            &root.join("etc/portage/make.conf"),
+            &format!(
+                "ARCH=amd64\nACCEPT_KEYWORDS=amd64\nFEATURES=\"-binpkg-signing\"\nUSE=\"{use_flags}\"\n"
+            ),
+        );
+    };
+    make_conf("ssl");
+    Session::load(root, root).unwrap().dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "--buildpkgonly", "app-misc/dep"]).unwrap(),
+    );
+
+    // --binpkg-respect-use=n takes the package as built, USE=ssl.
+    make_conf("-ssl");
+    let session = Session::load(root, root).unwrap();
+    let (stdout, stderr, status) = session.dispatch_streams_status(
+        &diverge::parse([
+            "--quiet-build=y",
+            "-K",
+            "--binpkg-respect-use=n",
+            "app-misc/dep",
+        ])
+        .unwrap(),
+    );
+    assert_eq!(status, Some(0), "{stdout}{stderr}");
+    let vdb = root.join("var/db/pkg/app-misc/dep-1");
+    assert_eq!(fs::read_to_string(vdb.join("USE")).unwrap(), "ssl\n");
+    fs::remove_dir_all(&vdb).unwrap();
+
+    // Without the ebuild, the package's own metadata names its repository.
+    fs::remove_file(&ebuild).unwrap();
+    fs::remove_file(repo.join("metadata/md5-cache/app-misc/dep-1")).unwrap();
+    make_conf("ssl");
+    let session = Session::load(root, root).unwrap();
+    let (stdout, stderr, status) = session.dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "-K", "app-misc/dep"]).unwrap(),
+    );
+    assert_eq!(status, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(">>> Emerging binary (1 of 1) app-misc/dep-1::gentoo\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(vdb.join("repository")).unwrap(),
+        "gentoo\n"
+    );
+}

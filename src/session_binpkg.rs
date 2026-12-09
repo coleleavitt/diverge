@@ -161,18 +161,14 @@ pub(crate) fn extract_selected_binary_package(
     };
     let bytes = std::fs::read(&path)
         .map_err(|err| SessionError::Io(format!("{}: {err}", path.display())))?;
-    let (archive, xpak) = if Tbz2::is_format(&bytes) {
+    let (archive, metadata, xpak) = if Tbz2::is_format(&bytes) {
         if signature_policy == GpkgSignaturePolicy::Require {
             return Err(SessionError::Io(
                 "signed binary packages require gpkg format".to_string(),
             ));
         }
-        (
-            Tbz2::decode(&bytes)
-                .map_err(|err| SessionError::Io(err.to_string()))?
-                .image,
-            true,
-        )
+        let package = Tbz2::decode(&bytes).map_err(|err| SessionError::Io(err.to_string()))?;
+        (package.image, package.metadata, true)
     } else {
         let command = session
             .variables
@@ -190,7 +186,7 @@ pub(crate) fn extract_selected_binary_package(
         let verified = Gpkg::verify_openpgp_with_policy(&bytes, command, &home, signature_policy)
             .and_then(|()| Gpkg::decode(&bytes));
         match verified {
-            Ok(gpkg) => (gpkg.image, false),
+            Ok(gpkg) => (gpkg.image, gpkg.metadata, false),
             Err(error) => {
                 let stderr = match &error {
                     GpkgError::GpgRejected(lines) => show_gpg_error(session, lines),
@@ -229,13 +225,71 @@ pub(crate) fn extract_selected_binary_package(
         let _ = std::fs::remove_dir_all(&image);
         return Err(error);
     }
-    Ok(Some(ExtractedBinary::Image(image)))
+    let build_info = image.with_file_name("build-info");
+    let metadata = unpack_metadata(&build_info, input.cpv, metadata)?;
+    Ok(Some(ExtractedBinary::Image(BinaryImage {
+        image,
+        ebuild: build_info.join(format!(
+            "{}.ebuild",
+            input.cpv.split_once('/').map_or(input.cpv, |(_, pf)| pf)
+        )),
+        metadata,
+    })))
+}
+
+/// Binpkg._unpack_metadata (Binpkg.py:327-373): the package's metadata
+/// files into its build-info directory, with CATEGORY and PF from the cpv
+/// when it lacks them; read back as the package's metadata, which the
+/// phases and the installed package's vdb entry use.
+fn unpack_metadata(
+    build_info: &Path,
+    cpv: &str,
+    metadata: BTreeMap<String, Vec<u8>>,
+) -> Result<crate::dbapi::PackageMetadata, SessionError> {
+    let io_error =
+        |path: &Path, err: std::io::Error| SessionError::Io(format!("{}: {err}", path.display()));
+    match std::fs::remove_dir_all(build_info) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_error(build_info, err)),
+    }
+    std::fs::create_dir_all(build_info).map_err(|err| io_error(build_info, err))?;
+    for (key, value) in &metadata {
+        if key.is_empty() || key.contains('/') || key == "." || key == ".." {
+            return Err(SessionError::Io(format!(
+                "unsafe binary package metadata key '{key}'"
+            )));
+        }
+        let path = build_info.join(key);
+        std::fs::write(&path, value).map_err(|err| io_error(&path, err))?;
+    }
+    let (category, pf) = cpv
+        .split_once('/')
+        .ok_or_else(|| SessionError::Config(format!("invalid cpv '{cpv}'")))?;
+    for (key, value) in [("CATEGORY", category), ("PF", pf)] {
+        let empty = metadata
+            .get(key)
+            .is_none_or(|stored| String::from_utf8_lossy(stored).trim().is_empty());
+        if empty {
+            let path = build_info.join(key);
+            std::fs::write(&path, format!("{value}\n")).map_err(|err| io_error(&path, err))?;
+        }
+    }
+    Ok(crate::vardb::read_package_dir(build_info))
+}
+
+/// A usable binary package, unpacked: its image, the ebuild its phases
+/// run (build-info/<PF>.ebuild, Binpkg.py:81-83) and its metadata.
+pub(crate) struct BinaryImage {
+    pub(crate) image: PathBuf,
+    pub(crate) ebuild: PathBuf,
+    pub(crate) metadata: crate::dbapi::PackageMetadata,
 }
 
 /// What Binpkg got from a selected binary package.
 pub(crate) enum ExtractedBinary {
-    /// Its image, unpacked.
-    Image(PathBuf),
+    /// Its image and metadata, unpacked.
+    Image(BinaryImage),
     /// It failed verification.
     Unusable(BinpkgUnusable),
 }

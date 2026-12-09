@@ -187,8 +187,9 @@ pub struct MergeReport {
     pub elog: Vec<ElogEntry>,
     /// The merge list's packages installed from a binary package
     /// (Package.type_name "binary"), which MergeListItem announces as
-    /// "Emerging binary" and Scheduler._check_manifests skips.
-    pub binary: BTreeSet<String>,
+    /// "Emerging binary" and Scheduler._check_manifests skips, with the
+    /// repository their metadata names (Package.repo, shown after "::").
+    pub binary: BTreeMap<String, String>,
     /// --buildpkgonly (or a resumed one): the built packages are only
     /// packed, so the Scheduler shows no install task for them.
     pub buildpkgonly: bool,
@@ -226,10 +227,10 @@ impl MergeReport {
     }
 }
 
-/// The unpacked image of a usable binary package.
-fn binary_image(binary: Option<&ExtractedBinary>) -> Option<PathBuf> {
+/// A usable binary package, unpacked.
+fn binary_image(binary: Option<&ExtractedBinary>) -> Option<&crate::session_binpkg::BinaryImage> {
     match binary? {
-        ExtractedBinary::Image(image) => Some(image.clone()),
+        ExtractedBinary::Image(image) => Some(image),
         ExtractedBinary::Unusable(_) => None,
     }
 }
@@ -2979,7 +2980,12 @@ impl Session {
     ) -> crate::binrepo::BinaryRepositoryPolicy {
         crate::binrepo::BinaryRepositoryPolicy {
             nobindeps: request.options.nobindeps,
-            require_visible_ebuild: request.options.use_ebuild_visibility != crate::cli::YesNo::No,
+            // The resolver already applied --use-ebuild-visibility (default
+            // "n") when it chose the binary package
+            // (_wrapped_select_pkg_highest_available_imp, depgraph.py:
+            // 7858-7862, 8060-8075); Binpkg fetches and extracts the package
+            // it was given without looking for an ebuild.
+            require_visible_ebuild: false,
             signature: self.binary_signature_policy(),
         }
     }
@@ -4430,12 +4436,14 @@ impl Session {
         image: &Path,
         oneshot: bool,
     ) -> Result<crate::executor::MergeResult, SessionError> {
-        self.install_image_with_options(cpv, image, oneshot, false, None)
+        self.install_image_with_options(cpv, image, oneshot, false, None, None)
     }
 
     /// `built_use` is the USE the image was built with: the package database
     /// records it (the build's PORTAGE_USE, IUSE_EFFECTIVE-filtered), not the
-    /// ebuild's IUSE defaults.
+    /// ebuild's IUSE defaults. A binary package's vdb entry is its own
+    /// metadata (`binary`, its build-info: dblink.treewalk copies the
+    /// build-info directory, vartree.py), not the ebuild's.
     fn install_image_with_options(
         &self,
         cpv: &str,
@@ -4443,6 +4451,7 @@ impl Session {
         oneshot: bool,
         noconfmem: bool,
         built_use: Option<&[String]>,
+        binary: Option<&crate::dbapi::PackageMetadata>,
     ) -> Result<crate::executor::MergeResult, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
@@ -4450,7 +4459,10 @@ impl Session {
             ));
         }
         let _lock = self.package_transaction_lock()?;
-        let mut metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
+        let mut metadata = binary
+            .or_else(|| self.available.metadata(cpv))
+            .cloned()
+            .unwrap_or_default();
         if let Some(built_use) = built_use {
             let mut enabled = built_use.to_vec();
             enabled.sort();
@@ -6143,10 +6155,14 @@ impl Session {
         n: usize,
         total: usize,
     ) -> String {
-        let repo = self.package_repo(cpv);
+        let repo = report
+            .binary
+            .get(cpv)
+            .cloned()
+            .unwrap_or_else(|| self.package_repo(cpv));
         // MergeListItem._start (MergeListItem.py:60-63): `if pkg.type_name
         // == "binary": ... action_desc += " binary"`.
-        let action = if report.binary.contains(cpv) {
+        let action = if report.binary.contains_key(cpv) {
             "Emerging binary"
         } else {
             "Emerging"
@@ -6176,7 +6192,11 @@ impl Session {
         n: usize,
         total: usize,
     ) -> String {
-        let repo = self.package_repo(cpv);
+        let repo = report
+            .binary
+            .get(cpv)
+            .cloned()
+            .unwrap_or_else(|| self.package_repo(cpv));
         let mut out = status_msg(
             request,
             report,
@@ -6224,7 +6244,7 @@ impl Session {
         if report
             .merge_order
             .iter()
-            .all(|cpv| report.binary.contains(cpv))
+            .all(|cpv| report.binary.contains_key(cpv))
         {
             return String::new();
         }
@@ -7138,7 +7158,10 @@ impl Session {
         let mut stderr = String::new();
         let mut execute = |request: &EmergeRequest| {
             let (stdout, merge_stderr, failed) = self.execute_merge_request_streams(request);
-            status = failed.then_some(1);
+            // action_build returns the Scheduler's result (or 1 when the
+            // resolution failed), so the merge itself decides the status;
+            // re-resolving without its binary packages would not.
+            status = Some(i32::from(failed));
             stderr = merge_stderr;
             stdout
         };
@@ -8785,12 +8808,15 @@ impl Session {
             root: PathBuf,
             eprefix: String,
             build_root: PathBuf,
+            /// The binary packages' metadata (their build-info): a binary
+            /// package's phases run with its own EAPI and USE.
+            binary: HashMap<String, crate::dbapi::PackageMetadata>,
         }
         impl crate::executor::scheduler::PackagePlan for Plan {
             fn phase_context(&self, cpv: &str) -> PhaseContext {
-                let eapi = self
-                    .available
-                    .metadata(cpv)
+                let binary = self.binary.get(cpv);
+                let eapi = binary
+                    .or_else(|| self.available.metadata(cpv))
                     .and_then(|m| m.eapi.clone())
                     .unwrap_or_else(|| "0".to_string());
                 let build = self.build_root.join(cpv);
@@ -8810,16 +8836,19 @@ impl Session {
                     root: self.root.clone(),
                     eprefix: self.eprefix.clone(),
                     dirs: BuildDirs::new(build.clone(), ebuild_dir),
-                    use_flags: self
-                        .available
-                        .metadata(cpv)
-                        .map(|metadata| {
-                            self.resolve_params
-                                .effective_use_for(cpv, metadata)
-                                .into_iter()
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    use_flags: match binary {
+                        Some(metadata) => metadata.use_enabled.clone(),
+                        None => self
+                            .available
+                            .metadata(cpv)
+                            .map(|metadata| {
+                                self.resolve_params
+                                    .effective_use_for(cpv, metadata)
+                                    .into_iter()
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    },
                 }
             }
 
@@ -8827,7 +8856,7 @@ impl Session {
                 self.dependencies.get(cpv).map_or(&[], Vec::as_slice)
             }
         }
-        let plan = Plan {
+        let mut plan = Plan {
             resolve_params,
             available: self.available.clone(),
             ebuilds,
@@ -8835,6 +8864,7 @@ impl Session {
             root: self.eroot.clone(),
             eprefix: self.eprefix.clone(),
             build_root: build_root.clone(),
+            binary: HashMap::new(),
         };
 
         let resume_buildpkg = self.resume_buildpkg(request)?;
@@ -8922,6 +8952,10 @@ impl Session {
                     repository_policy,
                     remote_allowed,
                 )? {
+                    if let ExtractedBinary::Image(binary) = &image {
+                        plan.ebuilds.insert(cpv.clone(), binary.ebuild.clone());
+                        plan.binary.insert(cpv.clone(), binary.metadata.clone());
+                    }
                     binary_images.insert(cpv.clone(), image);
                 } else if effective_usepkgonly {
                     return Err(SessionError::Config(format!("no binary package for {cpv}")));
@@ -8996,7 +9030,17 @@ impl Session {
         report.total = mergelist.len();
         report.scheduled = scheduled;
         report.merge_order = mergelist.clone();
-        report.binary = binary_images.keys().cloned().collect();
+        report.binary = binary_images
+            .iter()
+            .map(|(cpv, binary)| {
+                let repo = match binary {
+                    ExtractedBinary::Image(binary) => binary.metadata.repo.clone(),
+                    // Unusable: never unpacked, so the index's repository.
+                    ExtractedBinary::Unusable(_) => None,
+                };
+                (cpv.clone(), repo.unwrap_or_else(|| self.package_repo(cpv)))
+            })
+            .collect();
         report.resume = resume_dropped;
         report.backtracked = resolve_backtracked;
         report.resolve_millis = resolve_millis;
@@ -9162,6 +9206,7 @@ impl Session {
                 }
                 let ctx = crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
                 let image = binary_image(binary_images.get(cpv))
+                    .map(|binary| binary.image.clone())
                     .or_else(|| image_for(cpv))
                     .unwrap_or_else(|| build_dirs(cpv).image_dir.clone());
                 if !self.complete_built_package(
@@ -9176,6 +9221,7 @@ impl Session {
                     oneshot,
                     request.options.noconfmem,
                     request.options.pkg_format.as_deref(),
+                    binary_image(binary_images.get(cpv)).map(|binary| &binary.metadata),
                     spawner,
                     command_runner,
                     &mut report,
@@ -9754,6 +9800,7 @@ impl Session {
 
                 let context = plan.phase_context(&cpv);
                 let image = binary_image(binary_images.get(&cpv))
+                    .map(|binary| binary.image.clone())
                     .or_else(|| image_for(&cpv))
                     .unwrap_or_else(|| {
                         crate::executor::phase::BuildDirs::new(
@@ -9774,6 +9821,7 @@ impl Session {
                     oneshot,
                     request.options.noconfmem,
                     request.options.pkg_format.as_deref(),
+                    binary_image(binary_images.get(&cpv)).map(|binary| &binary.metadata),
                     merge_spawner,
                     command_runner,
                     report,
@@ -10287,6 +10335,7 @@ impl Session {
         oneshot: bool,
         noconfmem: bool,
         pkg_format: Option<&str>,
+        binary: Option<&crate::dbapi::PackageMetadata>,
         spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
         report: &mut MergeReport,
@@ -10342,6 +10391,7 @@ impl Session {
             oneshot || !requested_cps.contains(&cp),
             noconfmem,
             Some(&context.use_flags),
+            binary,
         )?;
         // dblink.mergeme, once it merged a symlink (vartree.py:5676-5691):
         //
