@@ -52,6 +52,11 @@ pub struct BinRepo {
     pub gpg_home: PathBuf,
     pub index_cache: PathBuf,
     pub fetch_command: Option<Vec<String>>,
+    /// Whether binrepos.conf sets this repository's own fetchcommand
+    /// (`repo.fetchcommand`). Without one, `_populate_remote_repo` reads an
+    /// http(s) index with `_urlopen` and `if_modified_since` (bintree.py:
+    /// 1542-1560), and FETCHCOMMAND only fetches the packages.
+    pub index_fetch_command: bool,
     pub resume_command: Option<Vec<String>>,
 }
 
@@ -445,8 +450,9 @@ pub fn load_binrepos(
         let sync_uri = normalize_uri(&sync_uri);
         uris.insert(sync_uri.clone());
         let index_cache = index_cache_path(eroot, &sync_uri);
-        let fetch_command = value("fetch-command")
-            .or_else(|| value("fetchcommand"))
+        let repo_fetch_command = value("fetch-command").or_else(|| value("fetchcommand"));
+        let index_fetch_command = repo_fetch_command.is_some();
+        let fetch_command = repo_fetch_command
             .or_else(|| configured_fetch_command(&sync_uri, variables))
             .map(|command| parse_fetch_command(&command))
             .transpose()?;
@@ -466,6 +472,7 @@ pub fn load_binrepos(
             gpg_home: gpg_home.clone(),
             index_cache,
             fetch_command,
+            index_fetch_command,
             resume_command,
         });
     }
@@ -516,6 +523,7 @@ pub fn load_binrepos(
                 gpg_home: gpg_home.clone(),
                 index_cache,
                 fetch_command,
+                index_fetch_command: false,
                 resume_command,
             });
         }
@@ -1641,7 +1649,9 @@ fn parse_bool(value: &str) -> bool {
 /// `urlparse`'s hostname (userinfo and port dropped, lowercased). Empty,
 /// `.` and `..` path components are left out so the cache stays below its
 /// directory.
-fn index_cache_path(eroot: &Path, uri: &str) -> PathBuf {
+/// `urlparse(uri).hostname` and `.path`: the host lowercased, without
+/// credentials, port or IPv6 brackets.
+fn uri_host_and_path(uri: &str) -> (String, &str) {
     let (host, path) = match uri.split_once("://") {
         Some((_, rest)) => rest.split_at(rest.find('/').unwrap_or(rest.len())),
         None => ("", uri),
@@ -1653,8 +1663,13 @@ fn index_cache_path(eroot: &Path, uri: &str) -> PathBuf {
             .map_or(bracketed, |(host, _)| host),
         None => host.split_once(':').map_or(host, |(host, _)| host),
     };
+    (host.to_ascii_lowercase(), path)
+}
+
+fn index_cache_path(eroot: &Path, uri: &str) -> PathBuf {
+    let (host, path) = uri_host_and_path(uri);
     let mut cache = eroot.join("var/cache/edb/binhost");
-    for component in std::iter::once(host.to_ascii_lowercase())
+    for component in std::iter::once(host)
         .chain(path.split('/').map(str::to_string))
         .filter(|component| !matches!(component.as_str(), "" | "." | ".."))
     {
@@ -1751,6 +1766,10 @@ enum IndexSource {
     /// The binhost was asked; the index is its answer or, when the cached
     /// copy is not older, the cached copy (bintree.py:1728-1732).
     Fetched,
+    /// As `Fetched`, but the binhost sent an index older than the cached
+    /// copy instead of answering the If-Modified-Since request with 304
+    /// (bintree.py:1567-1588).
+    FetchedOlder,
 }
 
 /// What bintree.populate read from one binhost (`_populate_remote_repo`):
@@ -1778,6 +1797,13 @@ pub fn populate_remote_index(repo: &BinRepo, pretend: bool) -> PopulatedRemoteIn
                     repo.name
                 ),
                 IndexSource::Fetched => String::new(),
+                IndexSource::FetchedOlder => format!(
+                    "[{}] WARNING: Service {} did not respect If-Modified-Since. \
+                     Consider asking the service operator to enable support for \
+                     If-Modified-Since or using another service.\n",
+                    repo.name,
+                    uri_host_and_path(&repo.sync_uri).0,
+                ),
             },
         },
         Err(err) => {
@@ -1835,7 +1861,15 @@ fn fetch_index(
     let up_to_date = |index| (index, IndexSource::Cached("up-to-date"));
     let fetched = |index| (index, IndexSource::Fetched);
 
-    let conditional_cache = cached.as_ref().map(|_| repo.index_cache.as_path());
+    // `local_timestamp`, the cached index's TIMESTAMP, is the
+    // If-Modified-Since of the request (bintree.py:1500, 1556-1560).
+    let local_timestamp = cached
+        .as_ref()
+        .and_then(|index| index.cache_metadata().ok())
+        .map(|metadata| metadata.timestamp);
+    let conditional = cached.as_ref().map(|_| Conditional {
+        if_modified_since: local_timestamp,
+    });
     let cached_validators = cached
         .as_ref()
         .map(|index| load_http_validators(repo, index))
@@ -1846,7 +1880,7 @@ fn fetch_index(
         &repo.sync_uri,
         "Packages.gz",
         MAX_COMPRESSED_INDEX_BYTES,
-        conditional_cache,
+        conditional,
         cached_validators.as_ref(),
     ) {
         Ok(IndexRead::NotModified {
@@ -1876,7 +1910,7 @@ fn fetch_index(
                 &repo.sync_uri,
                 "Packages",
                 MAX_INDEX_BYTES,
-                conditional_cache,
+                conditional,
                 cached_validators.as_ref(),
             )? {
                 IndexRead::NotModified {
@@ -1901,22 +1935,46 @@ fn fetch_index(
         }
         Err(err) => return Err(err),
     };
-    let mut index = PackagesIndex::parse(&String::from_utf8_lossy(&bytes))?;
-    validate_index(&index)?;
-    if let Some(cached) = cached {
-        let cached_timestamp = cached.cache_metadata()?.timestamp;
-        let remote_timestamp = index.cache_metadata()?.timestamp;
-        if cached_timestamp > remote_timestamp {
-            return Ok(fetched(cached));
+    let text = String::from_utf8_lossy(&bytes);
+    // rmt_idx.readHeader (bintree.py:1700-1733): the header alone decides
+    // whether the body is read. The remote time is the response's
+    // Last-Modified, else the header's TIMESTAMP (:1561-1566, 1702-1705); a
+    // cached index at least as new is kept.
+    let header = PackagesIndex::parse(index_header(&text))?;
+    validate_index(&header)?;
+    if let Some(cached) = cached
+        && let Some(local_timestamp) = local_timestamp
+    {
+        let last_modified = validator_update
+            .as_ref()
+            .and_then(|(_, validators)| validators.last_modified.as_deref())
+            .and_then(http_date_to_timestamp);
+        let remote_timestamp = match last_modified {
+            Some(remote) => remote,
+            None => header.cache_metadata()?.timestamp,
+        };
+        // The binhost did not answer If-Modified-Since with 304
+        // (bintree.py:1567-1588).
+        let source = if last_modified.is_some_and(|remote| remote < local_timestamp) {
+            IndexSource::FetchedOlder
+        } else {
+            IndexSource::Fetched
+        };
+        if local_timestamp > remote_timestamp {
+            return Ok((cached, source));
         }
-        if cached_timestamp == remote_timestamp {
-            if let Some((resource, validators)) = validator_update {
-                return refresh_revalidated_cache(repo, cached, &resource, &validators)
-                    .map(fetched);
-            }
-            return Ok(fetched(cached));
+        if local_timestamp == remote_timestamp {
+            let cached = match validator_update {
+                Some((resource, validators)) => {
+                    refresh_revalidated_cache(repo, cached, &resource, &validators)?
+                }
+                None => cached,
+            };
+            return Ok((cached, source));
         }
     }
+    let mut index = PackagesIndex::parse(&text)?;
+    validate_index(&index)?;
     index
         .header
         .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
@@ -2124,24 +2182,96 @@ fn valid_http_validator(value: &str) -> Option<String> {
     .then(|| value.to_string())
 }
 
+/// A request for an index the cache already holds.
+#[derive(Clone, Copy)]
+struct Conditional {
+    /// The cached index's TIMESTAMP, when it has one.
+    if_modified_since: Option<u64>,
+}
+
+/// The header stanza of a `Packages` index: the text up to its first
+/// blank line.
+fn index_header(text: &str) -> &str {
+    text.find("\n\n").map_or(text, |end| &text[..end])
+}
+
+const HTTP_DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+const HTTP_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `email.utils.formatdate(timestamp, usegmt=True)`: an RFC 1123 date.
+fn timestamp_to_http_date(timestamp: u64) -> String {
+    let days = (timestamp / 86_400) as i64;
+    let rest = timestamp % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
+        HTTP_DAYS[(days % 7) as usize],
+        HTTP_MONTHS[(month - 1) as usize],
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// `http_to_timestamp` (util/_urlopen.py:72-74) of an RFC 1123
+/// Last-Modified (`Wed, 09 Dec 2026 17:35:36 GMT`); `None` for another
+/// form.
+fn http_date_to_timestamp(date: &str) -> Option<u64> {
+    let mut fields = date.split_whitespace();
+    let _weekday = fields.next()?;
+    let day: i64 = fields.next()?.parse().ok()?;
+    let month = fields.next()?;
+    let month = HTTP_MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+    let year: i64 = fields.next()?.parse().ok()?;
+    let mut clock = fields.next()?.split(':').map(str::parse::<i64>);
+    let (hour, minute, second) = (
+        clock.next()?.ok()?,
+        clock.next()?.ok()?,
+        clock.next()?.ok()?,
+    );
+    if !matches!(fields.next(), Some("GMT" | "UTC" | "+0000")) || fields.next().is_some() {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+}
+
 fn read_index_uri(
     repo: &BinRepo,
     base_uri: &str,
     relative: &str,
     limit: u64,
-    conditional_cache: Option<&Path>,
+    conditional: Option<Conditional>,
     cached_validators: Option<&CachedHttpValidators>,
 ) -> Result<IndexRead, BinRepoError> {
-    if repo.fetch_command.is_none()
+    if !repo.index_fetch_command
         && (base_uri.starts_with("http://") || base_uri.starts_with("https://"))
     {
         let uri = joined_uri(base_uri, relative);
         let validators = cached_validators
             .filter(|cached| cached.resource == relative)
             .map(|cached| &cached.validators);
-        let response = curl_http(&uri, limit, None, validators, conditional_cache)?;
+        let if_modified_since = conditional.and_then(|conditional| conditional.if_modified_since);
+        let response = curl_http(&uri, limit, None, validators, if_modified_since)?;
         if response.status == Some(304) && response.process_status.success() {
-            if conditional_cache.is_none() {
+            if conditional.is_none() {
                 return Err(BinRepoError::DownloadFailed(format!(
                     "{} returned 304 without a cached index",
                     redact_url(&uri)
@@ -2644,7 +2774,7 @@ fn curl_http(
     limit: u64,
     offset: Option<u64>,
     validators: Option<&HttpValidators>,
-    time_condition: Option<&Path>,
+    if_modified_since: Option<u64>,
 ) -> Result<HttpResponse, BinRepoError> {
     const MAX_RESPONSE_METADATA: u64 = 256 * 1024;
     let limit_arg = limit.to_string();
@@ -2690,10 +2820,16 @@ fn curl_http(
     } else {
         false
     };
-    let time_condition_arg;
-    if let Some(path) = time_condition.filter(|path| !has_last_modified && path.is_file()) {
-        time_condition_arg = path.display().to_string();
-        command.args(["--time-cond", &time_condition_arg]);
+    // _urlopen.urlopen's If-Modified-Since: timestamp_to_http, the time
+    // TIMESTAMP_TOLERANCE (5) seconds after the cached TIMESTAMP
+    // (util/_urlopen.py:11-13, 48-49, 66-69).
+    let if_modified_since_header;
+    if let Some(timestamp) = if_modified_since.filter(|_| !has_last_modified) {
+        if_modified_since_header = format!(
+            "If-Modified-Since: {}",
+            timestamp_to_http_date(timestamp.saturating_add(5))
+        );
+        command.args(["--header", &if_modified_since_header]);
     }
     command
         .arg(url)

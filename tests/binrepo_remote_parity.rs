@@ -721,6 +721,82 @@ fn populate_ignores_a_cache_the_user_cannot_write() {
     server.join().unwrap();
 }
 
+/// `_populate_remote_repo` asks for the index with urlopen and
+/// `if_modified_since=local_timestamp`, which sends the time 5 seconds
+/// after the cached TIMESTAMP (util/_urlopen.py:11-13, 48-49, 66-69), also
+/// when make.conf sets FETCHCOMMAND: only a binrepos.conf fetchcommand
+/// takes the index (bintree.py:1542-1560). A 200 answer whose TIMESTAMP is
+/// not newer leaves the cached index in use, without a message
+/// (:1700-1733); a Last-Modified older than the cache gets the
+/// If-Modified-Since warning (:1561-1588).
+#[test]
+fn populate_asks_since_the_cached_timestamp_and_keeps_a_cache_as_new() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    for (last_modified, warned) in [
+        (None, false),
+        (Some("Sat, 09 Mar 2024 16:00:00 GMT"), false),
+        (Some("Sat, 09 Mar 2024 13:13:20 GMT"), true),
+    ] {
+        let remote = gzip(&packages_with_header(
+            "",
+            "app-misc/other-1.gpkg.tar",
+            b"newer package list",
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_text(&mut stream);
+            assert!(
+                request.starts_with("GET /binhost/Packages.gz "),
+                "{request}"
+            );
+            assert_eq!(
+                header(&request, "If-Modified-Since").as_deref(),
+                Some("Sat, 09 Mar 2024 16:00:05 GMT")
+            );
+            let headers: Vec<(&str, String)> = last_modified
+                .map(|date| ("Last-Modified", date.to_string()))
+                .into_iter()
+                .collect();
+            respond(&mut stream, 200, &remote, &headers);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let variables = HashMap::from([
+            (
+                "PORTAGE_BINHOST".to_string(),
+                format!("http://{address}/binhost"),
+            ),
+            (
+                "FETCHCOMMAND".to_string(),
+                "false \"${URI}\" \"${DISTDIR}/${FILE}\"".to_string(),
+            ),
+        ]);
+        let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+        write_file(
+            &repos[0].index_cache,
+            &packages("app-misc/hello-1.gpkg.tar", b"x"),
+        );
+
+        let populated = populate_remote_index(&repos[0], false);
+        server.join().unwrap();
+
+        let index = populated.index.unwrap();
+        assert_eq!(index.packages.len(), 1);
+        assert_eq!(index.packages[0].get("CPV"), Some("app-misc/hello-1"));
+        let warning = format!(
+            "[{}] WARNING: Service 127.0.0.1 did not respect If-Modified-Since. \
+             Consider asking the service operator to enable support for \
+             If-Modified-Since or using another service.\n",
+            repos[0].name
+        );
+        let expected = if warned { warning.as_str() } else { "" };
+        assert_eq!(populated.messages, expected);
+    }
+}
+
 fn running_as_root() -> bool {
     std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap()) == 0
 }
