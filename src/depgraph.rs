@@ -14993,6 +14993,9 @@ impl GraphBuilder<'_> {
         };
         let cp = slot_atom.cp();
         let available = self.similar_available(&cp, &slot_atom);
+        self.record_similar_available_walk(&slot_atom, &available, |cpv| {
+            crate::version::cpv_cmp(cpv, &package.cpv).is_ge()
+        });
         if available
             .iter()
             .any(|cpv| crate::version::cpv_cmp(cpv, &package.cpv).is_ge())
@@ -15007,9 +15010,39 @@ impl GraphBuilder<'_> {
         let Some(slot_atom) = self.slot_atom_of(package) else {
             return false;
         };
-        self.similar_available(&slot_atom.cp(), &slot_atom)
+        let available = self.similar_available(&slot_atom.cp(), &slot_atom);
+        let is_upgrade = |cpv: &str| crate::version::cpv_cmp(cpv, &package.cpv).is_gt();
+        self.record_similar_available_walk(&slot_atom, &available, is_upgrade);
+        available.iter().any(|cpv| is_upgrade(cpv))
+    }
+
+    /// The `aux_get`s of a loop over `_iter_similar_available(pkg, atom)`
+    /// that returns at the first package `stops_at` accepts, as
+    /// `_upgrade_available` and `_downgrade_probe` do (depgraph.py:2950-2973).
+    /// `_iter_match_pkgs_any` walks the porttree first (depgraph.py:
+    /// 7113-7123), and its `_iter_match_pkgs_atom` reads the metadata of each
+    /// cpv of the reversed `cp_list` the atom's version part matches, since
+    /// the slot is only known from it: every corrupt ebuild above the first
+    /// accepted ebuild runs its failing depend phase, all of them when no
+    /// ebuild is accepted. `available` is [`Self::similar_available`]'s list.
+    fn record_similar_available_walk(
+        &self,
+        atom: &Atom,
+        available: &[String],
+        stops_at: impl Fn(&str) -> bool,
+    ) {
+        let yields_ebuild = |cpv: &String| {
+            !self.is_binary_node(cpv)
+                || ebuild_metadata(self.resolver.available, cpv)
+                    .is_some_and(|ebuild| self.resolver.ebuild_copy_visible(cpv, ebuild))
+        };
+        let stop = available
             .iter()
-            .any(|cpv| crate::version::cpv_cmp(cpv, &package.cpv).is_gt())
+            .filter(|cpv| yields_ebuild(cpv))
+            .find(|cpv| stops_at(cpv));
+        self.resolver
+            .available
+            .record_reverse_cp_list_aux_gets(atom, stop.map(String::as_str));
     }
 
     /// The dependency strings of `package` reduced with its USE (the

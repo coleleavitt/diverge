@@ -564,3 +564,77 @@ fn an_unsatisfied_dependency_report_reads_every_version() {
         )
     );
 }
+
+/// `_slot_operator_trigger_reinstalls` probes whether consumer-1, built
+/// against `app-misc/lib:1/1=`, can use the new slot lib-2
+/// (`_slot_operator_update_probe(dep, new_child_slot=True)`). Its reverse
+/// dependency check asks `_upgrade_available` of lib-1's other parent,
+/// parent-3 (depgraph.py:2546, 2950-2959), which walks
+/// `_iter_similar_available(parent-3, app-misc/parent:0)` and finds no higher
+/// version: the reversed cp_list walk reads parent-2 and parent-1, so both
+/// depend phases run. Checked against emerge 3.0.83 on this tree.
+#[test]
+fn the_upgrade_check_of_a_slot_operator_probe_reads_the_lower_versions() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ARCH=\"x86\"\nACCEPT_KEYWORDS=\"x86\"\nPORTAGE_TMPDIR=\"{}\"\n",
+            root.join("var/tmp").display()
+        ),
+    );
+    let repo = root.join("var/repositories/test_repo");
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[test_repo]\nlocation = {}\n", repo.display()),
+    );
+    write(&repo.join("profiles/repo_name"), "test_repo\n");
+    let ebuild = |slot: &str, extra: &str| {
+        format!("EAPI=\"8\"\nDEPEND=\"\"\nSLOT=\"{slot}\"\nKEYWORDS=\"x86\"\nIUSE=\"\"\n{extra}")
+    };
+    let broken = ebuild("0", "die \"this ebuild is broken\"\n");
+    for (path, content) in [
+        ("lib/lib-1", ebuild("1", "")),
+        ("lib/lib-2", ebuild("2", "")),
+        (
+            "consumer/consumer-1",
+            ebuild("0", "RDEPEND=\"app-misc/lib:=\"\n"),
+        ),
+        ("parent/parent-1", broken.clone()),
+        ("parent/parent-2", broken),
+        (
+            "parent/parent-3",
+            ebuild("0", "RDEPEND=\"app-misc/lib:1\"\n"),
+        ),
+    ] {
+        write(&repo.join(format!("app-misc/{path}.ebuild")), &content);
+    }
+    for (cpv, slot, rdepend) in [
+        ("lib-1", "1", ""),
+        ("consumer-1", "0", "app-misc/lib:1/1="),
+        ("parent-3", "0", "app-misc/lib:1"),
+    ] {
+        let vdb = root.join("var/db/pkg/app-misc").join(cpv);
+        write(&vdb.join("SLOT"), &format!("{slot}\n"));
+        write(&vdb.join("EAPI"), "8\n");
+        write(&vdb.join("KEYWORDS"), "x86\n");
+        write(&vdb.join("repository"), "test_repo\n");
+        write(&vdb.join("RDEPEND"), &format!("{rdepend}\n"));
+    }
+    write(
+        &root.join("var/lib/portage/world"),
+        "app-misc/consumer\napp-misc/parent\n",
+    );
+
+    assert_eq!(
+        stderr(&dir, &["-p", "-uD", "@world"]),
+        reports(&[("parent-2", "test_repo"), ("parent-1", "test_repo")])
+    );
+    // Without --deep the installed packages' dependencies stay out of the
+    // graph, so there is no slot-operator dependency to probe.
+    assert_eq!(stderr(&dir, &["-p", "-u", "@world"]), "");
+}
