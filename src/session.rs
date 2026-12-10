@@ -7730,8 +7730,9 @@ impl Session {
     /// `is_valid_package_atom(x, allow_repo=True)`, or with
     /// `ignore_missing_eq` (`action in ("clean", "rage-clean", "unmerge")`)
     /// `is_valid_package_atom("=" + x)`; `dep_expand`'s
-    /// `AmbiguousPackageName` and a USE conditional abort. A path argument
-    /// (`os.sep` or `os.curdir + os.sep`) goes to the owner lookup, which is
+    /// `AmbiguousPackageName` and a USE conditional abort. An absolute path
+    /// argument (`x.startswith(os.sep)`) outside EROOT aborts with "does not
+    /// start with $EROOT."; one inside goes to the owner lookup, which is
     /// not ported (`Unported`). Anything else is tried as a wildcard atom
     /// (`Atom(x, allow_repo=True, allow_wildcard=True)`) standing for the
     /// installed cps it matches; one that does not parse aborts with "'x' is
@@ -7754,7 +7755,17 @@ impl Session {
                 argument.clone()
             } else if uninstall_dep_expands(argument, ignore_missing_eq) {
                 format!("={argument}")
-            } else if argument.starts_with('/') || argument.starts_with("./") {
+            } else if argument.starts_with('/') {
+                // `elif x.startswith(os.sep)` (actions.py:2822-2832): only an
+                // absolute path is an owner lookup ("./x" is no atom and
+                // falls through to "not a valid package atom"), and one
+                // outside EROOT (which ends in os.sep) aborts.
+                let eroot = format!("{}/", self.eroot.to_string_lossy().trim_end_matches('/'));
+                if !argument.starts_with(&eroot) {
+                    return UninstallArguments::Abort(format!(
+                        "!!! '{argument}' does not start with $EROOT.\n"
+                    ));
+                }
                 // Owner lookups (iter_owners) are not ported.
                 return UninstallArguments::Unported;
             } else {

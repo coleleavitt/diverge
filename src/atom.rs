@@ -413,6 +413,19 @@ impl Atom {
             return Err(AtomError::OperatorRequiresVersion);
         }
 
+        // A `*` in the category, package or version fails the strict atom
+        // regex, so Atom.__init__ matches it with _get_atom_wildcard_re
+        // (portage/dep/__init__.py:2031-2054), which has no USE-dep group
+        // (:339-373): `use_str = None`, and `cat/*[foo]` raises InvalidAtom.
+        let extended = category.contains('*')
+            || package.contains('*')
+            || version
+                .as_deref()
+                .is_some_and(|version| version.contains('*'));
+        if extended && use_deps.is_some() {
+            return Err(AtomError::InvalidUseDependency);
+        }
+
         Ok(Self {
             blocker,
             operator,

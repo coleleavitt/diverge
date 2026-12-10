@@ -1,0 +1,76 @@
+[
+  {
+    "thread": "T593",
+    "root_cause": "The port accepted wildcard removal arguments with USE deps (e.g. 'dev-libs/*[foo]'), though _get_atom_wildcard_re has none, and it sent every '/' or './' argument to an unported owner lookup, while action_uninstall only treats `x.startswith(os.sep)` as a path, aborts one outside EROOT, and rejects './x' as not a valid package atom.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {},
+        "dev-libs/b-1": {
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/b-1": {
+          "KEYWORDS": "x86",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pC",
+        "dev-libs/*[foo]"
+      ]
+    }
+  },
+  {
+    "thread": "T593",
+    "root_cause": "The port accepted wildcard removal arguments with USE deps (e.g. 'dev-libs/*[foo]'), though _get_atom_wildcard_re has none, and it sent every '/' or './' argument to an unported owner lookup, while action_uninstall only treats `x.startswith(os.sep)` as a path, aborts one outside EROOT, and rejects './x' as not a valid package atom.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pC",
+        "./foo"
+      ]
+    }
+  },
+  {
+    "thread": "T593",
+    "root_cause": "The port accepted wildcard removal arguments with USE deps (e.g. 'dev-libs/*[foo]'), though _get_atom_wildcard_re has none, and it sent every '/' or './' argument to an unported owner lookup, while action_uninstall only treats `x.startswith(os.sep)` as a path, aborts one outside EROOT, and rejects './x' as not a valid package atom.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {}
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/a"
+      ],
+      "args": [
+        "-pc",
+        "/usr/bin/foo"
+      ]
+    }
+  }
+]

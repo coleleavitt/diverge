@@ -39,6 +39,17 @@ fn weak_blocker_then_bang_invalid() {
 }
 
 #[test]
+fn wildcard_atoms_take_no_use_deps() {
+    // Atom.__init__ falls back to _get_atom_wildcard_re for a `*` in the
+    // category or package (portage/dep/__init__.py:2031-2054); that regex
+    // has no USE-dep group (:339-373), while the strict `=cpv*` glob keeps it.
+    assert_eq!(err("dev-libs/*[foo]"), AtomError::InvalidUseDependency);
+    assert_eq!(err("*/foo:0[bar]"), AtomError::InvalidUseDependency);
+    assert!(Atom::parse_with_options("dev-libs/*:0::gentoo", WILD).is_ok());
+    assert!(Atom::parse_with_options("=dev-libs/A-1.2*[foo]", WILD).is_ok());
+}
+
+#[test]
 fn nested_use_dep_brackets_invalid() {
     // `[a[b]]`-style nested brackets (atom.rs 336-337).
     assert_eq!(err("dev-libs/A[a[b]"), AtomError::InvalidUseDependency);

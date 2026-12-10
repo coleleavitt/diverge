@@ -346,6 +346,44 @@ fn a_wildcard_argument_stands_for_the_installed_cps_it_matches() {
 }
 
 #[test]
+fn a_wildcard_argument_with_use_deps_is_not_a_valid_atom() {
+    // action_uninstall's `"*" in x` branch parses
+    // `Atom(x, allow_repo=True, allow_wildcard=True)` (actions.py:2837-2849);
+    // _get_atom_wildcard_re has no USE-dep group
+    // (portage/dep/__init__.py:339-373), so InvalidAtom aborts the run.
+    let (stdout, stderr, failed) = run(&["--pretend", "--unmerge", "x11-*/qq[gif]"]);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "!!! 'x11-*/qq[gif]' is not a valid package atom.\n\
+         !!! Please check ebuild(5) for full details.\n"
+    );
+    assert!(failed);
+}
+
+#[test]
+fn only_an_absolute_path_is_an_owner_lookup() {
+    // action_uninstall (actions.py:2822-2832): `elif x.startswith(os.sep)`
+    // aborts for a path outside EROOT; "./x" is no path there and fails as
+    // "not a valid package atom" (:2875-2884).
+    let (stdout, stderr, failed) = run(&["--pretend", "--unmerge", "./qq"]);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "!!! './qq' is not a valid package atom.\n\
+         !!! Please check ebuild(5) for full details.\n"
+    );
+    assert!(failed);
+    let (stdout, stderr, failed) = run(&["--pretend", "--depclean", "/nonexistent/usr/bin/qq"]);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "!!! '/nonexistent/usr/bin/qq' does not start with $EROOT.\n"
+    );
+    assert!(failed);
+}
+
+#[test]
 fn sets_that_do_not_support_unmerge_are_refused() {
     // actions.py expand_set_arguments: "world"/"system" become sets, and a
     // set whose supportsOperation("unmerge") is false is refused for every
