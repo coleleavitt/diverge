@@ -110,12 +110,7 @@ impl Session {
                 return None;
             }
             if set == "installed" {
-                let warning = "The @installed set is not recommended when updating packages \
-                               because it will often introduce unsolved blocker conflicts. \
-                               Please refer to bug #387059 for details.";
-                for line in python_textwrap(warning, 57) {
-                    stderr.push_str(&format!(" * {line}\n"));
-                }
+                stderr.push_str(&installed_set_warning());
             }
             stderr.push_str(&format!(
                 "{program}: the given set '{set}' does not support unmerge operations\n"

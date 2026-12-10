@@ -3894,12 +3894,9 @@ impl Session {
     /// (its dependencies are traversed and can cause blockers, slot
     /// conflicts and backtracking), so an atom whose matching ebuilds all
     /// exist but are masked stays a target as well, as it did before this
-    /// report was added. Known gap: emerge keeps the installed package in
-    /// the graph also when no ebuild exists at all, but this port drops such
-    /// a target, because keeping it would turn a built `:slot/sub=` dep the
-    /// port cannot satisfy into a failure where emerge skips the rebuild
-    /// with its "updates/rebuilds have been skipped due to a dependency
-    /// conflict" warning, which the port does not model yet.
+    /// report was added. The same holds when no ebuild exists at all but an
+    /// installed package matches (depgraph.py:5541-5575); only an atom
+    /// nothing matches is dropped (:5581, :5618-5619).
     fn resolution_targets(
         &self,
         request: &EmergeRequest,
@@ -3948,7 +3945,14 @@ impl Session {
                 if !has_visible && !usepkgonly_installed {
                     let world_file_entry = self.is_world_file_target(request, &target);
                     resolution.push_missing(&target, world_file_entry);
-                    if !atom.is_some_and(|atom| !available.match_atom(&atom).is_empty()) {
+                    // depgraph.py:5561-5575 appends the atom to
+                    // _missing_args and still adds the installed pkg
+                    // _select_package returned; only `if not pkg:`
+                    // (:5581, :5618-5619) `continue`s before the graph.
+                    if !atom.is_some_and(|atom| {
+                        !available.match_atom(&atom).is_empty()
+                            || !self.installed.match_atom(&atom).is_empty()
+                    }) {
                         continue;
                     }
                 }
@@ -4145,14 +4149,17 @@ impl Session {
                 Ok(null_atom.replacen("null/", "virtual/", 1))
             }
             [] => Ok(null_atom),
-            _ => Err(ResolveFailure::Unsatisfied(format!(
-                "ambiguous package name {target}: {}",
-                expanded
+            // depgraph.py:5332-5341; ambiguous_package_name lists
+            // `sorted({portage.dep_getkey(atom) for atom in atoms})`.
+            _ => Err(ResolveFailure::AmbiguousPackageName {
+                arg: target.to_string(),
+                cps: expanded
                     .iter()
-                    .map(|(_, atom)| atom.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))),
+                    .map(|(category, _)| format!("{category}/{atom_pn}"))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            }),
         }
     }
 
@@ -4321,6 +4328,10 @@ impl Session {
             crate::depgraph::UseChanges,
         ),
     ) -> (String, String, bool) {
+        if let Some(ResolveFailure::AmbiguousPackageName { arg, cps }) = &resolved.outcome.error {
+            let (stdout, stderr) = self.ambiguous_package_name_streams(request, arg, cps);
+            return (stdout, stderr, true);
+        }
         if !use_changes.is_empty() {
             let stats = ResolutionStats {
                 elapsed: started.elapsed(),
@@ -7214,9 +7225,25 @@ impl Session {
         &self,
         request: &EmergeRequest,
     ) -> (String, String, Option<i32>) {
-        if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
+        if let Some((stdout, stderr, status)) = self.run_action_prechecks(request) {
             return (stdout, stderr, Some(status));
         }
+        self.dispatch_checked_streams_status(request)
+    }
+
+    /// run_action's checks that end emerge before any action runs, in
+    /// source order (actions.py:4129-4198, :4378-4384): what they write to
+    /// stdout and stderr and the exit status, or `None` to go on.
+    pub fn run_action_prechecks(&self, request: &EmergeRequest) -> Option<(String, String, i32)> {
+        run_action_prechecks(request, || self.configured_set_names())
+    }
+
+    /// [`Self::dispatch_streams_status`] once [`Self::run_action_prechecks`]
+    /// passed.
+    pub fn dispatch_checked_streams_status(
+        &self,
+        request: &EmergeRequest,
+    ) -> (String, String, Option<i32>) {
         let populate_warnings = self.run_action_populate_bintree(request);
         let (stdout, stderr, status) = self.dispatch_after_prechecks(request);
         (stdout, format!("{populate_warnings}{stderr}"), status)
@@ -7644,9 +7671,8 @@ impl Session {
                     unsupported.join(", ")
                 )
             }
-        } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
-            ask_requires_terminal()
         } else if request.options.ask.is_yes() {
+            // run_action_prechecks already refused --ask without a terminal.
             let unsupported = self.unsupported_merge_options(request, true);
             if !unsupported.is_empty() {
                 return (
@@ -7694,9 +7720,7 @@ impl Session {
                     | EmergeAction::RageClean
             )
         {
-            if !std::io::stdin().is_terminal() {
-                return ask_requires_terminal();
-            }
+            // run_action_prechecks already refused --ask without a terminal.
             match ask_user_to_continue(request) {
                 Ok(true) => {}
                 Ok(false) => return "\nQuitting.\n".to_string(),
@@ -11371,7 +11395,16 @@ impl Session {
     /// `emerge --list-sets` (_emerge/actions.py:4111-4115): the names of
     /// `root_config.sets`, which is `setconfig.getSets()`, sorted.
     pub fn list_sets(&self) -> String {
-        let names = crate::sets_conf::set_names(&crate::sets_conf::SetConfigInputs {
+        self.configured_set_names()
+            .into_iter()
+            .map(|name| format!("{name}\n"))
+            .collect()
+    }
+
+    /// The names of `setconfig.getSets()` (`root_config.sets`), in
+    /// `sorted()` order.
+    fn configured_set_names(&self) -> std::collections::BTreeSet<String> {
+        crate::sets_conf::set_names(&crate::sets_conf::SetConfigInputs {
             config_root: &self.config_root,
             eprefix: &self.eprefix,
             eroot: &self.eroot,
@@ -11381,8 +11414,7 @@ impl Session {
                 .map(|repo| (repo.name.clone(), repo.location.clone()))
                 .collect(),
             installed: &self.installed,
-        });
-        names.into_iter().map(|name| format!("{name}\n")).collect()
+        })
     }
 
     /// Port of a minimal `emerge --info`: key configuration variables.
@@ -12270,11 +12302,14 @@ fn resume_unexpected_arguments(request: &EmergeRequest) -> String {
 /// --fetch-all-uri, --skipfirst, and the --ask terminal check, which --pretend
 /// disables by popping --ask) cannot fail a --pretend run.
 ///
-/// Known gap: `expand_set_arguments` (its "There are no sets to satisfy"
-/// error and "no targets left after set expansion") is not ported here; the
-/// port's set configuration does not yet list Portage's configured sets, so
-/// unknown or empty sets are still reported later by the action itself.
-fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)> {
+/// Of `expand_set_arguments` (actions.py:3722-3851), the unknown-set return
+/// (:3785-3790, see [`missing_set_argument`]) runs here, in its place between
+/// the --resume and --tree checks; `set_names` is `setconfig.getSets()`'s
+/// names, read only when an argument names a set.
+fn run_action_prechecks(
+    request: &EmergeRequest,
+    set_names: impl FnOnce() -> std::collections::BTreeSet<String>,
+) -> Option<(String, String, i32)> {
     if matches!(
         request.action,
         EmergeAction::Version
@@ -12289,6 +12324,24 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
     if request.action == EmergeAction::Merge && is_resume_with_arguments(request) {
         return Some((String::new(), resume_unexpected_arguments(request), 1));
     }
+    // "only expand sets for actions taking package arguments"
+    // (actions.py:4140-4156).
+    if matches!(
+        request.action,
+        EmergeAction::Clean
+            | EmergeAction::Config
+            | EmergeAction::Depclean
+            | EmergeAction::Info
+            | EmergeAction::Prune
+            | EmergeAction::Unmerge
+            | EmergeAction::RageClean
+            | EmergeAction::Merge
+    ) {
+        let do_not_expand = request.action == EmergeAction::Merge;
+        if let Some(stderr) = missing_set_argument(&request.raw_args, set_names, do_not_expand) {
+            return Some((String::new(), stderr, 1));
+        }
+    }
     if options.tree && options.columns {
         return Some((
             "emerge: can't specify both of \"--tree\" and \"--columns\".\n".to_string(),
@@ -12300,6 +12353,15 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
         return Some((
             String::new(),
             "emerge: can't specify both of \"--emptytree\" and \"--noreplace\".\n".to_string(),
+            1,
+        ));
+    }
+    // "Allow -p to remove --ask" and "forbid --ask when not in a terminal"
+    // (actions.py:4188-4198): portage.writemsg, so stderr, and return 1.
+    if ask_without_terminal(options, std::io::stdin().is_terminal()) {
+        return Some((
+            String::new(),
+            "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string(),
             1,
         ));
     }
@@ -12320,6 +12382,93 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
             ),
             1,
         ));
+    }
+    None
+}
+
+/// The ewarn `expand_set_arguments` writes for an `@installed` argument
+/// (actions.py:3791-3800: EOutput.ewarn, one " * " line per textwrap(msg, 57)
+/// line, on stderr).
+pub(crate) fn installed_set_warning() -> String {
+    let warning = "The @installed set is not recommended when updating packages \
+                   because it will often introduce unsolved blocker conflicts. \
+                   Please refer to bug #387059 for details.";
+    python_textwrap(warning, 57)
+        .into_iter()
+        .map(|line| format!(" * {line}\n"))
+        .collect()
+}
+
+/// `expand_set_arguments`' return on an argument naming no configured set
+/// (actions.py:3785-3790): the stderr it writes, or `None` when every set
+/// argument exists (or the walk reaches what this does not model).
+///
+/// Bare "system"/"world" become `@system`/`@world` (:3734-3739). Walking the
+/// arguments in order, an `@installed` argument first ewarns
+/// ([`installed_set_warning`], :3791-3800); for the merge action
+/// (`do_not_expand = myaction is None`, :3732) the walk then continues
+/// (:3803-3808), and an unknown set writes `display_missing_pkg_set`
+/// (:3224-3236: the error line, a blank line, `"    <name>"` for each of
+/// `sorted(root_config.sets)`, a blank line; writemsg_level, so stderr) and
+/// returns status 1. Not modelled here, so this returns `None` and leaves the
+/// arguments to the actions: a set configuration missing a required set
+/// (ensure_required_sets' fallback), an argument with a `{...}` part, which
+/// `setconfig.update(namepart, options)` (:3753-3771) turns into a new
+/// sets.conf section, and for the other actions a known set reached first,
+/// whose `getSetAtoms` messages (:3810-3848: nested missing sets, unmerge
+/// support, "is an empty set") come before a later argument's error.
+fn missing_set_argument(
+    raw_args: &[String],
+    set_names: impl FnOnce() -> std::collections::BTreeSet<String>,
+    do_not_expand: bool,
+) -> Option<String> {
+    let set_arguments: Vec<&str> = raw_args
+        .iter()
+        .filter_map(|argument| match argument.as_str() {
+            "system" | "world" => Some(argument.as_str()),
+            other => other.strip_prefix('@'),
+        })
+        .collect();
+    if set_arguments.is_empty() {
+        return None;
+    }
+    // ARG_START/ARG_END (:3744-3756): `start > 0 and start < end`.
+    if set_arguments.iter().any(|set| {
+        matches!((set.find('{'), set.find('}')), (Some(start), Some(end)) if start > 0 && start < end)
+    }) {
+        return None;
+    }
+    let names = set_names();
+    // ensure_required_sets (actions.py:4127, :3711-3719) runs before this:
+    // with "selected", "system" or "world" missing it writes
+    // missing_sets_warning and setconfig_fallback adds the default sets,
+    // which this does not model.
+    if !["selected", "system", "world"]
+        .iter()
+        .all(|required| names.contains(*required))
+    {
+        return None;
+    }
+    let mut stderr = String::new();
+    for set in set_arguments {
+        if !names.contains(set) {
+            stderr.push_str(&format!(
+                "{}: There are no sets to satisfy '{set}'. The following sets exist:\n\n",
+                crate::cli::program_name()
+            ));
+            // A BTreeSet iterates in the byte order `sorted()` gives str.
+            for name in &names {
+                stderr.push_str(&format!("    {name}\n"));
+            }
+            stderr.push('\n');
+            return Some(stderr);
+        }
+        if set == "installed" {
+            stderr.push_str(&installed_set_warning());
+        }
+        if !do_not_expand {
+            return None;
+        }
     }
     None
 }
@@ -12354,8 +12503,10 @@ fn nothing_to_resume() -> String {
     "emerge: It seems we have nothing to resume...\n".to_string()
 }
 
-fn ask_requires_terminal() -> String {
-    "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string()
+/// run_action's `--ask` gate (actions.py:4188-4198): --pretend removes
+/// --ask, and a remaining --ask with stdin not a tty aborts.
+fn ask_without_terminal(options: &EmergeOptions, stdin_is_terminal: bool) -> bool {
+    options.ask.is_yes() && !options.pretend && !stdin_is_terminal
 }
 
 /// A failed package with where it failed and its build log; the first
@@ -13881,7 +14032,7 @@ pub(crate) const DEPCLEAN_DEP_KEYS: [&str; 5] =
 /// Whether emerge shows the "Calculating dependencies" spinner and its
 /// timing line (depgraph.py `_spinner_start`: not with --quiet or
 /// --nodeps).
-fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
+pub(crate) fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
     !options.quiet.is_yes() && !options.nodeps
 }
 
@@ -13907,6 +14058,36 @@ fn merge_list_displayed_before_merge(options: &EmergeOptions) -> bool {
 /// `_start_resolution_display` and `_show_resolution_report`;
 /// stdout_spinner's STATIC mode, which a non-tty stdout gets).
 fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
+    let options = &request.options;
+    let mut out = resolution_notice_start(request);
+    if options.quiet.is_yes() {
+        return out;
+    }
+    if shows_dependency_spinner(options) {
+        let max_retries = options.backtrack.unwrap_or(20);
+        out.push_str(" done!\n");
+        if stats.resume {
+            out.push_str(&format!(
+                "Dependency resolution took {:.2} s.\n\n",
+                stats.elapsed.as_secs_f64()
+            ));
+        } else {
+            out.push_str(&format!(
+                "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
+                stats.elapsed.as_secs_f64(),
+                stats.backtracked,
+            ));
+        }
+    }
+    out
+}
+
+/// What emerge writes to stdout once the dependency calculation starts:
+/// the header of `_start_resolution_display` (depgraph.py:12216-12245) and
+/// the spinner's `begin_notice` in STATIC mode, `"Calculating dependencies
+/// ..."` (stdout_spinner.py:105-111), which `end_notice` completes with
+/// `" done!\n"` (:126-134) or `interrupt_notice` with `"\n"` (:141-150).
+pub(crate) fn resolution_notice_start(request: &EmergeRequest) -> String {
     let options = &request.options;
     let mut out = String::new();
     if options.quiet.is_yes() {
@@ -13934,20 +14115,7 @@ fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> Strin
         ));
     }
     if shows_dependency_spinner(options) {
-        let max_retries = options.backtrack.unwrap_or(20);
-        out.push_str("Calculating dependencies ... done!\n");
-        if stats.resume {
-            out.push_str(&format!(
-                "Dependency resolution took {:.2} s.\n\n",
-                stats.elapsed.as_secs_f64()
-            ));
-        } else {
-            out.push_str(&format!(
-                "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
-                stats.elapsed.as_secs_f64(),
-                stats.backtracked,
-            ));
-        }
+        out.push_str("Calculating dependencies ...");
     }
     out
 }
