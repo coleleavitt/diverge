@@ -400,5 +400,101 @@
         "dev-libs/top"
       ]
     }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "When a package selected with an autounmask USE change (lib-1 +foo for lib[foo]) shared a slot with another version (lib-2, pulled by a plain `lib`), the port kept both: its pin rerun standing for _solve_non_slot_operator_slot_conflicts was gated on need_config_change (no recorded USE change), and its conflict matching used the package's own USE instead of _pkg_use_enabled, while Portage solves the conflict in-run with the changed USE and lists one version.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        },
+        "dev-libs/lib-2": {
+          "EAPI": "5",
+          "IUSE": "bar"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/c",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "When a package selected with an autounmask USE change (lib-1 +foo for lib[foo]) shared a slot with another version (lib-2, pulled by a plain `lib`), the port kept both: its pin rerun standing for _solve_non_slot_operator_slot_conflicts was gated on need_config_change (no recorded USE change), and its conflict matching used the package's own USE instead of _pkg_use_enabled, while Portage solves the conflict in-run with the changed USE and lists one version.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        },
+        "dev-libs/lib-2": {
+          "EAPI": "5",
+          "IUSE": "bar"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/a",
+        "dev-libs/c"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "When a package selected with an autounmask USE change (lib-1 +foo for lib[foo]) shared a slot with another version (lib-2, pulled by a plain `lib`), the port kept both: its pin rerun standing for _solve_non_slot_operator_slot_conflicts was gated on need_config_change (no recorded USE change), and its conflict matching used the package's own USE instead of _pkg_use_enabled, while Portage solves the conflict in-run with the changed USE and lists one version.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "5",
+          "RDEPEND": "<dev-libs/lib-2[foo]"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        },
+        "dev-libs/lib-2": {
+          "EAPI": "5",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/a",
+        "dev-libs/c"
+      ]
+    }
   }
 ]
