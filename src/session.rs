@@ -6081,7 +6081,6 @@ impl Session {
                         cpv.to_string(),
                         crate::session_phase_env::PackageSources {
                             src_uri: src_uri.clone(),
-                            iuse: metadata.iuse.clone(),
                             eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
                         },
                     ))

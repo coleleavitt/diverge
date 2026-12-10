@@ -349,7 +349,6 @@ pub(crate) struct SessionPhaseEnvironment {
 #[derive(Clone, Debug)]
 pub(crate) struct PackageSources {
     pub(crate) src_uri: String,
-    pub(crate) iuse: Vec<String>,
     pub(crate) eapi: String,
 }
 
@@ -396,7 +395,6 @@ impl SessionPhaseEnvironment {
                     crate::session_fetch::distfile_names(
                         &sources.src_uri,
                         &enabled_use,
-                        &sources.iuse,
                         &sources.eapi,
                     )
                 });
@@ -714,7 +712,6 @@ mod tests {
                     src_uri: "http://h/a.tgz http://h/b.tgz http://m/a.tgz -> c.tgz \
                               doc? ( http://h/d.tgz )"
                         .to_string(),
-                    iuse: vec!["doc".to_string()],
                     eapi: "8".to_string(),
                 },
             )]),
