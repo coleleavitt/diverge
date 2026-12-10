@@ -1081,5 +1081,56 @@
         "dev-libs/e"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "With --with-test-deps, the port bound the conditional USE deps of atoms in an argument's test reduction (e.g. `test? ( b[!test?] )`, `b[test?]`) with the package's USE without `test`, while Portage's use_reduce for the test string (depgraph.py:4334-4342, uselist=use_enabled | {\"test\"}, token_class=Atom) evaluates them with test enabled (portage/dep/__init__.py:984-985), so the port asked for USE changes Portage doesn't need (resolve failed where emerge succeeds) and missed ones it does.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/b[!test?] )"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "+test"
+        }
+      },
+      "installed": {},
+      "args": [
+        "--with-test-deps",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "With --with-test-deps, the port bound the conditional USE deps of atoms in an argument's test reduction (e.g. `test? ( b[!test?] )`, `b[test?]`) with the package's USE without `test`, while Portage's use_reduce for the test string (depgraph.py:4334-4342, uselist=use_enabled | {\"test\"}, token_class=Atom) evaluates them with test enabled (portage/dep/__init__.py:984-985), so the port asked for USE changes Portage doesn't need (resolve failed where emerge succeeds) and missed ones it does.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "IUSE": "test",
+          "DEPEND": "test? ( dev-libs/b[test?] )",
+          "RDEPEND": "dev-libs/c[test?]"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "5",
+          "IUSE": "test"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "5",
+          "IUSE": "test"
+        }
+      },
+      "installed": {},
+      "args": [
+        "--with-test-deps",
+        "dev-libs/a"
+      ]
+    }
   }
 ]

@@ -134,6 +134,68 @@ fn a_test_dependency_cycle_merges_the_parent_first() {
     );
 }
 
+/// The test string's use_reduce takes `uselist=use_enabled | {"test"}`
+/// (depgraph.py:4334-4342) with token_class=Atom, which evaluates each
+/// atom's conditional USE deps with that uselist
+/// (portage/dep/__init__.py:984-985), while the plain string keeps
+/// `use_enabled`. So inside `test? ( )` `B[test?]` needs B[test] (an
+/// autounmask USE change, the run fails), while the plain string's
+/// `C[test?]` needs nothing.
+#[test]
+fn a_test_strings_conditional_use_deps_see_test_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let resolve = |a_deps: &[(&str, &str)]| {
+        let session = session(
+            root.path(),
+            &[
+                ("dev-libs/A-1", package("amd64", &["test"], a_deps)),
+                ("dev-libs/B-1", package("amd64", &["test"], &[])),
+                ("dev-libs/C-1", package("amd64", &["test"], &[])),
+            ],
+            &[],
+        );
+        session.resolve_with_autounmask_state(
+            &diverge::parse(["--with-test-deps", "dev-libs/A"]).unwrap(),
+        )
+    };
+    // `B[test?]` in the test string: B[test].
+    let outcome = resolve(&[
+        ("DEPEND", "test? ( dev-libs/B[test?] )"),
+        ("RDEPEND", "dev-libs/C[test?]"),
+    ]);
+    assert!(!outcome.outcome.is_success(), "{outcome:?}");
+    assert!(
+        format!("{:?}", outcome.use_changes).contains("dev-libs/B-1"),
+        "{outcome:?}"
+    );
+    assert!(
+        !format!("{:?}", outcome.use_changes).contains("dev-libs/C-1"),
+        "{outcome:?}"
+    );
+    // Without the test reduction (no --with-test-deps) the same deps
+    // resolve: `test?` is off and nothing needs B[test].
+    let session = session(
+        root.path(),
+        &[
+            (
+                "dev-libs/A-1",
+                package(
+                    "amd64",
+                    &["test"],
+                    &[
+                        ("DEPEND", "test? ( dev-libs/B[test?] )"),
+                        ("RDEPEND", "dev-libs/C[test?]"),
+                    ],
+                ),
+            ),
+            ("dev-libs/C-1", package("amd64", &["test"], &[])),
+        ],
+        &[],
+    );
+    let outcome = session.resolve(&diverge::parse(["dev-libs/A"]).unwrap());
+    assert!(outcome.is_success(), "{outcome:?}");
+}
+
 /// The test string is added before the key's plain string and is complete
 /// on its own, so `_add_dep` puts its ~arch package in the graph (recording
 /// `_needed_unstable_keywords`) before the plain string's missing atom ends

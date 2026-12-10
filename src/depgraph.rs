@@ -13055,6 +13055,14 @@ impl GraphBuilder<'_> {
             subset: Some(&test_subset),
             ..UseReduceOptions::default()
         };
+        // The test string's use_reduce (depgraph.py:4334-4342) takes
+        // `uselist=use_enabled | {"test"}` and token_class=Atom, so it also
+        // evaluates each atom's conditional USE deps (`flag?`, `!flag?`,
+        // `flag=`) with test enabled (`token.evaluate_conditionals(uselist)`,
+        // portage/dep/__init__.py:984-985); dep_check leaves the evaluated
+        // atoms alone.
+        let mut test_selected_use = selected_use.clone();
+        test_selected_use.extend(test_subset.iter().map(|flag| flag.to_string()));
         for key in &self.resolver.params.dep_keys {
             let Some(kind) = DependencyKind::from_key(key) else {
                 continue;
@@ -13082,13 +13090,17 @@ impl GraphBuilder<'_> {
             // `_add_pkg_deps` adds the test string (when with_test_deps) and
             // then the plain string, each through its own
             // `_add_pkg_dep_string` (depgraph.py:4328-4418).
-            let test_pass = include_test_deps.then_some((true, &test_options));
-            for (test, reduce_options) in test_pass.into_iter().chain([(false, &options)]) {
+            let test_pass = include_test_deps.then_some((true, &test_options, &test_selected_use));
+            for (test, reduce_options, string_use) in
+                test_pass
+                    .into_iter()
+                    .chain([(false, &options, selected_use)])
+            {
                 self.collect_string_parts(
                     dep_str,
                     DepString { kind, test },
                     reduce_options,
-                    selected_use,
+                    string_use,
                     &mut atoms,
                     &mut disjunctions,
                     &mut group_count,
@@ -13101,7 +13113,9 @@ impl GraphBuilder<'_> {
     /// One dependency string of `compute_dependency_parts`: `dep_str`
     /// reduced with `reduce_options`, its plain atoms appended to `atoms` and
     /// its `|| ( )` groups, when it has any, to `disjunctions` as one
-    /// `StringDisjunctions` numbered from `group_count`.
+    /// `StringDisjunctions` numbered from `group_count`. `selected_use` is
+    /// the `uselist` of that reduction, which binds the atoms' conditional
+    /// USE deps.
     #[allow(clippy::too_many_arguments)]
     fn collect_string_parts(
         &self,
