@@ -1891,7 +1891,12 @@ fn fetch_index(
     let up_to_date = |index| (index, IndexSource::Cached("up-to-date"));
     let fetched = |index| (index, IndexSource::Fetched);
 
-    let conditional_cache = cached.as_ref().map(|_| repo.index_cache.as_path());
+    // `_urlopen(url, if_modified_since=local_timestamp)` (bintree.py:1556-1561):
+    // the cached index's TIMESTAMP.
+    let if_modified_since = cached
+        .as_ref()
+        .map(|index| index.cache_metadata().map(|metadata| metadata.timestamp))
+        .transpose()?;
     let cached_validators = cached
         .as_ref()
         .map(|index| load_http_validators(repo, index))
@@ -1902,7 +1907,7 @@ fn fetch_index(
         &repo.sync_uri,
         "Packages.gz",
         MAX_COMPRESSED_INDEX_BYTES,
-        conditional_cache,
+        if_modified_since,
         cached_validators.as_ref(),
     ) {
         Ok(IndexRead::NotModified {
@@ -1932,7 +1937,7 @@ fn fetch_index(
                 &repo.sync_uri,
                 "Packages",
                 MAX_INDEX_BYTES,
-                conditional_cache,
+                if_modified_since,
                 cached_validators.as_ref(),
             )? {
                 IndexRead::NotModified {
@@ -2185,7 +2190,7 @@ fn read_index_uri(
     base_uri: &str,
     relative: &str,
     limit: u64,
-    conditional_cache: Option<&Path>,
+    if_modified_since: Option<u64>,
     cached_validators: Option<&CachedHttpValidators>,
 ) -> Result<IndexRead, BinRepoError> {
     if repo.index_fetch_command.is_none()
@@ -2195,9 +2200,9 @@ fn read_index_uri(
         let validators = cached_validators
             .filter(|cached| cached.resource == relative)
             .map(|cached| &cached.validators);
-        let response = curl_http(&uri, limit, None, validators, conditional_cache)?;
+        let response = curl_http(&uri, limit, None, validators, if_modified_since)?;
         if response.status == Some(304) && response.process_status.success() {
-            if conditional_cache.is_none() {
+            if if_modified_since.is_none() {
                 return Err(BinRepoError::DownloadFailed(format!(
                     "{} returned 304 without a cached index",
                     redact_url(&uri)
@@ -2681,6 +2686,39 @@ fn set_modified_time(path: &Path, timestamp: u64) -> Result<(), BinRepoError> {
         .map_err(|err| BinRepoError::Io(format!("{}: {err}", path.display())))
 }
 
+/// util/_urlopen.py timestamp_to_http: the time TIMESTAMP_TOLERANCE (5)
+/// seconds after `timestamp`, "to account for the difference between
+/// TIMESTAMP of the index' contents and the file-'mtime'", as an HTTP date
+/// (`formatdate(usegmt=True)`).
+fn timestamp_to_http(timestamp: u64) -> String {
+    const TIMESTAMP_TOLERANCE: u64 = 5;
+    let seconds = timestamp + TIMESTAMP_TOLERANCE;
+    let days = seconds / 86_400;
+    let time = seconds % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[(days % 7) as usize],
+        MONTHS[(month - 1) as usize],
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
+
 fn download_http(url: &str, limit: u64) -> Result<Vec<u8>, BinRepoError> {
     let response = curl_http(url, limit, None, None, None)?;
     validate_http_response(url, &response)?;
@@ -2700,7 +2738,7 @@ fn curl_http(
     limit: u64,
     offset: Option<u64>,
     validators: Option<&HttpValidators>,
-    time_condition: Option<&Path>,
+    if_modified_since: Option<u64>,
 ) -> Result<HttpResponse, BinRepoError> {
     const MAX_RESPONSE_METADATA: u64 = 256 * 1024;
     let limit_arg = limit.to_string();
@@ -2746,10 +2784,10 @@ fn curl_http(
     } else {
         false
     };
-    let time_condition_arg;
-    if let Some(path) = time_condition.filter(|path| !has_last_modified && path.is_file()) {
-        time_condition_arg = path.display().to_string();
-        command.args(["--time-cond", &time_condition_arg]);
+    let if_modified_since_header;
+    if let Some(timestamp) = if_modified_since.filter(|_| !has_last_modified) {
+        if_modified_since_header = format!("If-Modified-Since: {}", timestamp_to_http(timestamp));
+        command.args(["--header", &if_modified_since_header]);
     }
     command
         .arg(url)
@@ -3239,4 +3277,23 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BinRepoError> {
         "could not allocate temporary file beside {}",
         path.display()
     )))
+}
+
+#[cfg(test)]
+mod timestamp_to_http_tests {
+    use super::timestamp_to_http;
+
+    // util/_urlopen.py timestamp_to_http: TIMESTAMP + 5 s, formatdate(usegmt=True).
+    #[test]
+    fn index_timestamps_become_http_dates_five_seconds_later() {
+        assert_eq!(timestamp_to_http(0), "Thu, 01 Jan 1970 00:00:05 GMT");
+        assert_eq!(
+            timestamp_to_http(1_796_837_736),
+            "Wed, 09 Dec 2026 17:35:41 GMT"
+        );
+        assert_eq!(
+            timestamp_to_http(951_782_395),
+            "Tue, 29 Feb 2000 00:00:00 GMT"
+        );
+    }
 }
