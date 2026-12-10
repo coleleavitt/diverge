@@ -1,0 +1,151 @@
+[
+  {
+    "thread": "T821",
+    "root_cause": "For a `:=` dependency beyond the update depth whose installed match --newuse rejects (its flags differ from myeb, the best ebuild, in any slot), Portage selects that ebuild and, because `_wrapped_add_pkg_dep_string` only lets an installed package in the child's own slot and sub-slot satisfy a `:=` atom, merges it; the port's keeps_installed kept the installed package, so the child was missing, or another dependency pulled a different version instead of reusing that node.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "IUSE": "+foo",
+          "RDEPEND": "<dev-libs/B-3:= !dev-libs/C"
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7",
+          "IUSE": "+foo",
+          "RDEPEND": ">=dev-libs/B-2"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "+foo"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "SLOT": "2/2",
+          "IUSE": "+foo"
+        },
+        "dev-libs/B-3": {
+          "EAPI": "7",
+          "SLOT": "2/3",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/B:1/1=",
+          "USE": ""
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "args": [
+        "-pN",
+        "dev-libs/E",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T821",
+    "root_cause": "For a `:=` dependency beyond the update depth whose installed match --newuse rejects (its flags differ from myeb, the best ebuild, in any slot), Portage selects that ebuild and, because `_wrapped_add_pkg_dep_string` only lets an installed package in the child's own slot and sub-slot satisfy a `:=` atom, merges it; the port's keeps_installed kept the installed package, so the child was missing, or another dependency pulled a different version instead of reusing that node.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "IUSE": "+foo",
+          "RDEPEND": "dev-libs/B:= !dev-libs/C"
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7",
+          "IUSE": "+foo",
+          "RDEPEND": "dev-libs/A dev-libs/B:="
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "+foo"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/B:1/1=",
+          "USE": ""
+        },
+        "dev-libs/E-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/A dev-libs/B:1/1=",
+          "USE": ""
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "args": [
+        "-pN",
+        "dev-libs/E",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T821",
+    "root_cause": "For a `:=` dependency beyond the update depth whose installed match --newuse rejects (its flags differ from myeb, the best ebuild, in any slot), Portage selects that ebuild and, because `_wrapped_add_pkg_dep_string` only lets an installed package in the child's own slot and sub-slot satisfy a `:=` atom, merges it; the port's keeps_installed kept the installed package, so the child was missing, or another dependency pulled a different version instead of reusing that node.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "IUSE": "+foo",
+          "RDEPEND": "dev-libs/B:= !dev-libs/C"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "+foo"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "IUSE": "foo",
+          "RDEPEND": "dev-libs/B:0/1=",
+          "USE": ""
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "args": [
+        "-pN",
+        "dev-libs/A"
+      ]
+    }
+  }
+]
