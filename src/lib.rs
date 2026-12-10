@@ -1,5 +1,6 @@
 pub mod atom;
 pub mod binrepo;
+mod circular_deps;
 pub mod cli;
 pub mod color;
 pub mod config;

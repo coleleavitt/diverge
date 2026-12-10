@@ -85,6 +85,26 @@ pub fn tuple_hash(items: &[i64]) -> i64 {
     }
 }
 
+/// `hash(frozenset)` of a set whose members hash to `members`
+/// (`frozenset_hash` in `Objects/setobject.c`): the xor of each member's
+/// shuffled hash, the size, then the dispersion step. The xor of the empty
+/// slots cancels out, so only the members count.
+pub fn frozenset_hash(members: &[i64]) -> i64 {
+    let shuffle = |hash: u64| ((hash ^ 89_869_747) ^ (hash << 16)).wrapping_mul(3_644_798_167);
+    let mut hash: u64 = 0;
+    for &member in members {
+        hash ^= shuffle(member as u64);
+    }
+    hash ^= (members.len() as u64 + 1).wrapping_mul(1_927_868_237);
+    hash ^= (hash >> 11) ^ (hash >> 25);
+    hash = hash.wrapping_mul(69_069).wrapping_add(907_133_923);
+    if hash == u64::MAX {
+        590_923_713
+    } else {
+        hash as i64
+    }
+}
+
 /// A CPython set of keys (with their hashes), kept as its hash table so its
 /// iteration order is the one Python prints.
 #[derive(Debug, Clone)]
@@ -296,6 +316,29 @@ mod tests {
         let set = str_set(&["synced", "zz", "aa", "mm", "qq"]);
         let order = set.difference_order(1, |key| key == "synced");
         assert_eq!(order, ["qq", "zz", "mm", "aa"]);
+    }
+
+    /// `hash(frozenset(...))` under PYTHONHASHSEED=0 (CPython 3.13).
+    #[test]
+    fn frozenset_hashes_match_cpython() {
+        let change = |flag: &str, state: i64| tuple_hash(&[str_hash(flag), state]);
+        assert_eq!(
+            tuple_hash(&[str_hash("test"), 0]),
+            1_388_689_465_118_564_374
+        );
+        assert_eq!(frozenset_hash(&[]), 133_146_708_735_736);
+        assert_eq!(
+            frozenset_hash(&[change("test", 0)]),
+            -6_465_813_665_851_122_949
+        );
+        assert_eq!(
+            frozenset_hash(&[change("bar", 1)]),
+            3_588_184_808_648_012_892
+        );
+        assert_eq!(
+            frozenset_hash(&[change("doc", 0), change("test", 0)]),
+            -5_460_261_900_629_079_845
+        );
     }
 
     #[test]
