@@ -438,6 +438,102 @@ printf '%s\n' "$@" > "${T}/configure-args"
 --enable-extra\n\
 --with-extra=value\n"
     );
+    // econf sets ECONF_SOURCE itself (`: ${ECONF_SOURCE:=.}`,
+    // phase-helpers.sh:545), so the saved environment keeps it.
+    let saved = std::fs::read_to_string(context.dirs.temp_dir.join("environment")).unwrap();
+    assert!(saved.contains("declare -- ECONF_SOURCE=\".\"\n"), "{saved}");
+}
+
+// __dyn_install's build-info (phase-functions.sh:731-784) and the install
+// phase's post-phase install_qa_check (misc-functions.sh:160-252): SIZE is
+// counted before the image is stripped (_post_src_install_uid_fix,
+// doebuild.py:2983-2999), scanelf's NEEDED/NEEDED.ELF.2 name every ELF
+// object, and the environment dump (__save_ebuild_env
+// --exclude-init-phases) keeps the ebuild's functions, ebuild.sh's QA
+// interceptors (:502-566), pre_source_sandbox (:657-686) and
+// isolated-functions.sh's __pipestatus, not the driver's own functions
+// or the init-phase variables; the package metadata is readonly
+// (ebuild.sh:819-822). QA_PREBUILT reaches QA_SONAME_NO_SYMLINK, which
+// install_qa_check records (misc-functions.sh:237-239).
+#[test]
+fn install_phase_writes_needed_size_and_the_build_info_environment() {
+    if Command::new("scanelf").arg("-V").output().is_err() {
+        return;
+    }
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (_dir, context) = ebuild_fixture(
+        r#"S=${WORKDIR}
+QA_PREBUILT="opt/*"
+src_install() {
+    exeinto /usr/bin
+    doexe "$(type -P true)"
+    keepdir /var/lib/kept
+    has b a b || die
+}
+"#,
+        "8",
+        &[],
+    );
+    let host_true = String::from_utf8(
+        Command::new("bash")
+            .args(["-c", "type -P true"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let unstripped = std::fs::metadata(host_true.trim()).unwrap().len();
+    let mut env = context.environment(Phase::SrcInstall);
+    env.insert("MAKEOPTS".to_string(), "-j3".to_string());
+
+    let outcome = EbuildSpawner::new().run_phase(Phase::SrcInstall, &env);
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    let build_info = context.dirs.build_dir.join("build-info");
+    let read = |name: &str| std::fs::read_to_string(build_info.join(name)).unwrap();
+    assert_eq!(read("SIZE"), format!("{unstripped}\n"));
+    assert!(
+        read("NEEDED").starts_with("/usr/bin/true "),
+        "{}",
+        read("NEEDED")
+    );
+    let needed = read("NEEDED.ELF.2");
+    assert_eq!(needed.lines().count(), 1, "{needed}");
+    assert_eq!(needed.split(';').nth(1), Some("/usr/bin/true"), "{needed}");
+    // __dyn_install adds QA_PREBUILT to the regex QA lists as a regular
+    // expression (phase-functions.sh:604-620).
+    assert_eq!(read("QA_SONAME_NO_SYMLINK"), " opt/.*\n");
+    let raw = read(".environment.raw");
+    for defined in [
+        "src_install () \n",
+        "aclocal () \n",
+        "__pipestatus () \n",
+        "pre_source_sandbox () \n",
+        "declare -r DEPEND\n",
+        "declare -rx EAPI=\"8\"\n",
+    ] {
+        assert!(raw.contains(defined), "missing {defined:?} in {raw}");
+    }
+    // __dyn_install's own `local f x` are in its dump (`unset f` leaves f
+    // declared, phase-functions.sh:733, 761-762), as in Portage's.
+    for kept in ["declare -- f\n", "declare -- x=\"\"\n"] {
+        assert!(raw.contains(kept), "missing {kept:?} in {raw}");
+    }
+    // `has` keeps its loop variable local (isolated-functions.sh), so the
+    // phase's own saved environment holds no x.
+    let saved = std::fs::read_to_string(context.dirs.temp_dir.join("environment")).unwrap();
+    assert!(!saved.contains("declare -- x="), "{saved}");
+    // Portage's helpers (keepdir) run in their own process: nothing of
+    // theirs leaks.
+    for left_out in [
+        "\n__diverge_",
+        "declare -x MAKEOPTS=",
+        "declare -- S=",
+        "declare -- d=",
+    ] {
+        assert!(!raw.contains(left_out), "{left_out:?} in {raw}");
+    }
 }
 
 #[test]
@@ -756,6 +852,83 @@ fn isolated_phase_allows_build_writes_and_keeps_root_read_only() {
     assert!(!outcome.success);
     assert!(context.dirs.temp_dir.join("allowed").is_file());
     assert!(!context.root.join("blocked").exists());
+}
+
+/// __ebuild_main runs pkg_postinst (and preinst, prerm, postrm, config,
+/// info, setup, pretend) with SANDBOX_ON=0 (phase-functions.sh:1079-1083,
+/// 1167-1171): it may write to ROOT, where src_compile may not.
+#[test]
+fn pkg_postinst_may_write_to_root_under_the_sandbox() {
+    if !host_supports_live_isolation() {
+        return;
+    }
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::unset();
+    let (_dir, context) = ebuild_fixture("pkg_postinst() { : > \"${ROOT}/written\"; }\n", "8", &[]);
+    std::fs::create_dir_all(&context.root).unwrap();
+    let mut env = context.environment(Phase::PkgPostinst);
+    env.insert("FEATURES".to_string(), "sandbox".to_string());
+
+    let outcome = EbuildSpawner::new().run_phase(Phase::PkgPostinst, &env);
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    assert!(context.root.join("written").is_file());
+}
+
+/// The phases of a binary package (EMERGE_FROM=binary, doebuild.py:
+/// 1310-1313) start from its environment.bz2 beside EBUILD (Binpkg's
+/// BinpkgEnvExtractor, Binpkg.py:448-455), filtered by
+/// __filter_readonly_variables, which for a binary keeps the build's
+/// variables but the package-name ones (phase-functions.sh:180-184). For
+/// pkg_prerm EbuildPhase extracts the saved environment even over an
+/// existing ${T}/environment (EbuildPhase.py:257-266).
+#[test]
+fn binary_and_prerm_phases_start_from_the_saved_environment() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let (dir, context) = ebuild_fixture("", "8", &[]);
+    let saved = "declare -- FROM_BUILD=\"built\"\ndeclare -- A=\"from-build.tar\"\n\
+                 declare -- PN=\"renamed\"\n\
+                 pkg_preinst () \n{ \n    echo \"${FROM_BUILD}:${A}:${PN}\" > \"${T}/seen\"\n}\n";
+    let compress = |text: &str| {
+        let mut child = Command::new("bzip2")
+            .arg("-c")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap().stdout
+    };
+    std::fs::write(dir.path().join("environment.bz2"), compress(saved)).unwrap();
+    let seen = || std::fs::read_to_string(context.dirs.temp_dir.join("seen")).unwrap();
+
+    let mut env = context.environment(Phase::PkgPreinst);
+    env.insert("EMERGE_FROM".to_string(), "binary".to_string());
+    env.insert("A".to_string(), "configured.tar".to_string());
+    let outcome = EbuildSpawner::new().run_phase(Phase::PkgPreinst, &env);
+    assert!(outcome.success, "{:?}", outcome.message);
+    assert_eq!(seen(), "built:from-build.tar:pkg\n");
+
+    std::fs::write(
+        dir.path().join("environment.bz2"),
+        compress(
+            "declare -- FROM_BUILD=\"installed\"\n\
+             pkg_prerm () \n{ \n    echo \"${FROM_BUILD}\" > \"${T}/seen\"\n}\n",
+        ),
+    )
+    .unwrap();
+    assert!(context.dirs.temp_dir.join("environment").is_file());
+    let outcome =
+        EbuildSpawner::new().run_phase(Phase::PkgPrerm, &context.environment(Phase::PkgPrerm));
+    assert!(outcome.success, "{:?}", outcome.message);
+    assert_eq!(seen(), "installed\n");
 }
 
 #[test]
@@ -2584,6 +2757,11 @@ fn source_phases_are_skipped_only_without_anything_to_do() {
         // from SRC_URI (SessionPhaseEnvironment::configure).
         if body.contains("SRC_URI") {
             env.insert("A".to_string(), "a.tar".to_string());
+        }
+        // PROPERTIES reaches the phases as the package's PORTAGE_PROPERTIES
+        // (config._lazy_vars, config.py:1694; ebuild.sh:735-738).
+        if body.contains("PROPERTIES") {
+            env.insert("PORTAGE_PROPERTIES".to_string(), "live".to_string());
         }
 
         let outcome = EbuildSpawner::new().run_phase(Phase::SrcPrepare, &env);

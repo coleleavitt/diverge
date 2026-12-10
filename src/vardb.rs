@@ -767,6 +767,199 @@ pub fn record_install_with_prefix(
     Ok(())
 }
 
+/// The fields the consolidated `metadata` file carries
+/// (vartree.py `_METADATA_FILE_FIELDS`, :78-104).
+const METADATA_FILE_FIELDS: &[&str] = &[
+    "BDEPEND",
+    "BUILD_ID",
+    "BUILD_TIME",
+    "CHOST",
+    "COUNTER",
+    "DEFINED_PHASES",
+    "DEPEND",
+    "DESCRIPTION",
+    "EAPI",
+    "HOMEPAGE",
+    "IDEPEND",
+    "IUSE",
+    "KEYWORDS",
+    "LICENSE",
+    "PDEPEND",
+    "PROPERTIES",
+    "PROVIDES",
+    "RDEPEND",
+    "REQUIRES",
+    "RESTRICT",
+    "SLOT",
+    "USE",
+    "repository",
+];
+
+/// Records a merged package as dblink.treewalk does (vartree.py:5002-5012,
+/// 5161-5168): every file of `inforoot` (the build-info directory of the
+/// build or the binary package) copied into the new entry, `COUNTER`
+/// (written without a newline), `CONTENTS`, then the consolidated
+/// `metadata` file as the entry's last write, and the entry moved into
+/// place. `needed` replaces the copied `NEEDED.ELF.2` (the libraries
+/// preserve-libs keeps in the new entry).
+pub fn record_install_from_build_info(
+    vdb_root: &Path,
+    eprefix: &str,
+    cpv: &str,
+    inforoot: &Path,
+    needed: Option<&str>,
+    contents: &[ContentEntry],
+) -> Result<(), VardbError> {
+    let (category, pf) = split_cpv_parts(cpv)?;
+    let vdb_root = ensure_directory_tree(vdb_root)?;
+    let category_dir = ensure_vdb_directory(&vdb_root, category)?;
+    let pkg_dir = category_dir.join(pf);
+    validate_install_directory(&pkg_dir)?;
+    let counter = next_install_counter(&vdb_root)?;
+    let staging = create_staging_directory(&category_dir, pf)?;
+    let written = (|| {
+        copy_build_info(inforoot, &staging)?;
+        if let Some(needed) = needed {
+            let path = staging.join("NEEDED.ELF.2");
+            std::fs::write(&path, needed)
+                .map_err(|error| VardbError::Io(format!("{}: {error}", path.display())))?;
+        }
+        // open(..., mode="w") over what the build-info held (a binary
+        // package's own COUNTER or CONTENTS).
+        for (name, content) in [
+            ("COUNTER", counter.to_string()),
+            ("CONTENTS", render_contents(&vdb_root, eprefix, contents)),
+        ] {
+            let path = staging.join(name);
+            std::fs::write(&path, content)
+                .map_err(|error| VardbError::Io(format!("{}: {error}", path.display())))?;
+        }
+        consolidate_metadata_file(&staging)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = commit_install_directory(&staging, &pkg_dir) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// `for x in os.listdir(inforoot): self.copyfile(inforoot + "/" + x)`
+/// (vartree.py:5002-5003; dblink.copyfile is shutil.copyfile, :6184-6185,
+/// which follows symlinks and fails on a directory).
+fn copy_build_info(inforoot: &Path, destination: &Path) -> Result<(), VardbError> {
+    let io =
+        |path: &Path, error: std::io::Error| VardbError::Io(format!("{}: {error}", path.display()));
+    for entry in std::fs::read_dir(inforoot).map_err(|error| io(inforoot, error))? {
+        let entry = entry.map_err(|error| io(inforoot, error))?;
+        let source = entry.path();
+        if std::fs::metadata(&source)
+            .map_err(|error| io(&source, error))?
+            .is_dir()
+        {
+            return Err(VardbError::Io(format!(
+                "{}: build-info entry is a directory",
+                source.display()
+            )));
+        }
+        let target = destination.join(entry.file_name());
+        std::fs::copy(&source, &target).map_err(|error| io(&target, error))?;
+    }
+    Ok(())
+}
+
+/// `_consolidate_to_metadata_file(dbdir)` (vartree.py:233-284) as merge and
+/// aux_update call it: unless `dbdir/metadata` still validates, it is
+/// rewritten from the per-field files (`_write_metadata_file`, :209-230:
+/// `#format=1`, the fields sorted with their whitespace collapsed, written
+/// atomically) and stamped with the directory's st_mtime_ns
+/// (`_stamp_metadata_file`, :184-206). The per-field files stay.
+pub fn consolidate_metadata_file(dbdir: &Path) -> Result<(), VardbError> {
+    let io =
+        |path: &Path, error: std::io::Error| VardbError::Io(format!("{}: {error}", path.display()));
+    let path = dbdir.join("metadata");
+    if metadata_file_valid(&path, dbdir) {
+        return Ok(());
+    }
+    let mut data = BTreeMap::new();
+    for entry in std::fs::read_dir(dbdir).map_err(|error| io(dbdir, error))? {
+        let entry = entry.map_err(|error| io(dbdir, error))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !METADATA_FILE_FIELDS.contains(&name.as_str()) {
+            continue;
+        }
+        // An unreadable field is left out (`except OSError: pass`).
+        if let Ok(bytes) = std::fs::read(entry.path()) {
+            let value = String::from_utf8_lossy(&bytes)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            data.insert(name, value);
+        }
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut content = String::from("#format=1\n");
+    for (key, value) in &data {
+        content.push_str(&format!("{key}={value}\n"));
+    }
+    crate::util::write_atomic(&path, content.as_bytes()).map_err(|error| io(&path, error))?;
+    let stamp = format!(
+        "#dir_mtime={}\n",
+        mtime_ns(dbdir).map_err(|error| io(dbdir, error))?
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(stamp.as_bytes()))
+        .map_err(|error| io(&path, error))
+}
+
+/// The end of vardbapi.aux_update (vartree.py:1137-1150): a package whose
+/// per-field files changed gets its metadata file rebuilt when it has one;
+/// an OSError there is ignored (`except OSError: pass`).
+pub(crate) fn rebuild_metadata_file_after_update(dbdir: &Path) {
+    if dbdir.join("metadata").exists() {
+        let _ = consolidate_metadata_file(dbdir);
+    }
+}
+
+/// `_read_metadata_file(path) is not None` (vartree.py:116-181): a
+/// `#format=1` file whose `#dir_mtime=` matches the directory.
+fn metadata_file_valid(path: &Path, dbdir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut version = None;
+    let mut dir_mtime = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("#format=") {
+            match value.parse::<i64>() {
+                Ok(1) => version = Some(1),
+                _ => return false,
+            }
+        } else if let Some(value) = line.strip_prefix("#dir_mtime=") {
+            match value.parse::<i128>() {
+                Ok(value) => dir_mtime = Some(value),
+                Err(_) => return false,
+            }
+        }
+    }
+    version.is_some() && dir_mtime.is_some() && dir_mtime == mtime_ns(dbdir).ok()
+}
+
+/// `os.stat(path).st_mtime_ns`.
+fn mtime_ns(path: &Path) -> std::io::Result<i128> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()))
+}
+
 /// Reads a recorded package's `CONTENTS` manifest back into [`ContentEntry`]
 /// values (the inverse of [`record_install`]'s `render_contents`). Returns an
 /// empty list when the package or its CONTENTS file is absent.
@@ -1078,6 +1271,7 @@ pub fn apply_dependency_updates(
             if updates.is_empty() {
                 continue;
             }
+            let changed_before = changed;
             for key in DEPENDENCY_KEYS {
                 let path = package_path.join(key);
                 let Some(content) = read_regular_metadata(&path)? else {
@@ -1088,6 +1282,9 @@ pub fn apply_dependency_updates(
                     replace_package_file(&package_path, key, updated.as_bytes())?;
                     changed += 1;
                 }
+            }
+            if changed > changed_before {
+                rebuild_metadata_file_after_update(&package_path);
             }
         }
     }

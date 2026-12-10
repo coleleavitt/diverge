@@ -80,7 +80,10 @@ filesystem read-only except the case's tree and the gpg home, no network,
 inside the sandbox instead of touching the machine.
 
 The steps put the result first: `exit`, then `installed` (each vdb entry's
-cpv, SLOT, USE and repository and its CONTENTS without mtimes), `world`,
+cpv, SLOT, USE and repository and its CONTENTS without mtimes, then every
+file of each entry: BINPKGMD5, BUILD_TIME and COUNTER by presence only, the consolidated
+`metadata` file with those two masked and its directory stamp checked, and
+`environment.bz2` by the variable and function names it defines), `world`,
 `files` (every file the merge left in the tree outside Portage's own
 directories, with mode and content hash), then `stdout` and `stderr` without
 the job and load lines. The legacy adapter reads both trees

@@ -19267,7 +19267,7 @@ fn strip_slots(nodes: &mut [Dep]) {
 /// package satisfies it. Each virtual's RDEPEND is reduced with its built
 /// USE; dep_check over the vartree takes the first `||` choice the vardb
 /// satisfies, else the first one.
-fn expand_new_virt(vardb: &PackageDb, atom: &str) -> Vec<Atom> {
+pub(crate) fn expand_new_virt(vardb: &PackageDb, atom: &str) -> Vec<Atom> {
     let mut yielded = Vec::new();
     let Ok(start) = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS) else {
         return yielded;

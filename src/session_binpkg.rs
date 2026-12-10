@@ -54,7 +54,7 @@ pub(crate) fn write_binary_package_with_format(
     image: &Path,
     requested_format: Option<&str>,
     build_info: Option<&Path>,
-) -> Result<PathBuf, SessionError> {
+) -> Result<crate::binrepo::EmittedBinpkg, SessionError> {
     let format = selected_format(session, requested_format)?;
     let built_metadata = match build_info {
         Some(build_info) => crate::session_build_info::read_build_info(build_info)?,
@@ -79,7 +79,7 @@ pub(crate) fn write_binary_package_with_format(
                 &emit_options(session, BinpkgFormat::Gpkg)?,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
-            Ok(emitted.path)
+            Ok(emitted)
         }
         BinpkgFormat::Xpak => {
             if feature_enabled(session, "binpkg-signing") {
@@ -106,7 +106,7 @@ pub(crate) fn write_binary_package_with_format(
                 &emit_options(session, BinpkgFormat::Xpak)?,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
-            Ok(emitted.path)
+            Ok(emitted)
         }
     }
 }
@@ -226,6 +226,13 @@ pub(crate) fn extract_selected_binary_package(
     }
     let build_info = image.with_file_name("build-info");
     let metadata = unpack_metadata(&build_info, input.cpv, metadata)?;
+    // Binpkg._unpack_metadata stores the package's md5sum in the vdb
+    // (Binpkg.py:435-446): the index's MD5, which bintree records from the
+    // file itself, else perform_md5 of the file.
+    let md5_path = build_info.join("BINPKGMD5");
+    let md5 = crate::manifest::checksum_str(&bytes, "MD5").unwrap_or_default();
+    std::fs::write(&md5_path, format!("{md5}\n"))
+        .map_err(|err| SessionError::Io(format!("{}: {err}", md5_path.display())))?;
     Ok(Some(ExtractedBinary::Image(BinaryImage {
         image,
         ebuild: build_info.join(format!(
@@ -899,7 +906,8 @@ mod tests {
             Some("xpak"),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .path;
 
         assert_eq!(
             package.extension().and_then(|value| value.to_str()),
