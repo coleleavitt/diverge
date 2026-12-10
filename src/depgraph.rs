@@ -7047,7 +7047,7 @@ impl<'a> Resolver<'a> {
     /// `find_libc_deps(vardb, False)` (dep/libc.py:10-46): the atoms
     /// `expand_new_virt(vardb, LIBC_PACKAGE_ATOM)` yields, as cps.
     fn libc_dep_cps(&self) -> BTreeSet<String> {
-        expand_new_virt(self.vardb, "virtual/libc")
+        expand_new_virt(self.vardb, LIBC_PACKAGE_ATOM)
             .into_iter()
             .map(|atom| atom.cp())
             .collect()
@@ -15155,6 +15155,7 @@ impl GraphBuilder<'_> {
             cross: self.resolver.params.cross_root,
             built: &graph.built,
             hashes: &graph.hashes,
+            libc_asap: &graph.libc_asap,
         };
         let range = PriorityRange::Satisfied;
         graph
@@ -15187,6 +15188,7 @@ impl GraphBuilder<'_> {
             nodes,
             built,
             hashes,
+            libc_asap,
         } = graph;
         let inputs = SerializeInputs {
             insertion,
@@ -15194,6 +15196,7 @@ impl GraphBuilder<'_> {
             cross: self.resolver.params.cross_root,
             built,
             hashes,
+            libc_asap,
         };
         topological_order(nodes, edges, tasks, &inputs).map_err(|mut failure| {
             if let Some(unbroken) = failure.unbroken.take() {
@@ -15432,12 +15435,14 @@ impl GraphBuilder<'_> {
             .iter()
             .map(|node| (node.clone(), self.resolver.package_hash(node)))
             .collect();
+        let libc_asap = self.implicit_libc_asap(&hashes);
         SerializeGraph {
             ordering,
             insertion,
             nodes,
             built,
             hashes,
+            libc_asap,
         }
     }
 
@@ -16270,6 +16275,11 @@ impl GraphBuilder<'_> {
     /// installed one's with its built USE): each key of `pkg._dep_keys`
     /// that is set.
     fn reduced_dependencies(&self, package: &PackageInstance) -> Vec<Dep> {
+        self.reduced_dependency_keys(package, PACKAGE_DEP_KEYS)
+    }
+
+    /// [`Self::reduced_dependencies`] of the dependency `keys` only.
+    fn reduced_dependency_keys(&self, package: &PackageInstance, keys: &[&str]) -> Vec<Dep> {
         let (metadata, use_enabled) = if package.installed {
             let Some(metadata) = self
                 .resolver
@@ -16280,14 +16290,19 @@ impl GraphBuilder<'_> {
             let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             (metadata, Rc::new(use_enabled))
         } else {
-            return self.available_dependencies(&package.cpv, false);
+            return self.available_dependency_keys(&package.cpv, false, keys);
         };
-        reduce_dependency_keys(&metadata, &use_enabled)
+        reduce_dependency_keys(&metadata, &use_enabled, keys)
     }
 
     /// [`Self::reduced_dependencies`] of the available package `cpv`, or of
     /// its ebuild when `ebuild` holds.
     fn available_dependencies(&self, cpv: &str, ebuild: bool) -> Vec<Dep> {
+        self.available_dependency_keys(cpv, ebuild, PACKAGE_DEP_KEYS)
+    }
+
+    /// [`Self::available_dependencies`] of the dependency `keys` only.
+    fn available_dependency_keys(&self, cpv: &str, ebuild: bool, keys: &[&str]) -> Vec<Dep> {
         let metadata = if ebuild {
             ebuild_metadata(self.resolver.available, cpv)
         } else {
@@ -16297,7 +16312,7 @@ impl GraphBuilder<'_> {
             return Vec::new();
         };
         let use_enabled = self.resolver.effective_use_for(cpv, metadata);
-        reduce_dependency_keys(metadata, &use_enabled)
+        reduce_dependency_keys(metadata, &use_enabled, keys)
     }
 
     /// `depgraph._flatten_atoms(pkg, use)` (depgraph.py:2987-3028): every
@@ -18482,6 +18497,119 @@ impl GraphBuilder<'_> {
             }
         }
         deep
+    }
+
+    /// The packages of the package tracker `atom` matches
+    /// (`_package_tracker.match(root, atom)`), in the order they were
+    /// added, each read from the db it comes from.
+    fn tracker_match(&self, atom: &Atom) -> Vec<&PackageInstance> {
+        self.trace
+            .tracker
+            .packages_of(&atom.cp())
+            .filter(|package| {
+                let db = if package.installed {
+                    self.resolver.installed
+                } else {
+                    self.resolver.available
+                };
+                package_matches_atom(db, &package.cpv, atom)
+            })
+            .collect()
+    }
+
+    /// `depgraph._expand_virt_from_graph(root, atom)` (depgraph.py:
+    /// 6183-6221): a non-virtual atom itself; else, for every package of
+    /// the package tracker the virtual atom matches, the atoms
+    /// `_select_atoms_from_graph` keeps from its RDEPEND (reduced with its
+    /// USE), without the virtual atoms dep_check expanded (`if
+    /// getattr(atom, "orig_atom", False): continue`, :6212-6215), whose
+    /// packages' atoms come in their place (dep_check._expand_new_virtuals,
+    /// dep_check.py:195-215); the atom itself when no package matches
+    /// (:6220-6221).
+    fn expand_virt_from_graph(&self, atom: Atom) -> Vec<Atom> {
+        let mut expanded = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![atom];
+        while let Some(atom) = stack.pop() {
+            if atom.category != "virtual" {
+                expanded.push(atom);
+                continue;
+            }
+            let matched = self.tracker_match(&atom);
+            if matched.is_empty() {
+                expanded.push(atom);
+                continue;
+            }
+            for package in matched {
+                if !visited.insert(package.clone()) {
+                    continue;
+                }
+                let rdepend = self.reduced_dependency_keys(package, &["RDEPEND"]);
+                let mut atoms: Vec<Atom> = self
+                    .select_atoms_probe_in(&rdepend)
+                    .iter()
+                    .filter_map(|token| {
+                        Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()
+                    })
+                    .collect();
+                atoms.reverse();
+                stack.extend(atoms);
+            }
+        }
+        expanded
+    }
+
+    /// The asap nodes `_serialize_tasks` starts with: "Merge libc asap, in
+    /// order to account for implicit dependencies. See bug #303567."
+    /// (depgraph.py:9639-9668). For the running root only
+    /// (`implicit_libc_roots = (running_root,)`), so none for a cross root.
+    /// The libc packages are the merges (`pkg.operation == "merge"`) of the
+    /// package tracker an `_expand_virt_from_graph(root, LIBC_PACKAGE_ATOM)`
+    /// atom matches whose cpv is not installed (`not
+    /// vardb.cpv_exists(pkg.cpv)`); when there are any, the os-headers
+    /// merges found the same way (OS_HEADERS_PACKAGE_ATOM, "If there's also
+    /// an os-headers upgrade, we need to pull that in first. See bug
+    /// #328317.") come first, then the libc packages in the order Python
+    /// iterates the `libc_pkgs` set. `_serialize_tasks` keeps only those
+    /// still in its graph.
+    fn implicit_libc_asap(&self, hashes: &BTreeMap<GraphNode, i64>) -> Vec<GraphNode> {
+        if self.resolver.params.cross_root {
+            return Vec::new();
+        }
+        let merges = |virtual_atom: &str| -> Vec<GraphNode> {
+            let Ok(atom) = Atom::parse_with_options(virtual_atom, DEPENDENCY_ATOM_OPTIONS) else {
+                return Vec::new();
+            };
+            let mut found: Vec<GraphNode> = Vec::new();
+            for atom in self.expand_virt_from_graph(atom) {
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                for package in self.tracker_match(&atom) {
+                    if !package.installed
+                        && !self.onlydeps_node(&package.cpv)
+                        && self.resolver.vardb.metadata(&package.cpv).is_none()
+                    {
+                        found.push(package.clone());
+                    }
+                }
+            }
+            found
+        };
+        let mut libc_pkgs = crate::pyset::PySet::new();
+        for package in merges(LIBC_PACKAGE_ATOM) {
+            let hash = hashes
+                .get(&package)
+                .copied()
+                .unwrap_or_else(|| self.resolver.package_hash(&package));
+            libc_pkgs.add(hash, package);
+        }
+        if libc_pkgs.is_empty() {
+            return Vec::new();
+        }
+        let mut asap = merges(OS_HEADERS_PACKAGE_ATOM);
+        asap.extend(libc_pkgs.iter().cloned());
+        asap
     }
 
     /// The nodes of the digraph `_serialize_tasks` orders: the selected
@@ -20724,16 +20852,27 @@ pub(crate) fn metadata_has_required_iuse(
         .all(|flag| valid.contains(flag.as_str()))
 }
 
-/// The dependency keys of `pkg._dep_keys` that `metadata` sets, reduced with
-/// `use_enabled`.
-fn reduce_dependency_keys(metadata: &PackageMetadata, use_enabled: &BTreeSet<String>) -> Vec<Dep> {
+/// `portage.const.LIBC_PACKAGE_ATOM` (const.py:118).
+const LIBC_PACKAGE_ATOM: &str = "virtual/libc";
+/// `portage.const.OS_HEADERS_PACKAGE_ATOM` (const.py:119).
+const OS_HEADERS_PACKAGE_ATOM: &str = "virtual/os-headers";
+
+/// `Package._dep_keys` (Package.py:113): every dependency key.
+const PACKAGE_DEP_KEYS: &[&str] = &["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
+/// The dependency `keys` that `metadata` sets, reduced with `use_enabled`.
+fn reduce_dependency_keys(
+    metadata: &PackageMetadata,
+    use_enabled: &BTreeSet<String>,
+    keys: &[&str],
+) -> Vec<Dep> {
     let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
     let options = UseReduceOptions {
         uselist: &use_list,
         ..UseReduceOptions::default()
     };
     let mut reduced = Vec::new();
-    for key in ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"] {
+    for key in keys {
         if let Some(Ok(nodes)) = metadata.raw(key).map(|value| use_reduce(value, &options)) {
             reduced.extend(nodes);
         }
@@ -22006,18 +22145,22 @@ struct SerializeGraph {
     built: BTreeSet<GraphNode>,
     /// Each node's `Package.__hash__` (`Resolver::package_hash`).
     hashes: BTreeMap<GraphNode, i64>,
+    /// See `GraphBuilder::implicit_libc_asap`.
+    libc_asap: Vec<GraphNode>,
 }
 
 /// What `_serialize_tasks` reads besides the graph: the order `leaf_nodes`
 /// lists nodes in (`insertion`, see `serialization_order`), `--tree`,
-/// whether the root is cross, the built packages and each node's
-/// `Package.__hash__` (for the order Python iterates sets of nodes in).
+/// whether the root is cross, the built packages, each node's
+/// `Package.__hash__` (for the order Python iterates sets of nodes in) and
+/// the asap nodes it starts with.
 struct SerializeInputs<'a> {
     insertion: &'a BTreeMap<GraphNode, usize>,
     tree_mode: bool,
     cross: bool,
     built: &'a BTreeSet<GraphNode>,
     hashes: &'a BTreeMap<GraphNode, i64>,
+    libc_asap: &'a [GraphNode],
 }
 
 /// Each node's place in the order `leaf_nodes` lists nodes in: by
@@ -22109,7 +22252,11 @@ fn topological_order(
 
     let mut emitted = Vec::new();
     let mut dropped = Vec::new();
-    let mut asap_nodes: Vec<usize> = Vec::new();
+    let mut asap_nodes: Vec<usize> = inputs
+        .libc_asap
+        .iter()
+        .filter_map(|node| graph.names.binary_search(&node).ok())
+        .collect();
     let mut prefer_asap = true;
     let mut drop_satisfied = false;
 
