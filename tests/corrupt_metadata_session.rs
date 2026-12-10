@@ -12,10 +12,10 @@
 //! installed package's ebuild, and on the first `aux_get`.
 //!
 //! The expected texts are emerge's own output on this tree with two
-//! exceptions diverge cannot reproduce: the `ebuild.sh` line numbers of the
-//! call stack (Portage's script, not diverge's driver) are written as `N`,
-//! and the working directory is the sandbox's `/tmp` where emerge prints
-//! its `PORTAGE_PYM_PATH`.
+//! exceptions: the `ebuild.sh` line numbers of the call stack are written as
+//! `N` (one test pins them), and the trees install no Portage, so the
+//! working directory is the sandbox's `/tmp` where emerge prints its
+//! `PORTAGE_PYM_PATH` (one test installs one).
 
 #![cfg(target_os = "linux")]
 
@@ -324,6 +324,56 @@ fn a_die_in_an_eclass_reports_its_call_stack_and_snippet() {
         stderr(&dir, &["-p", "--nodeps", "=app-misc/dies-1"]),
         format!(
             "{DIES_REPORT}{}",
+            masked("=app-misc/dies-1", "app-misc/dies-1")
+        )
+    );
+}
+
+// ebuild.sh's `die` call stack names the line of each ebuild.sh call site,
+// `source "${EBUILD}"` (ebuild.sh:693), inherit's `__qa_source
+// "${location}"` (:317) and __qa_source's `source "$@"` (:130), and the
+// report's working directory is where ebuild.sh cds before it sources the
+// ebuild: `cd "${PORTAGE_PYM_PATH}"` (ebuild.sh:204-213), the installed
+// Portage's `PORTAGE_PYM_PATH` (const.py:102). Here sys-apps/portage is
+// installed in the root, run by python-exec with python3.13.
+#[test]
+fn a_die_report_names_ebuild_sh_lines_and_the_portage_pym_path() {
+    if !sandbox_supported() {
+        return;
+    }
+    let dir = tree(false);
+    let root = dir.path().canonicalize().unwrap();
+    let site_packages = root.join("usr/lib/python3.13/site-packages");
+    fs::create_dir_all(site_packages.join("portage")).unwrap();
+    write(
+        &root.join("var/db/pkg/sys-apps/portage-3.0.83/CONTENTS"),
+        &format!(
+            "obj {root}/usr/lib/python-exec/python3.13/emerge 0 1\n\
+             obj {root}/usr/lib/python3.13/site-packages/portage/__init__.py 0 1\n",
+            root = root.display()
+        ),
+    );
+    write(&root.join("var/db/pkg/sys-apps/portage-3.0.83/SLOT"), "0\n");
+    write(
+        &root.join("etc/python-exec/python-exec.conf"),
+        "python3.13\n",
+    );
+    let session = Session::load(&root, &root).unwrap();
+    let (_, stderr) = session
+        .pretend_streams(&EmergeRequest::parse(["-p", "--nodeps", "=app-misc/dies-1"]).unwrap());
+    let expected = DIES_REPORT
+        .replacen("ebuild.sh, line N:", "ebuild.sh, line 693:", 1)
+        .replacen("ebuild.sh, line N:", "ebuild.sh, line 317:", 1)
+        .replacen("ebuild.sh, line N:", "ebuild.sh, line 130:", 1)
+        .replace(
+            "Working directory: '/tmp'",
+            &format!("Working directory: '{}'", site_packages.display()),
+        )
+        .replace("{root}", &root.display().to_string());
+    assert_eq!(
+        stderr,
+        format!(
+            "{expected}{}",
             masked("=app-misc/dies-1", "app-misc/dies-1")
         )
     );
