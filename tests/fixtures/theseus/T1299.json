@@ -1,0 +1,66 @@
+[
+  {
+    "thread": "T1299",
+    "root_cause": "When a SetArg's own package had unmet REQUIRED_USE (@selected given directly, or @__auto_slot_operator_replace_installed__ from a := rebuild), the port detected a set parent by a '\" [set]\"' suffix on the rendered root, so it dropped the \"from <arg.arg>\" header suffix and the \"(dependency required by ... [argument])\" chain that Portage prints for any non-AtomArg parent.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "app-misc/A-2": {
+          "EAPI": "5",
+          "SLOT": "0/2"
+        },
+        "app-misc/B-0": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/A:=",
+          "IUSE": "x y",
+          "REQUIRED_USE": "|| ( x y )"
+        }
+      },
+      "installed": {
+        "app-misc/A-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "app-misc/B-0": {
+          "EAPI": "5",
+          "RDEPEND": "app-misc/A:0/1=",
+          "IUSE": "x y",
+          "USE": "x"
+        }
+      },
+      "world": [
+        "app-misc/B"
+      ],
+      "args": [
+        "-p",
+        "app-misc/A"
+      ]
+    }
+  },
+  {
+    "thread": "T1299",
+    "root_cause": "When a SetArg's own package had unmet REQUIRED_USE (@selected given directly, or @__auto_slot_operator_replace_installed__ from a := rebuild), the port detected a set parent by a '\" [set]\"' suffix on the rendered root, so it dropped the \"from <arg.arg>\" header suffix and the \"(dependency required by ... [argument])\" chain that Portage prints for any non-AtomArg parent.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/B-0": {
+          "EAPI": "5",
+          "IUSE": "x y",
+          "REQUIRED_USE": "|| ( x y )"
+        }
+      },
+      "installed": {},
+      "world": [
+        "app-misc/B"
+      ],
+      "args": [
+        "-p",
+        "@selected"
+      ]
+    }
+  }
+]

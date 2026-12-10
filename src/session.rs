@@ -1002,6 +1002,9 @@ struct UnsatisfiedParents {
     /// The parents that are ebuilds where the depgraph's db shows a binary
     /// package of their cpv (a binary instance backtracking masked).
     ebuild_parents: Vec<String>,
+    /// The DependencyArg the chain's walk ended at (an AtomArg or a SetArg,
+    /// `@__auto_slot_operator_replace_installed__` included), when known.
+    argument_parent: Option<crate::slot_conflict::ArgumentParent>,
 }
 
 /// What `_spinner_stop` reports after dependency calculation.
@@ -2287,6 +2290,7 @@ impl Session {
         let missing_chain = resolved.missing_chain;
         let unsatisfied_parents = |chain: crate::depgraph::UnsatisfiedChain,
                                    ebuild_parents: Vec<String>| {
+            let argument_parent = chain.argument_parent.clone();
             // `_get_dep_chain` prints no argument when its walk ended before
             // reaching one.
             let roots = if !chain.reached_argument {
@@ -2303,7 +2307,7 @@ impl Session {
                         // an AtomArg's argument as typed, a SetArg's `@name`
                         // (the @__auto_slot_operator_replace_installed__ set
                         // has no request target).
-                        let argument = chain.argument_parent.as_ref().map_or_else(
+                        let argument = argument_parent.as_ref().map_or_else(
                             || chain.argument.clone(),
                             crate::slot_conflict::ArgumentParent::arg,
                         );
@@ -2318,6 +2322,7 @@ impl Session {
                 installed: chain.installed,
                 set_parent: false,
                 ebuild_parents,
+                argument_parent,
             }
         };
         // The failed parent's own package type (the ebuild where
@@ -18173,6 +18178,7 @@ fn render_missed_updates(
             } else {
                 vec![update.cpv.clone()]
             },
+            argument_parent: None,
         };
         render_unsatisfied_target(
             out,
@@ -18510,6 +18516,7 @@ fn render_unsatisfied_set_members(
             installed: Vec::new(),
             set_parent: true,
             ebuild_parents: Vec::new(),
+            argument_parent: None,
         };
         render_unsatisfied_target(
             out,
@@ -18716,13 +18723,16 @@ fn render_required_use_unsatisfied(
         .unwrap_or_else(|| format!("={cpv}"));
     let repo = metadata.repo.as_deref().unwrap_or_default();
     // An argument's own package: `_resolve` reports the failed `_add_pkg`
-    // while it runs (need_restart() is false after an unmet REQUIRED_USE).
-    if let Some(chain) = unsatisfied.filter(|chain| chain.packages.is_empty()) {
-        let set = chain.roots.first().and_then(|root| {
-            root.strip_suffix(" [set]")
-                .map(|name| name.trim_matches('"').to_string())
-        });
-        match set {
+    // while it runs (need_restart() is false after an unmet REQUIRED_USE),
+    // naming `arg.arg` for a SetArg (depgraph.py:5657-5671), the internal
+    // `@__auto_slot_operator_replace_installed__` set included.
+    let argument_chain = unsatisfied.filter(|chain| chain.packages.is_empty());
+    let set_argument = argument_chain.and_then(|chain| match &chain.argument_parent {
+        Some(parent @ crate::slot_conflict::ArgumentParent::Set(_)) => Some(parent.arg()),
+        _ => None,
+    });
+    if argument_chain.is_some() {
+        match &set_argument {
             Some(set) => out.push_str(&format!(
                 "\n\n!!! Problem resolving dependencies for {xinfo} from {set}\n"
             )),
@@ -18760,15 +18770,11 @@ fn render_required_use_unsatisfied(
     }
     out.push('\n');
     match unsatisfied {
-        // `_get_dep_chain` names a set argument (SetArg) and the sets and
-        // argument above it, but not a plain argument (AtomArg).
-        Some(chain)
-            if chain.packages.is_empty()
-                && chain
-                    .roots
-                    .first()
-                    .is_some_and(|root| root.ends_with(" [set]")) =>
-        {
+        // `_show_unsatisfied_dep` prints `_get_dep_chain(myparent)` unless
+        // myparent is an AtomArg (depgraph.py:7095-7107): a SetArg names
+        // itself and the sets and argument above it ("[set]" when it has a
+        // parent node, else "[argument]", :6365-6370).
+        Some(chain) if chain.packages.is_empty() && set_argument.is_some() => {
             for root in &chain.roots {
                 out.push_str(&format!("(dependency required by {root})\n"));
             }

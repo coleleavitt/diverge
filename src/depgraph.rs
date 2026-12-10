@@ -3806,6 +3806,9 @@ struct SearchTrace {
     missing_chain_installed: Vec<String>,
     /// The argument whose expansion failed.
     missing_argument: Option<String>,
+    /// The `DependencyArg` of the argument whose own `_add_pkg` failed
+    /// (depgraph._resolve's `dep.parent`, depgraph.py:5516, :5657-5671).
+    missing_argument_parent: Option<ArgumentParent>,
     /// The unevaluated form of the dependency atom that failed.
     missing_atom: Option<String>,
     /// For a pass that failed on unsolvable blockers: the merge list Portage
@@ -9419,6 +9422,7 @@ impl<'a> Resolver<'a> {
                     builder.trace.chain_entry(&failure).target = Some(atom_to_request(atom));
                 }
                 builder.trace.missing_argument = Some(atom_to_request(atom));
+                builder.trace.missing_argument_parent = Some(self.argument_parent(atom));
                 return PassResult::Failed {
                     failure,
                     trace: builder.take_trace(false),
@@ -9516,6 +9520,7 @@ impl<'a> Resolver<'a> {
                     );
                     if let Err(failure) = expanded {
                         builder.trace.missing_argument = Some(atom_to_request(atom));
+                        builder.trace.missing_argument_parent = Some(argument.clone());
                         return PassResult::Failed {
                             failure,
                             trace: builder.take_trace(false),
@@ -9532,6 +9537,7 @@ impl<'a> Resolver<'a> {
                     builder.trace.chain_entry(&failure).target = Some(atom_to_request(&atom));
                 }
                 builder.trace.missing_argument = Some(atom_to_request(&atom));
+                builder.trace.missing_argument_parent = Some(self.argument_parent(&atom));
                 return PassResult::Failed {
                     failure,
                     trace: builder.take_trace(false),
@@ -9967,7 +9973,7 @@ impl<'a> Resolver<'a> {
                 installed: Vec::new(),
                 use_atoms: Vec::new(),
                 reached_argument: true,
-                argument_parent: None,
+                argument_parent: trace.missing_argument_parent.clone(),
             });
         };
         let start = PackageInstance {
