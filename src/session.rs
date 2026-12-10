@@ -2242,7 +2242,7 @@ impl Session {
             outcome.mergelist.clear();
         }
         if outcome.error.is_none() && !request.options.onlydeps {
-            self.apply_rebuild_controls(request, available, &params, &mut outcome);
+            self.apply_rebuild_controls(request, available, &params, &plan, &mut outcome);
         }
         let has_mergelist =
             outcome.error.is_none() || !outcome.mergelist.is_empty() || failed_mergelist.is_some();
@@ -3635,6 +3635,7 @@ impl Session {
         request: &EmergeRequest,
         available: &PackageDb,
         params: &ResolveParams,
+        plan: &[ResolverPlanItem],
         outcome: &mut ResolveOutcome,
     ) {
         let options = &request.options;
@@ -3645,7 +3646,18 @@ impl Session {
             return;
         }
 
-        let changed = outcome.mergelist.clone();
+        // _rebuild_config._needs_rebuild (depgraph.py:445-447): "if
+        // dep_pkg.built or dep_root_slot in self.orig_rebuild_list: return
+        // False", so a binary package is no reason to rebuild its parents.
+        let changed: Vec<String> = plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::Merge(item) if !item.source.is_binary() => Some(&item.cpv),
+                _ => None,
+            })
+            .filter(|cpv| outcome.mergelist.contains(cpv))
+            .cloned()
+            .collect();
         let mut planned: HashSet<String> = outcome.mergelist.iter().cloned().collect();
         let mut seen_parents = HashSet::new();
         for (installed_cpv, installed_metadata) in self.installed.iter() {
