@@ -9926,6 +9926,8 @@ impl Session {
                 &build_root,
                 &mut pretend,
                 &mut unavailable_cpvs,
+                &binary_images,
+                effective_buildpkgonly,
             )?;
             if !failed || !keep_going {
                 break;
@@ -10249,10 +10251,26 @@ impl Session {
         Ok(report)
     }
 
+    /// The metadata of the merge task `cpv` stands for: a binary package's
+    /// own (its unpacked build-info, Package.built) when the task merges an
+    /// unpacked binary, else the ebuild's.
+    fn merge_task_metadata<'a>(
+        &'a self,
+        cpv: &str,
+        binary_images: &'a HashMap<String, ExtractedBinary>,
+    ) -> Option<&'a crate::dbapi::PackageMetadata> {
+        match binary_images.get(cpv) {
+            Some(ExtractedBinary::Image(binary)) => Some(&binary.metadata),
+            Some(ExtractedBinary::Unusable(_)) | None => self.available.metadata(cpv),
+        }
+    }
+
     /// Scheduler._pkg_needs_pretend (Scheduler.py:938-944) for a merge task:
-    /// EAPI other than 0-3 and "pretend" in DEFINED_PHASES.
-    fn pkg_needs_pretend(&self, cpv: &str) -> bool {
-        self.available.metadata(cpv).is_some_and(|metadata| {
+    /// `pkg.eapi not in ("0", "1", "2", "3") and "pretend" in
+    /// pkg.defined_phases`, read from the task's own Package, so a binary
+    /// package's metadata decides (even when its ebuild is gone).
+    fn pkg_needs_pretend(metadata: Option<&crate::dbapi::PackageMetadata>) -> bool {
+        metadata.is_some_and(|metadata| {
             !matches!(
                 metadata.eapi.as_deref().unwrap_or("0"),
                 "0" | "1" | "2" | "3"
@@ -10293,12 +10311,14 @@ impl Session {
         build_root: &Path,
         report: &mut MergeReport,
         failed_cpvs: &mut HashSet<String>,
+        binary_images: &HashMap<String, ExtractedBinary>,
+        buildpkgonly: bool,
     ) -> Result<bool, SessionError> {
         use crate::executor::Phase;
 
         let pretend_pkgs: Vec<&String> = mergelist
             .iter()
-            .filter(|cpv| self.pkg_needs_pretend(cpv))
+            .filter(|cpv| Self::pkg_needs_pretend(self.merge_task_metadata(cpv, binary_images)))
             .collect();
         // max_jobs is True (unlimited) for --jobs without a count;
         // buffered = max(1, min(max_jobs, len(pretend_pkgs))) > 1.
@@ -10326,9 +10346,26 @@ impl Session {
                 .and_then(|log| std::fs::metadata(log).ok())
                 .map_or(0, |metadata| metadata.len());
             let mut environment = context.environment(Phase::PkgPretend);
+            // _run_pkg_pretend_one (Scheduler.py:1262-1275): a built package
+            // runs from its build-info with EMERGE_FROM=MERGE_TYPE=binary; an
+            // ebuild with EMERGE_FROM=ebuild and MERGE_TYPE buildonly under
+            // --buildpkgonly, else source.
+            let (emerge_from, merge_type) = if matches!(
+                binary_images.get(cpv.as_str()),
+                Some(ExtractedBinary::Image(_))
+            ) {
+                ("binary", "binary")
+            } else if buildpkgonly {
+                ("ebuild", "buildonly")
+            } else {
+                ("ebuild", "source")
+            };
+            environment.insert("EMERGE_FROM".to_string(), emerge_from.to_string());
+            environment.insert("MERGE_TYPE".to_string(), merge_type.to_string());
             environment.insert(
                 "REPLACING_VERSIONS".to_string(),
-                self.replacing_versions(cpv).join(" "),
+                self.replacing_versions(cpv, self.merge_task_metadata(cpv, binary_images))
+                    .join(" "),
             );
             let outcome = spawner.run_phase(Phase::PkgPretend, &environment);
             let output = if buffered {
@@ -10383,11 +10420,14 @@ impl Session {
     /// REPLACING_VERSIONS as _run_pkg_pretend_one sets it (Scheduler.py:
     /// 1296-1302): the versions of the installed packages matching the slot
     /// atom or `=cpv`, in the order of the Python set they are joined from.
-    fn replacing_versions(&self, cpv: &str) -> Vec<String> {
+    /// `metadata` is the merge task's own (x.slot_atom).
+    fn replacing_versions(
+        &self,
+        cpv: &str,
+        metadata: Option<&crate::dbapi::PackageMetadata>,
+    ) -> Vec<String> {
         let (cp, _) = crate::version::split_cpv(cpv);
-        let slot = self
-            .available
-            .metadata(cpv)
+        let slot = metadata
             .and_then(|metadata| metadata.slot.clone())
             .unwrap_or_else(|| "0".to_string());
         let versions: Vec<String> = self
