@@ -3626,6 +3626,21 @@ enum ConflictGraphNode {
     OrTuple(Vec<PackageInstance>),
 }
 
+/// Where `_solve_non_slot_operator_slot_conflicts`' `self._remove_pkg(pkg)`
+/// calls (depgraph.py:2073-2080) take effect for a pass
+/// (`GraphBuilder::apply_slot_conflict_solution`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SolutionRemoval {
+    /// The pass serializes its graph: the removals happen in it, before
+    /// the broken packages are walked again.
+    InRun,
+    /// The pass ends on a slot conflict (`PassResult::Conflict`): the
+    /// session reruns with each kept package pinned, and that rerun stands
+    /// for the removals (see the Conflict arm of `resolve_core`), so this
+    /// pass keeps the conflict packages for its report.
+    PinnedRerun,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SearchTrace {
     /// `GraphBuilder::record_use_change_chains`: the dep chains
@@ -9252,9 +9267,19 @@ impl<'a> Resolver<'a> {
             return builder.conflict_result(slot_key, constraints, instances, true);
         }
 
-        // `_process_slot_conflicts` runs `_slot_conflict_backtrack_abi` for
-        // every conflict of the package tracker, including those the
-        // checks above do not end the pass on.
+        // `_process_slot_conflicts` first runs
+        // `_solve_non_slot_operator_slot_conflicts` (depgraph.py:2131), which
+        // removes the conflict packages it does not keep and re-walks the
+        // broken ones, for the conflicts the checks above do not end the
+        // pass on too.
+        if let Err(failure) = builder.apply_slot_conflict_solution(SolutionRemoval::InRun) {
+            return PassResult::Failed {
+                failure,
+                trace: builder.take_trace(false),
+            };
+        }
+        // Then `_process_slot_conflict` runs `_slot_conflict_backtrack_abi`
+        // for every conflict of the package tracker.
         builder.slot_conflict_backtrack_abi(true);
         builder.record_use_change_chains();
         let mut trace = builder.trace.clone();
@@ -16755,11 +16780,7 @@ impl GraphBuilder<'_> {
         // `_process_slot_conflicts` runs `_solve_non_slot_operator_slot_conflicts`
         // first (depgraph.py:2131), then `_process_slot_conflict` adds each
         // slot's matching parent atoms (:2183-2197).
-        let (solution, broken) = self.solve_non_slot_operator_slot_conflicts();
-        self.trace.conflict_solution = solution;
-        self.readd_slot_conflict_parent_blockers();
-        self.rewalk_after_conflict_solution(&broken);
-        if let Err(failure) = self.rechoose_disjunctions_after_conflict_solution(&broken) {
+        if let Err(failure) = self.apply_slot_conflict_solution(SolutionRemoval::PinnedRerun) {
             return PassResult::Failed {
                 failure,
                 trace: self.take_trace(false),
@@ -16801,6 +16822,92 @@ impl GraphBuilder<'_> {
             instances,
             graph_installed,
             trace,
+        }
+    }
+
+    /// `_process_slot_conflicts`' first step,
+    /// `self._solve_non_slot_operator_slot_conflicts()` (depgraph.py:2131),
+    /// for a pass that ends on a slot conflict and for one that resolves
+    /// alike: the solver's choice
+    /// ([`Self::solve_non_slot_operator_slot_conflicts`]), `self._remove_pkg(pkg)`
+    /// of every conflict package it did not keep (:2073-2080,
+    /// [`Self::remove_pkg`]), then the re-walk of the broken packages, the
+    /// removed packages' Package parents plus every kept one
+    /// (`broken_packages |= forced`, :2082-2084), filtered to those the
+    /// package tracker still holds (:2086-2093):
+    /// `self._dynamic_config._dep_stack.extend(broken_packages)` and
+    /// `self._create_graph()` (:2095-2100). With no slot conflict the
+    /// solver returns at once (`if not conflicts: return`, :1808-1809).
+    /// `removal` says where the `_remove_pkg` calls happen (see
+    /// [`SolutionRemoval`]).
+    fn apply_slot_conflict_solution(
+        &mut self,
+        removal: SolutionRemoval,
+    ) -> Result<(), ResolveFailure> {
+        let (solution, broken) = self.solve_non_slot_operator_slot_conflicts();
+        if solution.is_empty() {
+            return Ok(());
+        }
+        self.trace.conflict_solution = solution;
+        if removal == SolutionRemoval::InRun {
+            for package in self.trace.removed_by_conflict_solution() {
+                self.remove_pkg(&package);
+            }
+        }
+        let broken: Vec<PackageInstance> = broken
+            .into_iter()
+            .filter(|package| self.trace.tracker.contains(package))
+            .collect();
+        self.readd_slot_conflict_parent_blockers();
+        self.rewalk_after_conflict_solution(&broken)
+    }
+
+    /// `depgraph._remove_pkg(pkg)` (depgraph.py:4073-4139): the package
+    /// leaves the digraph with its edges (`digraph.remove(pkg)`, :4084-4092;
+    /// a merge is no longer selected), the package tracker and the
+    /// `_parent_atoms` (`discard_pkg`, :4094-4107,
+    /// [`crate::slot_conflict::PackageTracker::discard_pkg`]) and
+    /// `_blocker_parents` (`self._dynamic_config._blocker_parents.discard(pkg)`,
+    /// :4121). Then each child it had that is left with no parent is removed
+    /// the same way (`remove_orphans`, :4128-4134). A child's parents are
+    /// the digraph's: the packages with an edge to it and the arguments
+    /// (`_add_pkg` adds `digraph.add(pkg, parent)` for every `arg_atoms`
+    /// pair, :3789-3793, recorded in its `_parent_atoms`).
+    fn remove_pkg(&mut self, package: &PackageInstance) {
+        let children: Vec<PackageInstance> = self
+            .edges
+            .remove(package)
+            .map(|children| {
+                children
+                    .into_keys()
+                    .filter(|child| child != package)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for edges in self.edges.values_mut() {
+            edges.remove(package);
+        }
+        if !package.installed {
+            self.selected.remove(&package.cpv);
+        }
+        self.trace.tracker.discard_pkg(package);
+        self.blockers.retain(|(_, owner, installed)| {
+            !(*owner == package.cpv && *installed == package.installed)
+        });
+        for child in children {
+            let in_graph = if child.installed {
+                self.trace.tracker.contains(&child)
+            } else {
+                self.selected.contains(&child.cpv)
+            };
+            let has_parent = self
+                .edges
+                .values()
+                .any(|children| children.contains_key(&child))
+                || !self.trace.tracker.parent_atoms(&child).is_empty();
+            if in_graph && !has_parent {
+                self.remove_pkg(&child);
+            }
         }
     }
 
@@ -17132,21 +17239,25 @@ impl GraphBuilder<'_> {
 
     /// `_solve_non_slot_operator_slot_conflicts`' `_create_graph()` over
     /// the broken and forced packages (depgraph.py:2082-2100):
-    /// `_add_pkg_deps` walks each one's dependencies again, and every
-    /// dependency `_select_package` now resolves to a package of the graph
-    /// adds its (parent, atom) pair to that package's `_parent_atoms`
-    /// (`_add_pkg`, :3784-3793). In complete mode the selection is
-    /// `_select_pkg_from_graph` (:8705-8710), so an installed parent's
-    /// dependency on an installed package a later `_add_pkg` put in the
-    /// tracker (after the parent's first walk dropped it as unsatisfied)
-    /// records the pair now. A merge's plain dependencies were selected by
-    /// `_select_pkg_highest_available`, whose `find_existing_node` pass
-    /// returns the same graph node again (:8223-8260), so their pairs are
-    /// already recorded; its `|| ( )` groups are chosen again
-    /// ([`Self::rechoose_disjunctions_after_conflict_solution`]).
-    fn rewalk_after_conflict_solution(&mut self, packages: &[PackageInstance]) {
-        if !self.complete_mode() {
-            return;
+    /// `_add_pkg_deps` walks each one's dependencies again, and `_add_pkg`
+    /// adds the edge and the (parent, atom) pair of every dependency to the
+    /// package `_select_package` resolves it to now (:3784-3793), the kept
+    /// package of a slot whose other package was removed included.
+    ///
+    /// When `_process_slot_conflicts` runs in complete mode
+    /// ([`Self::conflict_complete_mode`]) the selection is
+    /// `_select_pkg_from_graph` (:8705-8710): the installed packages are
+    /// walked by [`Self::continue_complete_walk`] and the merges by
+    /// [`Self::rewalk_merges_from_graph`]. Otherwise `_select_package` is
+    /// still `_select_pkg_highest_available`, and the packages go through
+    /// the main walk's `_add_pkg_deps` (see
+    /// [`Self::rewalk_with_highest_available`]).
+    fn rewalk_after_conflict_solution(
+        &mut self,
+        packages: &[PackageInstance],
+    ) -> Result<(), ResolveFailure> {
+        if !self.conflict_complete_mode() {
+            return self.rewalk_with_highest_available(packages);
         }
         let installed: Vec<String> = packages
             .iter()
@@ -17154,14 +17265,79 @@ impl GraphBuilder<'_> {
             .map(|package| package.cpv.clone())
             .rev()
             .collect();
-        if installed.is_empty() {
-            return;
+        if !installed.is_empty() {
+            let mut walk = CompleteWalk {
+                seen: self.complete_walk_seen(),
+                ..CompleteWalk::default()
+            };
+            self.continue_complete_walk(&mut walk, installed);
+            self.add_complete_walk_to_graph(walk);
         }
-        let mut walk = CompleteWalk {
-            seen: self.complete_walk_seen(),
-            ..CompleteWalk::default()
-        };
-        self.continue_complete_walk(&mut walk, installed);
+        self.rewalk_merges_from_graph(packages)
+    }
+
+    /// The re-walk outside complete mode: `_create_graph` pops the broken
+    /// packages off `_dep_stack`, last in first out (`self._dep_stack.pop()`),
+    /// and runs `_add_pkg_deps` on each (an installed one included, as when
+    /// `--deep` walked it), selecting with `_select_pkg_highest_available`:
+    /// its find_existing_node pass (:8215-8260) returns the package a slot
+    /// already holds when the atom matches it, else the selection goes on
+    /// and may add a new package. These are the main walk's
+    /// [`Self::add_package_dependencies`] /
+    /// [`Self::add_installed_dependencies`], at the depth each package was
+    /// walked at; then `_create_graph` pops the queued `|| ( )` groups
+    /// (`drain_disjunctions`).
+    fn rewalk_with_highest_available(
+        &mut self,
+        packages: &[PackageInstance],
+    ) -> Result<(), ResolveFailure> {
+        for package in packages.iter().rev() {
+            if !self.trace.tracker.contains(package) {
+                continue;
+            }
+            if package.installed {
+                let depth = self
+                    .expanded_installed
+                    .get(&package.cpv)
+                    .copied()
+                    .unwrap_or_default();
+                self.add_installed_dependencies(&package.cpv, depth)?;
+            } else {
+                let depth = self
+                    .expanded_selected
+                    .get(&package.cpv)
+                    .copied()
+                    .unwrap_or_default();
+                let is_target = self.roots.contains(package);
+                self.add_package_dependencies(&package.cpv, is_target, depth)?;
+            }
+        }
+        self.drain_disjunctions()
+    }
+
+    /// Adds what a complete-mode walk (`continue_complete_walk`) met to the
+    /// graph: `_add_pkg` puts each installed package it reached in the
+    /// package tracker (:3750-3751), each edge in the digraph
+    /// (`digraph.add(pkg, dep.parent, priority=priority)`, :3785), which
+    /// `_serialize_tasks` orders, and each (parent, atom) pair in
+    /// `_parent_atoms` (:3786-3787).
+    fn add_complete_walk_to_graph(&mut self, mut walk: CompleteWalk) {
+        let mut tracked = 0;
+        self.track_complete_nodes(&walk, &mut tracked);
+        for (owner, child, kind, satisfied) in std::mem::take(&mut walk.edges) {
+            let owner = PackageInstance::installed(owner);
+            if owner != child {
+                self.add_edge(
+                    owner,
+                    child,
+                    DependencyPriority {
+                        kind,
+                        satisfied,
+                        slot_operator: false,
+                    },
+                );
+            }
+        }
         for (package, entry) in walk.parent_atoms {
             if self.trace.tracker.contains(&package) {
                 self.trace.tracker.add_parent_atom(&package, entry);
@@ -17170,9 +17346,9 @@ impl GraphBuilder<'_> {
     }
 
     /// `_solve_non_slot_operator_slot_conflicts`' `_create_graph()` over the
-    /// broken and forced packages (depgraph.py:2082-2100), for the `|| ( )`
-    /// groups of the kept merges. `_add_pkg_deps` queues each dependency
-    /// string's groups again (`_queue_disjunctive_deps`, :4872-4910), and
+    /// broken and forced packages (depgraph.py:2082-2100), for the kept
+    /// merges in complete mode. `_add_pkg_deps` queues each dependency
+    /// string's `|| ( )` groups again (`_queue_disjunctive_deps`, :4872-4910), and
     /// `_pop_disjunction` hands them to `_add_pkg_dep_string`, whose
     /// `_select_atoms` is `_select_atoms_from_graph` by then
     /// (`_complete_graph`, :8704-8705, see [`Self::conflict_complete_mode`]).
@@ -17189,22 +17365,27 @@ impl GraphBuilder<'_> {
     /// (:3841-3842), and `_create_graph` walks its dependencies in complete
     /// mode ([`Self::continue_complete_walk`]).
     ///
-    /// The plain atoms select the graph packages they selected before, whose
-    /// pairs are recorded.
-    fn rechoose_disjunctions_after_conflict_solution(
+    /// The plain atoms are selected the same way (`_select_pkg_from_graph`),
+    /// so a dependency that selected an installed package the solver
+    /// removed now gets its edge and pair on the package kept in that slot:
+    /// graph_db no longer holds the removed one (`_remove_pkg` ->
+    /// `_package_tracker.discard_pkg`, :4094), and the kept package is the
+    /// highest match in the digraph (`for pkg in reversed(matches): if pkg
+    /// in self._dynamic_config.digraph: return pkg, pkg`, :8552-8554). When
+    /// none of graph_db's matches is in the digraph,
+    /// `_select_pkg_from_installed` (:8557, :8561-8603) returns the highest
+    /// installed match.
+    fn rewalk_merges_from_graph(
         &mut self,
         packages: &[PackageInstance],
     ) -> Result<(), ResolveFailure> {
-        if !self.conflict_complete_mode() {
-            return Ok(());
-        }
         let final_db = self.final_package_db();
         // `self._select_atoms = self._select_atoms_from_graph`
         // (depgraph.py:8704-8705).
         self.choice_trees = ChoiceTrees::Graph {
             final_db: Rc::clone(&final_db),
         };
-        let chosen = self.graph_tree_choices(packages);
+        let chosen = self.graph_tree_dependencies(packages);
         self.choice_trees = ChoiceTrees::Filtered;
         let mut added: Vec<String> = Vec::new();
         for (owner, dependency) in chosen? {
@@ -17244,38 +17425,18 @@ impl GraphBuilder<'_> {
         walk.seen.extend(added.iter().cloned());
         added.reverse();
         self.continue_complete_walk(&mut walk, added);
-        let mut tracked = 0;
-        self.track_complete_nodes(&walk, &mut tracked);
-        // `_add_pkg` puts each edge of the walked packages in the digraph
-        // (`digraph.add(pkg, dep.parent, priority=priority)`, depgraph.py:
-        // 3785), which `_serialize_tasks` orders; the walk records them as
-        // in `add_complete_mode_nodes`.
-        for (owner, child, kind, satisfied) in std::mem::take(&mut walk.edges) {
-            let owner = PackageInstance::installed(owner);
-            if owner != child {
-                self.add_edge(
-                    owner,
-                    child,
-                    DependencyPriority {
-                        kind,
-                        satisfied,
-                        slot_operator: false,
-                    },
-                );
-            }
-        }
-        for (package, entry) in walk.parent_atoms {
-            if self.trace.tracker.contains(&package) {
-                self.trace.tracker.add_parent_atom(&package, entry);
-            }
-        }
+        self.add_complete_walk_to_graph(walk);
         Ok(())
     }
 
-    /// The atoms dep_zapdeps chooses over the graph trees for the `|| ( )`
-    /// groups of each kept merge of `packages`, with their owner, in
-    /// `_add_pkg_deps` string order.
-    fn graph_tree_choices(
+    /// The dependency atoms of each kept merge of `packages`, with their
+    /// owner, in `_add_pkg_deps` string order: each string's plain atoms
+    /// (`_add_pkg_dep_string` adds them first), then the atoms dep_zapdeps
+    /// chooses over the graph trees for its `|| ( )` groups (popped from
+    /// `_dep_disjunctive_stack`). Blockers are left out: the re-walk adds
+    /// them again through `_add_dep`'s `_blocker_parents.add` (:3379-3388),
+    /// a set, which [`Self::readd_slot_conflict_parent_blockers`] stands for.
+    fn graph_tree_dependencies(
         &self,
         packages: &[PackageInstance],
     ) -> Result<Vec<(PackageInstance, DependencyAtom)>, ResolveFailure> {
@@ -17288,7 +17449,7 @@ impl GraphBuilder<'_> {
                 continue;
             };
             let argument_package = self.is_argument_package(&package.cpv, false);
-            let (_, strings) =
+            let (plain, strings) =
                 self.dependency_parts(&package.cpv, metadata, false, argument_package)?;
             let parent = CircularNode {
                 cpv: package.cpv.clone(),
@@ -17301,7 +17462,25 @@ impl GraphBuilder<'_> {
                 added: BTreeSet::new(),
                 onlydeps_nodes: BTreeSet::new(),
             };
-            for string in &strings {
+            let mut order: Vec<DepString> = plain
+                .iter()
+                .map(DependencyAtom::string)
+                .chain(strings.iter().map(|string| string.string))
+                .collect();
+            order.sort_by_key(|string| string.add_order());
+            order.dedup();
+            for dep_string in order {
+                chosen.extend(
+                    plain
+                        .iter()
+                        .filter(|dependency| {
+                            dependency.string() == dep_string && dependency.blocker.is_none()
+                        })
+                        .map(|dependency| (package.clone(), dependency.clone())),
+                );
+                let Some(string) = strings.iter().find(|string| string.string == dep_string) else {
+                    continue;
+                };
                 let (groups, minimize_slots) = string_or_groups(&string.choices);
                 for (index, branches) in &groups {
                     let key = (package.cpv.clone(), string.first_choice + index);

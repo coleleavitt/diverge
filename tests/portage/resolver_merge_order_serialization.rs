@@ -593,3 +593,176 @@ fn deep_system_runtime_dependencies_are_listed_first() {
         ["app-misc/y-1", "app-misc/x-1", "app-misc/a-1"]
     );
 }
+
+#[test]
+fn a_parent_of_an_installed_package_the_conflict_solver_removed_counts_for_its_replacement() {
+    // A's `b` selects the installed b-1 (USE=""), then C's `b[x]` selects
+    // the b-1 ebuild with an autounmask USE change in the same slot (a slot
+    // conflict). _solve_non_slot_operator_slot_conflicts
+    // (depgraph.py:1789-2121) keeps the ebuild, removes the installed b-1
+    // and re-walks A (`broken_packages`, :2073-2100). The conflict put the
+    // run in complete mode (`_resolve_conflicts`, :9474-9480), so A's `b`
+    // now selects the ebuild with `_select_pkg_from_graph` (:8538-8559),
+    // which adds A's edge and pair to it. So the ebuild has two
+    // parents and _merge_order_bias (:9317-9350) lists it before D, which
+    // has one; without that edge D comes first (checked against emerge).
+    let mut b = pkg(&[]);
+    b.iuse = vec!["x".to_string()];
+    let available = || {
+        db(&[
+            (
+                "dev-libs/a-1",
+                pkg(&[("RDEPEND", "dev-libs/b dev-libs/d dev-libs/c")]),
+            ),
+            ("dev-libs/b-1", b.clone()),
+            ("dev-libs/c-1", pkg(&[("RDEPEND", "dev-libs/b[x]")])),
+            ("dev-libs/d-1", pkg(&[])),
+        ])
+    };
+    let outcome = crate::resolver_fixture::playground_resolve(
+        available(),
+        db(&[("dev-libs/b-1", b.clone())]),
+        &[],
+        &["--autounmask=y", "dev-libs/a"],
+    );
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/b-1",
+            "dev-libs/d-1",
+            "dev-libs/c-1",
+            "dev-libs/a-1"
+        ]
+    );
+
+    // Without the installed b-1 there is no conflict: A's `b` selects the
+    // ebuild itself, which comes first by its insertion order.
+    let outcome = crate::resolver_fixture::playground_resolve(
+        available(),
+        PackageDb::new(),
+        &[],
+        &["--autounmask=y", "dev-libs/a"],
+    );
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/b-1",
+            "dev-libs/d-1",
+            "dev-libs/c-1",
+            "dev-libs/a-1"
+        ]
+    );
+
+    // A version conflict solves the same way: A's `b` selects the installed
+    // b-1, C's `>=b-2` the b-2 ebuild, and the solver keeps b-2.
+    let outcome = crate::resolver_fixture::playground_resolve(
+        db(&[
+            (
+                "dev-libs/a-1",
+                pkg(&[("RDEPEND", "dev-libs/b dev-libs/d dev-libs/c")]),
+            ),
+            ("dev-libs/b-1", pkg(&[])),
+            ("dev-libs/b-2", pkg(&[])),
+            ("dev-libs/c-1", pkg(&[("RDEPEND", ">=dev-libs/b-2")])),
+            ("dev-libs/d-1", pkg(&[])),
+        ]),
+        db(&[("dev-libs/b-1", pkg(&[]))]),
+        &[],
+        &["dev-libs/a"],
+    );
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/b-2",
+            "dev-libs/d-1",
+            "dev-libs/c-1",
+            "dev-libs/a-1"
+        ]
+    );
+
+    // A higher version in another slot (b-2:2) is no match in the graph:
+    // the re-walk's `_select_pkg_from_graph` takes the highest graph_db
+    // match that is in the digraph (`for pkg in reversed(matches): if pkg in
+    // self._dynamic_config.digraph`, :8552-8554), the b-1:1 ebuild.
+    let mut b1 = pkg_slot("1", &[]);
+    b1.iuse = vec!["x".to_string()];
+    let outcome = crate::resolver_fixture::playground_resolve(
+        db(&[
+            (
+                "dev-libs/a-1",
+                pkg(&[("RDEPEND", "dev-libs/b dev-libs/d dev-libs/c")]),
+            ),
+            ("dev-libs/b-1", b1.clone()),
+            ("dev-libs/b-2", pkg_slot("2", &[])),
+            ("dev-libs/c-1", pkg(&[("RDEPEND", "dev-libs/b:1[x]")])),
+            ("dev-libs/d-1", pkg(&[])),
+        ]),
+        db(&[("dev-libs/b-1", b1)]),
+        &[],
+        &["--autounmask=y", "dev-libs/a"],
+    );
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/b-1",
+            "dev-libs/d-1",
+            "dev-libs/c-1",
+            "dev-libs/a-1"
+        ]
+    );
+
+    // Outside complete mode (no backtracking, no complete-graph trigger)
+    // the re-walk selects with `_select_pkg_highest_available`, whose
+    // find_existing_node pass (:8215-8260) re-uses the kept ebuild.
+    let outcome = crate::resolver_fixture::playground_resolve(
+        available(),
+        db(&[("dev-libs/b-1", b.clone())]),
+        &[],
+        &[
+            "--autounmask=y",
+            "--backtrack=0",
+            "--complete-graph-if-new-use=n",
+            "--complete-graph-if-new-ver=n",
+            "dev-libs/a",
+        ],
+    );
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/b-1",
+            "dev-libs/d-1",
+            "dev-libs/c-1",
+            "dev-libs/a-1"
+        ]
+    );
+
+    // When the kept ebuild does not match A's atom (`b[-x]`), the solver
+    // keeps both packages (`matched` holds only the installed one for A,
+    // depgraph.py:1929-1951), nothing is removed and the slot conflict
+    // stays. A's edge stays on the installed b-1, so the ebuild has one
+    // parent and D comes first in the list `_resolve` serialized.
+    let outcome = crate::resolver_fixture::playground_resolve(
+        db(&[
+            (
+                "dev-libs/a-1",
+                pkg(&[("RDEPEND", "dev-libs/b[-x] dev-libs/d dev-libs/c")]),
+            ),
+            ("dev-libs/b-1", b.clone()),
+            ("dev-libs/c-1", pkg(&[("RDEPEND", "dev-libs/b[x]")])),
+            ("dev-libs/d-1", pkg(&[])),
+        ]),
+        db(&[("dev-libs/b-1", b)]),
+        &[],
+        &["--autounmask=y", "dev-libs/a"],
+    );
+    assert_eq!(outcome.error, Some(ResolveFailure::SlotConflict));
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "dev-libs/d-1",
+            "dev-libs/b-1",
+            "dev-libs/c-1",
+            "dev-libs/a-1"
+        ]
+    );
+}

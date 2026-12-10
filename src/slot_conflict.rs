@@ -196,6 +196,30 @@ impl PackageTracker {
         }
     }
 
+    /// `PackageTracker.discard_pkg` (_emerge/resolver/package_tracker.py:
+    /// 176-228): drops `package` from its cp's packages, and the cp from
+    /// `_multi_pkgs` once one package is left (`elif
+    /// len(self._cp_pkg_map[cp_key]) == 1`). With `depgraph._remove_pkg`'s
+    /// `_parent_atoms` bookkeeping (depgraph.py:4096-4107): the package's
+    /// own pairs go (`_parent_atoms.pop(pkg, None)`), and so do the pairs
+    /// it is the parent of (`if parent is not pkg`).
+    pub fn discard_pkg(&mut self, package: &PackageInstance) {
+        let cp = crate::version::split_cpv(&package.cpv).0;
+        if let Some(packages) = self.cp_pkgs.get_mut(&cp) {
+            packages.retain(|(other, _)| other != package);
+            if packages.is_empty() {
+                self.cp_pkgs.remove(&cp);
+            } else if packages.len() == 1 {
+                self.multi.retain(|other| *other != cp);
+            }
+        }
+        self.parent_atoms.remove(package);
+        let parent = ConflictParent::Package(package.clone());
+        for entries in self.parent_atoms.values_mut() {
+            entries.retain(|entry| entry.parent != parent);
+        }
+    }
+
     /// `depgraph._add_parent_atom`: `_parent_atoms` is a set of
     /// `(parent, atom)`, so a pair is kept once.
     pub fn add_parent_atom(&mut self, package: &PackageInstance, entry: ParentAtom) {

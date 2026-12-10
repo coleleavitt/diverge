@@ -127,5 +127,125 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T06",
+    "root_cause": "When a dependency kept an installed package and a later atom pulled a merge into the same slot (an autounmask USE change or a version bound), Portage's _solve_non_slot_operator_slot_conflicts removes the installed package and re-walks its parents, so their edges and (parent, atom) pairs go to the merge. On a successful pass the port never ran the solver: it kept the installed node and the old edge, so _merge_order_bias's parent counts and the merge order differed.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b dev-libs/d dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[x]"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T06",
+    "root_cause": "When a dependency kept an installed package and a later atom pulled a merge into the same slot (an autounmask USE change or a version bound), Portage's _solve_non_slot_operator_slot_conflicts removes the installed package and re-walks its parents, so their edges and (parent, atom) pairs go to the merge. On a successful pass the port never ran the solver: it kept the installed node and the old edge, so _merge_order_bias's parent counts and the merge order differed.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b dev-libs/d dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "x"
+        },
+        "dev-libs/b-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b:1[x]"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "x",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T06",
+    "root_cause": "When a dependency kept an installed package and a later atom pulled a merge into the same slot (an autounmask USE change or a version bound), Portage's _solve_non_slot_operator_slot_conflicts removes the installed package and re-walks its parents, so their edges and (parent, atom) pairs go to the merge. On a successful pass the port never ran the solver: it kept the installed node and the old edge, so _merge_order_bias's parent counts and the merge order differed.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b dev-libs/d dev-libs/c"
+        },
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b[x]"
+        },
+        "dev-libs/d-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "IUSE": "x",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "--backtrack=0",
+        "--complete-graph-if-new-use=n",
+        "--complete-graph-if-new-ver=n",
+        "dev-libs/a"
+      ]
+    }
   }
 ]
