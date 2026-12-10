@@ -66,6 +66,7 @@ pub(crate) fn write_post_install_metadata(
         ),
     )?;
     let use_flags: Vec<&str> = context.use_flags.iter().map(String::as_str).collect();
+    let use_set: std::collections::BTreeSet<String> = context.use_flags.iter().cloned().collect();
     let reduce = |value: &str| -> Result<Vec<Dep>, SessionError> {
         use_reduce(
             value,
@@ -76,6 +77,15 @@ pub(crate) fn write_post_install_metadata(
             },
         )
         .map_err(|error| SessionError::Config(format!("{cpv}: {error}")))
+    };
+    // The *DEPEND keys are reduced with `token_class=Atom` (doebuild.py:
+    // 2781-2788, dep/_slot_operator.py:68-69), and use_reduce evaluates
+    // each atom's USE conditionals against the package's USE (`token =
+    // token.evaluate_conditionals(uselist)`, dep/__init__.py:984-985).
+    let reduce_atoms = |value: &str| -> Result<Vec<Dep>, SessionError> {
+        let mut deps = reduce(value)?;
+        evaluate_atom_conditionals(&mut deps, &use_set);
+        Ok(deps)
     };
     let slot_operator = eapi_has_slot_operator(eapi);
     // _vdb_use_conditional_keys (doebuild.py:162-166).
@@ -90,7 +100,11 @@ pub(crate) fn write_post_install_metadata(
         if key.ends_with("DEPEND") && slot_operator {
             continue;
         }
-        let reduced = paren_enclose(&reduce(value)?);
+        let reduced = if key.ends_with("DEPEND") {
+            paren_enclose(&reduce_atoms(value)?)
+        } else {
+            paren_enclose(&reduce(value)?)
+        };
         if reduced.is_empty() {
             remove_value(&build_info, key)?;
             continue;
@@ -105,7 +119,7 @@ pub(crate) fn write_post_install_metadata(
         let installed =
             crate::vardb::load(crate::vardb::vdb_path(&session.eroot)).unwrap_or_default();
         for key in DEP_KEYS {
-            let mut deps = reduce(metadata.raw(key).unwrap_or_default())?;
+            let mut deps = reduce_atoms(metadata.raw(key).unwrap_or_default())?;
             if RUNTIME_KEYS.contains(&key) || key == "BDEPEND" || key == "DEPEND" {
                 bind_slot_operators(&mut deps, &installed);
             }
@@ -509,6 +523,26 @@ fn eapi_has_slot_operator(eapi: &str) -> bool {
     )
 }
 
+/// `Atom.evaluate_conditionals(uselist)` on every atom of `deps`
+/// (dep/__init__.py:984-985, 2304-2323).
+fn evaluate_atom_conditionals(deps: &mut [Dep], use_enabled: &std::collections::BTreeSet<String>) {
+    for dep in deps {
+        match dep {
+            Dep::Group(inner) => evaluate_atom_conditionals(inner, use_enabled),
+            Dep::Token(token) => {
+                let Ok(atom) = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS) else {
+                    continue;
+                };
+                if let Some(evaluated) =
+                    crate::depgraph::evaluate_use_conditionals(&atom, use_enabled)
+                {
+                    *token = evaluated.to_string();
+                }
+            }
+        }
+    }
+}
+
 /// _eval_deps (dep/_slot_operator.py:89-130): an atom with the `=` slot
 /// operator takes `<slot>/<sub_slot>=` from the best installed match; one
 /// with no match stays as it is.
@@ -681,4 +715,36 @@ fn remove_value(build_info: &Path, key: &str) -> Result<(), SessionError> {
 
 fn io_error(path: &Path, error: &impl std::fmt::Display) -> SessionError {
     SessionError::Io(format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod atom_conditional_tests {
+    use std::collections::BTreeSet;
+
+    use super::evaluate_atom_conditionals;
+    use crate::dep::{UseReduceOptions, paren_enclose, use_reduce};
+
+    // doebuild.py:2781-2788 reduces *DEPEND with token_class=Atom, and
+    // use_reduce evaluates each atom's USE conditionals (dep/__init__.py:
+    // 984-985, _use_dep.evaluate_conditionals :1262-1320).
+    #[test]
+    fn recorded_dependencies_have_their_use_conditionals_evaluated() {
+        let use_enabled: BTreeSet<String> = ["nls", "ssl"].map(str::to_string).into();
+        let uselist: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
+        let mut deps = use_reduce(
+            ">=app-crypt/gnupg-2.4.8-r2[alternatives(-),nls?,ssl?,tofu?] \
+             !app-misc/old[ssl=,!nls=,!tofu?] || ( dev-libs/a[tofu=] dev-libs/b )",
+            &UseReduceOptions {
+                uselist: &uselist,
+                ..UseReduceOptions::default()
+            },
+        )
+        .unwrap();
+        evaluate_atom_conditionals(&mut deps, &use_enabled);
+        assert_eq!(
+            paren_enclose(&deps),
+            ">=app-crypt/gnupg-2.4.8-r2[alternatives(-),nls,ssl] \
+             !app-misc/old[ssl,-nls,-tofu] || ( dev-libs/a[-tofu] dev-libs/b )"
+        );
+    }
 }

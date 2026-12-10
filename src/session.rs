@@ -302,6 +302,10 @@ pub struct ElogEntry {
     pub messages: Vec<(String, String)>,
 }
 
+/// A message dblink writes itself (`_elog` / `_eerror`), not the ebuild:
+/// its phase and its (class, line).
+type PhaseElogLine = (&'static str, crate::executor::collision::ElogLine);
+
 /// A package `resume_depgraph` (_emerge/depgraph.py) drops from the resume
 /// list: a package scheduled for merge with the dependency atoms neither
 /// the remaining list nor the installed packages satisfy.
@@ -395,6 +399,7 @@ impl crate::executor::PhaseSpawner for SessionEbuildSpawner {
         match self.environment.configure(phase, environment) {
             Ok(configured) => self.inner.run_phase(phase, &configured),
             Err(message) => crate::executor::PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(message),
@@ -417,6 +422,7 @@ impl crate::executor::PhaseSpawner for BorrowedSessionPhaseSpawner<'_> {
         match self.environment.configure(phase, environment) {
             Ok(configured) => self.inner.run_phase(phase, &configured),
             Err(message) => crate::executor::PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(message),
@@ -2236,7 +2242,7 @@ impl Session {
             outcome.mergelist.clear();
         }
         if outcome.error.is_none() && !request.options.onlydeps {
-            self.apply_rebuild_controls(request, available, &params, &mut outcome);
+            self.apply_rebuild_controls(request, available, &params, &plan, &mut outcome);
         }
         let has_mergelist =
             outcome.error.is_none() || !outcome.mergelist.is_empty() || failed_mergelist.is_some();
@@ -3629,6 +3635,7 @@ impl Session {
         request: &EmergeRequest,
         available: &PackageDb,
         params: &ResolveParams,
+        plan: &[ResolverPlanItem],
         outcome: &mut ResolveOutcome,
     ) {
         let options = &request.options;
@@ -3639,7 +3646,18 @@ impl Session {
             return;
         }
 
-        let changed = outcome.mergelist.clone();
+        // _rebuild_config._needs_rebuild (depgraph.py:445-447): "if
+        // dep_pkg.built or dep_root_slot in self.orig_rebuild_list: return
+        // False", so a binary package is no reason to rebuild its parents.
+        let changed: Vec<String> = plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::Merge(item) if !item.source.is_binary() => Some(&item.cpv),
+                _ => None,
+            })
+            .filter(|cpv| outcome.mergelist.contains(cpv))
+            .cloned()
+            .collect();
         let mut planned: HashSet<String> = outcome.mergelist.iter().cloned().collect();
         let mut seen_parents = HashSet::new();
         for (installed_cpv, installed_metadata) in self.installed.iter() {
@@ -4712,7 +4730,11 @@ impl Session {
         noconfmem: bool,
         built_use: Option<&[String]>,
         inforoot: Option<&Path>,
-        mut removal_phases: Option<(&mut dyn crate::executor::PhaseSpawner, &mut String)>,
+        mut removal_phases: Option<(
+            &mut dyn crate::executor::PhaseSpawner,
+            &mut String,
+            &mut Vec<ElogEntry>,
+        )>,
     ) -> Result<crate::executor::MergeResult, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
@@ -4929,37 +4951,52 @@ impl Session {
         // REPLACED_BY_VERSION set (vartree.py:5123-5143): pkg_prerm, its
         // files, pkg_postrm (dblink.unmerge, :2622-2665), from the staged
         // entry. A failed phase does not stop the removal or the merge
-        // (failures += 1 only). Not ported: its report (`!!! FAILED prerm:
-        // <exit value>` and the eerror block of :2669-2715); a
-        // PhaseOutcome does not carry the exit value, so the outcome's own
-        // message is printed.
+        // (failures += 1 only).
         let replaced_by_version = crate::version::split_cpv(cpv).1.unwrap_or_default();
-        let mut removal_phase = |old_cpv: &str, phase: crate::executor::Phase| {
-            let (Some((spawner, console)), Some(lifecycle)) =
-                (removal_phases.as_mut(), lifecycles.get(old_cpv))
-            else {
-                return;
-            };
-            let run = match phase {
-                crate::executor::Phase::PkgPrerm => lifecycle.run_prerm,
-                _ => lifecycle.run_postrm,
-            };
-            if !run {
-                return;
-            }
-            let mut environment = lifecycle.context.environment(phase);
-            environment.insert(
-                "REPLACED_BY_VERSION".to_string(),
-                replaced_by_version.clone(),
-            );
-            let outcome = spawner.run_phase(phase, &environment);
-            console.push_str(&phase_console(&lifecycle.context, &[phase]));
-            if !outcome.success {
-                eprintln!("!!! {}", phase_failure_message(&outcome));
-            }
-        };
+        let others_in_slot: Vec<&str> = result
+            .contents
+            .iter()
+            .map(crate::executor::ContentEntry::path)
+            .collect();
         for (old_cpv, _, old_contents) in &replaced {
-            removal_phase(old_cpv, crate::executor::Phase::PkgPrerm);
+            let lifecycle = lifecycles.get(old_cpv);
+            // dblink's own messages for this instance; with the scheduler
+            // _elog also writes them to the merge output (vartree.py:4213-4227).
+            let mut python_messages: Vec<PhaseElogLine> = Vec::new();
+            let mut removal_phase = |phase: crate::executor::Phase| -> Option<i32> {
+                let (Some((spawner, console, _)), Some(lifecycle)) =
+                    (removal_phases.as_mut(), lifecycle)
+                else {
+                    return None;
+                };
+                let run = match phase {
+                    crate::executor::Phase::PkgPrerm => lifecycle.run_prerm,
+                    _ => lifecycle.run_postrm,
+                };
+                if !run {
+                    return Some(0);
+                }
+                let mut environment = lifecycle.context.environment(phase);
+                environment.insert(
+                    "REPLACED_BY_VERSION".to_string(),
+                    replaced_by_version.clone(),
+                );
+                let outcome = spawner.run_phase(phase, &environment);
+                console.push_str(&phase_console(&lifecycle.context, &[phase]));
+                if outcome.success {
+                    return Some(0);
+                }
+                // `showMessage(_("!!! FAILED prerm: %s\n") % retval, ...)`
+                // (vartree.py:2631-2636, 2654-2659). An EbuildPhase that
+                // never ran to an exit has returncode 1.
+                let retval = outcome.exit_code.unwrap_or(1);
+                console.push_str(&format!(
+                    "!!! FAILED {}: {retval}\n",
+                    phase.func_name().trim_start_matches("pkg_")
+                ));
+                Some(retval)
+            };
+            removal_phase(crate::executor::Phase::PkgPrerm);
             let stale: Vec<_> = old_contents
                 .iter()
                 .filter(|entry| {
@@ -4967,13 +5004,53 @@ impl Session {
                 })
                 .cloned()
                 .collect();
-            crate::executor::unmerge::unmerge_with_owners(
+            let orphaned_symlinks = crate::executor::unmerge::orphaned_dir_symlinks(
+                &self.eroot,
+                old_contents,
+                &result.contents,
+            )
+            .map_err(|err| SessionError::Io(err.to_string()))?;
+            let unmerged = crate::executor::unmerge::unmerge_replaced(
                 &self.eroot,
                 &stale,
                 &remaining_owned_paths,
+                &others_in_slot,
+                &orphaned_symlinks,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
-            removal_phase(old_cpv, crate::executor::Phase::PkgPostrm);
+            python_messages.extend(unmerged.elog.into_iter().map(|line| ("postrm", line)));
+            // retval is the postrm's when it runs (`retval = phase.wait()`,
+            // :2652), and the finally block reports only that one with
+            // _eerror(ebuild_phase, ...) (:2667-2715).
+            let postrm = removal_phase(crate::executor::Phase::PkgPostrm);
+            if let Some(retval) = postrm.filter(|retval| *retval != 0) {
+                python_messages.extend(
+                    removal_failure_lines(old_cpv, retval, &vdb.join(old_cpv))
+                        .into_iter()
+                        .map(|line| ("postrm", ("ERROR", line))),
+                );
+            }
+            if let Some((_, console, elog)) = removal_phases.as_mut() {
+                for (_, (_, line)) in &python_messages {
+                    console.push_str(&format!(" * {line}\n"));
+                }
+                // MergeProcess._unregister: elog_process(key, settings,
+                // phasefilter=("prerm", "postrm")) for each key the
+                // unmerge logged (_MergeProcess.py:318-323).
+                let environment = lifecycle.map(|lifecycle| {
+                    lifecycle
+                        .context
+                        .environment(crate::executor::Phase::PkgPostrm)
+                });
+                let messages = self.collected_elog(environment.as_ref(), &python_messages);
+                if !messages.is_empty() {
+                    elog.push(ElogEntry {
+                        cpv: old_cpv.clone(),
+                        log_file: None,
+                        messages,
+                    });
+                }
+            }
             if old_cpv != cpv {
                 crate::vardb::remove_install(&vdb, old_cpv)
                     .map_err(|err| SessionError::Vardb(err.to_string()))?;
@@ -5674,8 +5751,8 @@ impl Session {
     /// when `PORTAGE_ELOG_SYSTEM` has no `echo` module.
     fn collected_elog(
         &self,
-        env: &BTreeMap<String, String>,
-        merge_messages: &[crate::executor::collision::ElogLine],
+        env: Option<&BTreeMap<String, String>>,
+        python_messages: &[PhaseElogLine],
     ) -> Vec<(String, String)> {
         const EBUILD_PHASES: [&str; 18] = [
             "pretend",
@@ -5721,25 +5798,28 @@ impl Session {
         let Some(classes) = echo_classes else {
             return Vec::new();
         };
-        let Some(temp) = env.get("T") else {
-            return Vec::new();
-        };
-        let logging = Path::new(temp).join("logging");
+        // elog_process reads `${T}/logging` only `if "T" in mysettings`
+        // (portage/elog/__init__.py:105-112).
+        let logging = env
+            .and_then(|env| env.get("T"))
+            .map(|temp| Path::new(temp).join("logging"));
         let mut messages = Vec::new();
         for phase in EBUILD_PHASES {
-            // dblink._elog_process: _merge_logentries(py_logentries,
-            // ebuild_logentries) puts the merge's own messages (all of
-            // phase "preinst") before the ebuild's of that phase
-            // (portage/elog/__init__.py:15-26).
-            if phase == "preinst" {
-                messages.extend(
-                    merge_messages
-                        .iter()
-                        .filter(|(class, _)| classes.iter().any(|wanted| wanted == class))
-                        .map(|(class, message)| (class.to_string(), message.clone())),
-                );
-            }
-            let Ok(text) = std::fs::read_to_string(logging.join(phase)) else {
+            // _merge_logentries(py_logentries, ebuild_logentries) puts
+            // dblink's own messages before the ebuild's of the same phase
+            // (portage/elog/__init__.py:15-26, vartree.py:4246-4249).
+            messages.extend(
+                python_messages
+                    .iter()
+                    .filter(|(message_phase, (class, _))| {
+                        *message_phase == phase && classes.iter().any(|wanted| wanted == class)
+                    })
+                    .map(|(_, (class, message))| (class.to_string(), message.clone())),
+            );
+            let Some(Ok(text)) = logging
+                .as_ref()
+                .map(|logging| std::fs::read_to_string(logging.join(phase)))
+            else {
                 continue;
             };
             for line in text.lines() {
@@ -5860,9 +5940,12 @@ impl Session {
             &BTreeSet::from([cpv.to_string()]),
             phase_spawner,
             command_runner,
+            &mut Vec::new(),
         )
     }
 
+    /// `elog` receives the package's elog entry, which mod_echo prints after
+    /// the action.
     fn unmerge_package_with_lifecycle_locked(
         &self,
         cpv: &str,
@@ -5870,6 +5953,7 @@ impl Session {
         removing: &BTreeSet<String>,
         phase_spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
+        elog: &mut Vec<ElogEntry>,
     ) -> Result<(), SessionError> {
         let installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
@@ -5928,13 +6012,18 @@ impl Session {
             }
         }
 
-        crate::executor::unmerge::unmerge_with_owners(
+        let unmerged = crate::executor::unmerge::unmerge_with_owners(
             &self.eroot,
             &removable_contents,
             &remaining_owned_paths,
         )
         .map_err(|e| SessionError::Io(e.to_string()))?;
         crate::vardb::remove_install(&vdb, cpv).map_err(|e| SessionError::Vardb(e.to_string()))?;
+        let mut python_messages: Vec<PhaseElogLine> = unmerged
+            .elog
+            .into_iter()
+            .map(|line| ("postrm", line))
+            .collect();
 
         let mut failures = Vec::new();
         if let Some((registry, plan, owner, retained_entries)) = &mut preservation {
@@ -5954,11 +6043,32 @@ impl Session {
             let phase = crate::executor::Phase::PkgPostrm;
             let outcome = phase_spawner.run_phase(phase, &lifecycle.context.environment(phase));
             if !outcome.success {
+                // dblink.unmerge's finally block (vartree.py:2667-2715).
+                python_messages.extend(
+                    removal_failure_lines(cpv, outcome.exit_code.unwrap_or(1), &vdb.join(cpv))
+                        .into_iter()
+                        .map(|line| ("postrm", ("ERROR", line))),
+                );
                 failures.push(format!(
                     "pkg_postrm failed: {}",
                     phase_failure_message(&outcome)
                 ));
             }
+        }
+        // MergeProcess._unregister: elog_process(key, settings,
+        // phasefilter=("prerm", "postrm")) (_MergeProcess.py:318-323).
+        let environment = lifecycle.as_ref().map(|lifecycle| {
+            lifecycle
+                .context
+                .environment(crate::executor::Phase::PkgPostrm)
+        });
+        let messages = self.collected_elog(environment.as_ref(), &python_messages);
+        if !messages.is_empty() {
+            elog.push(ElogEntry {
+                cpv: cpv.to_string(),
+                log_file: None,
+                messages,
+            });
         }
         if !contents.is_empty()
             && let Err(error) = self.run_post_transaction_hooks(command_runner)
@@ -6307,6 +6417,23 @@ impl Session {
             if let Some(iuse_effective) = iuse_effective(metadata, &implicit_iuse) {
                 settings.insert("IUSE_EFFECTIVE".to_string(), iuse_effective);
             }
+            // config.setcpv (config.py:2000-2004): configdict["pkg"]["PKGUSE"]
+            // is UseManager.getPUSE (UseManager.py:563-579), the flags of the
+            // user's package.use entries for the package (the `*/*` ones went
+            // to the global USE, :581-594) in ordered_by_atom_specificity
+            // order; __dyn_install saves it to build-info
+            // (phase-functions.sh:736-748).
+            let pkguse: Vec<&str> = self
+                .profile
+                .iter()
+                .flat_map(|profile| &profile.use_policy)
+                .filter(|layer| layer.user_config)
+                .flat_map(|layer| {
+                    crate::depgraph::matching_rules(&layer.package_use, &cpv, metadata)
+                })
+                .flat_map(|rule| rule.values.iter().map(String::as_str))
+                .collect();
+            settings.insert("PKGUSE".to_string(), pkguse.join(" "));
             environments.insert(cpv, settings);
         }
         Ok(environments)
@@ -6823,19 +6950,7 @@ impl Session {
     /// that did not change needs no regeneration), and
     /// chk_updated_cfg_files(EROOT, CONFIG_PROTECT).
     fn render_post_emerge(&self, request: &EmergeRequest, report: &MergeReport) -> String {
-        let mut out = String::new();
-        // mod_echo._finalize: print(), "Messages for package ...", then
-        // "Log file: ..." when the entry has one, print(), the messages.
-        for entry in &report.elog {
-            out.push_str(&format!("\n * Messages for package {}:\n", entry.cpv));
-            if let Some(log_file) = &entry.log_file {
-                out.push_str(&format!(" * Log file: {}\n", log_file.display()));
-            }
-            out.push('\n');
-            for (_, line) in &entry.messages {
-                out.push_str(&format!(" * {line}\n"));
-            }
-        }
+        let mut out = render_elog_summary(&report.elog);
         if report.merged.is_empty() && report.unmerged.is_empty() {
             return out;
         }
@@ -7851,6 +7966,7 @@ impl Session {
                 self.unmerge_action_with_deselect(
                     &request.raw_targets,
                     request.options.deselect != crate::cli::YesNo::No,
+                    &mut Vec::new(),
                 ),
                 "unmerged",
             ),
@@ -8822,7 +8938,12 @@ impl Session {
                 "refusing to clean ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
             ));
         }
-        self.unmerge_cpvs_with_lifecycle(&self.clean_list(), phase_spawner, command_runner)
+        self.unmerge_cpvs_with_lifecycle(
+            &self.clean_list(),
+            phase_spawner,
+            command_runner,
+            &mut Vec::new(),
+        )
     }
 
     fn clean_list(&self) -> Vec<String> {
@@ -8859,6 +8980,7 @@ impl Session {
             &self.depclean_list(request)?,
             phase_spawner,
             command_runner,
+            &mut Vec::new(),
         )
     }
 
@@ -8881,7 +9003,12 @@ impl Session {
                 "refusing to prune ROOT=/ (set DIVERGE_ALLOW_ROOT to override)".to_string(),
             ));
         }
-        self.unmerge_cpvs_with_lifecycle(&self.prune_list(), phase_spawner, command_runner)
+        self.unmerge_cpvs_with_lifecycle(
+            &self.prune_list(),
+            phase_spawner,
+            command_runner,
+            &mut Vec::new(),
+        )
     }
 
     fn prune_list(&self) -> Vec<String> {
@@ -8917,6 +9044,7 @@ impl Session {
         cpvs: &[String],
         phase_spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
+        elog: &mut Vec<ElogEntry>,
     ) -> Result<Vec<String>, SessionError> {
         let _lock = self.package_transaction_lock()?;
         let vdb = crate::vardb::vdb_path(&self.eroot);
@@ -8930,6 +9058,7 @@ impl Session {
                 &removing,
                 phase_spawner,
                 command_runner,
+                elog,
             )?;
             removed.push(cpv.clone());
         }
@@ -8942,6 +9071,7 @@ impl Session {
         removing: &BTreeSet<String>,
         phase_spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
+        elog: &mut Vec<ElogEntry>,
     ) -> Result<(), SessionError> {
         let _lock = self.package_transaction_lock()?;
         let vdb = crate::vardb::vdb_path(&self.eroot);
@@ -8957,6 +9087,7 @@ impl Session {
             removing,
             phase_spawner,
             command_runner,
+            elog,
         )
     }
 
@@ -9013,7 +9144,7 @@ impl Session {
     /// (read from the VDB `CONTENTS`) and its VDB entry, against `ROOT`. Refused
     /// when [`Self::mutation_allowed`] is false. Returns the removed cpvs.
     pub fn unmerge_action(&self, targets: &[String]) -> Result<Vec<String>, SessionError> {
-        self.unmerge_action_with_deselect(targets, true)
+        self.unmerge_action_with_deselect(targets, true, &mut Vec::new())
     }
 
     /// Runs unmerge with injectable lifecycle adapters.
@@ -9028,6 +9159,7 @@ impl Session {
             true,
             phase_spawner,
             command_runner,
+            &mut Vec::new(),
         )
     }
 
@@ -9035,6 +9167,7 @@ impl Session {
         &self,
         targets: &[String],
         deselect: bool,
+        elog: &mut Vec<ElogEntry>,
     ) -> Result<Vec<String>, SessionError> {
         let mut phase_spawner = self.ebuild_spawner();
         let mut command_runner = ProcessPostTransactionCommandRunner;
@@ -9043,6 +9176,7 @@ impl Session {
             deselect,
             &mut phase_spawner,
             &mut command_runner,
+            elog,
         )
     }
 
@@ -9052,6 +9186,7 @@ impl Session {
         deselect: bool,
         phase_spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
+        elog: &mut Vec<ElogEntry>,
     ) -> Result<Vec<String>, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
@@ -9062,6 +9197,7 @@ impl Session {
             &self.unmerge_candidates(targets),
             phase_spawner,
             command_runner,
+            elog,
         )?;
         if deselect {
             self.remove_from_world(&removed)?;
@@ -9689,6 +9825,7 @@ impl Session {
                                 &planned_uninstalls,
                                 spawner,
                                 command_runner,
+                                &mut report.elog,
                             )?;
                             report.unmerged.push(cpv.clone());
                         }
@@ -10057,7 +10194,11 @@ impl Session {
         environment: &BTreeMap<String, String>,
         merge_messages: &[crate::executor::collision::ElogLine],
     ) {
-        let messages = self.collected_elog(environment, merge_messages);
+        let merge_messages: Vec<PhaseElogLine> = merge_messages
+            .iter()
+            .map(|line| ("preinst", line.clone()))
+            .collect();
+        let messages = self.collected_elog(Some(environment), &merge_messages);
         if messages.is_empty() {
             return;
         }
@@ -10957,7 +11098,7 @@ impl Session {
         // (vartree.py:4704-4944, then :4983). Its eerror/ewarn lines go
         // through _elog: the merge output (" * <line>", shown outside
         // background mode) and the elog messages of phase "preinst".
-        let merge_messages = match self.file_collision_outcome(
+        let mut merge_messages = match self.file_collision_outcome(
             cpv,
             image,
             &context.use_flags,
@@ -10992,6 +11133,7 @@ impl Session {
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
         let symlinks = crate::executor::merge::image_symlinks_in_merge_order(image, &self.eprefix);
         let mut removal_console = String::new();
+        let mut removal_elog = Vec::new();
         // The image holds the files under ${D}${EPREFIX} (ED), which
         // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
@@ -11003,14 +11145,35 @@ impl Session {
             Some(&image.with_file_name("build-info"))
                 .filter(|inforoot| inforoot.is_dir())
                 .map(PathBuf::as_path),
-            Some((&mut *spawner, &mut removal_console)),
+            Some((&mut *spawner, &mut removal_console, &mut removal_elog)),
         )?;
-        report
-            .console
-            .entry(cpv.to_string())
-            .or_default()
-            .install
-            .push_str(&removal_console);
+        // dblink.mergeme, for a directory whose path holds a non-directory
+        // (vartree.py:5761-5785): _eerror("preinst", msg) (written to the
+        // merge output and kept for the elog), then the "bak" line.
+        let console = &mut report.console.entry(cpv.to_string()).or_default().install;
+        for (path, backup) in &merged.blocked_directories {
+            let lines = [
+                String::new(),
+                "Installation of a directory is blocked by a file:".to_string(),
+                format!("  '{}'", path.display()),
+                "This file will be renamed to a different name:".to_string(),
+                format!("  '{}'", backup.display()),
+                String::new(),
+            ];
+            for line in lines {
+                console.push_str(&format!(" * {line}\n"));
+                merge_messages.push(("ERROR", line));
+            }
+            console.push_str(&format!(
+                "bak {} {}.backup\n",
+                path.display(),
+                path.display()
+            ));
+        }
+        console.push_str(&removal_console);
+        // The replaced instances' messages: MergeProcess processes them
+        // when it ends, before the new package's (_MergeProcess.py:318-323).
+        report.elog.append(&mut removal_elog);
         // dblink.mergeme, once it merged a symlink (vartree.py:5676-5691):
         //
         //     if not (os.path.lexists(myrealto)
@@ -12219,6 +12382,53 @@ fn read_bounded_build_info(path: &Path) -> Result<Option<String>, SessionError> 
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|error| SessionError::Io(format!("{}: {error}", path.display())))
+}
+
+/// mod_echo._finalize: for each entry print(), "Messages for package ...",
+/// then "Log file: ..." when the entry has one, print(), the messages
+/// (portage/elog/mod_echo.py:43-80).
+pub(crate) fn render_elog_summary(entries: &[ElogEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        out.push_str(&format!("\n * Messages for package {}:\n", entry.cpv));
+        if let Some(log_file) = &entry.log_file {
+            out.push_str(&format!(" * Log file: {}\n", log_file.display()));
+        }
+        out.push('\n');
+        for (_, line) in &entry.messages {
+            out.push_str(&format!(" * {line}\n"));
+        }
+    }
+    out
+}
+
+/// dblink.unmerge's report of a failed removal phase (vartree.py:2667-2715),
+/// for `retval` of the postrm of `cpv`, whose ebuild is `<dbdir>/<pf>.ebuild`.
+fn removal_failure_lines(cpv: &str, retval: i32, dbdir: &Path) -> Vec<String> {
+    let pf = cpv.rsplit_once('/').map_or(cpv, |(_, pf)| pf);
+    let mut lines = python_textwrap(
+        &format!("The 'postrm' phase of the '{cpv}' package has failed with exit value {retval}."),
+        72,
+    );
+    lines.push(String::new());
+    lines.extend(python_textwrap(
+        &format!(
+            "The problem occurred while executing the ebuild file named '{pf}.ebuild' located in \
+             the '{}' directory. If necessary, manually remove the environment.bz2 file and/or \
+             the ebuild file located in that directory.",
+            dbdir.display()
+        ),
+        72,
+    ));
+    lines.push(String::new());
+    lines.extend(python_textwrap(
+        "Removal of the environment.bz2 file is preferred since it may allow the removal \
+         phases to execute successfully. The ebuild will be sourced and the eclasses from the \
+         current ebuild repository will be used when necessary. Removal of the ebuild file \
+         will cause the pkg_prerm() and pkg_postrm() removal phases to be skipped entirely.",
+        72,
+    ));
+    lines
 }
 
 fn phase_failure_message(outcome: &crate::executor::PhaseOutcome) -> &str {
@@ -15715,15 +15925,21 @@ impl MergeListDisplay {
     }
 
     /// An uninstall task: `"[" + "uninstall".ljust(13) + mask + "] " +
-    /// pkg_str + " " + oldbest`, then at verbosity 3 the USE string compared
-    /// against the installed package itself (`_get_installed_best` finds
-    /// it installed, so nothing is old). `Display.__call__` skips it under
-    /// --columns.
+    /// pkg_str + " " + oldbest`, then the USE string compared against the
+    /// installed package itself (`_get_installed_best` finds it installed,
+    /// so nothing is old). `Display.__call__` calls `_display_use` for every
+    /// package (resolver/output.py:822), so the USE string follows the same
+    /// `print_use_string`/`all_flags` gates as a merge entry
+    /// (output_helpers.py:196-199, 273-274), and `forced_flags` is the
+    /// installed package's own `pkg.use.force | pkg.use.mask` (output.py:
+    /// 194-196, Package.py:675-684, read from the profile for every package
+    /// type). `Display.__call__` skips it under --columns.
     fn uninstall_line(
         &mut self,
         out: &mut String,
         cpv: &str,
         session: &Session,
+        params: &ResolveParams,
         options: &crate::cli::EmergeOptions,
         depth: usize,
     ) {
@@ -15739,22 +15955,25 @@ impl MergeListDisplay {
             pkg_str.push_str(&slot_suffix(false, &pkg_slot, &[]));
             pkg_str.push_str("::");
             pkg_str.push_str(metadata.and_then(|m| m.repo.as_deref()).unwrap_or_default());
-            if let Some(metadata) = metadata {
-                let iuse: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
-                let used: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
-                verboseadd = display_use(
-                    UseStringConfig {
-                        all_flags: true,
-                        alphabetical: options.alphabetical,
-                    },
-                    &UseExpandConfig::for_session(session),
-                    &iuse,
-                    &BTreeSet::new(),
-                    &used,
-                    Some((iuse.clone(), used.clone())),
-                    None,
-                );
-            }
+        }
+        let quiet = options.quiet.is_yes();
+        if let Some(metadata) = metadata
+            && (!quiet || options.verbose)
+        {
+            let iuse: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
+            let used: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+            verboseadd = display_use(
+                UseStringConfig {
+                    all_flags: quiet || self.verbosity == 3,
+                    alphabetical: options.alphabetical,
+                },
+                &UseExpandConfig::for_session(session),
+                &iuse,
+                &params.forced_flags_for(cpv, metadata),
+                &used,
+                Some((iuse.clone(), used.clone())),
+                None,
+            );
         }
         // `pkg_info.operation.ljust(13)`.
         let mut line = format!(
@@ -15835,7 +16054,7 @@ impl MergeListDisplay {
                     );
                 }
                 TreeNode::Uninstall(cpv) => {
-                    self.uninstall_line(out, &cpv, session, options, depth);
+                    self.uninstall_line(out, &cpv, session, params, options, depth);
                 }
                 TreeNode::Blocker(blocker) => {
                     let parent = tree_blocker_parents(plan, &blocker)
@@ -15872,7 +16091,7 @@ impl MergeListDisplay {
                     blocker_parent,
                     ..
                 } => {
-                    self.uninstall_line(out, cpv, session, options, 0);
+                    self.uninstall_line(out, cpv, session, params, options, 0);
                     self.satisfied_blocker_line(out, blocker, blocker_parent, options, 0);
                 }
                 ResolverPlanItem::SolvedBlocker {
@@ -16198,24 +16417,15 @@ impl MergeListDisplay {
                     .or_else(|| installed.last().map(String::as_str))
             }
             .and_then(|other| session.installed.metadata(other));
-            // A built package's USE is its own; forced flags as the
-            // uninstall entry reads them.
-            let (forced, cur_use) = if position.installed {
-                (
-                    BTreeSet::new(),
-                    metadata.use_enabled.iter().cloned().collect(),
-                )
-            } else if binary {
-                // `_pkg_use_enabled` of a built package is its built USE.
-                (
-                    params.forced_flags_for(cpv, metadata),
-                    metadata.use_enabled.iter().cloned().collect(),
-                )
+            // `_display_use`'s `forced_flags = pkg.use.force | pkg.use.mask`
+            // (resolver/output.py:194-196) is read from the profile for
+            // every package type (Package.py:675-684); a built package's
+            // USE is its own (`_pkg_use_enabled`).
+            let forced = params.forced_flags_for(cpv, metadata);
+            let cur_use = if position.installed || binary {
+                metadata.use_enabled.iter().cloned().collect()
             } else {
-                (
-                    params.forced_flags_for(cpv, metadata),
-                    params.effective_use_for(cpv, metadata),
-                )
+                params.effective_use_for(cpv, metadata)
             };
             // `self.conf.reinstall_nodes.get(pkg)`: `_select_pkg_highest_available_imp`
             // stores `_reinstall_for_flags` for an ebuild whose cpv is
@@ -17248,10 +17458,12 @@ fn render_unsatisfied_target(
     // `_show_unsatisfied_dep` judges each package by `_pkg_use_enabled`,
     // which includes the USE changes the run recorded: for an argument whose
     // installed match was refused, the change computed for the best ebuild.
+    // The packages every report below reads, built once: building them
+    // resolves the visibility of every binary package under --usepkg.
+    let available = session.resolver_available(request);
+    let installed = session.resolver_installed(request);
     let report_params = {
         let params = session.resolve_params(request);
-        let available = session.resolver_available(request);
-        let installed = session.resolver_installed(request);
         let recorded = parent
             .is_none()
             .then(|| Atom::parse_with_options(target, SESSION_DEPENDENCY_ATOM_OPTIONS).ok())
@@ -17275,8 +17487,6 @@ fn render_unsatisfied_target(
         .and_then(|chain| chain.atom.as_deref())
         .unwrap_or(target);
     let missing_use = unsatisfied.and_then(|_| {
-        let available = session.resolver_available(request);
-        let installed = session.resolver_installed(request);
         Resolver::new(&available, &installed, report_params.clone()).missing_use_report(
             target,
             unevaluated,
@@ -17324,8 +17534,6 @@ fn render_unsatisfied_target(
     }
     // The `masked_packages` branch: every match is masked.
     let masked = {
-        let available = session.resolver_available(request);
-        let installed = session.resolver_installed(request);
         let ebuilds = session.resolver_ebuilds(request);
         Resolver::new(&available, &installed, report_params)
             .with_portdb(&ebuilds)
@@ -17930,12 +18138,21 @@ pub(crate) fn python_textwrap(text: &str, width: usize) -> Vec<String> {
         }
         in_space = space;
         current.push(if space { ' ' } else { ch });
+        // wordsep_re's hyphenated word (Lib/textwrap.py): `-(?:
+        // (?<=%(lt)s{2}-) | (?<=%(lt)s-%(lt)s-)) (?= %(lt)s -? %(lt)s)`,
+        // where a letter is `[^\d\W]`, so "alpha-1" stays whole.
+        let letter = |at: Option<usize>| {
+            at.and_then(|at| chars.get(at))
+                .is_some_and(|c| (c.is_alphanumeric() || *c == '_') && !c.is_numeric())
+        };
+        let hyphen = |at: Option<usize>| at.and_then(|at| chars.get(at)) == Some(&'-');
+        let back = |n: usize| index.checked_sub(n);
+        let ahead = |n: usize| Some(index + n);
         let hyphen_break = ch == '-'
-            && index > 0
-            && chars[index - 1].is_alphanumeric()
-            && chars
-                .get(index + 1)
-                .is_some_and(|next| next.is_alphanumeric());
+            && ((letter(back(1)) && letter(back(2)))
+                || (letter(back(1)) && hyphen(back(2)) && letter(back(3))))
+            && letter(ahead(1))
+            && (letter(ahead(2)) || (hyphen(ahead(2)) && letter(ahead(3))));
         if hyphen_break {
             chunks.push(std::mem::take(&mut current));
         }
@@ -18910,5 +19127,28 @@ mod fake_vartree_tests {
             installed("dev-libs/a-1", "0", "0"),
         ];
         assert_eq!(kept(&tie), ["dev-libs/a-2"]);
+    }
+}
+
+#[cfg(test)]
+mod python_textwrap_tests {
+    use super::python_textwrap;
+
+    // Lib/textwrap.py wordsep_re: a hyphen splits a word only between
+    // letters (`[^\d\W]`), two before it (or letter-hyphen-letter) and a
+    // letter after it, so "alpha-1.ebuild" stays whole and "theseus-trees"
+    // does not (vartree.py:2690-2696 wraps such paths at 72).
+    #[test]
+    fn hyphens_split_only_between_letters() {
+        assert_eq!(
+            python_textwrap("named 'alpha-1.ebuild' in '/tmp/theseus-trees/x'", 30),
+            ["named 'alpha-1.ebuild' in", "'/tmp/theseus-trees/x'"]
+        );
+        assert_eq!(
+            python_textwrap("xxxxxxxx '/tmp/theseus-trees/x'", 21),
+            ["xxxxxxxx", "'/tmp/theseus-", "trees/x'"]
+        );
+        assert_eq!(python_textwrap("a-b-c d", 4), ["a-b-", "c d"]);
+        assert_eq!(python_textwrap("ab-1 cd", 4), ["ab-1", "cd"]);
     }
 }

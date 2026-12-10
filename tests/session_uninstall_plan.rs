@@ -32,6 +32,7 @@ impl PhaseSpawner for ObservingSpawner {
                     && self.root.join("var/db/pkg/dev-libs/provider-2").is_dir();
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

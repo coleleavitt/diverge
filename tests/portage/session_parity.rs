@@ -481,6 +481,7 @@ fn config_action_runs_pkg_config_on_installed() {
             self.ran
                 .push((env.get("PF").cloned().unwrap_or_default(), phase));
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: true,
                 message: None,
@@ -531,6 +532,7 @@ fn merge_action_builds_merges_and_records() {
         fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
             self.phases.push(phase);
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: true,
                 message: None,
@@ -601,6 +603,7 @@ fn merge_action_fails_when_build_produces_no_image() {
     impl PhaseSpawner for Ok {
         fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: true,
                 message: None,
@@ -653,6 +656,7 @@ fn merge_action_refuses_host_root() {
     impl PhaseSpawner for Ok {
         fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: true,
                 message: None,

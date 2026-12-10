@@ -21,6 +21,7 @@ impl PhaseSpawner for OkSpawner {
         _env: &std::collections::BTreeMap<String, String>,
     ) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

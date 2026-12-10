@@ -94,6 +94,7 @@ impl PhaseSpawner for RemovalSpawner {
         );
         self.events.borrow_mut().push(phase.func_name().to_string());
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: self.fail != Some(phase),
             message: (self.fail == Some(phase)).then(|| "fixture failure".to_string()),
@@ -345,6 +346,7 @@ impl PhaseSpawner for MergeSpawner {
         }
         self.events.borrow_mut().push(phase.func_name().to_string());
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

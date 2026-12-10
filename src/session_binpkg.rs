@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::binrepo::{
+    BinRepo,
     BinaryRepositoryPolicy,
     BinarySelectionInput,
     BinpkgEmitOptions,
     IndexRefresh,
     PackageEntry,
     PackagesIndex,
+    PopulatedRemoteIndex,
     acquire_selected_package_with_refresh,
     emit_gpkg,
     emit_tbz2,
@@ -457,9 +459,19 @@ struct PopulationKey {
     pretend: bool,
 }
 
+/// What the open [`PopulationScope`] has read.
+#[derive(Default)]
+struct ScopeReads {
+    populations: Vec<Population>,
+    /// Each binhost's index, by (sync-uri, index cache, --pretend): a
+    /// population made again because PKGDIR changed during the run does not
+    /// ask the binhosts again, as emerge's one populate does not.
+    remote: Vec<((String, PathBuf, bool), PopulatedRemoteIndex)>,
+}
+
 thread_local! {
-    /// The populations of the current [`PopulationScope`], if one is open.
-    static POPULATIONS: std::cell::RefCell<Option<Vec<Population>>> =
+    /// What the current [`PopulationScope`] read, if one is open.
+    static POPULATIONS: std::cell::RefCell<Option<ScopeReads>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -474,7 +486,7 @@ pub(crate) struct PopulationScope(());
 
 impl PopulationScope {
     pub(crate) fn enter() -> Self {
-        POPULATIONS.with(|populations| *populations.borrow_mut() = Some(Vec::new()));
+        POPULATIONS.with(|reads| *reads.borrow_mut() = Some(ScopeReads::default()));
         Self(())
     }
 }
@@ -508,9 +520,10 @@ pub(crate) fn binary_candidates(
         signature,
         pretend,
     };
-    let known = POPULATIONS.with(|populations| {
-        populations.borrow().as_ref().map(|populations| {
-            populations
+    let known = POPULATIONS.with(|reads| {
+        reads.borrow().as_ref().map(|reads| {
+            reads
+                .populations
                 .iter()
                 .find(|population| population.key == key)
                 .map(|population| population.populated.clone())
@@ -521,9 +534,9 @@ pub(crate) fn binary_candidates(
         Some(None) => {
             let populated =
                 populate_binary_candidates(session, include_remote, signature, pretend)?;
-            POPULATIONS.with(|populations| {
-                if let Some(populations) = populations.borrow_mut().as_mut() {
-                    populations.push(Population {
+            POPULATIONS.with(|reads| {
+                if let Some(reads) = reads.borrow_mut().as_mut() {
+                    reads.populations.push(Population {
                         key,
                         populated: populated.clone(),
                     });
@@ -532,6 +545,36 @@ pub(crate) fn binary_candidates(
             Ok(populated)
         }
         None => populate_binary_candidates(session, include_remote, signature, pretend),
+    }
+}
+
+/// [`populate_remote_index`], read once per [`PopulationScope`]: emerge
+/// runs `_populate_remote_repo` for each binhost once, in run_action's
+/// populate (actions.py:4023-4029; the `_populating` guard, bintree.py:
+/// 893-894).
+pub(crate) fn remote_index(repo: &BinRepo, pretend: bool) -> PopulatedRemoteIndex {
+    let key = (repo.sync_uri.clone(), repo.index_cache.clone(), pretend);
+    let known = POPULATIONS.with(|reads| {
+        reads.borrow().as_ref().map(|reads| {
+            reads
+                .remote
+                .iter()
+                .find(|(read, _)| *read == key)
+                .map(|(_, populated)| populated.clone())
+        })
+    });
+    match known {
+        Some(Some(populated)) => populated,
+        Some(None) => {
+            let populated = populate_remote_index(repo, pretend);
+            POPULATIONS.with(|reads| {
+                if let Some(reads) = reads.borrow_mut().as_mut() {
+                    reads.remote.push((key, populated.clone()));
+                }
+            });
+            populated
+        }
+        None => populate_remote_index(repo, pretend),
     }
 }
 
@@ -582,7 +625,7 @@ fn populate_binary_candidates(
         }
         let mut remote = Vec::new();
         for repo in &repos {
-            let populated = populate_remote_index(repo, pretend);
+            let populated = remote_index(repo, pretend);
             warnings.push_str(&populated.messages);
             let Some(index) = populated.index else {
                 continue;
@@ -1230,6 +1273,45 @@ mod tests {
         };
         std::fs::read(image.image.join("usr/bin/hello"))
             .map_err(|error| SessionError::Io(error.to_string()))
+    }
+
+    // run_action populates the bintree once per emerge (actions.py:
+    // 4023-4029, bintree.populate's `_populating` guard, bintree.py:893-894):
+    // within one run a binhost's index is read once, however many
+    // populations (one per PKGDIR state) read it; a later run reads it again.
+    #[test]
+    fn a_binhost_index_is_read_once_per_population_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let binhost = root.join("binhost");
+        let index = |timestamp: u64, packages: &str| {
+            write(
+                &binhost.join("Packages"),
+                format!("VERSION: 0\nTIMESTAMP: {timestamp}\nPACKAGES: 0\n\n{packages}").as_bytes(),
+            )
+        };
+        index(
+            1_710_000_000,
+            "CPV: app-misc/hello-1\nPATH: app-misc/hello-1.gpkg.tar\n\n",
+        );
+        write(
+            &root.join("etc/portage/binrepos.conf"),
+            format!("[local]\nsync-uri = file://{}\n", binhost.display()).as_bytes(),
+        );
+        let repos = load_binrepos(root, root, &std::collections::HashMap::new()).unwrap();
+        let packages = || {
+            remote_index(&repos[0], true)
+                .index
+                .map(|index| index.packages.len())
+        };
+
+        {
+            let _scope = PopulationScope::enter();
+            assert_eq!(packages(), Some(1));
+            index(1_710_000_001, "");
+            assert_eq!(packages(), Some(1));
+        }
+        assert_eq!(packages(), Some(0));
     }
 
     fn write(path: &Path, bytes: &[u8]) {

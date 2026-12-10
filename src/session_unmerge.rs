@@ -231,12 +231,13 @@ impl Session {
         let deselect = request.options.deselect != crate::cli::YesNo::No;
         let total = selected.len();
         let mut removed_any = false;
+        let mut elog = Vec::new();
         for (index, cpv) in selected.iter().enumerate() {
             stdout.push_str(&format!(
                 ">>> Unmerging ({} of {total}) {cpv}...\n",
                 index + 1
             ));
-            match self.unmerge_action_with_deselect(&[format!("={cpv}")], deselect) {
+            match self.unmerge_action_with_deselect(&[format!("={cpv}")], deselect, &mut elog) {
                 Ok(removed) => removed_any |= !removed.is_empty(),
                 Err(error) => {
                     stderr.push_str(&format!("!!! {error}\n"));
@@ -244,6 +245,8 @@ impl Session {
                 }
             }
         }
+        // post_emerge flushes mod_echo first (_flush_elog_mod_echo).
+        stdout.push_str(&crate::session::render_elog_summary(&elog));
         if removed_any {
             stdout.push_str(&self.post_emerge_report(request, true));
         }

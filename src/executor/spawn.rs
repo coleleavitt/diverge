@@ -1298,6 +1298,7 @@ impl PhaseSpawner for CommandSpawner {
     fn run_phase(&mut self, phase: Phase, env: &BTreeMap<String, String>) -> PhaseOutcome {
         match self.spawn_capture(phase, env) {
             Ok(result) => PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: result.success,
                 message: if result.success {
@@ -1312,6 +1313,7 @@ impl PhaseSpawner for CommandSpawner {
                 },
             },
             Err(err) => PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(format!("failed to spawn {}: {err}", phase.func_name())),

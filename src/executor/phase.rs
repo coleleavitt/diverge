@@ -345,6 +345,9 @@ pub struct PhaseOutcome {
     pub phase: Phase,
     pub success: bool,
     pub message: Option<String>,
+    /// The phase process's exit status when it ran to an exit
+    /// (EbuildPhase.returncode); `None` when it never ran or a signal ended it.
+    pub exit_code: Option<i32>,
 }
 
 /// Injectable phase spawner. Production uses a bash adapter; tests use a fake.

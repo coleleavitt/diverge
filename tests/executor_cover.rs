@@ -137,6 +137,7 @@ struct FakeSp {
 impl PhaseSpawner for FakeSp {
     fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: self.fail != Some(phase),
             message: None,
@@ -182,6 +183,7 @@ struct OkSp;
 impl PhaseSpawner for OkSp {
     fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

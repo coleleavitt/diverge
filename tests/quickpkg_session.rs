@@ -17,6 +17,7 @@ impl PhaseSpawner for RecordingSpawner {
     fn run_phase(&mut self, phase: Phase, _environment: &BTreeMap<String, String>) -> PhaseOutcome {
         self.phases.push(phase);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
