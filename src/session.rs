@@ -6411,6 +6411,23 @@ impl Session {
             if let Some(iuse_effective) = iuse_effective(metadata, &implicit_iuse) {
                 settings.insert("IUSE_EFFECTIVE".to_string(), iuse_effective);
             }
+            // config.setcpv (config.py:2000-2004): configdict["pkg"]["PKGUSE"]
+            // is UseManager.getPUSE (UseManager.py:563-579), the flags of the
+            // user's package.use entries for the package (the `*/*` ones went
+            // to the global USE, :581-594) in ordered_by_atom_specificity
+            // order; __dyn_install saves it to build-info
+            // (phase-functions.sh:736-748).
+            let pkguse: Vec<&str> = self
+                .profile
+                .iter()
+                .flat_map(|profile| &profile.use_policy)
+                .filter(|layer| layer.user_config)
+                .flat_map(|layer| {
+                    crate::depgraph::matching_rules(&layer.package_use, &cpv, metadata)
+                })
+                .flat_map(|rule| rule.values.iter().map(String::as_str))
+                .collect();
+            settings.insert("PKGUSE".to_string(), pkguse.join(" "));
             environments.insert(cpv, settings);
         }
         Ok(environments)

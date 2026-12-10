@@ -9746,7 +9746,7 @@ pub(crate) fn eapi_supports_iuse_effective(eapi: &str) -> bool {
     )
 }
 
-fn matching_rules<'a>(
+pub(crate) fn matching_rules<'a>(
     rules: &'a [PackageRule],
     cpv: &str,
     metadata: &crate::dbapi::PackageMetadata,
