@@ -6801,16 +6801,7 @@ impl<'a> Resolver<'a> {
         else {
             return false;
         };
-        let installed: Vec<String> = self
-            .installed_matches(atom)
-            .iter()
-            .filter(|cpv| {
-                self.installed.metadata(cpv).is_some_and(|metadata| {
-                    metadata_has_required_iuse(metadata, required_iuse, true)
-                })
-            })
-            .cloned()
-            .collect();
+        let installed = self.installed_matches_with_iuse(atom, required_iuse);
 
         if self.params.changed_deps && self.installed_deps_changed(atom) {
             return true;
@@ -6855,24 +6846,17 @@ impl<'a> Resolver<'a> {
         //    selected ebuild, whatever slot either is in (:8276-8331).
         // An installed package in the ebuild's slot that is not the one
         // ending the walk is never compared.
-        if self.params.newuse
-            && installed.iter().any(|inst| inst == &available_cpv)
-            && self.reinstall_for_flags(&available_cpv, &available_cpv)
-        {
+        let walk_end = self.installed_walk_end(&installed, &available_cpv, want_update);
+        if self.newuse_rejects_installed(&installed, &available_cpv, &walk_end) {
             return true;
         }
-        match self.installed_walk_end(&installed, &available_cpv, want_update) {
+        match walk_end {
             // Every installed match was passed over (under --update: masked,
             // or its ebuild removed, masked or keyworded away, see
             // installed_walk_end): matched_packages holds only myeb, which is
             // returned (:8536), even a lower version or one in another slot.
             InstalledWalkEnd::Exhausted if !installed.is_empty() => return true,
             InstalledWalkEnd::Exhausted => {}
-            InstalledWalkEnd::Compared(inst)
-                if self.params.newuse && self.reinstall_for_flags(&inst, &available_cpv) =>
-            {
-                return true;
-            }
             // Under --update `portage.best` of myeb and the package that
             // ended the walk decides (:8518-8536); on a tie
             // `matched_packages[-1]`, the installed package, is kept. The
@@ -6891,6 +6875,98 @@ impl<'a> Resolver<'a> {
 
         // --deep alone recurses but only reinstalls when update/newuse fire.
         false
+    }
+
+    /// The installed matches of `atom` that have the IUSE its USE deps need.
+    fn installed_matches_with_iuse(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+    ) -> Vec<String> {
+        self.installed_matches(atom)
+            .iter()
+            .filter(|cpv| {
+                self.installed.metadata(cpv).is_some_and(|metadata| {
+                    metadata_has_required_iuse(metadata, required_iuse, true)
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether --newuse (`reinstall_use`) keeps every installed match of
+    /// the atom out of matched_packages, so `_select_pkg_highest_available_imp`
+    /// returns myeb, `available_cpv`. Two places compare flags
+    /// (depgraph.py): myeb against the installed package of its own cpv,
+    /// which sets `reinstall` (:8354-8373) so the installed db is skipped
+    /// (`want_reinstall and matched_packages`, :7891-7896); otherwise the
+    /// installed package that ends the walk against myeb, whatever slot
+    /// either is in (`if reinstall_for_flags: ... break`, :8302-8331).
+    fn newuse_rejects_installed(
+        &self,
+        installed: &[String],
+        available_cpv: &str,
+        walk_end: &InstalledWalkEnd,
+    ) -> bool {
+        if !self.params.newuse {
+            return false;
+        }
+        if installed.iter().any(|inst| inst == available_cpv)
+            && self.reinstall_for_flags(available_cpv, available_cpv)
+        {
+            return true;
+        }
+        matches!(walk_end, InstalledWalkEnd::Compared(inst)
+            if self.reinstall_for_flags(inst, available_cpv))
+    }
+
+    /// Whether a `:=` dependency beyond the update depth is left
+    /// unsatisfied by the installed packages, so its selected ebuild is
+    /// added. Beyond the depth `_want_update_pkg(parent, pkg)` is false, so
+    /// the installed walk takes the highest installed match without
+    /// visibility checks (depgraph.py:8016-8023) and returns it
+    /// (:8496-8501), unless --newuse rejected it (see
+    /// newuse_rejects_installed) and only myeb is left (:8536).
+    /// `_wrapped_add_pkg_dep_string` then counts an installed package as
+    /// satisfying a `:=` atom only in the child's slot and sub-slot:
+    ///
+    /// ```text
+    /// # Do not allow slotted deps to be satisfied by wrong slots.
+    /// if child and atom.slot_operator == "=":
+    ///     inst_pkgs = [inst_pkg for inst_pkg in inst_pkgs
+    ///         if inst_pkg.slot == child.slot
+    ///         and inst_pkg.sub_slot == child.sub_slot]
+    /// ```
+    /// (:4566-4575). With no such package `mypriority.satisfied` stays
+    /// unset, so `_ignore_dependency` (:4448-4449) keeps the dependency and
+    /// `_add_dep` adds the ebuild. With one, the dependency is satisfied and
+    /// ignored like any other installed-satisfied dependency beyond the
+    /// depth (:4466-4478).
+    fn too_deep_slot_operator_child_unsatisfied(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &BTreeMap<SlotKey, String>,
+        rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
+    ) -> bool {
+        if atom.slot_operator() != Some("=") || !self.params.newuse {
+            return false;
+        }
+        let Some(available_cpv) =
+            self.select_available_search_for(atom, required_iuse, pins, rejected_versions)
+        else {
+            return false;
+        };
+        let installed = self.installed_matches_with_iuse(atom, required_iuse);
+        let walk_end = self.installed_walk_end(&installed, &available_cpv, &|_| false);
+        if !self.newuse_rejects_installed(&installed, &available_cpv, &walk_end) {
+            return false;
+        }
+        let child_slot = package_slot_identity(self.available, &available_cpv);
+        !self
+            .installed_matches(atom)
+            .iter()
+            .any(|inst| package_slot_identity(self.installed, inst) == child_slot)
     }
 
     /// The installed package that ends the installed-db walk of
@@ -10828,8 +10904,16 @@ impl GraphBuilder<'_> {
                 && self
                     .resolver
                     .avoid_update_passes_over_installed(atom, required_iuse))
-            && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
-                || !self.wants_reinstall(atom, required_iuse, is_target, depth))
+            && if self.resolver.reconsider_at_depth(atom, is_target, depth) {
+                !self.wants_reinstall(atom, required_iuse, is_target, depth)
+            } else {
+                !self.resolver.too_deep_slot_operator_child_unsatisfied(
+                    atom,
+                    required_iuse,
+                    &self.pins,
+                    &self.rejected_versions,
+                )
+            }
     }
 
     /// The find_existing_node pass of `_wrapped_select_pkg_highest_available_imp`
