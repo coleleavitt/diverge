@@ -296,6 +296,12 @@ def tree_cps(case):
     return sorted({cp_of_cpv(c) for k in ("ebuilds", "installed") for c in case.get(k, {})})
 
 
+def _eapi_int(meta):
+    """The package's EAPI as a number; ResolverPlayground's default is 0."""
+    eapi = str(meta.get("EAPI", "0"))
+    return int(eapi) if eapi.isdigit() else 0
+
+
 def slot_of(meta):
     return str(meta.get("SLOT", "0"))
 
@@ -417,7 +423,8 @@ def mutate(r, case, args, feats):
                 if atom.startswith(">="):
                     atom += "-" + (_CPV.match(sorted(c for c in ebuilds if cp_of_cpv(c) == other)[-1]).group("ver")
                                    if any(cp_of_cpv(c) == other for c in ebuilds) else "1")
-                if r.random() < 0.3 and not atom.startswith("!"):
+                # Slot operators need EAPI 5 (eapi.py eapi_has_slot_operator).
+                if r.random() < 0.3 and not atom.startswith("!") and _eapi_int(meta) >= 5:
                     atom += ":="
                 meta[dep] = (str(meta.get(dep, "")) + " " + atom).strip()
     elif kind == "built_slot_operator":
