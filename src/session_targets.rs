@@ -202,41 +202,6 @@ impl ResolutionTargets {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum PlanReason {
-    Requested,
-    Dependency {
-        requested_by: PackageIdentity,
-        parent: PackageIdentity,
-        key: String,
-    },
-}
-
-/// Drops the `--onlydeps` argument packages from the merge list. Portage's
-/// `depgraph.select_files` gives every argument the `onlydeps` flag,
-/// including the atoms of `@set` arguments (SetArg), so `requested_atoms`
-/// holds the expanded atoms of both.
-pub(crate) fn remove_requested_targets(
-    requested_atoms: &[String],
-    available: &PackageDb,
-    params: &ResolveParams,
-    outcome: &mut ResolveOutcome,
-) {
-    let reasons = plan_reasons(requested_atoms, available, params, &outcome.mergelist);
-    outcome.mergelist.retain(|cpv| {
-        reasons
-            .get(&package_identity(available, cpv, RootRole::Running))
-            .is_some_and(|reasons| {
-                reasons
-                    .iter()
-                    .any(|reason| matches!(reason, PlanReason::Dependency { .. }))
-            })
-            || !reasons
-                .get(&package_identity(available, cpv, RootRole::Running))
-                .is_some_and(|reasons| reasons.contains(&PlanReason::Requested))
-    });
-}
-
 /// The packages the expanded argument atoms (AtomArg and SetArg alike)
 /// match.
 fn requested_cpvs(requested_atoms: &[String], available: &PackageDb) -> BTreeSet<String> {
@@ -247,62 +212,6 @@ fn requested_cpvs(requested_atoms: &[String], available: &PackageDb) -> BTreeSet
         }
     }
     cpvs
-}
-
-fn plan_reasons(
-    requested_atoms: &[String],
-    available: &PackageDb,
-    params: &ResolveParams,
-    mergelist: &[String],
-) -> BTreeMap<PackageIdentity, BTreeSet<PlanReason>> {
-    let requested = requested_cpvs(requested_atoms, available);
-    let planned: HashSet<&str> = mergelist.iter().map(String::as_str).collect();
-    let mut reasons = BTreeMap::<PackageIdentity, BTreeSet<PlanReason>>::new();
-
-    for cpv in &requested {
-        reasons
-            .entry(package_identity(available, cpv, RootRole::Running))
-            .or_default()
-            .insert(PlanReason::Requested);
-    }
-
-    // Only the version the resolver selected for an argument pulls in its
-    // dependencies: an unselected (e.g. keyword-masked) match adds none, and
-    // for an argument satisfied by its installed package depgraph._add_pkg
-    // routes the installed package's deps to `_ignored_deps` when "deep" is
-    // not set. Neither gives a co-argument a dependency reason to stay merged.
-    for root in requested {
-        if !planned.contains(root.as_str()) {
-            continue;
-        }
-        let requested_by = package_identity(available, &root, RootRole::Running);
-        let mut stack = vec![root.clone()];
-        let mut visited = HashSet::new();
-        while let Some(parent) = stack.pop() {
-            if !visited.insert(parent.clone()) {
-                continue;
-            }
-            let parent_identity = package_identity(available, &parent, RootRole::Running);
-            for (key, child) in package_dependencies(available, params, &parent, &planned) {
-                // A dependency selects the merge node even of a requested
-                // package (`_select_package(..., onlydeps=dep.onlydeps)`,
-                // False for a dependency, depgraph.py:3396-3398); only the
-                // requested package itself is no reason for its own merge.
-                if child != parent {
-                    reasons
-                        .entry(package_identity(available, &child, RootRole::Running))
-                        .or_default()
-                        .insert(PlanReason::Dependency {
-                            requested_by: requested_by.clone(),
-                            parent: parent_identity.clone(),
-                            key,
-                        });
-                }
-                stack.push(child);
-            }
-        }
-    }
-    reasons
 }
 
 pub(crate) fn package_identities(

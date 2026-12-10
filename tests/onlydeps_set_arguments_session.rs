@@ -177,3 +177,73 @@ fn missing_dependency_failure_has_no_merge_list() {
         assert!(!has_mergelist);
     }
 }
+
+#[test]
+fn blocked_merge_list_leaves_out_an_onlydeps_argument_no_dependency_merges() {
+    // `_serialize_tasks` skips `nomerge` nodes (depgraph.py:10333-10335) and
+    // keeps the merge list it serialized before failing on the strong
+    // blocker (:10425-10445). top's `|| ( ... )` takes the installed alt, so
+    // nothing selects the merge node of the --onlydeps argument dev-libs/a.
+    let ebuilds = [
+        ("dev-libs/a-1", ""),
+        ("sys-apps/alt-1", ""),
+        ("sys-apps/x-1", ""),
+        ("sys-apps/d-1", "RDEPEND=\"!!sys-apps/x\"\n"),
+        (
+            "sys-apps/top-1",
+            "RDEPEND=\"|| ( sys-apps/alt dev-libs/a ) sys-apps/d\"\n",
+        ),
+    ];
+    let (outcome, has_mergelist) = resolve(
+        &ebuilds,
+        "sys-apps/x\n",
+        &[("sys-apps/alt-1", ""), ("sys-apps/x-1", "")],
+        &["--pretend", "--onlydeps", "sys-apps/top", "dev-libs/a"],
+    );
+    assert!(outcome.error.is_some());
+    assert!(has_mergelist);
+    assert_eq!(outcome.mergelist, vec!["sys-apps/d-1", "!!sys-apps/x"]);
+}
+
+#[test]
+fn an_installed_parents_dependency_merges_the_onlydeps_argument() {
+    // Under --deep the installed mid's dependency on top selects a merge node
+    // (`_select_package(dep.root, dep.atom, onlydeps=dep.onlydeps)`,
+    // depgraph.py:3396-3398), so top is merged although it is the --onlydeps
+    // argument.
+    let (outcome, _) = resolve(
+        &[
+            ("sys-apps/top-1", "RDEPEND=\"sys-apps/mid sys-apps/lib\"\n"),
+            ("sys-apps/mid-1", "RDEPEND=\"sys-apps/top\"\n"),
+            ("sys-apps/lib-1", ""),
+        ],
+        "",
+        &[
+            ("sys-apps/top-1", "sys-apps/mid sys-apps/lib"),
+            ("sys-apps/mid-1", "sys-apps/top"),
+        ],
+        &["--pretend", "--onlydeps", "--deep", "sys-apps/top"],
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.mergelist, vec!["sys-apps/lib-1", "sys-apps/top-1"]);
+}
+
+#[test]
+fn onlydeps_with_nodeps_merges_no_argument() {
+    // depgraph._resolve gives every argument `onlydeps="--onlydeps" in
+    // myopts` (depgraph.py:5505, :5516), with --nodeps too.
+    let (outcome, _) = resolve(
+        &[("sys-apps/top-1", ""), ("sys-apps/other-1", "")],
+        "sys-apps/top\n",
+        &[],
+        &[
+            "--pretend",
+            "--onlydeps",
+            "--nodeps",
+            "sys-apps/other",
+            "@world",
+        ],
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+}
