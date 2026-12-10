@@ -1,0 +1,48 @@
+[
+  {
+    "thread": "T1331",
+    "root_cause": "Under --emptytree the port ignored every installed package and never set the deep param, so a dependency that only an --exclude'd installed package satisfies (upstream test_depth: @world --emptytree --exclude dev-libs/B) went unsatisfied and the merge list was empty. Portage's _wrapped_select_pkg_highest_available_imp (depgraph.py:7919-7930) keeps excluded installed packages as candidates, and create_depgraph_params.py:176-178 sets deep=True for --emptytree, so the excluded package's own deps are walked.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/A-2": {
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/B-2": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {},
+        "dev-libs/C-2": {}
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "RDEPEND": "dev-libs/B"
+        },
+        "dev-libs/B-1": {
+          "RDEPEND": "dev-libs/C"
+        },
+        "dev-libs/C-1": {}
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {
+        "package.mask": [
+          "<dev-libs/B-2"
+        ]
+      },
+      "args": [
+        "--emptytree",
+        "--exclude",
+        "dev-libs/B",
+        "@world"
+      ]
+    }
+  }
+]

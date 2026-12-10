@@ -1452,7 +1452,13 @@ impl Session {
             let candidates = self.binary_candidates(request).unwrap_or_default();
             params = params.with_binary_policy(self.binary_selection_policy(request, candidates));
         }
-        params = if let Some(depth) = request.options.deep_depth {
+        // create_depgraph_params.py:176-178: `if "--emptytree" in myopts:
+        // ... myparams["deep"] = True`, whatever --deep=<n> set (:157-159).
+        // It matters for an --exclude'd installed package that --emptytree
+        // still selects (depgraph.py:7919-7930): its deps are walked.
+        params = if request.options.emptytree {
+            params.with_deep(true)
+        } else if let Some(depth) = request.options.deep_depth {
             params.with_depth(usize::try_from(depth).unwrap_or(usize::MAX))
         } else {
             params.with_deep(request.options.deep)

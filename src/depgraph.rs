@@ -4951,8 +4951,11 @@ impl<'a> Resolver<'a> {
         };
         // The level-less call also finds an installed package matching the
         // atom; it is accepted while no visible ebuild matches
-        // (depgraph.py:8024-8036).
-        if !self.params.emptytree && self.installed_satisfies_for(atom, required_iuse) {
+        // (depgraph.py:8024-8036). Under --emptytree only an --exclude'd
+        // installed package is a candidate (:7919-7930).
+        if (!self.params.emptytree && self.installed_satisfies_for(atom, required_iuse))
+            || !self.installed_matches_for(atom, required_iuse).is_empty()
+        {
             return;
         }
         // `_select_pkg_highest_available_imp` (depgraph.py:7540-7588) tries
@@ -5080,19 +5083,7 @@ impl<'a> Resolver<'a> {
         else {
             return false;
         };
-        let installed_matching = if self.params.emptytree {
-            Vec::new()
-        } else {
-            self.installed
-                .match_atom(atom)
-                .into_iter()
-                .filter(|cpv| {
-                    self.installed.metadata(cpv).is_some_and(|metadata| {
-                        metadata_has_required_iuse(metadata, required_iuse, true)
-                    })
-                })
-                .collect()
-        };
+        let installed_matching = self.installed_matches_for(atom, required_iuse);
         !use_matching
             .iter()
             .chain(installed_matching.iter())
@@ -5210,14 +5201,13 @@ impl<'a> Resolver<'a> {
     }
 
     /// The installed packages matching `atom` whose IUSE allows every flag
-    /// in `required_iuse` (a built package also accepts its recorded USE);
-    /// none under --emptytree, which ignores the installed packages.
+    /// in `required_iuse` (a built package also accepts its recorded USE).
+    /// Under --emptytree only the --exclude'd ones: see
+    /// [`Self::emptytree_skips_installed`].
     fn installed_matches_for(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> Vec<String> {
-        if self.params.emptytree {
-            return Vec::new();
-        }
         self.installed_matches(atom)
             .iter()
+            .filter(|cpv| !self.emptytree_skips_installed(cpv))
             .filter(|cpv| {
                 self.installed.metadata(cpv).is_some_and(|metadata| {
                     metadata_has_required_iuse(metadata, required_iuse, true)
@@ -5225,6 +5215,24 @@ impl<'a> Resolver<'a> {
             })
             .cloned()
             .collect()
+    }
+
+    /// `_wrapped_select_pkg_highest_available_imp`'s --emptytree skip
+    /// (depgraph.py:7919-7930):
+    ///
+    /// ```text
+    /// if (
+    ///     empty
+    ///     and pkg.installed
+    ///     and not self._frozen_config.excluded_pkgs.findAtomForPackage(pkg, ...)
+    /// ):
+    ///     continue
+    /// ```
+    ///
+    /// An installed package an --exclude atom matches stays a candidate, so
+    /// it can satisfy a dependency (and its own deps are walked).
+    fn emptytree_skips_installed(&self, cpv: &str) -> bool {
+        self.params.emptytree && !self.params.excluded_installed.contains(cpv)
     }
 
     pub(crate) fn package_provided_satisfies(&self, atom: &Atom) -> bool {
@@ -6359,12 +6367,10 @@ impl<'a> Resolver<'a> {
         visible: &dyn Fn(&Atom) -> Vec<(String, bool)>,
     ) -> bool {
         self.package_provided_satisfies(atom)
-            || (!self.params.emptytree
-                && self.installed.match_atom(atom).into_iter().any(|cpv| {
-                    self.installed.metadata(&cpv).is_some_and(|metadata| {
-                        metadata_has_required_iuse(metadata, required_iuse, true)
-                    }) && self.want_installed_pkg(&cpv, greedy_atoms, visible)
-                }))
+            || self
+                .installed_matches_for(atom, required_iuse)
+                .iter()
+                .any(|cpv| self.want_installed_pkg(cpv, greedy_atoms, visible))
     }
 
     /// Portage `depgraph._want_installed_pkg(pkg)` (depgraph.py:7319-7330)
@@ -9285,7 +9291,8 @@ impl<'a> Resolver<'a> {
     /// _select_pkg_highest_available_imp then picks the next package for
     /// the slot: another visible ebuild, or the installed child itself, even
     /// one --update passed over because _equiv_ebuild_visible failed for it
-    /// (never under --emptytree, where installed packages are no candidates).
+    /// (under --emptytree only an --exclude'd one is a candidate,
+    /// [`Resolver::emptytree_skips_installed`]).
     /// Returns false, masking nothing, when the slot has no such package.
     fn mask_slot_operator_conflict_child(
         &self,
@@ -9299,12 +9306,11 @@ impl<'a> Resolver<'a> {
         };
         let rejected = rejected_versions.get(slot_key).cloned().unwrap_or_default();
         let other = |cpv: &String| cpv != child && !rejected.contains(cpv);
-        let installed_alternative = !self.params.emptytree
-            && self
-                .installed
-                .cp_list(&slot_key.0)
-                .iter()
-                .any(|cpv| package_slot_key(self.installed, cpv) == *slot_key && other(cpv));
+        let installed_alternative = self.installed.cp_list(&slot_key.0).iter().any(|cpv| {
+            !self.emptytree_skips_installed(cpv)
+                && package_slot_key(self.installed, cpv) == *slot_key
+                && other(cpv)
+        });
         let available_alternative = self.available.cp_list(&slot_key.0).iter().any(|cpv| {
             package_slot_key(self.available, cpv) == *slot_key
                 && other(cpv)
