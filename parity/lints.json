@@ -43,5 +43,10 @@
     "pattern": "[Kk]nown approximation",
     "paths": "src/",
     "message": "An approximation of cited Portage code is not allowed. Port the branch as written, or quote the exact lines that keep it from running."
+  },
+  {
+    "pattern": "final_graph_needs\\([^()]*\\)\\s*\\.unwrap_or\\(",
+    "paths": "src/",
+    "message": "final_graph_needs returns Result<bool, ResolveFailure>; propagate the error with `?` instead of guessing a value with unwrap_or."
   }
 ]
