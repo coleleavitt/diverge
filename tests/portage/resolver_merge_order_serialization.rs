@@ -268,6 +268,40 @@ fn tree_mode_pops_one_package_with_a_parent_at_a_time() {
     );
 }
 
+/// `_serialize_tasks` schedules the uninstall of x-1 (y blocks it, and x-2
+/// needs y, so nothing else is a leaf) and makes the merge in x-1's slot a
+/// child of the uninstall task (`mygraph.add(slot_node, uninst_task, ...)`,
+/// depgraph.py:10244-10252). In --tree mode only one leaf with a parent is
+/// popped ("Removing a root node ... will not produce a leaf node, so avoid
+/// it", :9809-9833), so x-2, whose parent is the uninstall task, goes before
+/// the parentless argument w. Without that edge w is popped first (checked
+/// against emerge -pt).
+#[test]
+fn tree_mode_counts_a_scheduled_uninstall_as_the_parent_of_its_slot_merge() {
+    let available = db(&[
+        ("dev-libs/x-1", pkg(&[])),
+        ("dev-libs/x-2", pkg(&[("RDEPEND", "dev-libs/y")])),
+        ("dev-libs/y-1", pkg(&[("RDEPEND", "!<dev-libs/x-2")])),
+        ("dev-libs/w-1", pkg(&[("RDEPEND", "dev-libs/y")])),
+    ]);
+    let installed = db(&[("dev-libs/x-1", pkg(&[]))]);
+    let targets = ["dev-libs/w", "dev-libs/x"];
+    assert_eq!(
+        mergelist_with(
+            &available,
+            &installed,
+            &targets,
+            ResolveParams::default().with_tree_mode(true)
+        ),
+        [
+            "dev-libs/y-1",
+            "dev-libs/x-2",
+            "!<dev-libs/x-2",
+            "dev-libs/w-1"
+        ]
+    );
+}
+
 fn mergelist_with(
     available: &PackageDb,
     installed: &PackageDb,

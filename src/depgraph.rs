@@ -21074,8 +21074,12 @@ impl<'a> OrderGraph<'a> {
     }
 
     /// `mygraph.parent_nodes(node, ignore_priority)`. A scheduled uninstall
-    /// is the parent of its owners (its BlockerDepPriority edges are never
-    /// ignored).
+    /// is the parent of its owners ("Reverse the parent -> uninstall edges",
+    /// `mygraph.add(blocked_pkg, uninst_task, ...)`, depgraph.py:10223-10232)
+    /// and of the merge in its slot (`mygraph.add(slot_node, uninst_task,
+    /// ...)`, :10244-10252); those BlockerDepPriority edges are never ignored
+    /// (`priority.__class__ is not DepPriority`, DepPriorityNormalRange.py:26,
+    /// DepPrioritySatisfiedRange.py:30).
     fn has_parent(&self, id: usize, ignore: IgnoreLevel) -> bool {
         let bit = ignore_level_bit(ignore);
         self.parents[id]
@@ -21084,8 +21088,12 @@ impl<'a> OrderGraph<'a> {
             || self
                 .uninstall_owners
                 .iter()
+                .zip(&self.uninstall_replacements)
                 .zip(&self.uninstall_state)
-                .any(|(owners, state)| *state == UninstallState::Scheduled && owners.contains(&id))
+                .any(|((owners, replacement), state)| {
+                    *state == UninstallState::Scheduled
+                        && (owners.contains(&id) || *replacement == Some(id))
+                })
     }
 
     /// The package still has a pending uninstall task as a child. Its

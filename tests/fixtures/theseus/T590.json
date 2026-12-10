@@ -1,0 +1,62 @@
+[
+  {
+    "thread": "T590",
+    "root_cause": "When _serialize_tasks schedules an uninstall whose slot also has a merge, Portage adds the edge slot_node -> uninst_task (depgraph.py:10244-10252), so that merge has a parent for the \"only pop a node with a parent\" rule (:9809-9833) and for find_smallest_cycle's parent check (:9894). The port's OrderGraph::has_parent counted the scheduled task only as the parent of its blocked owners, so in --tree mode (or at an ignore level other than NONE) it popped a parentless root such as an argument before that merge.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/x-1": {},
+        "dev-libs/x-2": {
+          "RDEPEND": "dev-libs/y"
+        },
+        "dev-libs/y-1": {
+          "RDEPEND": "!<dev-libs/x-2"
+        },
+        "dev-libs/w-1": {
+          "RDEPEND": "dev-libs/y"
+        }
+      },
+      "installed": {
+        "dev-libs/x-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--tree",
+        "dev-libs/w",
+        "dev-libs/x"
+      ]
+    }
+  },
+  {
+    "thread": "T590",
+    "root_cause": "When _serialize_tasks schedules an uninstall whose slot also has a merge, Portage adds the edge slot_node -> uninst_task (depgraph.py:10244-10252), so that merge has a parent for the \"only pop a node with a parent\" rule (:9809-9833) and for find_smallest_cycle's parent check (:9894). The port's OrderGraph::has_parent counted the scheduled task only as the parent of its blocked owners, so in --tree mode (or at an ignore level other than NONE) it popped a parentless root such as an argument before that merge.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/x-1": {},
+        "dev-libs/x-2": {
+          "RDEPEND": "dev-libs/y"
+        },
+        "dev-libs/y-1": {
+          "RDEPEND": "!<dev-libs/x-2"
+        },
+        "dev-libs/w-1": {
+          "RDEPEND": "dev-libs/y"
+        }
+      },
+      "installed": {
+        "dev-libs/x-1": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "-pt",
+        "dev-libs/w",
+        "dev-libs/x"
+      ]
+    }
+  }
+]
