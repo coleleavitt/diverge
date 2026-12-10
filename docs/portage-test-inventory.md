@@ -204,11 +204,12 @@ remain after the final file-level audit.
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_blocker.py` | `tests/portage/depgraph_parity.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_bootstrap_deps.py` | `tests/portage/resolver_order_cycles_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_broken_deps.py` | `tests/portage/resolver_session_remaining_full.rs` |
-| ported-representative | `research/portage/lib/portage/tests/resolver/test_buildpkg.py` | `tests/portage/resolver_binary_rebuild_full.rs` |
+| ported-representative | `research/portage/lib/portage/tests/resolver/test_buildpkg.py` | `tests/portage/resolver_binary_rebuild_full.rs`, `tests/emerge_buildpkg_proactive.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_changed_deps.py` | `tests/portage/resolver_binary_rebuild_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_circular_choices.py` | `tests/portage/resolver_backtracking_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_circular_choices_rust.py` | `tests/portage/resolver_update_depth_full.rs` |
-| ported-representative | `research/portage/lib/portage/tests/resolver/test_circular_dependencies.py` | `tests/portage/depgraph_parity.rs` |
+| ported-representative | `research/portage/lib/portage/tests/resolver/test_circular_dependencies.py` | `tests/portage/depgraph_parity.rs`, `tests/emerge_circular_deps.rs` |
+| ported-representative | `research/portage/lib/portage/tests/resolver/test_circular_dependency_display.py` | `tests/emerge_circular_deps.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_complete_graph.py` | `tests/resolver_graph_parity.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_complete_if_new_subslot_without_revbump.py` | `tests/portage/resolver_soname_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_cross_dep_priority.py` | `tests/portage/resolver_order_cycles_full.rs` |

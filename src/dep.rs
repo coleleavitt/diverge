@@ -1318,6 +1318,12 @@ struct AffectingUseParser<'a> {
     target: &'a str,
     active_flags: Vec<String>,
     affecting: BTreeSet<String>,
+    /// The flags in the order Portage's `affecting_use.add` meets them: a
+    /// conditional's flag when its group closes holding the target, inner
+    /// groups first (dep/__init__.py:3663-3690).
+    added: Vec<String>,
+    /// How many target atoms the parser has met.
+    found: usize,
 }
 
 impl AffectingUseParser<'_> {
@@ -1355,13 +1361,18 @@ impl AffectingUseParser<'_> {
                     }
                     self.position += 1;
                     self.active_flags.push(flag.to_string());
+                    let found = self.found;
                     let result = self.parse_required_group(depth + 1);
                     self.active_flags.pop();
                     result?;
+                    if self.found > found && !self.added.iter().any(|added| added == flag) {
+                        self.added.push(flag.to_string());
+                    }
                 }
                 atom => {
                     if atom == self.target {
                         self.affecting.extend(self.active_flags.iter().cloned());
+                        self.found += 1;
                     }
                     self.position += 1;
                 }
@@ -1389,6 +1400,20 @@ pub fn extract_affecting_use(
     target: &str,
     _eapi: Option<&str>,
 ) -> Result<BTreeSet<String>, DepError> {
+    Ok(affecting_use_parser(depstr, target)?.affecting)
+}
+
+/// [`extract_affecting_use`]'s flags in the order Portage adds them to its
+/// `affecting_use` set, which decides the set's iteration order where two
+/// flags collide.
+pub fn extract_affecting_use_ordered(depstr: &str, target: &str) -> Result<Vec<String>, DepError> {
+    Ok(affecting_use_parser(depstr, target)?.added)
+}
+
+fn affecting_use_parser<'a>(
+    depstr: &'a str,
+    target: &'a str,
+) -> Result<AffectingUseParser<'a>, DepError> {
     validate_dep_input(depstr)?;
     let mut parser = AffectingUseParser {
         tokens: depstr.split_whitespace().collect(),
@@ -1396,9 +1421,11 @@ pub fn extract_affecting_use(
         target,
         active_flags: Vec::new(),
         affecting: BTreeSet::new(),
+        added: Vec::new(),
+        found: 0,
     };
     parser.parse_sequence(false, 0)?;
-    Ok(parser.affecting)
+    Ok(parser)
 }
 
 /// Returns whether an atom has the same package key as a known libc provider.

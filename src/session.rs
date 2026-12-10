@@ -521,6 +521,8 @@ struct SessionResolveOutcome {
     missing_chain: crate::depgraph::MissingChain,
     /// The path from the failed dependency back to its argument.
     unsatisfied_chain: Option<UnsatisfiedParents>,
+    /// `ResolvePlanOutcome::unsatisfied_for_display`, with their chains.
+    unsatisfied_for_display: Vec<(String, UnsatisfiedParents)>,
     /// Whether there is a merge list to report: always for a successful
     /// graph, and for a failed one whose list was non-empty before the
     /// `--onlydeps` argument packages were removed from it (so an emptied
@@ -596,6 +598,9 @@ struct SessionResolveOutcome {
     /// The tasks and unsolvable blockers of a run that failed on blockers
     /// (`ResolvePlanOutcome::blocked`).
     blocked: Option<crate::depgraph::BlockedSerialization>,
+    /// What `_show_circular_deps` prints for the run
+    /// (`ResolvePlanOutcome::circular_report`).
+    circular_report: Option<Box<crate::circular_deps::CircularDepsReport>>,
 }
 
 impl SessionResolveOutcome {
@@ -1408,6 +1413,11 @@ impl Session {
             .with_implicit_system_deps(
                 request.options.implicit_system_deps != crate::cli::YesNo::No,
             )
+            .with_circular_max_use_flags(
+                self.variables
+                    .get("PORTAGE_CIRCULAR_MAX_USE_FLAGS")
+                    .cloned(),
+            )
             .with_complete_if_new(
                 request.options.complete_graph_if_new_use != crate::cli::YesNo::No,
                 request.options.complete_graph_if_new_ver != crate::cli::YesNo::No,
@@ -1446,11 +1456,36 @@ impl Session {
         if rebuilt_binaries {
             params = params.with_rebuilt_binaries(request.options.rebuilt_binaries_timestamp);
         }
-        if request.options.usepkg {
+        let features = self.configured_tokens("FEATURES");
+        let feature = |name: &str| features.iter().any(|token| token == name);
+        let proactive = feature("buildpkg-proactive");
+        if request.options.usepkg || proactive {
             // A broken Packages index leaves no binary packages here; the
-            // merge reports its error (resolve_binary_merge).
+            // merge reports its error (resolve_binary_merge). Without
+            // --usepkg the depgraph selects no binary package, but the
+            // buildpkg-proactive test still matches the bintree, whose dbapi
+            // populates PKGDIR on first use (depgraph.py:8089-8091).
             let candidates = self.binary_candidates(request).unwrap_or_default();
-            params = params.with_binary_policy(self.binary_selection_policy(request, candidates));
+            let mut policy = self
+                .binary_selection_policy(request, candidates)
+                .with_buildpkg_proactive(proactive)
+                .with_binpkg_wanted(crate::depgraph::BinpkgWanted {
+                    buildpkg: feature("buildpkg"),
+                    buildsyspkg: feature("buildsyspkg"),
+                    // make.globals enables buildpkg-live (cnf/make.globals:77-78);
+                    // only make.conf can take it away.
+                    buildpkg_live: feature("buildpkg-live")
+                        || !self.variables.get("FEATURES").is_some_and(|value| {
+                            value
+                                .split_whitespace()
+                                .any(|token| token == "-buildpkg-live" || token == "-*")
+                        }),
+                    exclude: request.options.buildpkg_exclude.clone(),
+                });
+            if !request.options.usepkg {
+                policy.mode = crate::depgraph::BinarySelectionMode::Disabled;
+            }
+            params = params.with_binary_policy(policy);
         }
         // create_depgraph_params.py:176-178: `if "--emptytree" in myopts:
         // ... myparams["deep"] = True`, whatever --deep=<n> set (:157-159).
@@ -1837,7 +1872,10 @@ impl Session {
         resolved.backtracked = steps;
         resolved.backtrack_steps = steps;
         resolved.missed_updates = Vec::new();
-        if resolved.outcome.error.is_none() {
+        // A run shown for its cycle has no unresolved conflict, so
+        // display_problems shows its missed updates too (depgraph.py:
+        // 11283-11286).
+        if resolved.outcome.error.is_none() || resolved.circular_report.is_some() {
             resolved.missed_updates =
                 self.missed_updates(request, resolved, &mask_missed_candidates(masks));
         }
@@ -1897,7 +1935,7 @@ impl Session {
         // mask steps before a run shown as it is.
         resolved.backtracked += resolved.config_steps + resolved.mask_steps;
         resolved.backtracked += resolved.missing_dep_masks.len();
-        if resolved.outcome.error.is_some() {
+        if resolved.outcome.error.is_some() && resolved.circular_report.is_none() {
             return;
         }
         let candidates = internal_missed_candidates(resolved);
@@ -2018,6 +2056,8 @@ impl Session {
                     graph_packages: Vec::new(),
                     use_change_chains: BTreeMap::new(),
                     blocked: None,
+                    circular_report: None,
+                    unsatisfied_for_display: Vec::new(),
                 };
             }
         }
@@ -2077,6 +2117,8 @@ impl Session {
                     graph_packages: Vec::new(),
                     use_change_chains: BTreeMap::new(),
                     blocked: None,
+                    circular_report: None,
+                    unsatisfied_for_display: Vec::new(),
                 };
             }
         };
@@ -2216,9 +2258,11 @@ impl Session {
         let graph_packages = resolved.graph_packages.clone();
         let use_change_chains = resolved.use_change_chains.clone();
         let blocked = resolved.blocked.clone();
+        let circular_report = resolved.circular_report.clone();
         let missing_parent = resolved.missing_parent;
         let missing_chain = resolved.missing_chain;
-        let unsatisfied_chain = resolved.unsatisfied_chain.map(|chain| {
+        let unsatisfied_parents = |chain: crate::depgraph::UnsatisfiedChain,
+                                   ebuild_parents: Vec<String>| {
             // `_get_dep_chain` prints no argument when its walk ended before
             // reaching one.
             let roots = if !chain.reached_argument {
@@ -2231,12 +2275,14 @@ impl Session {
                     .map(|target| target.roots.clone())
                     .filter(|roots| !roots.is_empty())
                     .unwrap_or_else(|| {
-                        let argument = match &chain.argument_parent {
-                            Some(crate::slot_conflict::ArgumentParent::Atom(argument)) => {
-                                argument.clone()
-                            }
-                            _ => chain.argument.clone(),
-                        };
+                        // `str(node)` of the DependencyArg the walk ended at:
+                        // an AtomArg's argument as typed, a SetArg's `@name`
+                        // (the @__auto_slot_operator_replace_installed__ set
+                        // has no request target).
+                        let argument = chain.argument_parent.as_ref().map_or_else(
+                            || chain.argument.clone(),
+                            crate::slot_conflict::ArgumentParent::arg,
+                        );
                         vec![format!("\"{argument}\" [argument]")]
                     })
             };
@@ -2247,15 +2293,31 @@ impl Session {
                 atom: chain.atom,
                 installed: chain.installed,
                 set_parent: false,
-                // The failed parent's own package type (the ebuild where
-                // backtracking masked its binary package).
-                ebuild_parents: missing_parent
-                    .iter()
-                    .filter(|parent| !parent.installed && !parent.source.is_binary())
-                    .map(|parent| parent.cpv.clone())
-                    .collect(),
+                ebuild_parents,
             }
-        });
+        };
+        // The failed parent's own package type (the ebuild where
+        // backtracking masked its binary package).
+        let ebuild_parents: Vec<String> = missing_parent
+            .iter()
+            .filter(|parent| !parent.installed && !parent.source.is_binary())
+            .map(|parent| parent.cpv.clone())
+            .collect();
+        let unsatisfied_chain = resolved
+            .unsatisfied_chain
+            .map(|chain| unsatisfied_parents(chain, ebuild_parents));
+        let unsatisfied_for_display = resolved
+            .unsatisfied_for_display
+            .into_iter()
+            .map(|(target, chain, ebuild_parent)| {
+                let ebuild_parents = ebuild_parent
+                    .then(|| chain.parents.first().cloned())
+                    .flatten()
+                    .into_iter()
+                    .collect();
+                (target, unsatisfied_parents(chain, ebuild_parents))
+            })
+            .collect();
         let mut plan = resolved.plan;
         let mut outcome = resolved.outcome;
         // A resolution that failed on unsolvable blockers keeps the merge
@@ -2332,6 +2394,7 @@ impl Session {
             use_changes_recorded,
             missing_chain,
             unsatisfied_chain,
+            unsatisfied_for_display,
             has_mergelist,
             backtracked: 0,
             display_graph,
@@ -2341,6 +2404,7 @@ impl Session {
             graph_packages,
             use_change_chains,
             blocked,
+            circular_report,
         }
     }
 
@@ -2607,7 +2671,17 @@ impl Session {
     ) -> Vec<MissedUpdate> {
         let available = self.resolver_available(request);
         let installed = self.resolver_installed(request);
-        let merges = resolver_plan_merges(&resolved.plan);
+        // `_package_tracker.match(root, slot_atom)`: the run's merges, or
+        // the ebuilds a run that failed before serializing held.
+        let merges = if resolved.outcome.error.is_some() {
+            resolved
+                .graph_packages
+                .iter()
+                .map(|package| package.cpv.clone())
+                .collect()
+        } else {
+            resolver_plan_merges(&resolved.plan)
+        };
         let slot_of = |db: &PackageDb, cpv: &str| {
             (
                 crate::version::split_cpv(cpv).0,
@@ -4345,6 +4419,27 @@ impl Session {
             crate::depgraph::UseChanges,
         ),
     ) -> (String, String, bool) {
+        // display_problems runs `_show_circular_deps` first (depgraph.py:
+        // 11269-11270), with the USE the run displays.
+        let circular = resolution.0.circular_report.as_deref().map(|report| {
+            let params = self
+                .resolve_params(request)
+                .with_use_overrides(&resolution.2);
+            render_circular_deps(request, self, &params, report)
+        });
+        // It drops --quiet and sets --verbose and --tree in myopts for the
+        // reports after it (:10465-10467), unless it wrote the JSON report.
+        let forced;
+        let reports_request = match &circular {
+            Some(_)
+                if request.options.circular_deps_report
+                    != Some(crate::cli::CircularDepsReport::Json) =>
+            {
+                forced = circular_display_request(request);
+                &forced
+            }
+            _ => request,
+        };
         let notice = resolution
             .0
             .conflict_graph
@@ -4352,17 +4447,106 @@ impl Session {
             .map(|graph| {
                 crate::session_slot_conflict::render_slot_collision_notice(
                     self,
-                    request,
+                    reports_request,
                     &self.resolve_params(request),
                     graph,
                 )
             })
             .unwrap_or_default();
-        let (stdout, stderr, failed) = self.pretend_report_streams(request, started, resolution);
-        (stdout, format!("{notice}{stderr}"), failed)
+        let Some((shown, circular_stderr)) = circular else {
+            let (stdout, stderr, failed) =
+                self.pretend_report_streams(request, started, resolution, None);
+            return (stdout, format!("{notice}{stderr}"), failed);
+        };
+        if resolution.1.is_empty() {
+            return self.circular_deps_streams(
+                request,
+                reports_request,
+                started,
+                &resolution.0,
+                (&shown, &circular_stderr),
+                &notice,
+            );
+        }
+        let (stdout, stderr, failed) =
+            self.pretend_report_streams(request, started, resolution, Some(&shown));
+        (stdout, format!("{circular_stderr}{notice}{stderr}"), failed)
+    }
+
+    /// `display_problems` for a run `_serialize_tasks` stopped on a cycle
+    /// (depgraph.py:11260-11433): `_show_circular_deps` first, then the slot
+    /// conflict `notice`, the missed updates when no conflict is left
+    /// unresolved, the ABI rebuild info, the ignored binaries, the changed
+    /// deps report, the missing arguments and the masked installed
+    /// packages. Nothing cached the merge list, so no other list is shown.
+    fn circular_deps_streams(
+        &self,
+        request: &EmergeRequest,
+        reports_request: &EmergeRequest,
+        started: std::time::Instant,
+        resolved: &SessionResolveOutcome,
+        (shown, circular_stderr): (&str, &str),
+        notice: &str,
+    ) -> (String, String, bool) {
+        let stats = ResolutionStats {
+            elapsed: started.elapsed(),
+            backtracked: resolved.backtracked,
+            resume: false,
+        };
+        // The preamble was written before display_problems, with the
+        // options as given; the reports after the cycle read the options
+        // `_show_circular_deps` changed (`reports_request`).
+        let request_as_given = request;
+        let request = reports_request;
+        let mut stdout = resolution_preamble(request_as_given, stats);
+        stdout.push_str(shown);
+        let mut stderr = format!("{circular_stderr}{notice}");
+        if resolved.conflict_graph.is_none() {
+            render_missed_updates(
+                &mut stderr,
+                request,
+                self,
+                &self.resolve_params(request),
+                &resolved.missed_updates,
+            );
+        }
+        render_abi_rebuild_info(
+            &mut stdout,
+            request,
+            self,
+            &resolved.outcome.forced_rebuilds,
+        );
+        render_ignored_binaries(
+            &mut stderr,
+            request,
+            self,
+            &resolved.ignored_binaries,
+            &resolved.plan,
+        );
+        stdout.push_str(&self.changed_deps_report(request));
+        render_argument_problems(&mut stderr, request, &resolved.argument_problems);
+        render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+        // `_unsatisfied_deps_for_display` (depgraph.py:11435-11436).
+        if !resolved.unsatisfied_for_display.is_empty() {
+            let params = self.resolve_params(request);
+            let arguments = AtomArguments::new(self, request);
+            for (target, chain) in &resolved.unsatisfied_for_display {
+                render_unsatisfied_target(
+                    &mut stderr,
+                    request,
+                    self,
+                    &params,
+                    &arguments,
+                    target,
+                    Some(chain),
+                );
+            }
+        }
+        (stdout, stderr, true)
     }
 
     /// [`Self::pretend_streams_planned`] after the slot conflict notice.
+    /// `circular_shown` is what `_show_circular_deps` displayed on stdout.
     fn pretend_report_streams(
         &self,
         request: &EmergeRequest,
@@ -4372,6 +4556,7 @@ impl Session {
             Vec<NeededUseChange>,
             crate::depgraph::UseChanges,
         ),
+        circular_shown: Option<&str>,
     ) -> (String, String, bool) {
         if let Some(ResolveFailure::AmbiguousPackageName { arg, cps }) = &resolved.outcome.error {
             let (stdout, stderr) = self.ambiguous_package_name_streams(request, arg, cps);
@@ -4396,8 +4581,15 @@ impl Session {
             let params = self
                 .resolve_params(request)
                 .with_use_overrides(&use_overrides);
-            let (stdout, problems) =
-                render_use_change_streams(request, &resolved, self, &params, &use_changes, stats);
+            let (stdout, problems) = render_use_change_streams(
+                request,
+                &resolved,
+                self,
+                &params,
+                &use_changes,
+                stats,
+                circular_shown,
+            );
             stderr.push_str(&problems);
             return (stdout, stderr, resolved.outcome.error.is_some());
         }
@@ -13343,17 +13535,12 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             options.with_bdeps_auto != crate::cli::YesNo::Unset,
         ),
         ("--sysroot", options.sysroot.is_some()),
-        // Neither the binary package user-patch check (depgraph
-        // `_select_pkg_highest_available_imp`, bug #917047) nor the JSON
-        // circular dependency report (`_show_circular_deps_json`) is ported;
-        // `=n` and the text report select only what the port already does.
+        // The binary package user-patch check (depgraph
+        // `_select_pkg_highest_available_imp`, bug #917047) is not ported;
+        // `=n` selects only what the port already does.
         (
             "--binpkg-respect-user-patches",
             options.binpkg_respect_user_patches.is_yes(),
-        ),
-        (
-            "--circular-deps-report",
-            options.circular_deps_report == Some(crate::cli::CircularDepsReport::Json),
         ),
     ] {
         if specified {
@@ -14810,6 +14997,190 @@ fn render_blocked_merge_list(
     out
 }
 
+/// The options `_show_circular_deps` leaves in myopts for its display and
+/// every later report: `myopts.pop("--quiet", None)`, `myopts["--verbose"]
+/// = True`, `myopts["--tree"] = True` (depgraph.py:10465-10467).
+fn circular_display_request(request: &EmergeRequest) -> EmergeRequest {
+    let mut forced = request.clone();
+    forced.options.quiet = crate::cli::YesNo::Unset;
+    forced.options.verbose = true;
+    forced.options.tree = true;
+    forced
+}
+
+/// `depgraph._show_circular_deps` (depgraph.py:10455-10576), which
+/// `display_problems` runs first (:11269-11270): it drops --quiet and sets
+/// --verbose and --tree, `display`s the handler's reduced merge list on
+/// stdout, then writes the cycle and the handler's hints to stderr. Returns
+/// (stdout after the resolution preamble, stderr). Under
+/// `--circular-deps-report=json` it writes `_show_circular_deps_json`'s
+/// report to stdout instead (:10461-10463). Like every report of the port,
+/// it is written without colors.
+fn render_circular_deps(
+    request: &EmergeRequest,
+    session: &Session,
+    params: &ResolveParams,
+    report: &crate::circular_deps::CircularDepsReport,
+) -> (String, String) {
+    let available = session.resolver_available(request);
+    let package = |node: &crate::slot_conflict::PackageInstance| {
+        package_repr(
+            session,
+            &available,
+            &node.cpv,
+            node.installed,
+            !node.installed,
+        )
+    };
+    let debug_print = || {
+        // `digraph.debug_print` (util/digraph.py:349-360).
+        let mut text = String::new();
+        for (node, children) in &report.debug_graph {
+            text.push_str(&package(node));
+            text.push_str(if children.is_empty() {
+                " (no children)\n"
+            } else {
+                " depends on\n"
+            });
+            for (child, priority) in children {
+                text.push_str(&format!("  {} ({priority})\n", package(child)));
+            }
+        }
+        text
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    // `_get_max_affecting_use` runs when the handler is built
+    // (resolver/circular_dependency.py:355-383), then, under --debug, the
+    // graph is printed before anything is computed from it (:41-48;
+    // writemsg_level sends a DEBUG message to stdout, util/__init__.py:
+    // 147-151, and digraph.debug_print writes to stderr).
+    if let Some(value) = &report.invalid_max_use_flags {
+        stderr.push_str(&format!(
+            "!!! Invalid PORTAGE_CIRCULAR_MAX_USE_FLAGS: {value}\n!!! Expected an integer \
+             greater than zero, using {} instead.\n",
+            report.max_affecting_use
+        ));
+    }
+    if request.options.debug {
+        stdout.push_str("\n\ncircular dependency graph:\n\n");
+        stderr.push_str(&debug_print());
+    }
+    if request.options.circular_deps_report == Some(crate::cli::CircularDepsReport::Json) {
+        stdout.push_str(&report.json_text());
+        return (stdout, stderr);
+    }
+    let forced = circular_display_request(request);
+    let request = &forced;
+    stderr.push_str("\n\n");
+    let mut display = MergeListDisplay::new(&request.options);
+    let plan: Vec<ResolverPlanItem> = report
+        .merge_list
+        .iter()
+        .map(|node| {
+            ResolverPlanItem::Merge(crate::depgraph::MergeItem {
+                cpv: node.cpv.clone(),
+                already_installed: node.installed,
+                onlydeps_argument: false,
+                source: crate::depgraph::resolved_package_source(&available, &node.cpv),
+            })
+        })
+        .collect();
+    display.tree_lines(
+        &mut stdout,
+        &plan,
+        &report.display_graph,
+        request,
+        session,
+        &available,
+        params,
+    );
+    stdout.push_str(&format!("\n{}\n", display.counters));
+
+    let prefix = " * ";
+    stderr.push_str(&format!("\n{prefix}Error: circular dependencies:\n\n"));
+    match &report.cycle {
+        None => {
+            stderr.push_str(&debug_print());
+            stderr.push('\n');
+        }
+        Some(cycle) => {
+            let lines: Vec<String> = cycle
+                .iter()
+                .enumerate()
+                .map(|(depth, (node, edge))| {
+                    let indent = " ".repeat(depth);
+                    match edge {
+                        Some(edge) => format!("{indent}{} ({edge})", package(node)),
+                        None => format!("{indent}{} depends on", package(node)),
+                    }
+                })
+                .collect();
+            stderr.push_str(&lines.join("\n"));
+        }
+    }
+    if !report.search_truncated.is_empty() {
+        stderr.push_str(&format!(
+            "\n\n{prefix}The search for USE changes was given up on for the following\n\
+             {prefix}packages, because they have too many USE flags that affect the\n\
+             {prefix}dependency. Raise PORTAGE_CIRCULAR_MAX_USE_FLAGS (currently {})\n\
+             {prefix}to search harder:\n",
+            report.max_affecting_use
+        ));
+        for cpv in &report.search_truncated {
+            stderr.push_str(&format!("- {cpv}\n"));
+        }
+    }
+    if !report.masked_alternatives.is_empty() {
+        stderr.push_str(&format!(
+            "\n\n{prefix}The following masked packages could be used instead of a\n\
+             {prefix}package in the cycle. Unmasking them, for example via\n\
+             {prefix}/etc/portage/package.accept_keywords, might solve it:\n"
+        ));
+        for (alternative, member) in &report.masked_alternatives {
+            stderr.push_str(&format!("- {alternative} (instead of {member})\n"));
+        }
+    }
+    if !report.test_dep_parents.is_empty() {
+        stderr.push_str(&format!(
+            "\n\n{prefix}This cycle involves test dependencies. If you do not\n\
+             {prefix}need to run the test suites of the packages listed below,\n\
+             {prefix}disable FEATURES=test for them. Put FEATURES=\"-test\" in\n\
+             {prefix}/etc/portage/env/no-test.conf, then add the following to\n\
+             {prefix}/etc/portage/package.env (see \"package.env\" in the\n\
+             {prefix}portage(5) man page for more details):\n\n"
+        ));
+        for cpv in &report.test_dep_parents {
+            stderr.push_str(&format!("={cpv} no-test.conf\n"));
+        }
+    }
+    if report.suggestions.is_empty() {
+        stderr.push_str(&format!(
+            "\n\n{prefix}Note that circular dependencies can often be avoided by temporarily\n\
+             {prefix}disabling USE flags that trigger optional dependencies.\n"
+        ));
+    } else {
+        stderr.push_str("\n\nIt might be possible to break this cycle\n");
+        stderr.push_str(if report.suggestions.len() == 1 {
+            "by applying the following change:\n"
+        } else {
+            "by applying any of the following changes:\n"
+        });
+        stderr.push_str(&report.suggestions.concat());
+        stderr.push_str(
+            "\nNote that this change can be reverted, once the package has been installed.\n",
+        );
+        if report.large_cycle_count {
+            stderr.push_str(
+                "\nNote that the dependency graph contains a lot of cycles.\n\
+                 Several changes might be required to resolve all cycles.\n\
+                 Temporarily changing some use flag for all packages might be the better option.\n",
+            );
+        }
+    }
+    (stdout, stderr)
+}
+
 /// `depgraph._show_unsatisfied_blockers` after the merge list
 /// (depgraph.py:10652-10766): the wrapped error, each conflict package with
 /// the parents that pulled it in, then (unless --quiet) the blocker docs
@@ -15189,6 +15560,7 @@ fn render_use_change_streams(
     params: &ResolveParams,
     changes: &[NeededUseChange],
     stats: ResolutionStats,
+    circular_shown: Option<&str>,
 ) -> (String, String) {
     // display_problems runs _show_unsatisfied_blockers (depgraph.py:
     // 11277-11281) before _display_autounmask (:11296), also after the slot
@@ -15200,11 +15572,17 @@ fn render_use_change_streams(
         }
         _ => None,
     };
-    let mut problems = blocked
-        .map(|blocked| {
-            render_unsatisfied_blockers(request, session, blocked, resolved.conflict_graph.as_ref())
-        })
-        .unwrap_or_default();
+    // `circular_shown`: what `_show_circular_deps` (:11269-11270) displayed
+    // on stdout; the caller writes its stderr first.
+    let mut problems = String::new();
+    if let Some(blocked) = blocked {
+        problems.push_str(&render_unsatisfied_blockers(
+            request,
+            session,
+            blocked,
+            resolved.conflict_graph.as_ref(),
+        ));
+    }
     problems.push_str("\nThe following USE changes are necessary to proceed:\n");
     problems.push_str(" (see \"package.use\" in the portage(5) man page for more details)\n");
     let available = session.resolver_available(request);
@@ -15327,7 +15705,10 @@ fn render_use_change_streams(
             // (_serialize_tasks raises _unknown_internal_error, depgraph.py:
             // 10434-10445), so need_config_change sets the flag for it
             // (:11865-11883).
+            // So would a run `_serialize_tasks` stopped on a cycle (it raises
+            // _unknown_internal_error, :10319-10324).
             let would_backtrack = blocked.is_some()
+                || circular_shown.is_some()
                 || resolved
                     .unsatisfied_chain
                     .as_ref()
@@ -15368,14 +15749,16 @@ fn render_use_change_streams(
                     return (resolution_preamble(request, stats), problems);
                 }
                 ResolveFailure::Blocked { .. } if blocked.is_some() => {}
+                ResolveFailure::CircularDependency(_) if circular_shown.is_some() => {}
                 _ => problems.push_str(&format!("!!! Dependency resolution failed: {err}\n")),
             }
             render_argument_problems(&mut problems, request, &resolved.argument_problems);
-            let stdout = match blocked {
-                Some(blocked) => {
+            let stdout = match (blocked, circular_shown) {
+                (Some(blocked), _) => {
                     render_blocked_merge_list(request, session, blocked, &resolved.outcome, stats)
                 }
-                None => resolution_preamble(request, stats),
+                (None, Some(shown)) => resolution_preamble(request, stats) + shown,
+                (None, None) => resolution_preamble(request, stats),
             };
             (stdout, problems)
         }
@@ -16477,28 +16860,32 @@ impl MergeListDisplay {
         };
         let mut line;
         if options.columns {
-            // `Display._set_root_columns`: `get_ver_str` (the version without
-            // `-r0`) in its own column, and the old versions in the next.
-            // Its `self.indent` is always empty here: run_action refuses
-            // --tree with --columns (`if "--tree" in emerge_config.opts and
-            // "--columns" in emerge_config.opts: print('emerge: can't
-            // specify both of "--tree" and "--columns".')`, actions.py:
-            // 4166-4168), and only a tree walk shows nomerge entries.
+            // `Display._set_root_columns` (resolver/output.py:478-512):
+            // `get_ver_str` (the version without `-r0`) in its own column,
+            // and the old versions in the next. run_action refuses --tree
+            // with --columns (actions.py:4166-4168), so `self.indent` is
+            // empty and every entry merges, except in the list
+            // `_show_circular_deps` displays with --tree forced
+            // (depgraph.py:10465-10469).
             let ver_str = format!(
                 "{}{build_id}{verbose_suffix}",
                 version.strip_suffix("-r0").unwrap_or(&version)
             );
             if quiet {
-                // Quiet columns: `attr_display + " " + cp + " " + ver_str +
-                // " " + oldbest`, and `self.verboseadd = None` drops the USE
-                // string.
-                out.push_str(&format!("{attrs} {cp} {ver_str} {old_best}\n"));
+                // Quiet columns: `attr_display + " " + indent + cp + " " +
+                // ver_str + " " + oldbest`, and `self.verboseadd = None`
+                // drops the USE string.
+                out.push_str(&format!("{attrs} {indent}{cp} {ver_str} {old_best}\n"));
                 return;
             }
             // The cp column is padded without a separator of its own, so a
             // cp wider than the column is followed by the single space of
             // " [".
-            line = format!("[{type_name} {attrs}] {cp}");
+            line = if merge {
+                format!("[{type_name} {attrs}] {indent}{cp}")
+            } else {
+                format!("[nomerge      {}] {indent}{cp}", Self::mask_space(options))
+            };
             pad_to_column(&mut line, DISPLAY_NEW_COLUMN);
             line.push_str(&format!(" [{ver_str}] "));
             pad_to_column(&mut line, DISPLAY_OLD_COLUMN);
