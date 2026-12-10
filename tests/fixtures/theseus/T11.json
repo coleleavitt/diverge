@@ -1,0 +1,66 @@
+[
+  {
+    "thread": "T11",
+    "root_cause": "With --onlydeps the session removed argument packages by re-matching dependency atoms (remove_requested_targets/plan_reasons). So an argument that a co-argument's `|| ( )` only listed (Portage took another choice) stayed in a blocker-failed merge list, and one that an installed parent's dependency really merged under --deep was dropped, while Portage's _serialize_tasks only skips `nomerge` nodes (depgraph.py:10333-10335).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5"
+        },
+        "app-misc/D-1": {
+          "EAPI": "5",
+          "RDEPEND": "!!app-misc/X"
+        },
+        "app-misc/X-1": {},
+        "app-misc/Y-1": {},
+        "app-misc/C-1": {
+          "EAPI": "5",
+          "RDEPEND": "|| ( app-misc/Y dev-libs/A ) app-misc/D"
+        }
+      },
+      "installed": {
+        "app-misc/X-1": {},
+        "app-misc/Y-1": {}
+      },
+      "world": [
+        "app-misc/X"
+      ],
+      "args": [
+        "--onlydeps",
+        "app-misc/C",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T11",
+    "root_cause": "With --onlydeps the session removed argument packages by re-matching dependency atoms (remove_requested_targets/plan_reasons). So an argument that a co-argument's `|| ( )` only listed (Portage took another choice) stayed in a blocker-failed merge list, and one that an installed parent's dependency really merged under --deep was dropped, while Portage's _serialize_tasks only skips `nomerge` nodes (depgraph.py:10333-10335).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/A-1": {
+          "RDEPEND": "app-misc/B app-misc/D"
+        },
+        "app-misc/B-1": {
+          "RDEPEND": "app-misc/A"
+        },
+        "app-misc/D-1": {}
+      },
+      "installed": {
+        "app-misc/A-1": {
+          "RDEPEND": "app-misc/B app-misc/D"
+        },
+        "app-misc/B-1": {
+          "RDEPEND": "app-misc/A"
+        }
+      },
+      "world": [],
+      "args": [
+        "--onlydeps",
+        "--deep",
+        "app-misc/A"
+      ]
+    }
+  }
+]

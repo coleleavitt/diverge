@@ -441,13 +441,23 @@ type PendingGlobalUpdates = (
 pub(crate) fn apply_package_phase_environment(
     environment: &mut BTreeMap<String, String>,
     package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    saved_environment: bool,
 ) -> Result<(), String> {
     let package_environments = package_environments.as_ref().map_err(Clone::clone)?;
     let (Some(category), Some(pf)) = (environment.get("CATEGORY"), environment.get("PF")) else {
         return Ok(());
     };
     if let Some(settings) = package_environments.get(&format!("{category}/{pf}")) {
-        environment.extend(settings.clone());
+        // config.environ (config.py:3259-3268) applies the environ_whitelist
+        // filter to configdict["pkg"] like every other layer.
+        environment.extend(
+            settings
+                .iter()
+                .filter(|(name, _)| {
+                    !saved_environment || crate::session_phase_env::environ_whitelisted(name)
+                })
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
     }
     Ok(())
 }
@@ -1507,13 +1517,15 @@ impl Session {
             || request.options.emptytree;
         params.buildpkgonly_shallow = request.options.buildpkgonly && !deep_param;
         params.buildpkgonly_check = request.options.buildpkgonly && !request.options.fetchonly;
+        // depgraph._resolve adds every argument with `onlydeps="--onlydeps"
+        // in myopts` (depgraph.py:5505, :5516), --nodeps or not.
+        params = params.with_onlydeps(request.options.onlydeps);
         if request.options.nodeps {
             params.dep_keys.clear();
             params.recurse = false;
         } else {
             params.dep_keys.push("IDEPEND".to_string());
             if request.options.onlydeps {
-                params = params.with_onlydeps(true);
                 if request.options.onlydeps_with_rdeps == crate::cli::YesNo::No {
                     params
                         .dep_keys
@@ -2158,7 +2170,6 @@ impl Session {
                     .with_portdb(&unmasked.0)
                     .resolve_plan(&target_refs);
         }
-        let requested_atoms = requested_target_atoms(&targets.targets);
         // The parent traversed as an installed package was never selected
         // for merge (expand_satisfied_dependencies), so it is not among the
         // packages the failed pass selected.
@@ -2246,38 +2257,19 @@ impl Session {
         }
         let has_mergelist =
             outcome.error.is_none() || !outcome.mergelist.is_empty() || failed_mergelist.is_some();
-        // Portage never merges an --onlydeps argument package, also when the
-        // resolution stops on an autounmask change and still shows its list.
-        if request.options.onlydeps {
-            crate::session_targets::remove_requested_targets(
-                &requested_atoms,
-                available,
-                &params,
-                &mut outcome,
-            );
-            // The resolver knows its --onlydeps argument nodes; a dependency
-            // the target walk re-matches against one does not keep it.
-            outcome.mergelist.retain(|cpv| {
-                !plan.iter().any(|item| {
-                    matches!(item, ResolverPlanItem::Merge(merge)
-                        if merge.onlydeps_argument && merge.cpv == *cpv)
-                })
-            });
-        }
+        // Portage never merges an --onlydeps argument node, a `nomerge`
+        // Package (depgraph.py:10333-10335); the resolver marks it in its
+        // plan, kept until here only for the IDEPEND walk above.
+        outcome.mergelist.retain(|cpv| {
+            !plan.iter().any(|item| {
+                matches!(item, ResolverPlanItem::Merge(merge)
+                    if merge.onlydeps_argument && merge.cpv == *cpv)
+            })
+        });
         reconcile_resolver_plan(&mut plan, &outcome.mergelist);
         outcome.mergelist = resolver_plan_legacy_mergelist(&plan);
         if let Some(mergelist) = failed_mergelist {
             outcome.mergelist = mergelist;
-            // Portage never adds --onlydeps argument packages to the merge
-            // list, failed or not.
-            if request.options.onlydeps {
-                crate::session_targets::remove_requested_targets(
-                    &requested_atoms,
-                    available,
-                    &params,
-                    &mut outcome,
-                );
-            }
         }
         let mut argument_problems = crate::session_targets::ArgumentProblems {
             missing: targets.missing,
@@ -6418,6 +6410,24 @@ impl Session {
             // reads it.
             if let Some(defined) = metadata.raw("DEFINED_PHASES") {
                 settings.insert("DEFINED_PHASES".to_string(), defined.to_string());
+            }
+            // So are these: setcpv copies them into configdict["pkg"]
+            // (config.py:1859-1878, aux_get's "" for a key the metadata
+            // lacks), and config.environ exports them, environ_filter
+            // dropping only *DEPEND and SRC_URI (config.py:3251,
+            // special_env_vars.py:263-353). ebuild.sh:651-653 unsets all but
+            // KEYWORDS and LICENSE before sourcing the ebuild, so those two
+            // stay exported into the saved environment.
+            for key in [
+                "INHERITED",
+                "IUSE",
+                "REQUIRED_USE",
+                "KEYWORDS",
+                "LICENSE",
+                "PROPERTIES",
+                "RESTRICT",
+            ] {
+                settings.insert(key.to_string(), metadata.aux(key).unwrap_or_default());
             }
             // config.setcpv (config.py:2190-2199): from EAPI 5 on,
             // IUSE_EFFECTIVE is the explicit IUSE plus _calc_iuse_effective's

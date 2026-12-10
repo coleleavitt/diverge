@@ -19418,9 +19418,23 @@ pub struct BlockedSerialization {
 }
 
 impl BlockedSerialization {
-    /// The string merge list: the tasks, then the unsolvable blockers.
+    /// The string merge list: the tasks, then the unsolvable blockers. An
+    /// --onlydeps argument node is a `nomerge` Package, which
+    /// `_serialize_tasks` leaves out of the tasks it caches before raising on
+    /// the blockers (`if isinstance(node, Package) and node.operation ==
+    /// "nomerge": continue`, depgraph.py:10333-10335, :10425-10445). A
+    /// serialized plan keeps the node, flagged, for the session's IDEPEND
+    /// walk, which then drops it.
     pub fn mergelist(&self) -> Vec<String> {
-        let mut mergelist = plan_mergelist(&self.plan);
+        let tasks: Vec<ResolverPlanItem> = self
+            .plan
+            .iter()
+            .filter(
+                |item| !matches!(item, ResolverPlanItem::Merge(merge) if merge.onlydeps_argument),
+            )
+            .cloned()
+            .collect();
+        let mut mergelist = plan_mergelist(&tasks);
         mergelist.extend(self.blockers.iter().map(|blocker| blocker.atom.clone()));
         mergelist
     }

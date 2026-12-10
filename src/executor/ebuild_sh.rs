@@ -1373,7 +1373,9 @@ EXPORT_FUNCTIONS() {
 }
 inherit() {
 	local -x ECLASS
-	local eclass location repo function
+	local eclass location repo function var e_var b_var
+	local B_IUSE B_REQUIRED_USE B_DEPEND B_RDEPEND B_PDEPEND B_BDEPEND B_IDEPEND
+	local B_PROPERTIES B_RESTRICT
 	local __DIVERGE_EXPORTS=
 	ECLASS_DEPTH=$((ECLASS_DEPTH + 1))
 	while (( $# )); do
@@ -1388,15 +1390,67 @@ inherit() {
 			fi
 		done
 		[[ -n ${location} ]] || die "${eclass}.eclass could not be found by inherit()"
+		# ebuild.sh:284-315: outside the install QA checks, the metadata
+		# variables the ebuild (or an outer eclass) set so far are backed up
+		# and unset, so the eclass's own assignments can be collected into
+		# E_* (:319-331) and the backed-up values restored (:333-369).
+		if [[ -z ${_IN_INSTALL_QA_CHECK} ]]; then
+			set -f
+			unset B_IUSE B_REQUIRED_USE B_DEPEND B_RDEPEND B_PDEPEND
+			unset B_BDEPEND B_IDEPEND B_PROPERTIES B_RESTRICT
+			for var in IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND; do
+				[[ -v ${var} ]] && printf -v "B_${var}" '%s' "${!var}"
+			done
+			unset IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND
+			# ___eapi_has_accumulated_PROPERTIES/RESTRICT (eapi.sh:21-22).
+			if [[ ${EAPI-0} != [0-7] ]]; then
+				[[ -v PROPERTIES ]] && B_PROPERTIES=${PROPERTIES}
+				[[ -v RESTRICT ]] && B_RESTRICT=${RESTRICT}
+				unset PROPERTIES RESTRICT
+			fi
+			set +f
+		fi
 		__DIVERGE_EXPORTS=
 		__qa_source "${location}" || die "died sourcing ${location} in inherit()"
-		for function in ${__DIVERGE_EXPORTS}; do
-			declare -F "${ECLASS}_${function}" >/dev/null || \
-				die "EXPORT_FUNCTIONS: ${ECLASS}_${function} is not defined"
-			eval "${function}() { ${ECLASS}_${function} \"\$@\"; }"
-		done
-		if [[ " ${INHERITED:-} " != *" ${eclass} "* ]]; then
-			INHERITED="${INHERITED:+${INHERITED} }${eclass}"
+		if [[ -z ${_IN_INSTALL_QA_CHECK} ]]; then
+			set -f
+			for var in IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND; do
+				e_var=E_${var}
+				b_var=B_${var}
+				[[ -v ${var} ]] && printf -v "${e_var}" '%s' "${!e_var}${!e_var:+ }${!var}"
+				if [[ -v ${b_var} ]]; then
+					printf -v "${var}" '%s' "${!b_var}"
+				else
+					unset "${var}"
+				fi
+			done
+			if [[ ${EAPI-0} != [0-7] ]]; then
+				for var in PROPERTIES RESTRICT; do
+					e_var=E_${var}
+					b_var=B_${var}
+					[[ -v ${var} ]] && printf -v "${e_var}" '%s' "${!e_var}${!e_var:+ }${!var}"
+					if [[ -v ${b_var} ]]; then
+						printf -v "${var}" '%s' "${!b_var}"
+					else
+						unset "${var}"
+					fi
+				done
+			fi
+			set +f
+			for function in ${__DIVERGE_EXPORTS}; do
+				declare -F "${ECLASS}_${function}" >/dev/null || \
+					die "EXPORT_FUNCTIONS: ${ECLASS}_${function} is not defined"
+				eval "${function}() { ${ECLASS}_${function} \"\$@\"; }"
+			done
+			# ebuild.sh:384-389: INHERITED and, for a direct inherit,
+			# PORTAGE_EXPLICIT_INHERIT are exported with a space before each
+			# eclass.
+			if ! contains_word "${eclass}" "${INHERITED}"; then
+				export INHERITED+=" ${eclass}"
+			fi
+			if [[ ${ECLASS_DEPTH} -eq 1 ]]; then
+				export PORTAGE_EXPLICIT_INHERIT+=" ${eclass}"
+			fi
 		fi
 		shift
 	done
@@ -2399,11 +2453,16 @@ __diverge_install_postprocess() {
 __diverge_depend() {
 	local key
 	mkdir -p "${PORTAGE_BUILDDIR}/build-info" || die "could not create build-info"
+	# ebuild.sh:794-813: each value goes through `$(echo ${!f})` under
+	# set -f, which drops the separator ebuild.sh:716-722 leaves when an E_*
+	# value is empty.
+	set -f
 	for key in BDEPEND DEPEND IDEPEND RDEPEND PDEPEND SLOT SRC_URI LICENSE KEYWORDS IUSE \
 		RESTRICT PROPERTIES REQUIRED_USE INHERITED; do
-		printf '%s\n' "${!key-}" > "${PORTAGE_BUILDDIR}/build-info/${key}" || \
+		printf '%s\n' "$(echo ${!key-})" > "${PORTAGE_BUILDDIR}/build-info/${key}" || \
 			die "could not write dependency metadata ${key}"
 	done
+	set +f
 }
 __diverge_fetch() {
 	local file missing=
@@ -5356,21 +5415,31 @@ if [[ $1 == pkg_setup || $1 == depend || ! -f ${T}/environment \
 	}
 	[[ ${EBUILD_PHASE} = depend ]] && pre_source_sandbox
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
-	# ebuild.sh:706-737: EAPI's default, the RDEPEND fallback, and outside
-	# depend PROPERTIES and RESTRICT from the package's (USE-reduced)
-	# PORTAGE_PROPERTIES and PORTAGE_RESTRICT. The eclasses' E_* metadata
-	# (:716-729) is already in the variables: this driver's inherit appends
-	# an eclass's IUSE, *DEPEND, REQUIRED_USE, PROPERTIES and RESTRICT to the
-	# package's directly. Not ported: :739-765, which recompute
-	# DEFINED_PHASES from the phase functions (the session passes the
-	# package's metadata value, which the depend phase computed the same
-	# way).
+	# ebuild.sh:706-737: EAPI's default, the RDEPEND fallback, the eclasses'
+	# metadata the driver's inherit collected into E_* (ebuild.sh:716-729;
+	# the += leaves an unset variable set to "", so every one of them is
+	# defined after sourcing), and outside depend PROPERTIES and RESTRICT
+	# from the package's (USE-reduced) PORTAGE_PROPERTIES and
+	# PORTAGE_RESTRICT.
 	[[ -v EAPI ]] || EAPI=0
 	export EAPI
 	if [[ ${EAPI} == [0-3] ]]; then
 		# ___eapi_has_RDEPEND_DEPEND_fallback (eapi.sh:19)
 		export RDEPEND=${RDEPEND-${DEPEND}}
 	fi
+	IUSE+="${IUSE:+ }${E_IUSE}"
+	DEPEND+="${DEPEND:+ }${E_DEPEND}"
+	RDEPEND+="${RDEPEND:+ }${E_RDEPEND}"
+	PDEPEND+="${PDEPEND:+ }${E_PDEPEND}"
+	BDEPEND+="${BDEPEND:+ }${E_BDEPEND}"
+	IDEPEND+="${IDEPEND:+ }${E_IDEPEND}"
+	REQUIRED_USE+="${REQUIRED_USE:+ }${E_REQUIRED_USE}"
+	# ___eapi_has_accumulated_PROPERTIES/RESTRICT (eapi.sh:21-22).
+	if [[ ${EAPI} != [0-7] ]]; then
+		PROPERTIES+=${PROPERTIES:+ }${E_PROPERTIES}
+		RESTRICT+=${RESTRICT:+ }${E_RESTRICT}
+	fi
+	# ebuild.sh:732-733, as written: E_IDEPEND is not in the list.
 	unset ECLASS E_IUSE E_REQUIRED_USE E_DEPEND E_RDEPEND E_PDEPEND
 	unset E_BDEPEND E_PROPERTIES E_RESTRICT __INHERITED_QA_CACHE
 	if [[ "${EBUILD_PHASE}" != "depend" ]] ; then
@@ -5378,6 +5447,11 @@ if [[ $1 == pkg_setup || $1 == depend || ! -f ${T}/environment \
 		RESTRICT=${PORTAGE_RESTRICT}
 		[[ -e ${PORTAGE_BUILDDIR}/.ebuild_changed ]] && rm "${PORTAGE_BUILDDIR}/.ebuild_changed"
 	fi
+	# Not ported: ebuild.sh:739-781, which recompute DEFINED_PHASES from the
+	# phase functions (the session passes the package's metadata value, which
+	# the depend phase computed the same way, without the leading space) and
+	# add the FEATURES=distcc and ccache sandbox paths (the driver runs no
+	# sandbox).
 fi
 # ebuild.sh:819-841: outside depend, the package's metadata (phase-
 # functions.sh:11-15 portage_readonly_metadata), the prefix variables, BROOT
