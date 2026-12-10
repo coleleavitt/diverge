@@ -1,0 +1,42 @@
+[
+  {
+    "thread": "T1258",
+    "root_cause": "When a binary package whose ebuild no longer exists was merged (-K --update), the port filtered pkg_postinst's PORTAGE_UPDATE_ENV environment by the repository ebuild's EAPI, found none, fell back to EAPI 0 and kept BROOT and EPREFIX, while __filter_readonly_variables (phase-functions.sh:139-152) drops them by the running phase's EAPI (the binary's, 7+/3+), so the vdb environment listed 14 extra bytes.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "8"
+        },
+        "dev-libs/A-2": {
+          "EAPI": "8"
+        }
+      },
+      "binpkg_builds": [
+        {
+          "args": [
+            "--quiet-build=y",
+            "--buildpkgonly",
+            "=dev-libs/A-1"
+          ]
+        },
+        {
+          "args": [
+            "--quiet-build=y",
+            "--buildpkgonly",
+            "=dev-libs/A-2"
+          ]
+        }
+      ],
+      "drop_ebuilds": [
+        "dev-libs/A-2"
+      ],
+      "args": [
+        "--quiet-build=y",
+        "-K",
+        "--update",
+        "dev-libs/A"
+      ]
+    }
+  }
+]

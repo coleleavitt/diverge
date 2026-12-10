@@ -464,15 +464,12 @@ fn saved_environment_filters(
 /// wrote at __dyn_install's point (`build-info/.environment.raw`), filtered
 /// as [`SavedEnvironmentFilter::BuildInfo`]; the dump is removed.
 pub(crate) fn save_build_info_environment(
-    eapi: Option<&str>,
+    eapi: &str,
     raw_environment: &Path,
     environment: &Path,
 ) -> io::Result<()> {
-    let filters = saved_environment_filters(
-        eapi.and_then(eapi_number),
-        SavedEnvironmentFilter::BuildInfo,
-        false,
-    );
+    let filters =
+        saved_environment_filters(eapi_number(eapi), SavedEnvironmentFilter::BuildInfo, false);
     let filtered = (|| -> io::Result<()> {
         let input = BufReader::new(File::open(raw_environment)?);
         let output = File::create(environment)?;

@@ -616,20 +616,31 @@ pub(crate) fn update_installed_environment(
 }
 
 /// `__filter_readonly_variables --filter-path --filter-sandbox
-/// --allow-extra-vars` of the driver's dump `raw` into `environment`, then
-/// `${PORTAGE_BZIP2_COMMAND} -f9` of it (environment.bz2 beside it).
+/// --allow-extra-vars` of the driver's dump `raw` into `environment`.
+///
+/// The filter gates BROOT, the prefix variables and ESYSROOT on the running
+/// phase's own `${EAPI}` (phase-functions.sh:139-152, bin/eapi.sh
+/// ___eapi_has_*). For a binary package that is the binary's EAPI, whether
+/// or not an ebuild of the cpv still exists, so this reads the phase
+/// context's EAPI, never the repository's metadata.
+fn filter_saved_environment(
+    context: &PhaseContext,
+    raw: &Path,
+    environment: &Path,
+) -> Result<(), SessionError> {
+    crate::executor::ebuild_sh::save_build_info_environment(&context.eapi, raw, environment)
+        .map_err(|error| io_error(environment, &error))
+}
+
+/// [`filter_saved_environment`], then `${PORTAGE_BZIP2_COMMAND} -f9` of the
+/// result (environment.bz2 beside it).
 fn compress_saved_environment(
     session: &Session,
     context: &PhaseContext,
     raw: &Path,
     environment: &Path,
 ) -> Result<(), SessionError> {
-    let eapi = session
-        .available
-        .metadata(&context.cpv)
-        .and_then(|metadata| metadata.eapi.clone());
-    crate::executor::ebuild_sh::save_build_info_environment(eapi.as_deref(), raw, environment)
-        .map_err(|error| io_error(environment, &error))?;
+    filter_saved_environment(context, raw, environment)?;
     let bzip2 = session
         .configured_value("PORTAGE_BZIP2_COMMAND")
         .unwrap_or("bzip2");
@@ -715,6 +726,52 @@ fn remove_value(build_info: &Path, key: &str) -> Result<(), SessionError> {
 
 fn io_error(path: &Path, error: &impl std::fmt::Display) -> SessionError {
     SessionError::Io(format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod saved_environment_eapi_tests {
+    use super::filter_saved_environment;
+    use crate::executor::{BuildDirs, PhaseContext};
+
+    fn context(dir: &std::path::Path, eapi: &str) -> PhaseContext {
+        PhaseContext {
+            ebuild: dir.join("missing.ebuild"),
+            cpv: "dev-libs/no-ebuild-2".to_string(),
+            eapi: eapi.to_string(),
+            root: dir.to_path_buf(),
+            eprefix: dir.to_string_lossy().into_owned(),
+            dirs: BuildDirs::new(dir.join("build"), dir),
+            use_flags: Vec::new(),
+        }
+    }
+
+    fn filtered_names(eapi: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(".environment.raw");
+        std::fs::write(
+            &raw,
+            "declare -x BROOT=\"/p\"\ndeclare -x EPREFIX=\"/p\"\ndeclare -x KEEP=\"1\"\n",
+        )
+        .unwrap();
+        let environment = dir.path().join("environment");
+        filter_saved_environment(&context(dir.path(), eapi), &raw, &environment).unwrap();
+        std::fs::read_to_string(&environment)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("declare -x "))
+            .map(|line| line.split('=').next().unwrap().to_string())
+            .collect()
+    }
+
+    // phase-functions.sh:139-152: __filter_readonly_variables drops BROOT
+    // (___eapi_has_BROOT, EAPI 7+) and EPREFIX (___eapi_has_prefix_variables,
+    // EAPI 3+) by the phase's EAPI, which for a binary package with no
+    // ebuild left is the binary's own EAPI (the phase context's).
+    #[test]
+    fn binary_without_ebuild_filters_by_its_own_eapi() {
+        assert_eq!(filtered_names("8"), ["KEEP"]);
+        assert_eq!(filtered_names("0"), ["BROOT", "EPREFIX", "KEEP"]);
+    }
 }
 
 #[cfg(test)]
