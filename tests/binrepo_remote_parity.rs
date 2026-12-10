@@ -12,6 +12,7 @@ use diverge::binrepo::{
     acquire_package_with_refresh,
     indexed_package_candidates,
     load_binrepos,
+    populate_remote_index,
 };
 use diverge::manifest::checksum_str;
 
@@ -597,6 +598,131 @@ fn configured_non_http_resumecommand_continues_the_identity_keyed_partial() {
     );
     let error = load_binrepos(root.path(), root.path(), &HashMap::new()).unwrap_err();
     assert!(matches!(error, BinRepoError::Config(_)));
+}
+
+/// `_populate_remote_repo` caches a binhost's index at
+/// `${EROOT}/var/cache/edb/binhost/<hostname>/<url path>/Packages`
+/// (bintree.py:1470-1484): `urlparse(base_url).hostname` drops the
+/// userinfo and port.
+#[test]
+fn index_cache_lives_under_the_binhost_hostname_and_path() {
+    let root = tempfile::tempdir().unwrap();
+    let variables = HashMap::from([(
+        "PORTAGE_BINHOST".to_string(),
+        "https://user:secret@Binhost.Example:8443/releases/amd64/x86-64/".to_string(),
+    )]);
+    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+    assert_eq!(
+        repos[0].index_cache,
+        root.path()
+            .join("var/cache/edb/binhost/binhost.example/releases/amd64/x86-64/Packages")
+    );
+}
+
+/// A cached index within its TTL is used as is, with "[name] Local copy of
+/// remote index is within TTL and will be used." (bintree.py:1515-1525,
+/// 1766-1774).
+#[test]
+fn populate_uses_a_cached_index_within_its_ttl_and_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let variables = HashMap::from([(
+        "PORTAGE_BINHOST".to_string(),
+        "http://127.0.0.1:9/binhost".to_string(),
+    )]);
+    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let header = format!("TTL: 3600\nDOWNLOAD_TIMESTAMP: {now}\n");
+    write_file(
+        &repos[0].index_cache,
+        &packages_with_header(&header, "app-misc/hello-1.gpkg.tar", b"x"),
+    );
+
+    let populated = populate_remote_index(&repos[0], false);
+
+    assert_eq!(populated.index.unwrap().packages.len(), 1);
+    assert_eq!(
+        populated.messages,
+        format!(
+            "[{}] Local copy of remote index is within TTL and will be used.\n",
+            repos[0].name
+        )
+    );
+}
+
+/// A binhost that cannot be read is reported, and only --pretend keeps the
+/// cached copy (bintree.py:1775-1794).
+#[test]
+fn populate_reports_an_unreachable_binhost_and_keeps_the_cache_only_for_pretend() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing-binhost");
+    let variables = HashMap::from([(
+        "PORTAGE_BINHOST".to_string(),
+        format!("file://{}", missing.display()),
+    )]);
+    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+    write_file(
+        &repos[0].index_cache,
+        &packages("app-misc/hello-1.gpkg.tar", b"x"),
+    );
+    let name = &repos[0].name;
+    let error_lead = format!(
+        "\n\n!!! [{name}] Error fetching binhost package info from 'file://{}'\n!!! [{name}] ",
+        missing.display()
+    );
+
+    let merge = populate_remote_index(&repos[0], false);
+    assert!(merge.index.is_none());
+    assert!(
+        merge.messages.starts_with(&error_lead),
+        "{}",
+        merge.messages
+    );
+
+    let pretend = populate_remote_index(&repos[0], true);
+    assert_eq!(pretend.index.unwrap().packages.len(), 1);
+    assert!(
+        pretend.messages.ends_with(&format!(
+            "\n\n[{name}] Local copy of unavailable remote index will be used due to --pretend\n"
+        )),
+        "{}",
+        pretend.messages
+    );
+}
+
+/// A user who may not write the cache directory still gets the fetched
+/// index: the failed cache write is ignored when the directory is not
+/// writable (bintree.py:1799-1808).
+#[test]
+fn populate_ignores_a_cache_the_user_cannot_write() {
+    if Command::new("curl").arg("--version").output().is_err() || running_as_root() {
+        return;
+    }
+    let index = packages("app-misc/hello-1.gpkg.tar", b"x");
+    let (base_uri, server) = serve(vec![
+        ("/Packages.gz", 404, Vec::new()),
+        ("/Packages", 200, index),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let variables = HashMap::from([("PORTAGE_BINHOST".to_string(), base_uri)]);
+    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+    let cache_root = root.path().join("var/cache/edb");
+    fs::create_dir_all(&cache_root).unwrap();
+    fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let populated = populate_remote_index(&repos[0], true);
+    fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(populated.index.unwrap().packages.len(), 1);
+    assert_eq!(populated.messages, "");
+    assert!(!repos[0].index_cache.exists());
+    server.join().unwrap();
+}
+
+fn running_as_root() -> bool {
+    std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap()) == 0
 }
 
 fn packages(relative: &str, package: &[u8]) -> Vec<u8> {

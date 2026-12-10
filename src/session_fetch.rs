@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -149,7 +149,6 @@ fn fetch_cpv(
     let sources = parse_sources(
         src_uri,
         &enabled_use,
-        &metadata.iuse,
         metadata.eapi.as_deref().unwrap_or("0"),
     )?;
     if sources.is_empty() {
@@ -160,7 +159,6 @@ fn fetch_cpv(
     let restrictions = parse_restrictions(
         metadata.deps.get("RESTRICT").map(String::as_str),
         &enabled_use,
-        &metadata.iuse,
     )?;
     for source in sources {
         let digests = manifest
@@ -200,13 +198,8 @@ fn fetch_cpv(
 /// `_parse_uri_map(cpv, metadata, use=PORTAGE_USE)`, the SRC_URI evaluated
 /// for `enabled_use`, `->` renames applied, each name once in its first
 /// position; empty when SRC_URI is invalid (InvalidDependString).
-pub(crate) fn distfile_names(
-    src_uri: &str,
-    enabled_use: &BTreeSet<String>,
-    iuse: &[String],
-    eapi: &str,
-) -> String {
-    parse_sources(src_uri, enabled_use, iuse, eapi)
+pub(crate) fn distfile_names(src_uri: &str, enabled_use: &BTreeSet<String>, eapi: &str) -> String {
+    parse_sources(src_uri, enabled_use, eapi)
         .map(|sources| {
             sources
                 .iter()
@@ -225,11 +218,10 @@ pub(crate) fn distdir_path(session: &Session) -> Result<PathBuf, SessionError> {
 fn parse_sources(
     src_uri: &str,
     enabled_use: &BTreeSet<String>,
-    iuse: &[String],
     eapi: &str,
 ) -> Result<Vec<Source>, FetchError> {
     let has_rename = src_uri.split_whitespace().any(|token| token == "->");
-    let tokens = reduced_tokens(src_uri, enabled_use, iuse, "SRC_URI")?;
+    let tokens = reduced_tokens(src_uri, enabled_use, "SRC_URI")?;
     if has_rename
         && eapi
             .split_once('-')
@@ -294,7 +286,6 @@ fn parse_sources(
 fn reduced_tokens(
     value: &str,
     enabled_use: &BTreeSet<String>,
-    iuse: &[String],
     field: &str,
 ) -> Result<Vec<String>, FetchError> {
     if value.len() > 1024 * 1024 {
@@ -302,16 +293,14 @@ fn reduced_tokens(
     }
     let nodes = paren_reduce(value)
         .map_err(|error| fetch_config_error(format!("invalid {field}: {error}")))?;
-    let declared: HashSet<&str> = iuse.iter().map(String::as_str).collect();
     let mut output = Vec::new();
-    reduce_nodes(&nodes, enabled_use, &declared, field, 0, &mut output)?;
+    reduce_nodes(&nodes, enabled_use, field, 0, &mut output)?;
     Ok(output)
 }
 
 fn reduce_nodes(
     nodes: &[Dep],
     enabled_use: &BTreeSet<String>,
-    iuse: &HashSet<&str>,
     field: &str,
     depth: usize,
     output: &mut Vec<String>,
@@ -335,18 +324,13 @@ fn reduce_nodes(
                     .trim_start_matches('!')
                     .strip_suffix('?')
                     .unwrap_or(conditional);
-                if !iuse.contains(flag) {
-                    return Err(fetch_config_error(format!(
-                        "{field} conditional '{conditional}' is not declared in IUSE"
-                    )));
-                }
                 if enabled_use.contains(flag) != negated {
-                    reduce_nodes(children, enabled_use, iuse, field, depth + 1, output)?;
+                    reduce_nodes(children, enabled_use, field, depth + 1, output)?;
                 }
                 index += 2;
             }
             Dep::Group(children) => {
-                reduce_nodes(children, enabled_use, iuse, field, depth + 1, output)?;
+                reduce_nodes(children, enabled_use, field, depth + 1, output)?;
                 index += 1;
             }
             Dep::Token(token) => {
@@ -368,10 +352,9 @@ struct FetchRestrictions {
 fn parse_restrictions(
     value: Option<&str>,
     enabled_use: &BTreeSet<String>,
-    iuse: &[String],
 ) -> Result<FetchRestrictions, FetchError> {
     let tokens = match value {
-        Some(value) => reduced_tokens(value, enabled_use, iuse, "RESTRICT")?,
+        Some(value) => reduced_tokens(value, enabled_use, "RESTRICT")?,
         None => Vec::new(),
     };
     Ok(FetchRestrictions {
@@ -414,7 +397,7 @@ pub(crate) fn binary_display_fetch_info(
     info.interactive = metadata
         .deps
         .get("PROPERTIES")
-        .and_then(|value| reduced_tokens(value, &enabled_use, &metadata.iuse, "PROPERTIES").ok())
+        .and_then(|value| reduced_tokens(value, &enabled_use, "PROPERTIES").ok())
         .unwrap_or_default()
         .iter()
         .any(|token| token == "interactive");
@@ -451,7 +434,7 @@ pub(crate) fn display_fetch_info(
         metadata
             .deps
             .get(key)
-            .and_then(|value| reduced_tokens(value, &enabled_use, &metadata.iuse, key).ok())
+            .and_then(|value| reduced_tokens(value, &enabled_use, key).ok())
             .unwrap_or_default()
     };
     info.fetch_restrict = tokens("RESTRICT").iter().any(|token| token == "fetch");
@@ -464,7 +447,6 @@ pub(crate) fn display_fetch_info(
     let Ok(sources) = parse_sources(
         src_uri,
         &enabled_use,
-        &metadata.iuse,
         metadata.eapi.as_deref().unwrap_or("0"),
     ) else {
         return info;
@@ -486,6 +468,7 @@ pub(crate) fn display_fetch_info(
             .ok()
             .map(|relative| root.join(relative))
     });
+    let readonly_distdirs = configured_readonly_distdirs(session).unwrap_or_default();
     for source in sources {
         let Some(entry) = manifest
             .entry(&source.filename)
@@ -493,10 +476,12 @@ pub(crate) fn display_fetch_info(
         else {
             continue;
         };
-        let existing = distdir
-            .as_ref()
-            .and_then(|distdir| fs::metadata(distdir.join(&source.filename)).ok())
-            .map_or(0, |stat| stat.len());
+        let existing = existing_distfile_size(
+            distdir.as_deref(),
+            &readonly_distdirs,
+            &source.filename,
+            entry.size,
+        );
         if entry.size > existing {
             info.sizes.insert(source.filename, entry.size - existing);
         } else if entry.size < existing {
@@ -504,6 +489,31 @@ pub(crate) fn display_fetch_info(
         }
     }
     info
+}
+
+/// The bytes of `filename` getfetchsizes counts as already downloaded
+/// (porttree.py:991-1026): the DISTDIR file only when its size is the
+/// Manifest's, else the partial `.__download__` file (fetch.py:63), else a
+/// complete copy in a PORTAGE_RO_DISTDIRS directory, else nothing.
+fn existing_distfile_size(
+    distdir: Option<&Path>,
+    readonly_distdirs: &[PathBuf],
+    filename: &str,
+    fetch_size: u64,
+) -> u64 {
+    if let Some(distdir) = distdir {
+        let complete = fs::metadata(distdir.join(filename))
+            .ok()
+            .filter(|stat| stat.len() == fetch_size);
+        let partial = || fs::metadata(distdir.join(format!("{filename}.__download__"))).ok();
+        if let Some(stat) = complete.or_else(partial) {
+            return stat.len();
+        }
+    }
+    let readonly_copy = readonly_distdirs.iter().any(|readonly| {
+        fs::metadata(readonly.join(filename)).is_ok_and(|stat| stat.len() == fetch_size)
+    });
+    if readonly_copy { fetch_size } else { 0 }
 }
 
 fn configured_mirrors(session: &Session) -> Result<Vec<String>, FetchError> {

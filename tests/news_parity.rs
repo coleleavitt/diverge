@@ -236,11 +236,57 @@ fn discovery_rejects_oversized_items_and_unsafe_paths() {
     assert!(discovery.issues[0].message.contains("exceeds"));
     assert!(NewsManager::new(root.path(), "../gentoo", &repo).is_err());
 
+    // Without the opt-in, ROOT=/ news state is never written: update takes
+    // updateItems' unwritable-directory return (news.py:119-133) and only
+    // counts the unread file, so it succeeds instead of failing the action.
     let host_manager = NewsManager::new("/", "gentoo", &repo).unwrap();
-    assert!(matches!(
-        host_manager.update(&NewsEnvironment::default(), false),
-        Err(NewsError::HostRootMutationDenied)
-    ));
+    assert!(
+        host_manager
+            .update(&NewsEnvironment::default(), false)
+            .is_ok()
+    );
+}
+
+/// NewsManager.updateItems returns before scanning when the unread directory
+/// is not writable (`if not os.access(self.unread_path, os.W_OK): return`,
+/// news.py:132-133), and getUnreadItems then counts the unread file as it is
+/// (news.py:221-236): a new relevant item is neither added nor counted, and
+/// the state files are left alone.
+#[cfg(unix)]
+#[test]
+fn unwritable_state_directory_counts_existing_unread_without_scanning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if runs_as_root() {
+        // access(2) grants root W_OK on a 0555 directory.
+        return;
+    }
+    let (root, repo) = fixture();
+    write(
+        &repo.join("metadata/news/2026-05-new/2026-05-new.en.txt"),
+        &item_text("", "body"),
+    );
+    let state = root.path().join("var/lib/gentoo/news");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("news-gentoo.unread"), "2026-01-old\n").unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+    let manager = NewsManager::new(root.path(), "gentoo", &repo).unwrap();
+    let update = manager.update(&NewsEnvironment::default(), false);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    let names: Vec<_> = update
+        .unwrap()
+        .unread
+        .into_iter()
+        .map(|item| item.name)
+        .collect();
+    assert_eq!(names, ["2026-01-old"]);
+    assert!(!state.join("news-gentoo.skip").exists());
+}
+
+fn runs_as_root() -> bool {
+    fs::metadata("/proc/self")
+        .map(|metadata| std::os::unix::fs::MetadataExt::uid(&metadata) == 0)
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]

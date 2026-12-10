@@ -1163,11 +1163,16 @@ impl Session {
     /// regenerate's `x[-2:] == "_*"` branch also accepts in USE itself. A
     /// make.conf PYTHON_TARGETS therefore replaces the profile's instead of
     /// adding to it.
-    fn global_use_operations(&self) -> Vec<String> {
+    ///
+    /// Returns the "defaults" layer's operations and the "conf" layer's
+    /// apart: setcpv puts the profiles' package.use into "defaults"
+    /// (config.py:1963-1990), below "conf", so the resolver applies a
+    /// package's profile package.use between the two.
+    fn global_use_layers(&self) -> (Vec<String>, Vec<String>) {
         let use_expand = self.configured_tokens("USE_EXPAND");
-        let mut operations = Vec::new();
-        let mut push_layer =
-            |use_value: Option<&str>,
+        let push_layer =
+            |operations: &mut Vec<String>,
+             use_value: Option<&str>,
              extra: &[String],
              expand_value: &dyn Fn(&str) -> Option<Vec<String>>| {
                 operations.extend(
@@ -1191,8 +1196,10 @@ impl Session {
                     );
                 }
             };
+        let mut defaults = Vec::new();
         if let Some(profile) = &self.profile {
             push_layer(
+                &mut defaults,
                 profile.variables.get("USE").map(String::as_str),
                 &[],
                 &|name| {
@@ -1218,10 +1225,14 @@ impl Session {
             Some(layer) => layer.get(name),
             None => self.variables.get(name),
         };
-        push_layer(conf("USE").map(String::as_str), global_use, &|name| {
-            conf(name).map(|value| value.split_whitespace().map(str::to_string).collect())
-        });
-        operations
+        let mut conf_operations = Vec::new();
+        push_layer(
+            &mut conf_operations,
+            conf("USE").map(String::as_str),
+            global_use,
+            &|name| conf(name).map(|value| value.split_whitespace().map(str::to_string).collect()),
+        );
+        (defaults, conf_operations)
     }
 
     /// ACCEPT_LICENSE, a lazily evaluated incremental (config.py:2721-2731):
@@ -1304,7 +1315,8 @@ impl Session {
         if request.options.autounmask_continue_applied {
             accept_keywords.push(format!("~{}", self.arch()));
         }
-        let mut use_tokens = self.global_use_operations();
+        let (mut use_tokens, conf_use_tokens) = self.global_use_layers();
+        use_tokens.extend(conf_use_tokens.iter().cloned());
         if self
             .configured_tokens("FEATURES")
             .iter()
@@ -1319,6 +1331,7 @@ impl Session {
             .with_eroot(&self.eroot)
             .with_arch(self.arch())
             .with_use_tokens(use_tokens)
+            .with_conf_use_tokens(conf_use_tokens)
             .with_update(request.options.update)
             .with_excluded_installed(
                 self.installed
@@ -2968,8 +2981,13 @@ impl Session {
     ) -> Result<Vec<crate::depgraph::BinaryPackageCandidate>, SessionError> {
         let include_remote = request.options.getbinpkg.is_yes();
         let signature = self.binary_signature_policy();
-        let mut candidates =
-            crate::session_binpkg::binary_candidates(self, include_remote, signature)?.packages;
+        let mut candidates = crate::session_binpkg::binary_candidates(
+            self,
+            include_remote,
+            signature,
+            request.options.pretend,
+        )?
+        .packages;
         if request.options.nobindeps {
             let requested = self
                 .requested_cps(request)
@@ -6129,7 +6147,6 @@ impl Session {
                         cpv.to_string(),
                         crate::session_phase_env::PackageSources {
                             src_uri: src_uri.clone(),
-                            iuse: metadata.iuse.clone(),
                             eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
                         },
                     ))
@@ -7220,6 +7237,7 @@ impl Session {
             self,
             request.options.getbinpkg.is_yes(),
             self.binary_signature_policy(),
+            request.options.pretend,
         )
         .map(|populated| populated.warnings)
         .unwrap_or_default()

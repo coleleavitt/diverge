@@ -191,11 +191,18 @@ where
     // The second parse_opts, then run_action's checks (EmergeRequest::
     // run_action_checks): --pkg-format, action_search's missing search
     // terms, then the targets.
-    let request = match cli::EmergeRequest::parse_with_default_opts(argv, default_opts) {
+    let mut request = match cli::EmergeRequest::parse_with_default_opts(argv, default_opts) {
         Ok(request) => request,
         Err(cli::CliError::MissingSearchTerm) => return Ok(missing_search_terms()),
         Err(error) => return cli_failure(error),
     };
+    if session
+        .configured_tokens("FEATURES")
+        .iter()
+        .any(|feature| feature == "getbinpkg")
+    {
+        request.apply_getbinpkg_feature();
+    }
 
     let color_mode = match request.options.color {
         cli::YesNo::Yes => color::ColorMode::Always,

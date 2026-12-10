@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::binrepo::{
-    BinRepoError,
     BinaryRepositoryPolicy,
     BinarySelectionInput,
     BinpkgEmitOptions,
@@ -13,7 +12,7 @@ use crate::binrepo::{
     emit_gpkg,
     emit_tbz2,
     load_binrepos,
-    load_repository_index,
+    populate_remote_index,
 };
 use crate::dbapi::PackageMetadata;
 use crate::depgraph::BinaryPackageCandidate;
@@ -445,6 +444,7 @@ pub(crate) fn binary_candidates(
     session: &Session,
     include_remote: bool,
     signature: GpkgSignaturePolicy,
+    pretend: bool,
 ) -> Result<BinaryCandidates, SessionError> {
     let request_signature = signature == GpkgSignaturePolicy::Require;
     let mut warnings = String::new();
@@ -471,16 +471,16 @@ pub(crate) fn binary_candidates(
     if include_remote {
         let repos = load_binrepos(&session.config_root, &session.eroot, &session.variables)
             .map_err(|error| SessionError::Config(error.to_string()))?;
+        if repos.is_empty() {
+            // bintree.populate (bintree.py:950-958).
+            warnings.push_str(&crate::dbapi::BinaryTreeWarning::MissingBinrepo.to_string());
+        }
         let mut remote = Vec::new();
-        let mut first_error = None;
         for repo in &repos {
-            let index = match load_repository_index(repo, IndexRefresh::IfExpired) {
-                Ok(index) => index,
-                Err(BinRepoError::NotFound(_)) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
+            let populated = populate_remote_index(repo, pretend);
+            warnings.push_str(&populated.messages);
+            let Some(index) = populated.index else {
+                continue;
             };
             let gpkg_only = request_signature || repo.verify_signature;
             let base_uri = index.header.get("URI").unwrap_or(&repo.sync_uri);
@@ -509,11 +509,6 @@ pub(crate) fn binary_candidates(
                 }
                 remote.push(entry);
             }
-        }
-        if remote.is_empty()
-            && let Some(error) = first_error
-        {
-            return Err(SessionError::Io(error.to_string()));
         }
         packages.extend(binary_candidates_from_entries(remote, true));
     }

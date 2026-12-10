@@ -435,6 +435,11 @@ pub struct ResolveParams {
     use_disabled_prefixes: BTreeSet<String>,
     /// USE flags generated from configured `USE_EXPAND` variables.
     pub use_expand_flags: BTreeSet<String>,
+    /// The "conf" layer's operations (make.conf USE, its `*/*` package.use
+    /// tokens and USE_EXPAND variables), applied again above a package's
+    /// profile package.use: USE_ORDER stacks "conf" over "defaults", where
+    /// setcpv puts the profiles' package.use (config.py:1963-1990).
+    use_conf_tokens: Vec<String>,
     /// Profile-forced USE flags.
     pub use_force: BTreeSet<String>,
     /// Profile-masked USE flags.
@@ -735,6 +740,7 @@ impl Default for ResolveParams {
             use_defaults_cleared: false,
             use_disabled_prefixes: BTreeSet::new(),
             use_expand_flags: BTreeSet::new(),
+            use_conf_tokens: Vec::new(),
             use_force: BTreeSet::new(),
             use_mask: BTreeSet::new(),
             noreplace: false,
@@ -1322,6 +1328,17 @@ impl ResolveParams {
         self
     }
 
+    /// Sets the "conf" layer operations, which must also be the tail of the
+    /// tokens given to [`Self::with_use_tokens`].
+    pub fn with_conf_use_tokens<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.use_conf_tokens = tokens.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn with_use_expand<I, S>(mut self, name: &str, values: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -1685,7 +1702,15 @@ impl ResolveParams {
                 .filter(|flag| !filtered || declared.contains(flag.as_str()))
                 .cloned(),
         );
+        // USE_ORDER (lowest first) "defaults" (the profiles' package.use),
+        // "conf", then "pkg" (/etc/portage/package.use): config.regenerate
+        // walks uvlist in that order (config.py:2875).
         apply_use_tokens(&mut flags, policy.flag_tokens.iter().map(String::as_str));
+        apply_use_tokens(&mut flags, self.use_conf_tokens.iter().map(String::as_str));
+        apply_use_tokens(
+            &mut flags,
+            policy.user_flag_tokens.iter().map(String::as_str),
+        );
         // Autounmask USE changes go on top of the configured USE, package.use
         // included: Portage's depgraph._pkg_use_enabled starts from
         // pkg.use.enabled (make.conf, profile and /etc/portage/package.use
@@ -1747,9 +1772,14 @@ impl ResolveParams {
                 );
             }
         }
+        let mut user_flag_tokens = Vec::new();
         for layer in &self.profile_policy.use_policy {
             apply_use_policy_layer(
-                &mut flag_tokens,
+                if layer.user_config {
+                    &mut user_flag_tokens
+                } else {
+                    &mut flag_tokens
+                },
                 &mut force,
                 &mut masked,
                 layer,
@@ -1792,6 +1822,7 @@ impl ResolveParams {
         }
         PackageUsePolicy {
             flag_tokens,
+            user_flag_tokens,
             force: Rc::new(force),
             masked: Rc::new(masked),
         }
@@ -2739,7 +2770,10 @@ impl std::fmt::Display for ResolveFailure {
 /// tokens stacked on its flags, then its forced and masked flags.
 #[derive(Debug)]
 struct PackageUsePolicy {
+    /// The repository and profile layers' package.use and use.stable tokens.
     flag_tokens: Vec<String>,
+    /// /etc/portage/package.use, USE_ORDER's "pkg" layer above "conf".
+    user_flag_tokens: Vec<String>,
     /// Most packages share their forced and masked flags (the profile's
     /// use.force and use.mask, hundreds of flags): the cached policies hold
     /// one copy of each distinct set (see [`UsePolicies`]).
@@ -3924,6 +3958,7 @@ impl<'a> Resolver<'a> {
             force: policies.intern(policy.force),
             masked: policies.intern(policy.masked),
             flag_tokens: policy.flag_tokens,
+            user_flag_tokens: policy.user_flag_tokens,
         });
         policies.by_package.insert(key, Rc::clone(&policy));
         policy
@@ -15052,6 +15087,9 @@ impl GraphBuilder<'_> {
         };
         let cp = slot_atom.cp();
         let available = self.similar_available(&cp, &slot_atom);
+        self.record_similar_available_walk(&slot_atom, &available, |cpv| {
+            crate::version::cpv_cmp(cpv, &package.cpv).is_ge()
+        });
         if available
             .iter()
             .any(|cpv| crate::version::cpv_cmp(cpv, &package.cpv).is_ge())
@@ -15066,9 +15104,39 @@ impl GraphBuilder<'_> {
         let Some(slot_atom) = self.slot_atom_of(package) else {
             return false;
         };
-        self.similar_available(&slot_atom.cp(), &slot_atom)
+        let available = self.similar_available(&slot_atom.cp(), &slot_atom);
+        let is_upgrade = |cpv: &str| crate::version::cpv_cmp(cpv, &package.cpv).is_gt();
+        self.record_similar_available_walk(&slot_atom, &available, is_upgrade);
+        available.iter().any(|cpv| is_upgrade(cpv))
+    }
+
+    /// The `aux_get`s of a loop over `_iter_similar_available(pkg, atom)`
+    /// that returns at the first package `stops_at` accepts, as
+    /// `_upgrade_available` and `_downgrade_probe` do (depgraph.py:2950-2973).
+    /// `_iter_match_pkgs_any` walks the porttree first (depgraph.py:
+    /// 7113-7123), and its `_iter_match_pkgs_atom` reads the metadata of each
+    /// cpv of the reversed `cp_list` the atom's version part matches, since
+    /// the slot is only known from it: every corrupt ebuild above the first
+    /// accepted ebuild runs its failing depend phase, all of them when no
+    /// ebuild is accepted. `available` is [`Self::similar_available`]'s list.
+    fn record_similar_available_walk(
+        &self,
+        atom: &Atom,
+        available: &[String],
+        stops_at: impl Fn(&str) -> bool,
+    ) {
+        let yields_ebuild = |cpv: &String| {
+            !self.is_binary_node(cpv)
+                || ebuild_metadata(self.resolver.available, cpv)
+                    .is_some_and(|ebuild| self.resolver.ebuild_copy_visible(cpv, ebuild))
+        };
+        let stop = available
             .iter()
-            .any(|cpv| crate::version::cpv_cmp(cpv, &package.cpv).is_gt())
+            .filter(|cpv| yields_ebuild(cpv))
+            .find(|cpv| stops_at(cpv));
+        self.resolver
+            .available
+            .record_reverse_cp_list_aux_gets(atom, stop.map(String::as_str));
     }
 
     /// The dependency strings of `package` reduced with its USE (the
