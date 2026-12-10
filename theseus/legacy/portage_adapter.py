@@ -203,6 +203,10 @@ def playground(case):
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w") as f:
             f.write(content)
+    # Directories in the root before the command, empty unless root_files
+    # put something in them (an empty etc/portage/package.use, say).
+    for path in case.get("root_dirs", []):
+        os.makedirs(os.path.join(pg.eprefix, path.lstrip("/")), exist_ok=True)
     return pg
 
 
@@ -313,8 +317,13 @@ def run_emerge(case):
     """bin/emerge as a user runs it, on the case's tree."""
     eprefix, repositories = materialize(case)
     try:
+        cmd = [sys.executable, EMERGE, *case.get("args", [])]
+        # A command that writes config files (--autounmask-write) runs in
+        # the merge sandbox: only the tree is writable.
+        if case.get("config_state"):
+            cmd = sandboxed(cmd, eprefix)
         proc = subprocess.run(
-            [sys.executable, EMERGE, *case.get("args", [])],
+            cmd,
             cwd=eprefix,
             env=emerge_env(eprefix, repositories),
             stdin=subprocess.DEVNULL,
@@ -327,6 +336,7 @@ def run_emerge(case):
             {"step": "stdout", "pieces": [piece("stdout", normalize(out, eprefix))]},
             {"step": "exit", "pieces": [piece("code", str(proc.returncode))]},
             {"step": "stderr", "pieces": [piece("stderr", normalize(err, eprefix))]},
+            *([config_state(eprefix)] if case.get("config_state") else []),
         ]
     finally:
         stop_gpg()
@@ -610,13 +620,52 @@ def binpkg_contents(pkgdir, rel, eprefix):
     return "\n".join(lines)
 
 
-def merge_steps(code, out, err, eprefix):
-    """The steps of a merge case, the same for both sides: the result first."""
+# What the harness itself writes in etc/portage (make.conf names this run's
+# gpg home): not the command's result.
+CONFIG_STATE_SKIP = ("make.conf", "make.profile", "repos.conf", "binrepos.conf")
+
+
+def config_state(eprefix):
+    """The tree's user config directory (etc/portage) after a command, as a
+    step: every file with its mode and whole content (the tree's path written
+    as ${EPREFIX}), symlinks with their targets, and empty directories.
+    --autounmask-write appends to these files (depgraph._display_autounmask),
+    so the names it picks, the ._cfg files CONFIG_PROTECT makes and the text
+    it writes are compared here."""
+    top = os.path.join(eprefix, "etc", "portage")
+    lines = []
+    for dirpath, dirnames, filenames in os.walk(top):
+        dirnames.sort()
+        r = os.path.relpath(dirpath, eprefix)
+        links = [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+        dirnames[:] = [d for d in dirnames if d not in links]
+        for name in sorted(filenames + links):
+            p = os.path.join(dirpath, name)
+            rp = os.path.join(r, name)
+            if dirpath == top and name in CONFIG_STATE_SKIP:
+                continue
+            if os.path.islink(p):
+                lines.append(f"{rp} -> {os.readlink(p)}".replace(eprefix, "${EPREFIX}"))
+                continue
+            with open(p, "rb") as f:
+                text = f.read().decode("utf-8", "replace").replace(eprefix, "${EPREFIX}")
+            lines.append(f"{rp} {oct(os.stat(p).st_mode & 0o7777)}")
+            # repr-like markers keep a missing final newline visible.
+            lines.extend("  | " + line for line in text.split("\n"))
+        if not filenames and not dirnames and not links:
+            lines.append(r + "/")
+    return {"step": "config", "pieces": [piece("etc/portage", "\n".join(lines))]}
+
+
+def merge_steps(code, out, err, eprefix, config=False):
+    """The steps of a merge case, the same for both sides: the result first.
+    With "config_state" the case also compares etc/portage."""
     return [
         {"step": "exit", "pieces": [piece("code", str(code))]},
         *merge_state(eprefix),
         {"step": "stdout", "pieces": [piece("stdout", merge_output(out, eprefix))]},
         {"step": "stderr", "pieces": [piece("stderr", merge_output(err, eprefix))]},
+        *([config_state(eprefix)] if config else []),
     ]
 
 
@@ -645,7 +694,7 @@ def run_merge(case):
         )
         out = proc.stdout.decode("utf-8", "replace")
         err = proc.stderr.decode("utf-8", "replace")
-        return merge_steps(proc.returncode, out, err, eprefix)
+        return merge_steps(proc.returncode, out, err, eprefix, bool(case.get("config_state")))
     finally:
         stop_gpg()
         shutil.rmtree(eprefix, ignore_errors=True)
@@ -853,9 +902,13 @@ def main():
                 continue
             try:
                 case = json.loads(line)
-                if mode_materialize and case.get("kind") == "merge-state":
+                if mode_materialize and case.get("kind") == "config-state":
+                    # The port ran a command in this tree: its config dir, read like ours.
+                    answer = {"steps": [config_state(case["eprefix"])]}
+                elif mode_materialize and case.get("kind") == "merge-state":
                     # The port merged into a tree: its result, normalized like ours.
-                    answer = {"steps": merge_steps(case["code"], case["stdout"], case["stderr"], case["eprefix"])}
+                    answer = {"steps": merge_steps(case["code"], case["stdout"], case["stderr"], case["eprefix"],
+                                                   bool(case.get("config_state")))}
                 elif mode_materialize and case.get("kind") == "host":
                     # The snapshot is shared and kept: the port must not delete it.
                     root = host_root()
@@ -863,7 +916,7 @@ def main():
                 elif mode_materialize:
                     eprefix, repositories = materialize(case)
                     answer = {"eprefix": eprefix, "env": emerge_env(eprefix, repositories)}
-                    if case.get("kind") == "merge":
+                    if case.get("kind") == "merge" or case.get("config_state"):
                         answer["wrap"] = sandboxed([], eprefix)
                 else:
                     answer = {"steps": KINDS[case["kind"]](case)}

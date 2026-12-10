@@ -202,14 +202,29 @@ impl Materializer {
         code: &str,
         stdout: &str,
         stderr: &str,
+        config_state: bool,
     ) -> Result<Vec<Value>, String> {
-        let request = json!({
+        self.read_state(&json!({
             "kind": "merge-state",
             "eprefix": eprefix.to_string_lossy(),
             "code": code,
             "stdout": stdout,
             "stderr": stderr,
-        });
+            "config_state": config_state,
+        }))
+    }
+
+    /// The config step of a command the port ran in `eprefix`: the legacy
+    /// adapter reads the tree's etc/portage exactly as for its own run.
+    fn config_state(&mut self, eprefix: &Path) -> Result<Vec<Value>, String> {
+        self.read_state(&json!({
+            "kind": "config-state",
+            "eprefix": eprefix.to_string_lossy(),
+        }))
+    }
+
+    /// Asks the legacy adapter to read a tree the port left.
+    fn read_state(&mut self, request: &Value) -> Result<Vec<Value>, String> {
         writeln!(self.stdin, "{request}").map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
@@ -217,15 +232,15 @@ impl Materializer {
             .read_line(&mut line)
             .map_err(|e| e.to_string())?;
         let answer: Value = serde_json::from_str(&line)
-            .map_err(|e| format!("merge state answered {line:?}: {e}"))?;
+            .map_err(|e| format!("tree state answered {line:?}: {e}"))?;
         if let Some(crash) = answer.get("crash").and_then(Value::as_str) {
-            return Err(format!("merge state: {crash}"));
+            return Err(format!("tree state: {crash}"));
         }
         answer
             .get("steps")
             .and_then(Value::as_array)
             .cloned()
-            .ok_or_else(|| format!("merge state answered {line:?}"))
+            .ok_or_else(|| format!("tree state answered {line:?}"))
     }
 }
 
@@ -443,9 +458,14 @@ fn run_emerge(
     let tree = materializer.materialize(raw_case)?;
     let _cleanup = (!tree.keep).then(|| Tree(tree.eprefix.clone()));
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let output = Command::new(exe)
-        .arg("--emerge")
-        .args(case_args(case))
+    // A "config_state" case runs inside the sandbox the legacy uses (only
+    // the tree is writable), as a merge does.
+    let mut argv: Vec<std::ffi::OsString> = tree.wrap.iter().map(Into::into).collect();
+    argv.push(exe.into_os_string());
+    argv.push("--emerge".into());
+    argv.extend(case_args(case).into_iter().map(Into::into));
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
         .current_dir(&tree.eprefix)
         .env_clear()
         .envs(tree.env.iter().map(|(k, v)| (k, v)))
@@ -468,11 +488,15 @@ fn run_emerge(
         },
         |code| code.to_string(),
     );
-    Ok(vec![
+    let mut steps = vec![
         step("stdout", vec![piece("stdout", normalize(&output.stdout))]),
         step("exit", vec![piece("code", code)]),
         step("stderr", vec![piece("stderr", normalize(&output.stderr))]),
-    ])
+    ];
+    if case.get("config_state").and_then(Value::as_bool) == Some(true) {
+        steps.extend(materializer.config_state(&tree.eprefix)?);
+    }
+    Ok(steps)
 }
 
 /// diverge merging for real (no --pretend) into the case's tree, inside the
@@ -524,6 +548,7 @@ fn run_merge(
         &code,
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr),
+        case.get("config_state").and_then(Value::as_bool) == Some(true),
     )
 }
 

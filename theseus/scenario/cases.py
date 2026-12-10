@@ -1018,6 +1018,94 @@ def gentoo_case(r, ebuilds):
             "eclasses": eclasses, "user_config": user_config, "args": ["--quiet-build=y", *head, cp]}
     return case, feats
 
+# --autounmask-write: where emerge appends each change (depgraph.py
+# find_config_file) and how CONFIG_PROTECT redirects it. Each config file
+# the changes go to is absent, a file (with or without a final newline), an
+# empty directory, a directory holding only skipped names (dot files, ~
+# backups, VCS directories), or a directory of several files and
+# subdirectories, maybe with ._cfg files already there.
+AUTOUNMASK_LAYOUTS = ("absent", "file", "file_no_newline", "empty_dir", "skipped_only", "several", "cfg_present")
+AUTOUNMASK_LINES = {"package.accept_keywords": "dev-libs/Other ~x86", "package.use": "dev-libs/Other foo",
+                    "package.unmask": "dev-libs/Other", "package.license": "dev-libs/Other TEST"}
+AUTOUNMASK_PROTECT = ((), ('CONFIG_PROTECT_MASK="/etc/portage"',), ('CONFIG_PROTECT="-* /usr"',),
+                      ('CONFIG_PROTECT="/etc/portage/package.use"',))
+
+
+def autounmask_layout(r, name, line, root_files, root_dirs):
+    layout = r.choice(AUTOUNMASK_LAYOUTS)
+    base = "etc/portage/" + name
+    if layout == "file":
+        root_files[base] = line + "\n"
+    elif layout == "file_no_newline":
+        root_files[base] = line
+    elif layout == "empty_dir":
+        root_dirs.append(base)
+    elif layout == "skipped_only":
+        root_files[base + "/.keep"] = ""
+        root_files[base + "/old~"] = line + "\n"
+        root_files[base + "/CVS/Entries"] = line + "\n"
+    elif layout in ("several", "cfg_present"):
+        root_files[base + "/10-first"] = line + "\n"
+        root_files[base + "/sub/20-second"] = line + "\n"
+        root_files[base + "/zz-last~"] = line + "\n"
+        if layout == "cfg_present":
+            root_files[base + "/sub/._cfg0002_20-second"] = line + "\n"
+            root_files[base + "/._cfg0000_package.x"] = line + "\n"
+    return layout
+
+
+def autounmask_write_case(r):
+    feats = {"kind_autounmask_write": True}
+    kinds = r.sample(["keyword", "use", "mask", "license"], r.choice([1, 1, 2]))
+    ebuilds = {"dev-libs/A-1": {"EAPI": "7"}}
+    rdepend = []
+    make_conf, mask = [], []
+    if "keyword" in kinds:
+        ebuilds["dev-libs/A-1"]["KEYWORDS"] = "~x86"
+    if "use" in kinds:
+        ebuilds["dev-libs/B-1"] = {"EAPI": "7", "IUSE": "foo bar"}
+        if r.random() < 0.5:
+            ebuilds["dev-libs/B-2"] = {"EAPI": "7", "IUSE": "foo bar", "KEYWORDS": "~x86"}
+        rdepend.append(r.choice(["dev-libs/B[foo]", "dev-libs/B[foo,-bar]"]))
+    if "mask" in kinds:
+        ebuilds["dev-libs/C-1"] = {"EAPI": "7"}
+        rdepend.append("dev-libs/C")
+        mask = ["# masked for testing", "# (two comment lines)", "dev-libs/C"]
+    if "license" in kinds:
+        ebuilds["dev-libs/D-1"] = {"EAPI": "7", "LICENSE": "TEST"}
+        rdepend.append("dev-libs/D")
+        make_conf.append('ACCEPT_LICENSE="-* GPL-2"')
+    if rdepend:
+        ebuilds["dev-libs/A-1"]["RDEPEND"] = " ".join(rdepend)
+    root_files, root_dirs = {}, []
+    for name in ("package.accept_keywords", "package.use", "package.unmask", "package.license"):
+        feats["autounmask_" + name.replace(".", "_") + "_" + autounmask_layout(
+            r, name, AUTOUNMASK_LINES[name], root_files, root_dirs)] = True
+    protect = r.choice(AUTOUNMASK_PROTECT)
+    make_conf += list(protect)
+    feats["autounmask_protect_" + str(AUTOUNMASK_PROTECT.index(protect))] = True
+    head = ["--autounmask-write"]
+    if any(k in kinds for k in ("keyword", "mask")) or r.random() < 0.3:
+        head.insert(0, "--autounmask=y")
+    extra = r.choice([[], [], ["--autounmask-write=n"], ["-p"], ["--quiet"], ["--autounmask-unrestricted-atoms=y"], ["-v"]])
+    args = head + extra + ["dev-libs/A"]
+    user_config = {"make.conf": make_conf} if make_conf else {}
+    if mask:
+        user_config["package.mask"] = mask
+    case = {"kind": "emerge", "config_state": True, "ebuilds": ebuilds, "installed": {}, "world": [],
+            "user_config": user_config, "root_files": root_files, "root_dirs": root_dirs, "args": args}
+    # --autounmask-continue writes without CONFIG_PROTECT and goes on to merge.
+    if r.random() < 0.2:
+        case["kind"] = "merge"
+        case["args"] = (["--autounmask=y"] if "--autounmask=y" in head else []) + [
+            "--autounmask-continue", "--quiet-build=y", "dev-libs/A"]
+        feats["autounmask_continue"] = True
+    for k in kinds:
+        feats["autounmask_change_" + k] = True
+    for a in extra:
+        feats["autounmask_opt_" + a.lstrip("-").replace("-", "_").replace("=", "_")] = True
+    return case, feats
+
 
 def make_case(r):
     # A few cases a pass run on the copy of this machine, when there is one.
@@ -1044,6 +1132,8 @@ def make_case(r):
             return upstream.upstream_case(r, found)
     # Binary packages: a resolution with them present, or a real merge of
     # Portage-built ones (or building them).
+    if r.random() < 0.02 * BOOST.get("emerge", 1.0):
+        return autounmask_write_case(r)
     pick, weight = r.random(), BOOST.get("binpkg", 1.0)
     if pick < 0.035 * weight:
         return binpkg_resolve_case(r)
