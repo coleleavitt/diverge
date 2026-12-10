@@ -1,0 +1,47 @@
+[
+  {
+    "thread": "T1328",
+    "root_cause": "A --resume merge rebuilt a package in the build directory its failed build left: the port ran no clean phase before the build (EbuildBuild._start_pre_clean), so the stale ${T}/environment made config.environ filter the setup environment by environ_whitelist, which dropped SLOT from the package layer and left the build log's ' * Package:' header with an empty slot.",
+    "case": {
+      "args": [
+        "--quiet-build=y",
+        "--resume"
+      ],
+      "before": [
+        [
+          "--quiet-build=y",
+          "--oneshot",
+          "app-misc/alpha",
+          "dev-libs/gamma"
+        ]
+      ],
+      "ebuilds": {
+        "app-misc/alpha-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_compile() {\n\tdie \"the build is broken\"\n}"
+        },
+        "app-misc/beta-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}"
+        },
+        "dev-libs/delta-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\texeinto /usr/bin\n\tnewexe - ${PN} <<< \"#!/bin/sh\"\n\tinsinto /etc/${PN}\n\tnewins - ${PN}.conf <<< \"version=${PV}\"\n}"
+        },
+        "dev-libs/gamma-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\tinsinto /usr/share/${PN}\n\tnewins - version <<< \"${PV}\"\n}\npkg_postinst() {\n\telog \"${PN} ${PV} is installed\"\n}"
+        }
+      },
+      "features": {
+        "cmd_resume": true,
+        "kind_merge": true,
+        "resume_oneshot": true
+      },
+      "installed": {},
+      "kind": "merge",
+      "user_config": {},
+      "world": []
+    }
+  }
+]

@@ -9697,6 +9697,22 @@ impl Session {
         let mut report = if source_mergelist.is_empty() || (pretend_failed && !keep_going) {
             MergeReport::default()
         } else {
+            // EbuildBuild._start_pre_clean (EbuildBuild.py:210-229) runs the
+            // clean phase before it fetches and builds, then
+            // _pre_clean_exit's prepare_build_dirs (:259-265), so a build
+            // directory an earlier failed merge left (its
+            // ${T}/environment, which config.environ would otherwise filter
+            // the phases by, config.py:3237-3247) is not reused.
+            for cpv in &source_mergelist {
+                if build_root.join(cpv).is_dir() {
+                    let context =
+                        crate::executor::scheduler::PackagePlan::phase_context(&plan, cpv);
+                    spawner.run_phase(
+                        crate::executor::Phase::Clean,
+                        &context.environment(crate::executor::Phase::Clean),
+                    );
+                }
+            }
             self.prepare_build_dirs(&source_mergelist, &build_root)?;
             crate::session_fetch::fetch_only(
                 self,
