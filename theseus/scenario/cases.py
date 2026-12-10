@@ -1085,7 +1085,9 @@ def autounmask_write_case(r):
     make_conf += list(protect)
     feats["autounmask_protect_" + str(AUTOUNMASK_PROTECT.index(protect))] = True
     head = ["--autounmask-write"]
-    if any(k in kinds for k in ("keyword", "mask")) or r.random() < 0.3:
+    # Keyword, mask and license changes need --autounmask=y
+    # (create_depgraph_params.py:57-95); USE changes are on by default.
+    if any(k in kinds for k in ("keyword", "mask", "license")) or r.random() < 0.3:
         head.insert(0, "--autounmask=y")
     extra = r.choice([[], [], ["--autounmask-write=n"], ["-p"], ["--quiet"], ["--autounmask-unrestricted-atoms=y"], ["-v"]])
     args = head + extra + ["dev-libs/A"]

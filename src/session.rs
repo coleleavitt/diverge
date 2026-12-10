@@ -4809,6 +4809,7 @@ impl Session {
         self.display_autounmask_messages(
             request,
             &autounmask_messages(request, self, &params, resolved, &[]),
+            false,
         )
     }
 
@@ -4823,13 +4824,14 @@ impl Session {
         &self,
         request: &EmergeRequest,
         messages: &AutounmaskMessages,
+        autounmask_continue: bool,
     ) -> DisplayedAutounmask {
         if request.options.autounmask_displayed {
             return DisplayedAutounmask::default();
         }
         let enter_invalid = request.options.ask_enter_invalid;
         crate::session_autounmask_write::display_autounmask(
-            &self.autounmask_write_settings(request, false),
+            &self.autounmask_write_settings(request, autounmask_continue),
             messages,
             &mut |prompt, shown| {
                 // The question comes after what was displayed so far.
@@ -7786,16 +7788,7 @@ impl Session {
         if messages == AutounmaskMessages::default() {
             return ContinuedAutounmask::NotApplicable;
         }
-        let enter_invalid = options.ask_enter_invalid;
-        let shown = crate::session_autounmask_write::display_autounmask(
-            &self.autounmask_write_settings(request, true),
-            &messages,
-            &mut |prompt, shown| {
-                eprint!("{shown}");
-                shown.clear();
-                user_query(prompt, enter_invalid).unwrap_or(false)
-            },
-        );
+        let shown = self.display_autounmask_messages(request, &messages, true);
         let mut displayed = request.clone();
         displayed.options.autounmask_displayed = true;
         let (stdout, stderr, _) = self.pretend_streams_planned(&displayed, started, resolution);
@@ -7815,9 +7808,9 @@ impl Session {
         }
     }
 
-    /// `_reload_config` (actions.py:4383-...): the session loaded again from
-    /// the same roots and calling environment, so it reads the config files
-    /// --autounmask-continue wrote.
+    /// `_reload_config` (actions.py:133-160, `load_emerge_config` again): the
+    /// session loaded again from the same roots and calling environment, so
+    /// it reads the config files --autounmask-continue wrote.
     fn reloaded(&self) -> Result<Session, SessionError> {
         Ok(Session::load_with_depcachedir(
             &self.config_root,
@@ -15847,6 +15840,7 @@ fn render_use_change_streams(
     let autounmask = session.display_autounmask_messages(
         request,
         &autounmask_messages(request, session, params, resolved, changes),
+        false,
     );
     problems.push_str(&autounmask.stderr);
     // What chk_updated_cfg_files printed after a write goes after the
