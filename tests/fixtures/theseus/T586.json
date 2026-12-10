@@ -1,0 +1,29 @@
+[
+  {
+    "thread": "T586",
+    "root_cause": "Without --pretend and with stdin not a tty, emerge's run_action writes '!!! \"--ask\" should only be used in a terminal. Exiting.' with portage.writemsg (stderr) and returns 1 for every action, while the port printed it on stdout from the merge/removal paths (and printed the empty-merge usage before run_action's ask and tree/columns checks).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "args": [
+        "-a",
+        "net-misc/qq"
+      ]
+    }
+  },
+  {
+    "thread": "T586",
+    "root_cause": "Without --pretend and with stdin not a tty, emerge's run_action writes '!!! \"--ask\" should only be used in a terminal. Exiting.' with portage.writemsg (stderr) and returns 1 for every action, while the port printed it on stdout from the merge/removal paths (and printed the empty-merge usage before run_action's ask and tree/columns checks).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "net-misc/qq-1": {}
+      },
+      "args": [
+        "-a"
+      ]
+    }
+  }
+]

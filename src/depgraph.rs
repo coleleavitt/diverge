@@ -2720,6 +2720,11 @@ pub enum ResolveFailure {
     /// settled (`_resolve` fails on `_package_tracker.slot_conflicts()`);
     /// the outcome's `conflict_graph` describes them.
     SlotConflict,
+    /// A category-less argument that `_dep_expand` expands into more than
+    /// one category (depgraph.py:5332-5341): `ambiguous_package_name`
+    /// reports it, `_skip_restart` is set and `_select_files` fails.
+    /// `cps` are the expanded atoms' keys, sorted.
+    AmbiguousPackageName { arg: String, cps: Vec<String> },
     /// --buildpkgonly with packages to merge that depend on each other
     /// (`_buildpkgonly_deps_unsatisfied`); the outcome keeps the merge list.
     BuildpkgonlyDepsUnsatisfied,
@@ -2758,6 +2763,9 @@ impl std::fmt::Display for ResolveFailure {
                 "complete graph: {dependent} has unsatisfied dependency {dependency}"
             ),
             Self::SlotConflict => write!(f, "slot conflict"),
+            Self::AmbiguousPackageName { arg, cps } => {
+                write!(f, "ambiguous package name {arg}: {}", cps.join(", "))
+            }
             Self::BuildpkgonlyDepsUnsatisfied => {
                 write!(f, "--buildpkgonly requires all dependencies to be merged")
             }
@@ -8889,8 +8897,11 @@ impl<'a> Resolver<'a> {
     /// installed parent.
     fn records_missing_dep_mask(&self, failure: &ResolveFailure) -> bool {
         match failure {
+            // _select_files sets _skip_restart for an ambiguous argument
+            // (depgraph.py:5340) before any graph is built.
             ResolveFailure::CircularDependency(_)
             | ResolveFailure::RequiredUseUnsatisfied { .. }
+            | ResolveFailure::AmbiguousPackageName { .. }
             | ResolveFailure::BuildpkgonlyDepsUnsatisfied => false,
             ResolveFailure::Unsatisfied(_) => !self.fails_only_on_use_deps(failure),
             ResolveFailure::Blocked { .. }

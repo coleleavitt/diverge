@@ -12,7 +12,20 @@ fn write(path: &Path, c: &str) {
     fs::write(path, c).unwrap();
 }
 
+/// The required sets (and @installed) as Portage's cnf/sets/portage.conf
+/// defines them, so ensure_required_sets has nothing to add.
+const SETS_CONF: &str = "[world]\nclass = portage.sets.base.DummyPackageSet\n\
+                         packages = @selected @system\n\n\
+                         [selected]\nclass = portage.sets.files.WorldSelectedSet\n\n\
+                         [system]\nclass = portage.sets.profiles.PackagesSystemSet\n\n\
+                         [installed]\nclass = portage.sets.dbapi.EverythingSet\n";
+
 fn fixture(root: &Path) {
+    write(&root.join("etc/portage/sets.conf"), SETS_CONF);
+    bare_fixture(root);
+}
+
+fn bare_fixture(root: &Path) {
     let repo = root.join("var/db/repos/gentoo");
     write(&repo.join("profiles/repo_name"), "gentoo\n");
     write(
@@ -31,8 +44,12 @@ fn fixture(root: &Path) {
 
 /// Runs the binary and returns (stdout, stderr, exit code).
 fn run(args: &[&str]) -> (String, String, Option<i32>) {
+    run_in(fixture, args)
+}
+
+fn run_in(setup: fn(&Path), args: &[&str]) -> (String, String, Option<i32>) {
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path());
+    setup(dir.path());
     let out = Command::new(env!("CARGO_BIN_EXE_diverge"))
         .args(args)
         .env("PORTAGE_CONFIGROOT", dir.path())
@@ -127,6 +144,123 @@ fn resume_with_arguments_comes_first_and_writes_stderr() {
         stderr,
         "emerge: unexpected argument(s) for --resume: app-misc/hello\n"
     );
+    assert_eq!(code, Some(1));
+}
+
+/// `display_missing_pkg_set` (actions.py:3224-3236) for `name`: the error
+/// line, a blank line, every `sorted(root_config.sets)` name indented by four
+/// spaces (the names `--list-sets` prints), and a blank line.
+fn missing_set(name: &str) -> String {
+    let (list, _, code) = run(&["--list-sets"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(list, "installed\nselected\nsystem\nworld\n");
+    let names: String = list.lines().map(|name| format!("    {name}\n")).collect();
+    format!("emerge: There are no sets to satisfy '{name}'. The following sets exist:\n\n{names}\n")
+}
+
+#[test]
+fn unknown_set_writes_only_stderr_and_exits_1() {
+    // expand_set_arguments (actions.py:3785-3790) returns (None, 1) before
+    // any action runs, so the merge header never reaches stdout.
+    for args in [
+        &["-p", "@nosuchset"][..],
+        &["-pc", "@nosuchset"][..],
+        &["-pC", "@nosuchset"][..],
+        &["-p", "app-misc/hello", "@nosuchset"][..],
+    ] {
+        let (stdout, stderr, code) = run(args);
+        assert_eq!(stdout, "", "{args:?}");
+        assert_eq!(stderr, missing_set("nosuchset"), "{args:?}");
+        assert_eq!(code, Some(1), "{args:?}");
+    }
+}
+
+#[test]
+fn unknown_set_comes_before_tree_with_columns() {
+    // run_action expands set arguments (actions.py:4140-4156) before the
+    // --tree/--columns check (:4166-4168).
+    let (stdout, stderr, code) = run(&["-p", "--tree", "--columns", "@nosuchset"]);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, missing_set("nosuchset"));
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn installed_set_ewarn_precedes_a_later_unknown_set() {
+    // For the merge action an @installed argument ewarns (actions.py:3791-3800)
+    // and the walk continues (do_not_expand, :3803-3808) to the unknown set.
+    let (stdout, stderr, code) = run(&["-p", "@installed", "@nosuchset"]);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            " * The @installed set is not recommended when updating\n \
+             * packages because it will often introduce unsolved blocker\n \
+             * conflicts. Please refer to bug #387059 for details.\n{}",
+            missing_set("nosuchset")
+        )
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn missing_required_sets_leave_the_unknown_set_unchecked() {
+    // Without "selected", "system" and "world", ensure_required_sets
+    // (actions.py:3711-3719) warns and falls back first, which the port
+    // does not model, so the unknown-set check stays out of the way.
+    let (_, stderr, _) = run_in(bare_fixture, &["-p", "@nosuchset"]);
+    assert!(!stderr.contains("There are no sets to satisfy"), "{stderr}");
+}
+
+fn ask_without_terminal() -> String {
+    "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string()
+}
+
+#[test]
+fn ask_without_a_terminal_writes_stderr_and_exits_1() {
+    // run_action (actions.py:4192-4198): `portage.writemsg('!!! "--ask" should
+    // only be used in a terminal. Exiting.\n', noiselevel=-1); return 1`, for
+    // every action that gets there (stdin is /dev/null under Command::output).
+    for args in [
+        &["--ask", "app-misc/hello"][..],
+        &["--ask", "--depclean"][..],
+        &["--ask", "--quiet", "app-misc/hello"][..],
+    ] {
+        let (stdout, stderr, code) = run(args);
+        assert_eq!(stdout, "", "{args:?}");
+        assert_eq!(stderr, ask_without_terminal(), "{args:?}");
+        assert_eq!(code, Some(1), "{args:?}");
+    }
+}
+
+#[test]
+fn pretend_removes_ask() {
+    // "Allow -p to remove --ask" (actions.py:4188-4190) runs first.
+    let (_, stderr, _) = run(&["-p", "--ask", "app-misc/hello"]);
+    assert_ne!(stderr, ask_without_terminal());
+}
+
+#[test]
+fn ask_check_follows_the_option_conflicts() {
+    // --emptytree/--noreplace (actions.py:4170-4176) precedes --ask (:4194).
+    let (stdout, stderr, code) = run(&["--ask", "-e", "--noreplace", "app-misc/hello"]);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, emptytree_noreplace());
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn run_action_checks_precede_the_empty_merge_usage() {
+    // emerge_help() for no action and no arguments (actions.py:4222-4228)
+    // comes after the --tree/--columns (:4166-4168) and --ask (:4194-4198)
+    // checks.
+    let (stdout, stderr, code) = run(&["--tree", "--columns"]);
+    assert_eq!(stdout, tree_columns());
+    assert_eq!(stderr, "");
+    assert_eq!(code, Some(1));
+    let (stdout, stderr, code) = run(&["--ask"]);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, ask_without_terminal());
     assert_eq!(code, Some(1));
 }
 
