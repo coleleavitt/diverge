@@ -550,6 +550,24 @@ impl SessionPhaseEnvironment {
             configured.insert("PORTAGE_RESTRICT".to_string(), restrict);
         }
         self.repo_revisions.apply(&mut configured);
+        for (name, value) in use_expand_variables(&configured) {
+            if !saved_environment || environ_whitelisted(&name) {
+                configured.insert(name, value);
+            }
+        }
+        // doebuild_environment pops PORTDIR_OVERLAY (doebuild.py:514), and
+        // config.environ drops PORTDIR and ECLASSDIR for an EAPI that does
+        // not export them, every EAPI after 6 (config.py:3350-3353,
+        // eapi.py:298-302).
+        configured.remove("PORTDIR_OVERLAY");
+        let exports_portdir = configured
+            .get("EAPI")
+            .and_then(|eapi| eapi.parse::<u32>().ok())
+            .is_none_or(|eapi| eapi <= 6);
+        if !exports_portdir {
+            configured.remove("PORTDIR");
+            configured.remove("ECLASSDIR");
+        }
         // EbuildPhase._setup_locale (EbuildPhase.py:51-56) for EAPIs with
         // posixish_locale (6 on): split_LC_ALL (util/locale.py:164-176) sets
         // every locale category to LC_ALL, and config.environ drops the
@@ -571,6 +589,94 @@ impl SessionPhaseEnvironment {
         }
         Ok(configured)
     }
+}
+
+/// The USE_EXPAND variables config.setcpv puts in the package's environment
+/// (config.py:2234-2264): each USE_EXPAND name, upper-cased, with the value
+/// `_lazy_use_expand.__getitem__` gives it (config.py:1707-1775): the
+/// enabled flags of its prefix, in the order of the variable's configured
+/// value (`_use_expand_dict`, config.py:2811-2817) and then sorted, kept
+/// only where the package's IUSE has them and once each.
+///
+/// `configured` holds USE (PORTAGE_USE, which config.environ exports as USE,
+/// config.py:3292) and the package's IUSE_EFFECTIVE. A `<prefix>_*` wildcard
+/// needs no step of its own here: setcpv already added the unmasked IUSE
+/// flags it stands for to USE (:2260-2261), and "*" itself is never in
+/// has_iuse, so the wildcard branch of __getitem__ leaves the same value.
+/// Before EAPI 5 (no IUSE_EFFECTIVE) portage_iuse is the explicit IUSE plus
+/// _get_implicit_iuse (config.py:2356-2387); the USE flags that survived
+/// setcpv's IUSE filter (:2224-2232) are in it, except those only the
+/// USE_EXPAND_HIDDEN `<prefix>_.*` patterns let through, whose suffix is
+/// the literal ".*" in has_iuse.
+fn use_expand_variables(configured: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let words = |name: &str| -> Vec<&str> {
+        configured
+            .get(name)
+            .map(|value| value.split_whitespace().collect())
+            .unwrap_or_default()
+    };
+    let use_flags: std::collections::BTreeSet<&str> = words("USE").into_iter().collect();
+    let portage_iuse: std::collections::BTreeSet<String> = if configured
+        .contains_key("IUSE_EFFECTIVE")
+    {
+        words("IUSE_EFFECTIVE")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        let hidden: Vec<String> = words("USE_EXPAND_HIDDEN")
+            .into_iter()
+            .map(|name| format!("{}_", name.to_lowercase()))
+            .collect();
+        let explicit: std::collections::BTreeSet<&str> = words("IUSE")
+            .into_iter()
+            .map(|flag| flag.trim_start_matches(['+', '-']))
+            .collect();
+        use_flags
+            .iter()
+            .filter(|flag| {
+                explicit.contains(*flag) || !hidden.iter().any(|prefix| flag.starts_with(prefix))
+            })
+            .map(|flag| (*flag).to_string())
+            .collect()
+    };
+    words("USE_EXPAND")
+        .into_iter()
+        .map(|name| {
+            let key = name.to_uppercase();
+            let prefix = format!("{}_", name.to_lowercase());
+            let expand_flags: std::collections::BTreeSet<&str> = use_flags
+                .iter()
+                .filter_map(|flag| flag.strip_prefix(prefix.as_str()))
+                .collect();
+            let has_iuse: std::collections::BTreeSet<&str> = portage_iuse
+                .iter()
+                .filter_map(|flag| flag.strip_prefix(prefix.as_str()))
+                .collect();
+            let configured_order = words(&key);
+            let mut var_split: Vec<&str> = configured_order
+                .iter()
+                .copied()
+                .filter(|flag| expand_flags.contains(flag))
+                .collect();
+            var_split.extend(
+                expand_flags
+                    .iter()
+                    .copied()
+                    .filter(|flag| !configured_order.contains(flag)),
+            );
+            let mut remaining: std::collections::BTreeSet<&str> = has_iuse
+                .iter()
+                .copied()
+                .filter(|flag| var_split.contains(flag))
+                .collect();
+            let value: Vec<&str> = var_split
+                .into_iter()
+                .filter(|flag| remaining.remove(flag))
+                .collect();
+            (key, value.join(" "))
+        })
+        .collect()
 }
 
 /// has_version and best_version against the installed packages of the
@@ -645,7 +751,12 @@ impl crate::executor::PhaseQueries for InstalledQueries {
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use super::{SessionPhaseEnvironment, config_environment, makeopts_to_job_count};
+    use super::{
+        SessionPhaseEnvironment,
+        config_environment,
+        makeopts_to_job_count,
+        use_expand_variables,
+    };
     use crate::dbapi::PackageDb;
     use crate::executor::Phase;
     use crate::session::Session;
@@ -672,6 +783,95 @@ mod tests {
             profile: None,
             repos: Vec::new(),
         }
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// config.setcpv exports every USE_EXPAND variable (config.py:2257-2264),
+    /// with _lazy_use_expand's value (config.py:1735-1775): the enabled
+    /// flags of its prefix in the configured value's order, then sorted,
+    /// filtered to the package's IUSE_EFFECTIVE, each once; "" when none.
+    #[test]
+    fn use_expand_variables_follow_lazy_use_expand() {
+        let configured = map(&[
+            ("USE_EXPAND", "ALSA_CARDS CAMERAS video_cards"),
+            ("ALSA_CARDS", "usb hda usb"),
+            (
+                "USE",
+                "alsa_cards_hda alsa_cards_usb alsa_cards_zz video_cards_radeon",
+            ),
+            (
+                "IUSE_EFFECTIVE",
+                "alsa_cards_hda alsa_cards_usb alsa_cards_zz camera_x video_cards_radeon",
+            ),
+        ]);
+        assert_eq!(
+            use_expand_variables(&configured),
+            [
+                ("ALSA_CARDS".to_string(), "usb hda zz".to_string()),
+                ("CAMERAS".to_string(), String::new()),
+                ("VIDEO_CARDS".to_string(), "radeon".to_string()),
+            ]
+        );
+    }
+
+    /// Before EAPI 5 portage_iuse is the explicit IUSE plus
+    /// _get_implicit_iuse (config.py:2356-2387); a flag only its
+    /// USE_EXPAND_HIDDEN `<prefix>_.*` pattern admits has the suffix ".*"
+    /// in has_iuse and never matches.
+    #[test]
+    fn use_expand_variables_before_iuse_effective() {
+        let configured = map(&[
+            ("USE_EXPAND", "KERNEL ALSA_CARDS"),
+            ("USE_EXPAND_HIDDEN", "KERNEL"),
+            ("IUSE", "+alsa_cards_hda kernel_freebsd"),
+            ("USE", "alsa_cards_hda kernel_linux kernel_freebsd"),
+        ]);
+        assert_eq!(
+            use_expand_variables(&configured),
+            [
+                ("KERNEL".to_string(), "freebsd".to_string()),
+                ("ALSA_CARDS".to_string(), "hda".to_string()),
+            ]
+        );
+    }
+
+    /// doebuild_environment pops PORTDIR_OVERLAY (doebuild.py:514);
+    /// config.environ drops PORTDIR and ECLASSDIR after EAPI 6
+    /// (config.py:3350-3353, eapi.py:298-302).
+    #[test]
+    fn portdir_is_exported_only_up_to_eapi_6() {
+        let environment = SessionPhaseEnvironment {
+            config: map(&[
+                ("PORTDIR", "/var/db/repos/gentoo"),
+                ("ECLASSDIR", "/var/db/repos/gentoo/eclass"),
+                ("PORTDIR_OVERLAY", "/overlay"),
+            ]),
+            session: BTreeMap::new(),
+            packages: Ok(BTreeMap::new()),
+            sources: BTreeMap::new(),
+            repo_revisions: Default::default(),
+        };
+        let configured = |eapi: &str| {
+            environment
+                .configure(Phase::SrcInstall, &map(&[("EAPI", eapi)]))
+                .unwrap()
+        };
+        let eapi6 = configured("6");
+        assert_eq!(
+            eapi6.get("PORTDIR").map(String::as_str),
+            Some("/var/db/repos/gentoo")
+        );
+        assert!(eapi6.contains_key("ECLASSDIR"));
+        assert!(!eapi6.contains_key("PORTDIR_OVERLAY"));
+        let eapi7 = configured("7");
+        assert!(!eapi7.contains_key("PORTDIR"));
+        assert!(!eapi7.contains_key("ECLASSDIR"));
     }
 
     /// config.environ (config.py:3250-3269): every configuration variable
