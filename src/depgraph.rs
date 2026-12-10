@@ -879,6 +879,12 @@ pub struct LateUseChange {
     pub parent_atoms: HashSet<(ConflictParent, Atom)>,
     /// `_add_pkg_deps` had added the package's dependencies before the change.
     pub deps_added: bool,
+    /// The (parent, atom) pair whose `_select_package` call recorded the
+    /// change and set `_need_restart` (`want_restart_for_use_change`,
+    /// :7823-7824): `_select_pkg_highest_available` returned `(None, None)`
+    /// for it (:7577-7578), so `_minimize_children` yielded the atom without
+    /// a child (:4783-4785) and `_add_dep` selected again, with the change.
+    pub restart_at: Option<(ConflictParent, Atom)>,
 }
 
 /// A package the graph held when a run ended (`_package_tracker`), with
@@ -2262,6 +2268,13 @@ pub struct ResolvePlanOutcome {
     /// selects the package) still holds it. get_best_run's root run is the
     /// root node rerun, so it holds only its own.
     pub use_changes_recorded: UseChanges,
+    /// Whether the pass this outcome reports recorded a USE change that
+    /// `want_restart_for_use_change` (depgraph.py:7747-7787) wants a restart
+    /// for, i.e. `_pkg_use_enabled` set `_need_restart` (:7823-7824).
+    pub use_change_restart: bool,
+    /// The package, parent and atom of the selection whose USE change set
+    /// `use_change_restart` (see [`LateUseChange::restart_at`]).
+    pub use_change_restart_at: Option<(String, ConflictParent, Atom)>,
     /// For a success: the ebuilds this resolver's passes rejected for a
     /// missing dependency before it succeeded, each with the dependency it
     /// failed on. Each is one "missing dependency" `runtime_pkg_mask` step
@@ -2586,6 +2599,10 @@ fn slot_conflict_outcome(
             .clone_from(&serialization.forced_rebuilds);
     }
     outcome.use_changes_recorded = trace.all_use_changes();
+    outcome.use_change_restart = trace.use_change_restart;
+    outcome
+        .use_change_restart_at
+        .clone_from(&trace.use_change_restart_at);
     outcome.masked_installed = masked_installed;
     outcome
 }
@@ -2627,6 +2644,8 @@ impl ResolvePlanOutcome {
             selected_before_failure: Vec::new(),
             selected_by_run: Vec::new(),
             use_changes_recorded: UseChanges::new(),
+            use_change_restart: false,
+            use_change_restart_at: None,
             missing_dep_masks: Vec::new(),
             conflict_missed_updates: Vec::new(),
             autounmask_change_recorded: false,
@@ -2670,6 +2689,8 @@ impl ResolvePlanOutcome {
             selected_before_failure: Vec::new(),
             selected_by_run: Vec::new(),
             use_changes_recorded: UseChanges::new(),
+            use_change_restart: false,
+            use_change_restart_at: None,
             missing_dep_masks: Vec::new(),
             conflict_missed_updates: Vec::new(),
             autounmask_change_recorded: false,
@@ -2729,6 +2750,9 @@ impl ResolvePlanOutcome {
         self.conflict_graph.clone_from(&trace.conflict_graph);
         self.selected_before_failure.clone_from(&trace.selected);
         self.use_changes_recorded = trace.all_use_changes();
+        self.use_change_restart = trace.use_change_restart;
+        self.use_change_restart_at
+            .clone_from(&trace.use_change_restart_at);
         self.use_change_chains.clone_from(&trace.use_change_chains);
         self.unmask_change_chains
             .clone_from(&trace.unmask_change_chains);
@@ -3843,6 +3867,14 @@ struct SearchTrace {
     /// the changes this run put in `_needed_use_config_changes`
     /// (`_have_autounmask_changes`).
     use_changes_recorded: UseChanges,
+    /// `_need_restart` as `_pkg_use_enabled` sets it (depgraph.py:7823-7824):
+    /// a change this pass recorded, new to `_needed_use_config_changes[pkg]`
+    /// (:7793), on a graph package whose deps or parent atoms it breaks
+    /// (`want_restart_for_use_change`, :7747-7787).
+    use_change_restart: bool,
+    /// The selection at which the pass stopped on a change that set
+    /// `use_change_restart`: the package, the parent and the atom.
+    use_change_restart_at: Option<(String, ConflictParent, Atom)>,
     /// The USE changes of the packages selected for the sibling atoms ahead
     /// of a missing atom in the same dependency string
     /// (unselectable_first). They are in `_needed_use_config_changes` and
@@ -11223,6 +11255,7 @@ impl GraphBuilder<'_> {
 
     /// Records that this pass selected `cpv` only with the USE `changes`;
     /// like `_needed_use_config_changes`, a package's changes accumulate.
+    /// Returns whether the change set `_need_restart`.
     /// Only the autounmask levels with allow_use_changes record anything
     /// (`_autounmask_levels`), so --autounmask=n / --autounmask-use=n
     /// record nothing.
@@ -11231,15 +11264,46 @@ impl GraphBuilder<'_> {
         kind: UseChangeKind,
         cpv: String,
         changes: BTreeMap<String, bool>,
-    ) {
+    ) -> bool {
         if !self.resolver.params.autounmask_use_changes {
-            return;
+            return false;
         }
+        // `if new_changes != old_changes:` (:7793): only a change new to
+        // `_needed_use_config_changes[pkg]` (the session's earlier runs'
+        // `use_overrides` and this pass's records) can set `_need_restart`.
+        let mut known = self.resolver.use_override_changes(&cpv);
+        if let Some(recorded) = self.trace.use_changes_recorded.get(&cpv) {
+            known.extend(recorded.iter().map(|(flag, on)| (flag.clone(), *on)));
+        }
+        if let Some(recorded) = self.trace.sibling_use_changes.get(&cpv) {
+            known.extend(recorded.iter().map(|(flag, on)| (flag.clone(), *on)));
+        }
+        let restart = changes.iter().any(|(flag, on)| known.get(flag) != Some(on))
+            && self.want_restart_for_use_change(&cpv, &changes);
+        self.trace.use_change_restart |= restart;
         let into = match kind {
             UseChangeKind::Selected => &mut self.trace.use_changes_recorded,
             UseChangeKind::Sibling => &mut self.trace.sibling_use_changes,
         };
         add_use_change(into, cpv, changes);
+        restart
+    }
+
+    /// [`Self::record_use_change`] for the change the selection for (`dep`'s
+    /// parent, `atom`) recorded, keeping that pair when the change set
+    /// `_need_restart` (see [`LateUseChange::restart_at`]).
+    fn record_selection_use_change(
+        &mut self,
+        cpv: String,
+        changes: BTreeMap<String, bool>,
+        atom: &Atom,
+        dep: DepParent<'_>,
+    ) {
+        if self.record_use_change(UseChangeKind::Selected, cpv.clone(), changes)
+            && self.trace.use_change_restart_at.is_none()
+        {
+            self.trace.use_change_restart_at = Some((cpv, dep.parent.clone(), atom.clone()));
+        }
     }
 
     /// Whether `_select_package` returns the installed package for `atom`
@@ -11591,7 +11655,7 @@ impl GraphBuilder<'_> {
             use_change: Some((cpv, changes)),
         } = installed_choice
         {
-            self.record_use_change(UseChangeKind::Selected, cpv, changes);
+            self.record_selection_use_change(cpv, changes, atom, dep);
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         }
         if let InstalledChoice::Kept { use_change: None } = installed_choice {
@@ -11705,7 +11769,7 @@ impl GraphBuilder<'_> {
             // an override), but the change counts as recorded by this run for
             // need_config_change.
             if let Some((cpv, changes)) = self.resolver.use_change_candidate(atom) {
-                self.record_use_change(UseChangeKind::Selected, cpv, changes);
+                self.record_selection_use_change(cpv, changes, atom, dep);
             }
             return Err(ResolveFailure::Unsatisfied(atom_to_request(atom)));
         };
@@ -12283,6 +12347,16 @@ impl GraphBuilder<'_> {
         owner: &PackageInstance,
     ) -> Option<PackageInstance> {
         let atom = &dependency.atom;
+        let pair = (ConflictParent::Package(owner.clone()), atom.clone());
+        if self
+            .resolver
+            .params
+            .late_use_changes
+            .values()
+            .any(|late| late.restart_at.as_ref() == Some(&pair))
+        {
+            return None;
+        }
         let installed = |this: &Self| {
             this.resolver
                 .installed_matches(atom)

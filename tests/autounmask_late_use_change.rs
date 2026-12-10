@@ -187,6 +187,7 @@ fn rerun_with_late_change(available: &PackageDb) -> diverge::depgraph::ResolvePl
             previous: BTreeMap::new(),
             parent_atoms: lib.parent_atoms.clone(),
             deps_added: lib.deps_added,
+            restart_at: None,
         },
     )]);
     let params = ResolveParams::default()

@@ -607,5 +607,127 @@
       "world": [],
       "user_config": {}
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_pkg_use_enabled sets _need_restart when want_restart_for_use_change holds (depgraph.py:7747-7787, :7823-7824): the selection that recorded the change returns (None, None) (:7577-7578), _minimize_children yields the atom without a child and _add_dep selects the changed package, and the failed run reaches need_config_change's autounmask branch, which prints the 'backtracking has terminated early' note (:11865-11883, :11249-11258). The port's rerun eliminated the changed package in _minimize_children, showed the blocked list without the change, and never printed the note.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "app-misc/p1",
+        "app-misc/p2"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "x"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "x"
+        },
+        "app-misc/p1-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo:1 dev-libs/foo[-x]"
+        },
+        "app-misc/p2-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo[x]"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.use": [
+          "dev-libs/foo:2 x"
+        ]
+      }
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_pkg_use_enabled sets _need_restart when want_restart_for_use_change holds (depgraph.py:7747-7787, :7823-7824): the selection that recorded the change returns (None, None) (:7577-7578), _minimize_children yields the atom without a child and _add_dep selects the changed package, and the failed run reaches need_config_change's autounmask branch, which prints the 'backtracking has terminated early' note (:11865-11883, :11249-11258). The port's rerun eliminated the changed package in _minimize_children, showed the blocked list without the change, and never printed the note.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "app-misc/p1",
+        "app-misc/p2",
+        "app-misc/blk"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "x"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "x"
+        },
+        "app-misc/p1-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo:1 dev-libs/foo[-x]"
+        },
+        "app-misc/p2-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo[x]"
+        },
+        "app-misc/blk-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.use": [
+          "dev-libs/foo:2 x"
+        ]
+      }
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_pkg_use_enabled sets _need_restart when want_restart_for_use_change holds (depgraph.py:7747-7787, :7823-7824): the selection that recorded the change returns (None, None) (:7577-7578), _minimize_children yields the atom without a child and _add_dep selects the changed package, and the failed run reaches need_config_change's autounmask branch, which prints the 'backtracking has terminated early' note (:11865-11883, :11249-11258). The port's rerun eliminated the changed package in _minimize_children, showed the blocked list without the change, and never printed the note.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "app-misc/p2",
+        "app-misc/p1"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "x"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "IUSE": "x"
+        },
+        "app-misc/p1-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo:1 dev-libs/foo[-x]"
+        },
+        "app-misc/p2-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo[x]"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "package.use": [
+          "dev-libs/foo:2 x"
+        ]
+      }
+    }
   }
 ]

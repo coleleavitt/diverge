@@ -581,6 +581,12 @@ struct SessionResolveOutcome {
     /// over from the runs backtracking went through
     /// (`ResolvePlanOutcome::use_changes_recorded`).
     use_changes_recorded: crate::depgraph::UseChanges,
+    /// `_need_restart` from a USE change of this run
+    /// (`ResolvePlanOutcome::use_change_restart`), the USE reruns that
+    /// continue it included.
+    use_change_restart: bool,
+    /// `ResolvePlanOutcome::use_change_restart_at`.
+    use_change_restart_at: Option<(String, crate::slot_conflict::ConflictParent, Atom)>,
     /// The digraph --tree displays (`ResolvePlanOutcome::display_graph`).
     display_graph: crate::depgraph::DisplayGraph,
     /// The run's "slot conflict" backtrack info
@@ -2084,6 +2090,8 @@ impl Session {
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    use_change_restart: false,
+                    use_change_restart_at: None,
                     display_graph: crate::depgraph::DisplayGraph::default(),
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
@@ -2147,6 +2155,8 @@ impl Session {
                     autounmask_change_recorded: false,
                     runtime_masks: Vec::new(),
                     use_changes_recorded: crate::depgraph::UseChanges::new(),
+                    use_change_restart: false,
+                    use_change_restart_at: None,
                     display_graph: crate::depgraph::DisplayGraph::default(),
                     slot_conflict: Vec::new(),
                     conflict_graph: None,
@@ -2283,6 +2293,8 @@ impl Session {
         let mask_steps = resolved.mask_steps;
         let autounmask_change_recorded = resolved.autounmask_change_recorded;
         let use_changes_recorded = resolved.use_changes_recorded.clone();
+        let use_change_restart = resolved.use_change_restart;
+        let use_change_restart_at = resolved.use_change_restart_at.clone();
         let mut masked_installed = resolved.masked_installed.clone();
         let display_graph = resolved.display_graph.clone();
         if resolved.error.is_none()
@@ -2432,6 +2444,8 @@ impl Session {
             autounmask_change_recorded,
             runtime_masks: Vec::new(),
             use_changes_recorded,
+            use_change_restart,
+            use_change_restart_at,
             missing_chain,
             unsatisfied_chain,
             unsatisfied_for_display,
@@ -4703,8 +4717,14 @@ impl Session {
             Some(blocked),
         ) = (&resolved.outcome.error, &resolved.blocked)
         {
-            let mut stdout =
-                render_blocked_merge_list(request, self, blocked, &resolved.outcome, stats);
+            let mut stdout = render_blocked_merge_list(
+                request,
+                self,
+                blocked,
+                &resolved.outcome,
+                stats,
+                &self.resolve_params(request),
+            );
             let mut stderr = render_unsatisfied_blockers(
                 request,
                 self,
@@ -4951,6 +4971,11 @@ impl Session {
                         previous: entry.clone(),
                         parent_atoms: package.parent_atoms.clone(),
                         deps_added: package.deps_added,
+                        restart_at: resolved
+                            .use_change_restart_at
+                            .as_ref()
+                            .filter(|(changed, _, _)| *changed == cpv)
+                            .map(|(_, parent, atom)| (parent.clone(), atom.clone())),
                     },
                 );
             }
@@ -4967,6 +4992,9 @@ impl Session {
                 });
             }
             let mut carried = std::mem::take(&mut resolved.use_changes_recorded);
+            // The rerun continues the run that recorded the change, so the
+            // `_need_restart` that run's `_pkg_use_enabled` set stays set.
+            let restart = resolved.use_change_restart;
             *resolved = self.resolve_with_late_use_changes(
                 request,
                 &runtime_masks,
@@ -4979,6 +5007,7 @@ impl Session {
             self.finish_backtracked_run(request, resolved, &masks, steps);
             crate::depgraph::merge_use_changes(&mut carried, &resolved.use_changes_recorded);
             resolved.use_changes_recorded = carried;
+            resolved.use_change_restart |= restart;
         }
         // backtrack_depgraph (depgraph.py:12441-12459): `if not success and
         // mydepgraph.autounmask_breakage_detected()`, i.e. an unsatisfied
@@ -15149,11 +15178,11 @@ fn render_blocked_merge_list(
     blocked: &crate::depgraph::BlockedSerialization,
     outcome: &ResolveOutcome,
     stats: ResolutionStats,
+    params: &ResolveParams,
 ) -> String {
     let options = &request.options;
     let mergelist = &outcome.mergelist;
     let mut out = resolution_preamble(request, stats);
-    let params = session.resolve_params(request);
     let available = session.resolver_available(request);
     let mut display = MergeListDisplay::new(options);
     display.force_reinstall.clone_from(&outcome.force_reinstall);
@@ -15176,17 +15205,10 @@ fn render_blocked_merge_list(
             request,
             session,
             &available,
-            &params,
+            params,
         );
     } else {
-        display.plan_lines(
-            &mut out,
-            tasks.iter(),
-            request,
-            session,
-            &available,
-            &params,
-        );
+        display.plan_lines(&mut out, tasks.iter(), request, session, &available, params);
     }
     // depgraph.display reverses the whole list under --tree (depgraph.py:
     // 10774-10775), the unsolvable blockers at its end included.
@@ -15745,7 +15767,6 @@ fn autounmask_backtrack_disabled_by_slot_conflict(
     session: &Session,
     graph: &crate::slot_conflict::ConflictGraph,
 ) -> bool {
-    let options = &request.options;
     if !accept_blocker_conflicts(request, graph)
         && !crate::session_slot_conflict::conflict_report(session, request, graph)
             .changes
@@ -15753,9 +15774,22 @@ fn autounmask_backtrack_disabled_by_slot_conflict(
     {
         return false;
     }
-    // `_allow_backtracking = max_retries > 0` (nodeps sets max_retries 0).
-    let allow_backtracking =
-        graph.allow_backtracking && options.backtrack != Some(0) && !options.nodeps;
+    autounmask_branch_disables_backtracking(request, graph.allow_backtracking)
+}
+
+/// The autounmask branch of `depgraph.need_config_change`
+/// (`_emerge/depgraph.py:11865-11883`) for a run with autounmask changes in
+/// its graph: it needs `_allow_backtracking` (`max_retries > 0`, so not
+/// under --backtrack=0 or --nodeps, nor on the get_best_run rerun when
+/// `allow_backtracking` is false) and `--autounmask-backtrack != y`, and
+/// returns False without the note under --autounmask-continue unless
+/// `--autounmask-backtrack=n`.
+fn autounmask_branch_disables_backtracking(
+    request: &EmergeRequest,
+    allow_backtracking: bool,
+) -> bool {
+    let options = &request.options;
+    let allow_backtracking = allow_backtracking && options.backtrack != Some(0) && !options.nodeps;
     if !allow_backtracking || options.autounmask_backtrack.is_yes() {
         return false;
     }
@@ -15851,6 +15885,15 @@ fn render_use_change_streams(
                 Some(params),
                 Some(&resolved.display_graph),
             );
+            // `_success_without_autounmask` stops backtracking without the
+            // note (:11843-11847), but a run whose `_pkg_use_enabled` set
+            // `_need_restart` (:7823-7824) did not succeed, so the autounmask
+            // branch sets `_autounmask_backtrack_disabled` (:11865-11883),
+            // which prints the note (:11249-11258).
+            if resolved.use_change_restart && autounmask_branch_disables_backtracking(request, true)
+            {
+                problems.push_str(AUTOUNMASK_BACKTRACK_DISABLED_NOTE);
+            }
             problems.push_str(&missing);
             render_masked_installed(&mut problems, session, &resolved.masked_installed);
             render_unsatisfied_set_members(
@@ -15881,6 +15924,7 @@ fn render_use_change_streams(
                         blocked,
                         &resolved.outcome,
                         stats,
+                        params,
                     );
                     (stdout, missing)
                 }
@@ -15965,9 +16009,14 @@ fn render_use_change_streams(
             }
             render_argument_problems(&mut problems, request, &resolved.argument_problems);
             let stdout = match (blocked, circular_shown) {
-                (Some(blocked), _) => {
-                    render_blocked_merge_list(request, session, blocked, &resolved.outcome, stats)
-                }
+                (Some(blocked), _) => render_blocked_merge_list(
+                    request,
+                    session,
+                    blocked,
+                    &resolved.outcome,
+                    stats,
+                    params,
+                ),
                 (None, Some(shown)) => resolution_preamble(request, stats) + shown,
                 (None, None) => resolution_preamble(request, stats),
             };
