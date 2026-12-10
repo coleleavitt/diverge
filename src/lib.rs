@@ -232,6 +232,7 @@ where
     // caller. A --pretend dispatch changes nothing on disk, so it can be
     // resolved afterwards, only then; a real merge is resolved before it
     // changes the tree.
+    let _bintree = session_binpkg::PopulationScope::enter();
     let resolved_first = (!request.options.pretend).then(resolution_failed);
     let (output, problems, status) = session.dispatch_streams_status(&request);
     print!("{output}");

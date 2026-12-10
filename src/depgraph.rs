@@ -21,16 +21,10 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::atom::{Atom, AtomParseOptions, Blocker, SlotDependency, UseDep};
-use crate::dbapi::{
-    DbKind,
-    PackageCandidate,
-    PackageDb,
-    PackageIdentity,
-    PackageMetadata,
-    RootRole,
-};
+use crate::dbapi::{PackageDb, PackageMetadata};
 use crate::dep::{
     Dep,
     InvalidAtomError,
@@ -42,6 +36,9 @@ use crate::dep::{
     use_reduce_checked,
 };
 use crate::profile::{PackageRule, ProfilePolicy, RepositoryPolicySet, UsePolicyLayer};
+
+mod binary_selection;
+use binary_selection::BinarySelector;
 
 const DEPENDENCY_ATOM_OPTIONS: AtomParseOptions = AtomParseOptions {
     allow_wildcard: false,
@@ -167,12 +164,110 @@ pub enum BinaryChangedDeps {
     Ignore,
 }
 
+/// The binary package instances `--usepkg` offers, in population order:
+/// the bintree's dbapi, which `binarytree.populate` fills once and the
+/// depgraph then queries per package (`cp_list`, `match`). Shared between
+/// clones of the params, and indexed by category/package.
+#[derive(Debug, Clone, Default)]
+pub struct BinaryPackages {
+    packages: std::sync::Arc<[BinaryPackageCandidate]>,
+    /// cp -> the positions of its instances in `packages`, ascending.
+    by_cp: std::sync::Arc<BTreeMap<String, Vec<usize>>>,
+}
+
+impl BinaryPackages {
+    pub fn iter(&self) -> std::slice::Iter<'_, BinaryPackageCandidate> {
+        self.packages.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.packages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+
+    pub(crate) fn get(&self, position: usize) -> &BinaryPackageCandidate {
+        &self.packages[position]
+    }
+
+    /// The instances of one category/package with their positions, in
+    /// population order.
+    pub(crate) fn positions_for_cp<'a>(
+        &'a self,
+        cp: &str,
+    ) -> impl Iterator<Item = (usize, &'a BinaryPackageCandidate)> {
+        self.by_cp
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .map(|position| (*position, &self.packages[*position]))
+    }
+
+    /// The instances of one category/package, in population order.
+    pub fn for_cp<'a>(&'a self, cp: &str) -> impl Iterator<Item = &'a BinaryPackageCandidate> {
+        self.by_cp
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .map(|position| &self.packages[*position])
+    }
+
+    /// The instances whose metadata matches `atom`, in population order.
+    pub fn matching(&self, atom: &Atom) -> Vec<&BinaryPackageCandidate> {
+        let matches = |candidate: &&BinaryPackageCandidate| {
+            candidate.metadata.matches_atom(&candidate.cpv, atom)
+        };
+        if atom.category.contains('*') || atom.package.contains('*') {
+            self.iter().filter(matches).collect()
+        } else {
+            self.for_cp(&atom.cp()).filter(matches).collect()
+        }
+    }
+
+    /// The categories/packages with instances, sorted.
+    pub fn cps(&self) -> impl Iterator<Item = &str> {
+        self.by_cp.keys().map(String::as_str)
+    }
+
+    /// These instances without the ones `keep` rejects.
+    pub fn retain(&mut self, mut keep: impl FnMut(&BinaryPackageCandidate) -> bool) {
+        let kept: Vec<usize> = (0..self.len())
+            .filter(|position| keep(&self.packages[*position]))
+            .collect();
+        if kept.len() < self.len() {
+            *self = kept
+                .into_iter()
+                .map(|position| self.packages[position].clone())
+                .collect::<Vec<_>>()
+                .into();
+        }
+    }
+}
+
+impl From<Vec<BinaryPackageCandidate>> for BinaryPackages {
+    fn from(packages: Vec<BinaryPackageCandidate>) -> Self {
+        let mut by_cp: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (position, candidate) in packages.iter().enumerate() {
+            by_cp
+                .entry(crate::version::split_cpv(&candidate.cpv).0)
+                .or_default()
+                .push(position);
+        }
+        Self {
+            packages: packages.into(),
+            by_cp: std::sync::Arc::new(by_cp),
+        }
+    }
+}
+
 /// Binary selection controls kept together so Session can wire them without
 /// changing the resolver's package database abstraction.
 #[derive(Debug, Clone, Default)]
 pub struct BinarySelectionPolicy {
     pub mode: BinarySelectionMode,
-    pub candidates: Vec<BinaryPackageCandidate>,
+    pub candidates: BinaryPackages,
     pub ebuild_visibility: EbuildVisibility,
     pub changed_deps: BinaryChangedDeps,
     pub respect_use: bool,
@@ -182,10 +277,10 @@ pub struct BinarySelectionPolicy {
 }
 
 impl BinarySelectionPolicy {
-    pub fn new(mode: BinarySelectionMode, candidates: Vec<BinaryPackageCandidate>) -> Self {
+    pub fn new(mode: BinarySelectionMode, candidates: impl Into<BinaryPackages>) -> Self {
         Self {
             mode,
-            candidates,
+            candidates: candidates.into(),
             respect_use: true,
             ..Self::default()
         }
@@ -3037,7 +3132,18 @@ struct PreparedCandidateResolution {
     available: PackageDb,
     params: ResolveParams,
     targets: Vec<String>,
-    ignored_binaries: Vec<IgnoredBinary>,
+    /// What decides, per package, the binary package `available` holds.
+    selector: Option<Arc<BinarySelector>>,
+}
+
+impl PreparedCandidateResolution {
+    /// The binary package instances the selection passed over so far.
+    fn ignored_binaries(&self) -> Vec<IgnoredBinary> {
+        self.selector
+            .as_ref()
+            .map(|selector| selector.ignored_binaries())
+            .unwrap_or_default()
+    }
 }
 
 /// A binary package instance the selection passed over
@@ -4023,115 +4129,18 @@ impl<'a> Resolver<'a> {
         } else {
             self.available.clone()
         };
-        let mut ignored_binaries = Vec::new();
-        if params.binary.mode != BinarySelectionMode::Disabled {
-            let mut by_cpv: BTreeMap<String, Vec<&BinaryPackageCandidate>> = BTreeMap::new();
-            for candidate in params.binary.candidates.iter().filter(|candidate| {
-                !params
-                    .slot_operator_mask_built
-                    .iter()
-                    .any(|(cpv, source)| *cpv == candidate.cpv && *source == candidate.source())
-            }) {
-                by_cpv
-                    .entry(candidate.cpv.clone())
-                    .or_default()
-                    .push(candidate);
-            }
-            for candidates in by_cpv.values_mut() {
-                candidates.sort_by_key(|candidate| candidate.build_time());
-            }
-
-            for (cpv, candidates) in by_cpv {
-                if !binary_filter_allows(&params.binary, &cpv, &candidates[0].metadata) {
-                    continue;
-                }
-                let pinned_build = profile_pins
-                    .values()
-                    .find_map(|(pinned_cpv, build_id)| (pinned_cpv == &cpv).then_some(*build_id));
-                let source = ebuild_metadata(self.available, &cpv);
-                // `myeb`, the ebuild the porttree pass selected for the atom
-                // (it comes first in `dbs`, depgraph.py:813-821): the same
-                // cpv's ebuild when it is visible; under --usepkgonly the
-                // porttree is not in `dbs`, so there is none.
-                let myeb = source.filter(|ebuild| {
-                    params.binary.mode != BinarySelectionMode::Only
-                        && self.ebuild_copy_visible(&cpv, ebuild)
-                });
-                // `_iter_match_pkgs` walks the bintree's `cp_list` in
-                // descending order: dbapi._cmp_cpv sorts instances of one
-                // version by BUILD_TIME (dbapi/__init__.py:58-80), a stable
-                // sort that keeps population order for equal times.
-                // Each instance this walk passes over for its USE or its
-                // changed deps goes to `ignored_binaries` (depgraph.py:
-                // 8320-8349).
-                let mut selected = None;
-                for candidate in candidates.into_iter().rev() {
-                    if !(pinned_build.is_none_or(|build_id| candidate.build_id() == Some(build_id))
-                        && self.binary_visible(&cpv, &candidate.metadata))
-                    {
-                        continue;
-                    }
-                    let reason = if let Some(flags) =
-                        self.binary_use_mismatch(&cpv, &candidate.metadata, myeb)
-                    {
-                        IgnoredBinaryReason::RespectUse(flags)
-                    } else if params.binary.changed_deps_rejects()
-                        && self.changed_deps(&cpv, &candidate.metadata)
-                    {
-                        IgnoredBinaryReason::ChangedDeps
-                    } else {
-                        selected = Some(candidate);
-                        break;
-                    };
-                    ignored_binaries.push(IgnoredBinary {
-                        cpv: cpv.clone(),
-                        source: candidate.source(),
-                        repo: candidate.metadata.repo.clone(),
-                        use_enabled: candidate.metadata.use_enabled.iter().cloned().collect(),
-                        reason,
-                    });
-                }
-                let Some(selected) = selected else {
-                    continue;
-                };
-                let mut metadata = selected.metadata.clone();
-                metadata.mark_binary();
-                if source.is_some_and(|source| self.ebuild_copy_visible(&cpv, source)) {
-                    metadata
-                        .deps
-                        .insert(BINARY_EBUILD_MARKER.to_string(), "1".to_string());
-                }
-                if selected.remote {
-                    metadata
-                        .deps
-                        .insert(BINARY_REMOTE_MARKER.to_string(), "1".to_string());
-                }
-                // The ebuild stays beside the binary package (the depgraph
-                // keeps reading it: _equiv_ebuild_visible, _changed_deps,
-                // dynamic deps), the binary package is the one selection
-                // sees for the cpv.
-                if params.binary.mode == BinarySelectionMode::Only {
-                    for ebuild in self.available.shared_candidates_for_cpv(&cpv) {
-                        available.insert_shared(ebuild);
-                    }
-                }
-                let mut identity = PackageIdentity::new(
-                    cpv.clone(),
-                    metadata.repo.clone().unwrap_or_default(),
-                    RootRole::Running,
-                    DbKind::Binary,
-                );
-                identity.build_id = selected.build_id().and_then(std::num::NonZeroU64::new);
-                available.insert_candidate(PackageCandidate::new(identity.clone(), metadata, 0));
-                available.prefer_candidate(identity);
-            }
-        }
+        let selector = (params.binary.mode != BinarySelectionMode::Disabled).then(|| {
+            let pins = profile_pins.into_values().collect();
+            let selector = Arc::new(BinarySelector::new(self, &params, pins));
+            selector.insert_into(&mut available);
+            selector
+        });
 
         PreparedCandidateResolution {
             available,
             params,
             targets,
-            ignored_binaries,
+            selector,
         }
     }
 
@@ -5162,11 +5171,7 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         if binary.mode != BinarySelectionMode::Disabled {
-            let mut instances: Vec<&BinaryPackageCandidate> = binary
-                .candidates
-                .iter()
-                .filter(|candidate| candidate.metadata.matches_atom(&candidate.cpv, &structural))
-                .collect();
+            let mut instances = binary.candidates.matching(&structural);
             instances.sort_by(|left, right| {
                 crate::version::cpv_cmp(&left.cpv, &right.cpv)
                     .then_with(|| left.build_time().cmp(&right.build_time()))
@@ -5468,11 +5473,7 @@ impl<'a> Resolver<'a> {
         candidates: &mut Vec<MaskedCandidate>,
     ) -> Option<()> {
         let binary = &self.params.binary;
-        let mut instances: Vec<&BinaryPackageCandidate> = binary
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.metadata.matches_atom(&candidate.cpv, structural))
-            .collect();
+        let mut instances = binary.candidates.matching(structural);
         instances.sort_by(|left, right| {
             crate::version::cpv_cmp(&left.cpv, &right.cpv)
                 .then_with(|| left.build_time().cmp(&right.build_time()))
@@ -7120,11 +7121,14 @@ impl<'a> Resolver<'a> {
                 .with_portdb(self.portdb)
                 .prepare_candidate_resolution(targets);
             let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
-            let mut outcome = Resolver::new(&prepared.available, self.installed, prepared.params)
-                .with_vardb(self.vardb)
-                .with_portdb(self.portdb)
-                .resolve_core(&target_refs);
-            outcome.ignored_binaries = prepared.ignored_binaries;
+            let mut outcome =
+                Resolver::new(&prepared.available, self.installed, prepared.params.clone())
+                    .with_vardb(self.vardb)
+                    .with_portdb(self.portdb)
+                    .resolve_core(&target_refs);
+            // The instances the selection passed over for the packages this
+            // run queried (`_dynamic_config.ignored_binaries`).
+            outcome.ignored_binaries = prepared.ignored_binaries();
             if outcome.mask_built_restart {
                 // The run masked binary package instances
                 // ("slot_operator_mask_built"): the next run starts from the
@@ -19126,11 +19130,11 @@ pub(crate) fn resolved_package_source(db: &PackageDb, cpv: &str) -> ResolvedPack
 
 fn binary_profile_pins(
     targets: &[&str],
-    candidates: &[BinaryPackageCandidate],
+    candidates: &BinaryPackages,
 ) -> BTreeMap<String, (String, u64)> {
     let requested: BTreeSet<&str> = targets.iter().copied().collect();
     let mut pins = BTreeMap::new();
-    for candidate in candidates {
+    for candidate in candidates.iter() {
         let Some(build_id) = candidate.build_id() else {
             continue;
         };
