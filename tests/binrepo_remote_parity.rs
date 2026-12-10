@@ -797,6 +797,55 @@ fn populate_asks_since_the_cached_timestamp_and_keeps_a_cache_as_new() {
     }
 }
 
+/// A 200 answer is read up to its index header first (`rmt_idx.readHeader`,
+/// bintree.py:1700-1733); when the cached index is at least as new the
+/// body is never read (`readBody` is skipped), so even a broken body
+/// leaves the cached index in use.
+#[test]
+fn populate_reads_only_the_header_of_an_index_not_newer_than_the_cache() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    let mut body = packages_with_header("", "app-misc/other-1.gpkg.tar", b"remote");
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..(256 * 1024) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        body.push(b'a' + (state % 26) as u8);
+    }
+    let mut remote = gzip(&body);
+    remote.truncate(remote.len() - 1024);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request_text(&mut stream);
+        assert!(request.starts_with("GET /Packages.gz "), "{request}");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            remote.len()
+        );
+        let _ = stream.write_all(&remote);
+    });
+    let root = tempfile::tempdir().unwrap();
+    let variables = HashMap::from([("PORTAGE_BINHOST".to_string(), format!("http://{address}"))]);
+    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+    write_file(
+        &repos[0].index_cache,
+        &packages("app-misc/hello-1.gpkg.tar", b"x"),
+    );
+
+    let populated = populate_remote_index(&repos[0], false);
+    server.join().unwrap();
+
+    assert_eq!(populated.messages, "");
+    let index = populated.index.unwrap();
+    assert_eq!(index.packages.len(), 1);
+    assert_eq!(index.packages[0].get("CPV"), Some("app-misc/hello-1"));
+}
+
 fn running_as_root() -> bool {
     std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap()) == 0
 }

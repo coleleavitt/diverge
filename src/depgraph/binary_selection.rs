@@ -12,6 +12,7 @@
 //! a category/package selects among that package's instances, and the other
 //! packages' instances are never read.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
@@ -31,17 +32,9 @@ use super::{
 };
 use crate::dbapi::{DbKind, LazyCandidate, PackageCandidate, PackageDb, PackageIdentity, RootRole};
 
-/// One category/package's binary package instances, and what its
-/// selection found once made.
-struct Package {
-    /// cpv -> the positions of its instances in the selector's `binaries`,
-    /// sorted by BUILD_TIME (stable, so equal times keep population order).
-    by_cpv: BTreeMap<String, Vec<usize>>,
-    selections: OnceLock<BTreeMap<String, CpvSelection>>,
-}
-
-/// What a package's selection found for one of its cpvs.
+/// What the selection found for one of a package's cpvs.
 struct CpvSelection {
+    cpv: String,
     /// The binary package the depgraph sees for the cpv, if one passed.
     selected: Option<Arc<PackageCandidate>>,
     /// The instances passed over on the way, in walk order.
@@ -55,7 +48,9 @@ struct CpvSelection {
 /// run it whenever that db is queried.
 pub(super) struct BinarySelector {
     binaries: BinaryPackages,
-    packages: BTreeMap<String, Package>,
+    /// Per category/package of `binaries.cps_with_cpvs()`, what its
+    /// selection found, once made.
+    selections: Box<[OnceLock<Vec<CpvSelection>>]>,
     /// cpv -> the BUILD_ID an argument `=cpv-build_id` pins (the first
     /// pinning argument, in argument text order).
     pins: BTreeMap<String, u64>,
@@ -68,57 +63,63 @@ pub(super) struct BinarySelector {
 
 impl BinarySelector {
     /// A selector over `params.binary.candidates` for `resolver`'s dbs, with
-    /// the BUILD_IDs `pins` names. The instances `slot_operator_mask_built`
-    /// masks and the packages `--usepkg-exclude`/`--usepkg-include` reject
-    /// are left out.
+    /// the BUILD_IDs `pins` names.
     pub(super) fn new(
         resolver: &Resolver<'_>,
         params: &ResolveParams,
         pins: Vec<(String, u64)>,
     ) -> Self {
         let binaries = params.binary.candidates.clone();
-        let mut packages = BTreeMap::new();
-        for cp in binaries.cps() {
-            let mut by_cpv: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for (position, candidate) in binaries.positions_for_cp(cp) {
-                let masked = params
-                    .slot_operator_mask_built
-                    .iter()
-                    .any(|(cpv, source)| *cpv == candidate.cpv && *source == candidate.source());
-                if !masked {
-                    by_cpv
-                        .entry(candidate.cpv.clone())
-                        .or_default()
-                        .push(position);
-                }
-            }
-            by_cpv.retain(|cpv, positions| {
-                positions.sort_by_key(|position| binaries.get(*position).build_time());
-                binary_filter_allows(&params.binary, cpv, &binaries.get(positions[0]).metadata)
-            });
-            if !by_cpv.is_empty() {
-                packages.insert(
-                    cp.to_string(),
-                    Package {
-                        by_cpv,
-                        selections: OnceLock::new(),
-                    },
-                );
-            }
-        }
         let mut pinned = BTreeMap::new();
         for (cpv, build_id) in pins {
             pinned.entry(cpv).or_insert(build_id);
         }
         Self {
+            selections: (0..binaries.cps_with_cpvs().len())
+                .map(|_| OnceLock::new())
+                .collect(),
             binaries,
-            packages,
             pins: pinned,
             available: resolver.available.clone(),
             installed: resolver.installed.clone(),
             vardb: resolver.vardb.clone(),
             portdb: resolver.portdb.clone(),
             params: params.clone(),
+        }
+    }
+
+    /// The instances of `cpv` (`positions`, by BUILD_TIME) the selection
+    /// walks: without the ones `slot_operator_mask_built` masks, and none
+    /// when `--usepkg-exclude`/`--usepkg-include` reject the package.
+    fn instances<'p>(&self, cpv: &str, positions: &'p [usize]) -> Cow<'p, [usize]> {
+        let masks = &self.params.slot_operator_mask_built;
+        let positions: Cow<'p, [usize]> = if masks.is_empty() {
+            Cow::Borrowed(positions)
+        } else {
+            Cow::Owned(
+                positions
+                    .iter()
+                    .copied()
+                    .filter(|position| {
+                        let candidate = self.binaries.get(*position);
+                        !masks.iter().any(|(masked, source)| {
+                            *masked == candidate.cpv && *source == candidate.source()
+                        })
+                    })
+                    .collect(),
+            )
+        };
+        match positions.first() {
+            Some(first)
+                if binary_filter_allows(
+                    &self.params.binary,
+                    cpv,
+                    &self.binaries.get(*first).metadata,
+                ) =>
+            {
+                positions
+            }
+            _ => Cow::Borrowed(&[]),
         }
     }
 
@@ -131,12 +132,11 @@ impl BinarySelector {
     /// _changed_deps, dynamic deps).
     pub(super) fn insert_into(self: &Arc<Self>, available: &mut PackageDb) {
         let only = self.params.binary.mode == BinarySelectionMode::Only;
-        let cpvs: BTreeMap<&String, &Vec<usize>> = self
-            .packages
-            .values()
-            .flat_map(|package| &package.by_cpv)
-            .collect();
-        for (cpv, positions) in cpvs {
+        for (cpv, positions) in self.binaries.cpvs() {
+            let positions = self.instances(cpv, positions);
+            if positions.is_empty() {
+                continue;
+            }
             if only {
                 for (identity, priority) in self.available.identities_for_cpv(cpv) {
                     let selector = Arc::clone(self);
@@ -176,11 +176,11 @@ impl BinarySelector {
     /// package's on first use.
     fn selected(&self, cpv: &str) -> Option<&Arc<PackageCandidate>> {
         let cp = crate::version::split_cpv(cpv).0;
-        let package = self.packages.get(&cp)?;
-        package
-            .selections
-            .get_or_init(|| self.select_package(&package.by_cpv))
-            .get(cpv)?
+        let package = self.binaries.cp_ordinal(&cp)?;
+        self.selections[package]
+            .get_or_init(|| self.select_package(package))
+            .iter()
+            .find(|selection| selection.cpv == cpv)?
             .selected
             .as_ref()
     }
@@ -189,29 +189,33 @@ impl BinarySelector {
     /// package walks them: by cpv, then from the newest instance down.
     pub(super) fn ignored_binaries(&self) -> Vec<IgnoredBinary> {
         let mut ignored: BTreeMap<&String, &Vec<IgnoredBinary>> = BTreeMap::new();
-        for package in self.packages.values() {
-            for (cpv, selection) in package.selections.get().into_iter().flatten() {
-                ignored.insert(cpv, &selection.ignored);
+        for selections in &self.selections {
+            for selection in selections.get().into_iter().flatten() {
+                ignored.insert(&selection.cpv, &selection.ignored);
             }
         }
         ignored.into_values().flatten().cloned().collect()
     }
 
-    /// Selects the binary package of each of one package's cpvs.
-    fn select_package(
-        &self,
-        by_cpv: &BTreeMap<String, Vec<usize>>,
-    ) -> BTreeMap<String, CpvSelection> {
+    /// Selects the binary package of each cpv of the `package`th
+    /// category/package.
+    fn select_package(&self, package: usize) -> Vec<CpvSelection> {
         let resolver = Resolver::new(&self.available, &self.installed, self.params.clone())
             .with_vardb(&self.vardb)
             .with_portdb(&self.portdb);
-        by_cpv
+        self.binaries.cps_with_cpvs()[package]
+            .1
             .iter()
-            .map(|(cpv, positions)| {
+            .filter_map(|index| {
+                let (cpv, positions) = &self.binaries.cpvs()[*index];
+                let positions = self.instances(cpv, positions);
+                if positions.is_empty() {
+                    return None;
+                }
                 let instances = positions
                     .iter()
                     .map(|position| self.binaries.get(*position));
-                (cpv.clone(), self.select_cpv(&resolver, cpv, instances))
+                Some(self.select_cpv(&resolver, cpv, instances))
             })
             .collect()
     }
@@ -285,7 +289,11 @@ impl BinarySelector {
                 0,
             ))
         });
-        CpvSelection { selected, ignored }
+        CpvSelection {
+            cpv: cpv.to_string(),
+            selected,
+            ignored,
+        }
     }
 }
 

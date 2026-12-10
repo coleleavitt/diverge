@@ -1875,7 +1875,7 @@ fn fetch_index(
         .map(|index| load_http_validators(repo, index))
         .transpose()?
         .flatten();
-    let (bytes, validator_update) = match read_index_uri(
+    let (bytes, body_read, validator_update) = match read_index_uri(
         repo,
         &repo.sync_uri,
         "Packages.gz",
@@ -1902,8 +1902,14 @@ fn fetch_index(
             validators,
         }) => (
             gunzip(&bytes, MAX_INDEX_BYTES)?,
+            true,
             Some((resource, validators)),
         ),
+        Ok(IndexRead::HeaderOnly {
+            header,
+            resource,
+            validators,
+        }) => (header.into_bytes(), false, Some((resource, validators))),
         Err(BinRepoError::NotFound(_)) => {
             match read_index_uri(
                 repo,
@@ -1930,7 +1936,12 @@ fn fetch_index(
                     bytes,
                     resource,
                     validators,
-                } => (bytes, Some((resource, validators))),
+                } => (bytes, true, Some((resource, validators))),
+                IndexRead::HeaderOnly {
+                    header,
+                    resource,
+                    validators,
+                } => (header.into_bytes(), false, Some((resource, validators))),
             }
         }
         Err(err) => return Err(err),
@@ -1949,10 +1960,7 @@ fn fetch_index(
             .as_ref()
             .and_then(|(_, validators)| validators.last_modified.as_deref())
             .and_then(http_date_to_timestamp);
-        let remote_timestamp = match last_modified {
-            Some(remote) => remote,
-            None => header.cache_metadata()?.timestamp,
-        };
+        let remote_timestamp = remote_index_time(last_modified, &header)?;
         // The binhost did not answer If-Modified-Since with 304
         // (bintree.py:1567-1588).
         let source = if last_modified.is_some_and(|remote| remote < local_timestamp) {
@@ -1972,6 +1980,12 @@ fn fetch_index(
             };
             return Ok((cached, source));
         }
+    }
+    if !body_read {
+        return Err(BinRepoError::DownloadFailed(format!(
+            "{}: the index body was not read",
+            redact_url(&repo.sync_uri)
+        )));
     }
     let mut index = PackagesIndex::parse(&text)?;
     validate_index(&index)?;
@@ -2018,6 +2032,14 @@ enum IndexRead {
         validators: HttpValidators,
     },
     NotModified {
+        resource: String,
+        validators: HttpValidators,
+    },
+    /// A 200 answer whose header showed the cached index is at least as
+    /// new: the body was not read (`rmt_idx.readHeader` without
+    /// `readBody`, bintree.py:1700-1733).
+    HeaderOnly {
+        header: String,
         resource: String,
         validators: HttpValidators,
     },
@@ -2182,6 +2204,73 @@ fn valid_http_validator(value: &str) -> Option<String> {
     .then(|| value.to_string())
 }
 
+/// `remote_timestamp` of `_populate_remote_repo`: the response's
+/// Last-Modified, else the index header's TIMESTAMP (bintree.py:1561-1566,
+/// 1702-1705).
+fn remote_index_time(
+    last_modified: Option<u64>,
+    header: &PackagesIndex,
+) -> Result<u64, BinRepoError> {
+    match last_modified {
+        Some(remote) => Ok(remote),
+        None => Ok(header.cache_metadata()?.timestamp),
+    }
+}
+
+/// Reads the header of an index while its body downloads, as
+/// `rmt_idx.readHeader` does before `readBody` (bintree.py:1700-1733), so a
+/// binhost answer that is not newer than the cached index stops after the
+/// header instead of transferring the whole index.
+struct IndexHeaderProbe {
+    /// Whether the index is gzip-compressed (Packages.gz).
+    compressed: bool,
+    /// The cached index's TIMESTAMP.
+    local_timestamp: u64,
+}
+
+/// The body size at which a probe first looks for the index header; it
+/// looks again each time the body has grown fourfold.
+const INDEX_HEADER_PROBE_START: usize = 16 * 1024;
+
+impl IndexHeaderProbe {
+    /// The index header, when the final response (`headers`, curl's header
+    /// log) is a 200 and `body`'s header shows the cached
+    /// index is at least as new (`not local_timestamp < remote_timestamp`,
+    /// bintree.py:1728-1732).
+    async fn cached_index_kept(&self, headers: &str, body: &[u8]) -> Option<String> {
+        if final_http_status(headers) != Some(200) {
+            return None;
+        }
+        let text = if self.compressed {
+            let mut command = std::process::Command::new("gzip");
+            command
+                .args(["-d", "-c"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            // A prefix of a gzip stream decompresses to a prefix of the
+            // index; gzip then fails on the truncated input.
+            crate::executor::spawn::pipe_through(command, body, MAX_INDEX_BYTES)
+                .await
+                .ok()?
+                .stdout
+        } else {
+            body.to_vec()
+        };
+        let text = String::from_utf8_lossy(&text);
+        let header = &text[..text.find("\n\n")?];
+        let index = PackagesIndex::parse(header).ok()?;
+        validate_index(&index).ok()?;
+        let last_modified = http_header(headers, "Last-Modified")
+            .as_deref()
+            .and_then(valid_http_validator)
+            .as_deref()
+            .and_then(http_date_to_timestamp);
+        let remote = remote_index_time(last_modified, &index).ok()?;
+        (self.local_timestamp >= remote).then(|| header.to_string())
+    }
+}
+
 /// A request for an index the cache already holds.
 #[derive(Clone, Copy)]
 struct Conditional {
@@ -2269,7 +2358,18 @@ fn read_index_uri(
             .filter(|cached| cached.resource == relative)
             .map(|cached| &cached.validators);
         let if_modified_since = conditional.and_then(|conditional| conditional.if_modified_since);
-        let response = curl_http(&uri, limit, None, validators, if_modified_since)?;
+        let probe = if_modified_since.map(|local_timestamp| IndexHeaderProbe {
+            compressed: relative.ends_with(".gz"),
+            local_timestamp,
+        });
+        let response = curl_http(
+            &uri,
+            limit,
+            None,
+            validators,
+            if_modified_since,
+            probe.as_ref(),
+        )?;
         if response.status == Some(304) && response.process_status.success() {
             if conditional.is_none() {
                 return Err(BinRepoError::DownloadFailed(format!(
@@ -2278,6 +2378,13 @@ fn read_index_uri(
                 )));
             }
             return Ok(IndexRead::NotModified {
+                resource: relative.to_string(),
+                validators: response.validators,
+            });
+        }
+        if let Some(header) = response.index_header {
+            return Ok(IndexRead::HeaderOnly {
+                header,
                 resource: relative.to_string(),
                 validators: response.validators,
             });
@@ -2756,7 +2863,7 @@ fn set_modified_time(path: &Path, timestamp: u64) -> Result<(), BinRepoError> {
 }
 
 fn download_http(url: &str, limit: u64) -> Result<Vec<u8>, BinRepoError> {
-    let response = curl_http(url, limit, None, None, None)?;
+    let response = curl_http(url, limit, None, None, None, None)?;
     validate_http_response(url, &response)?;
     Ok(response.bytes)
 }
@@ -2767,6 +2874,9 @@ struct HttpResponse {
     content_range: Option<String>,
     validators: HttpValidators,
     process_status: std::process::ExitStatus,
+    /// The index header a [`IndexHeaderProbe`] stopped the transfer at,
+    /// keeping the cached index; `bytes` is then incomplete.
+    index_header: Option<String>,
 }
 
 fn curl_http(
@@ -2775,6 +2885,7 @@ fn curl_http(
     offset: Option<u64>,
     validators: Option<&HttpValidators>,
     if_modified_since: Option<u64>,
+    header_probe: Option<&IndexHeaderProbe>,
 ) -> Result<HttpResponse, BinRepoError> {
     const MAX_RESPONSE_METADATA: u64 = 256 * 1024;
     let limit_arg = limit.to_string();
@@ -2844,34 +2955,63 @@ fn curl_http(
             .map_err(|err| BinRepoError::DownloadFailed(format!("curl: {err}")))?;
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
+            // The response headers, which curl writes (and flushes) before
+            // the body; a header probe reads them while the body arrives.
+            let metadata = std::cell::RefCell::new(Vec::new());
             let read_stdout = async {
                 let mut bytes = Vec::new();
-                let result = stdout.take(limit + 1).read_to_end(&mut bytes).await;
+                let mut stdout = stdout.take(limit + 1);
+                let mut probe_at = INDEX_HEADER_PROBE_START;
+                let result = loop {
+                    match stdout.read_buf(&mut bytes).await {
+                        Ok(0) => break Ok(None),
+                        Ok(_) => {}
+                        Err(err) => break Err(err),
+                    }
+                    let Some(probe) = header_probe.filter(|_| bytes.len() >= probe_at) else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&metadata.borrow()).into_owned();
+                    // The header log is read beside the body: probe once
+                    // the final response's headers are all in.
+                    if !final_response_headers_read(&headers) {
+                        continue;
+                    }
+                    probe_at = bytes.len().saturating_mul(4);
+                    if let Some(header) = probe.cached_index_kept(&headers, &bytes).await {
+                        let _ = child.start_kill();
+                        break Ok(Some(header));
+                    }
+                };
                 (bytes, result)
             };
             let read_stderr = async {
-                let mut metadata = Vec::new();
-                let result = stderr
-                    .take(MAX_RESPONSE_METADATA + 1)
-                    .read_to_end(&mut metadata)
-                    .await;
-                (metadata, result)
+                let mut stderr = stderr.take(MAX_RESPONSE_METADATA + 1);
+                let mut chunk = [0; 8192];
+                loop {
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) => break Ok(()),
+                        Ok(read) => metadata.borrow_mut().extend_from_slice(&chunk[..read]),
+                        Err(err) => break Err(err),
+                    }
+                }
             };
-            let ((bytes, stdout_result), (response_metadata, stderr_result)) =
+            let ((bytes, stdout_result), stderr_result) =
                 crate::runtime::join(read_stdout, read_stderr).await;
             let status = child.wait().await;
             Ok((
                 bytes,
-                response_metadata,
+                metadata.into_inner(),
                 stdout_result,
                 stderr_result,
                 status,
             ))
         })?;
-    stdout_result.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
+    let index_header =
+        stdout_result.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
     stderr_result.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
     let status = status.map_err(|err| BinRepoError::DownloadFailed(err.to_string()))?;
-    if bytes.len() as u64 > limit || status.code() == Some(63) {
+    if index_header.is_none() && (bytes.len() as u64 > limit || status.code() == Some(63)) {
         return Err(BinRepoError::DownloadTooLarge { limit });
     }
     if response_metadata.len() as u64 > MAX_RESPONSE_METADATA {
@@ -2880,12 +3020,17 @@ fn curl_http(
         ));
     }
     let response_metadata = String::from_utf8_lossy(&response_metadata);
-    let http_status = response_metadata.lines().rev().find_map(|line| {
-        line.trim()
-            .strip_prefix("DIVERGE_HTTP_STATUS:")?
-            .parse::<u16>()
-            .ok()
-    });
+    // A probed transfer was stopped before curl wrote its status line.
+    let http_status = if index_header.is_some() {
+        final_http_status(&response_metadata)
+    } else {
+        response_metadata.lines().rev().find_map(|line| {
+            line.trim()
+                .strip_prefix("DIVERGE_HTTP_STATUS:")?
+                .parse::<u16>()
+                .ok()
+        })
+    };
     let content_range = http_header(&response_metadata, "Content-Range");
     let validators = HttpValidators {
         etag: http_header(&response_metadata, "ETag")
@@ -2901,6 +3046,27 @@ fn curl_http(
         content_range,
         validators,
         process_status: status,
+        index_header,
+    })
+}
+
+/// Whether a `--dump-header` log holds the whole header block of a final
+/// (not redirected) response.
+fn final_response_headers_read(headers: &str) -> bool {
+    (headers.ends_with("\r\n\r\n") || headers.ends_with("\n\n"))
+        && final_http_status(headers).is_some_and(|status| !(300..400).contains(&status))
+}
+
+/// The status of the last response in a `--dump-header` log (redirects
+/// come first).
+fn final_http_status(headers: &str) -> Option<u16> {
+    headers.lines().rev().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("HTTP/")?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
     })
 }
 
@@ -2956,7 +3122,7 @@ fn download_http_resumable(url: &str, limit: u64, partial: &Path) -> Result<Vec<
         return Ok(existing);
     }
     let offset = (!existing.is_empty()).then_some(existing.len() as u64);
-    let response = curl_http(url, limit, offset, None, None)?;
+    let response = curl_http(url, limit, offset, None, None, None)?;
     if response.status == Some(404) {
         return Err(BinRepoError::NotFound(redact_url(url)));
     }

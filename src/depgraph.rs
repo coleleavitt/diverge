@@ -167,12 +167,18 @@ pub enum BinaryChangedDeps {
 /// The binary package instances `--usepkg` offers, in population order:
 /// the bintree's dbapi, which `binarytree.populate` fills once and the
 /// depgraph then queries per package (`cp_list`, `match`). Shared between
-/// clones of the params, and indexed by category/package.
+/// clones of the params, and indexed once by category/package and cpv.
 #[derive(Debug, Clone, Default)]
 pub struct BinaryPackages {
-    packages: std::sync::Arc<[BinaryPackageCandidate]>,
+    packages: Arc<[BinaryPackageCandidate]>,
     /// cp -> the positions of its instances in `packages`, ascending.
-    by_cp: std::sync::Arc<BTreeMap<String, Vec<usize>>>,
+    by_cp: Arc<BTreeMap<String, Vec<usize>>>,
+    /// Each cpv, sorted, with the positions of its instances ordered by
+    /// BUILD_TIME (stable, so equal times keep population order:
+    /// dbapi._cmp_cpv, dbapi/__init__.py:58-80).
+    cpvs: Arc<[(String, Vec<usize>)]>,
+    /// Each cp, sorted, with the indexes of its cpvs in `cpvs`.
+    cp_cpvs: Arc<[(String, Vec<usize>)]>,
 }
 
 impl BinaryPackages {
@@ -192,17 +198,19 @@ impl BinaryPackages {
         &self.packages[position]
     }
 
-    /// The instances of one category/package with their positions, in
-    /// population order.
-    pub(crate) fn positions_for_cp<'a>(
-        &'a self,
-        cp: &str,
-    ) -> impl Iterator<Item = (usize, &'a BinaryPackageCandidate)> {
-        self.by_cp
-            .get(cp)
-            .into_iter()
-            .flatten()
-            .map(|position| (*position, &self.packages[*position]))
+    pub(crate) fn cpvs(&self) -> &[(String, Vec<usize>)] {
+        &self.cpvs
+    }
+
+    pub(crate) fn cps_with_cpvs(&self) -> &[(String, Vec<usize>)] {
+        &self.cp_cpvs
+    }
+
+    /// The index of `cp` in [`Self::cps_with_cpvs`].
+    pub(crate) fn cp_ordinal(&self, cp: &str) -> Option<usize> {
+        self.cp_cpvs
+            .binary_search_by(|(other, _)| other.as_str().cmp(cp))
+            .ok()
     }
 
     /// The instances of one category/package, in population order.
@@ -226,11 +234,6 @@ impl BinaryPackages {
         }
     }
 
-    /// The categories/packages with instances, sorted.
-    pub fn cps(&self) -> impl Iterator<Item = &str> {
-        self.by_cp.keys().map(String::as_str)
-    }
-
     /// These instances without the ones `keep` rejects.
     pub fn retain(&mut self, mut keep: impl FnMut(&BinaryPackageCandidate) -> bool) {
         let kept: Vec<usize> = (0..self.len())
@@ -249,15 +252,32 @@ impl BinaryPackages {
 impl From<Vec<BinaryPackageCandidate>> for BinaryPackages {
     fn from(packages: Vec<BinaryPackageCandidate>) -> Self {
         let mut by_cp: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_cpv: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (position, candidate) in packages.iter().enumerate() {
             by_cp
                 .entry(crate::version::split_cpv(&candidate.cpv).0)
                 .or_default()
                 .push(position);
+            by_cpv.entry(&candidate.cpv).or_default().push(position);
         }
+        let mut cp_cpvs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let cpvs: Vec<(String, Vec<usize>)> = by_cpv
+            .into_iter()
+            .enumerate()
+            .map(|(index, (cpv, mut positions))| {
+                positions.sort_by_key(|position| packages[*position].build_time());
+                cp_cpvs
+                    .entry(crate::version::split_cpv(cpv).0)
+                    .or_default()
+                    .push(index);
+                (cpv.to_string(), positions)
+            })
+            .collect();
         Self {
+            by_cp: Arc::new(by_cp),
+            cpvs: cpvs.into(),
+            cp_cpvs: cp_cpvs.into_iter().collect::<Vec<_>>().into(),
             packages: packages.into(),
-            by_cp: std::sync::Arc::new(by_cp),
         }
     }
 }
@@ -18538,10 +18558,13 @@ impl GraphBuilder<'_> {
         let installed_cpvs = self.resolver.vardb.cpv_all();
         if self.resolver.params.dynamic_deps {
             // installed_dependency_metadata reads each installed package's
-            // ebuild (dynamic deps); load those ebuilds' metadata in parallel
-            // first instead of one at a time in the loop below.
+            // ebuild from the portdb (dynamic deps); load those ebuilds'
+            // metadata in parallel first instead of one at a time in the
+            // loop below. The portdb, not `available`: under --usepkg
+            // `available` also holds the binary packages, which would all
+            // be selected here.
             self.resolver
-                .available
+                .portdb
                 .preload(installed_cpvs.iter().map(String::as_str));
         }
         for cpv in installed_cpvs {
