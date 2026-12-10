@@ -441,13 +441,23 @@ type PendingGlobalUpdates = (
 pub(crate) fn apply_package_phase_environment(
     environment: &mut BTreeMap<String, String>,
     package_environments: &Result<BTreeMap<String, BTreeMap<String, String>>, String>,
+    saved_environment: bool,
 ) -> Result<(), String> {
     let package_environments = package_environments.as_ref().map_err(Clone::clone)?;
     let (Some(category), Some(pf)) = (environment.get("CATEGORY"), environment.get("PF")) else {
         return Ok(());
     };
     if let Some(settings) = package_environments.get(&format!("{category}/{pf}")) {
-        environment.extend(settings.clone());
+        // config.environ (config.py:3259-3268) applies the environ_whitelist
+        // filter to configdict["pkg"] like every other layer.
+        environment.extend(
+            settings
+                .iter()
+                .filter(|(name, _)| {
+                    !saved_environment || crate::session_phase_env::environ_whitelisted(name)
+                })
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
     }
     Ok(())
 }
@@ -6386,6 +6396,24 @@ impl Session {
             // reads it.
             if let Some(defined) = metadata.raw("DEFINED_PHASES") {
                 settings.insert("DEFINED_PHASES".to_string(), defined.to_string());
+            }
+            // So are these: setcpv copies them into configdict["pkg"]
+            // (config.py:1859-1878, aux_get's "" for a key the metadata
+            // lacks), and config.environ exports them, environ_filter
+            // dropping only *DEPEND and SRC_URI (config.py:3251,
+            // special_env_vars.py:263-353). ebuild.sh:651-653 unsets all but
+            // KEYWORDS and LICENSE before sourcing the ebuild, so those two
+            // stay exported into the saved environment.
+            for key in [
+                "INHERITED",
+                "IUSE",
+                "REQUIRED_USE",
+                "KEYWORDS",
+                "LICENSE",
+                "PROPERTIES",
+                "RESTRICT",
+            ] {
+                settings.insert(key.to_string(), metadata.aux(key).unwrap_or_default());
             }
             // config.setcpv (config.py:2190-2199): from EAPI 5 on,
             // IUSE_EFFECTIVE is the explicit IUSE plus _calc_iuse_effective's
