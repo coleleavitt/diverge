@@ -10458,7 +10458,21 @@ impl GraphBuilder<'_> {
                 .cpv_all()
                 .iter()
                 .any(|installed| installed == &cpv)
+            // `_want_installed_pkg` returns True under "selective" only after
+            // refusing a package a `force_reinstall` argument yields
+            // (`if arg.force_reinstall: return False`, depgraph.py:7319-7323):
+            // the `@__auto_slot_operator_replace_installed__` set's atoms,
+            // which a slot-operator rebuild backtrack adds as arguments.
+            && self.want_installed_pkg(&cpv)
         {
+            // `_select_package` returned the installed package for the
+            // argument; _resolve adds it to the graph (and
+            // `_select_pkg_highest_available` to `_visible_pkgs`) before any
+            // dependency, like the kept installed arguments below.
+            let root = PackageInstance::installed(cpv.clone());
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
             let node = self.track_package(PackageInstance::installed(cpv.clone()), atom, dep);
             // The installed package stays, but under --deep _add_pkg_deps
             // still traverses its (dynamic) dependencies.
@@ -12343,19 +12357,22 @@ impl GraphBuilder<'_> {
 
     /// `depgraph._dynamic_config._visible_pkgs[root].match_pkgs(atom)`:
     /// `_select_pkg_highest_available` injects every visible package it
-    /// returns. depgraph._resolve selects each argument before any
-    /// dependency, so the argument atom's own selection is always there,
-    /// next to the packages already selected (merges) or kept (installed).
-    /// Each entry is `(cpv, installed)`.
+    /// returns (`cpv_inject(pkg)`, depgraph.py:7285-7288). depgraph._resolve
+    /// selects each argument before any dependency, so what the arguments
+    /// selected (`roots`: an ebuild, or the installed package `_select_package`
+    /// kept) is there, next to the packages already selected (merges) or
+    /// kept (installed). An ebuild no selection returned is not: under
+    /// --noreplace an argument that keeps its installed package injects that
+    /// package, not the best ebuild of another slot. Each entry is
+    /// `(cpv, installed)`.
     fn visible_packages(&self, atom: &Atom) -> Vec<(String, bool)> {
         let mut visible: BTreeSet<(String, bool)> = BTreeSet::new();
-        let argument_selection = self.resolver.select_available_search_for(
-            atom,
-            &BTreeSet::new(),
-            &self.pins,
-            &self.rejected_versions,
-        );
-        for cpv in self.selected.iter().cloned().chain(argument_selection) {
+        let argument_ebuilds = self
+            .roots
+            .iter()
+            .filter(|root| !root.installed)
+            .map(|root| root.cpv.clone());
+        for cpv in self.selected.iter().cloned().chain(argument_ebuilds) {
             if self
                 .resolver
                 .package_matches_with_own_use(atom, &cpv, false)
@@ -16009,6 +16026,13 @@ impl GraphBuilder<'_> {
         {
             return self.complete_want_installed(cpv);
         }
+        self.want_installed_pkg(cpv)
+    }
+
+    /// `depgraph._want_installed_pkg(pkg)` (depgraph.py:7308-7330) for the
+    /// installed package `cpv`, with this pass's `_greedy_slots` atoms and
+    /// `_visible_pkgs` (see [`Resolver::want_installed_pkg`]).
+    fn want_installed_pkg(&self, cpv: &str) -> bool {
         let visible = |atom: &Atom| self.visible_packages(atom);
         self.resolver
             .want_installed_pkg(cpv, &self.greedy_argument_atoms, &visible)
