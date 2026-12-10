@@ -84,9 +84,118 @@ fn catsplit(text: &str) -> Vec<&str> {
     }
 }
 
-/// `localized_size` under the C locale: KiB rounded up, no grouping.
+/// `localized_size` (portage/localization.py:39-53): KiB rounded up,
+/// formatted with `locale.format_string("%d", num_kib, grouping=True)`
+/// under the locale emerge_main sets from the environment
+/// (`locale.setlocale(locale.LC_ALL, "")`, _emerge/main.py:1247-1251).
 pub(crate) fn localized_size(bytes: u64) -> String {
-    format!("{} KiB", bytes.div_ceil(1024))
+    let (thousands_sep, grouping) = numeric_locale();
+    format!(
+        "{} KiB",
+        group_digits(&bytes.div_ceil(1024).to_string(), thousands_sep, grouping)
+    )
+}
+
+/// Python's `locale._group` (Lib/locale.py): split `digits` from the right
+/// into the intervals `_grouping_intervals` yields from `grouping` (a 0
+/// repeats the previous interval, CHAR_MAX ends the grouping) and join them
+/// with `thousands_sep`. An empty grouping (the C locale) groups nothing.
+fn group_digits(digits: &str, thousands_sep: &str, grouping: &[u8]) -> String {
+    // _localemodule.c copy_grouping: the C string's bytes up to and
+    // including its terminator (CHAR_MAX or the NUL); none for "".
+    let mut python_grouping: Vec<u8> = Vec::new();
+    if !grouping.is_empty() {
+        match grouping.iter().position(|&byte| byte == 127) {
+            Some(end) => python_grouping.extend(&grouping[..=end]),
+            None => python_grouping.extend(grouping.iter().copied().chain([0])),
+        }
+    }
+    // _grouping_intervals: CHAR_MAX stops, 0 repeats the last interval.
+    let mut intervals = Vec::new();
+    let mut repeat = None;
+    for &interval in &python_grouping {
+        match interval {
+            127 => break,
+            0 => {
+                repeat = intervals.last().copied();
+                break;
+            }
+            interval => intervals.push(usize::from(interval)),
+        }
+    }
+    let mut rest = digits;
+    let mut groups = Vec::new();
+    for interval in intervals.into_iter().chain(std::iter::repeat_n(
+        repeat.unwrap_or(0),
+        if repeat.is_some() { digits.len() } else { 0 },
+    )) {
+        if rest.is_empty() {
+            break;
+        }
+        let split = rest.len().saturating_sub(interval);
+        groups.push(&rest[split..]);
+        rest = &rest[..split];
+    }
+    if !rest.is_empty() {
+        groups.push(rest);
+    }
+    groups.reverse();
+    groups.join(thousands_sep)
+}
+
+/// The environment's LC_NUMERIC thousands separator and grouping
+/// (`localeconv()` after `setlocale(LC_NUMERIC, "")`), read once; the
+/// process's own locale is put back to "C" afterwards.
+fn numeric_locale() -> (&'static str, &'static [u8]) {
+    static NUMERIC: std::sync::OnceLock<(String, Vec<u8>)> = std::sync::OnceLock::new();
+    let (sep, grouping) = NUMERIC.get_or_init(read_numeric_locale);
+    (sep, grouping)
+}
+
+#[cfg(unix)]
+fn read_numeric_locale() -> (String, Vec<u8>) {
+    use std::ffi::{CStr, c_char, c_int};
+    // The leading fields of `struct lconv` (locale.h).
+    #[repr(C)]
+    struct Lconv {
+        decimal_point: *const c_char,
+        thousands_sep: *const c_char,
+        grouping: *const c_char,
+    }
+    unsafe extern "C" {
+        fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
+        fn localeconv() -> *const Lconv;
+    }
+    #[cfg(target_os = "linux")]
+    const LC_NUMERIC: c_int = 1;
+    #[cfg(not(target_os = "linux"))]
+    const LC_NUMERIC: c_int = 4;
+    // SAFETY: setlocale and localeconv get valid NUL-terminated strings;
+    // the strings localeconv points to are copied before the second
+    // setlocale call invalidates them.
+    unsafe {
+        if setlocale(LC_NUMERIC, c"".as_ptr()).is_null() {
+            return (String::new(), Vec::new());
+        }
+        let conv = localeconv();
+        let numeric = if conv.is_null() {
+            (String::new(), Vec::new())
+        } else {
+            (
+                CStr::from_ptr((*conv).thousands_sep)
+                    .to_string_lossy()
+                    .into_owned(),
+                CStr::from_ptr((*conv).grouping).to_bytes().to_vec(),
+            )
+        };
+        setlocale(LC_NUMERIC, c"C".as_ptr());
+        numeric
+    }
+}
+
+#[cfg(not(unix))]
+fn read_numeric_locale() -> (String, Vec<u8>) {
+    (String::new(), Vec::new())
 }
 
 /// `search.getVersion(cpv, VERSION_RELEASE)`: the version with its
@@ -649,5 +758,29 @@ mod tests {
             uri_map_distfiles("c/p-1", "http://h/", "8", &use_flags),
             Err("getFetchMap(): 'c/p-1' SRC_URI has no file name: 'http://h/'".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod localized_size_tests {
+    use super::group_digits;
+
+    // Python's locale._group / _grouping_intervals, as
+    // locale.format_string("%d", n, grouping=True) applies them for
+    // localized_size (portage/localization.py:39-53).
+    #[test]
+    fn digits_are_grouped_as_python_groups_them() {
+        // The C locale: grouping "" (no grouping).
+        assert_eq!(group_digits("1152", "", b""), "1152");
+        // en_US (glibc): "\x03" -> [3, 0], 3 repeated.
+        assert_eq!(group_digits("1234567", ",", b"\x03"), "1,234,567");
+        // "\x03\x03" -> [3, 3, 0].
+        assert_eq!(group_digits("1152", ",", b"\x03\x03"), "1,152");
+        assert_eq!(group_digits("1234567", ",", b"\x03\x03"), "1,234,567");
+        assert_eq!(group_digits("56", ",", b"\x03\x03"), "56");
+        // hi_IN: "\x03\x02" -> [3, 2, 0].
+        assert_eq!(group_digits("1234567", ",", b"\x03\x02"), "12,34,567");
+        // CHAR_MAX ends the grouping.
+        assert_eq!(group_digits("1234567", ".", b"\x03\x7f"), "1234.567");
     }
 }
