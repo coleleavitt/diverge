@@ -318,6 +318,67 @@ impl Session {
         }
     }
 
+    /// `_unmerge_display`'s `syslist` and `sys_virt_map` (unmerge.py:75-101):
+    /// for each atom of `sets["system"].getAtoms()` (a set of Atom, a str
+    /// subclass, iterated in str-hash set order), every non-blocker atom
+    /// `expand_new_virt(vartree.dbapi, x)` yields goes to realsyslist, and
+    /// one whose cp differs from x's maps to x's cp (a later atom's entry
+    /// replaces an earlier one, dict assignment). Then each realsyslist cp
+    /// joins syslist, except an old-style virtual (`virtual/` and a key of
+    /// settings.getvirtuals()), which contributes its providers only when
+    /// exactly one of them is installed (`vartree.dbapi.match(provider)`).
+    pub(crate) fn unmerge_syslist(&self) -> (Vec<String>, BTreeMap<String, String>) {
+        let mut syslist = Vec::new();
+        let mut sys_virt_map = BTreeMap::new();
+        let Some(profile) = self.profile.as_ref() else {
+            return (syslist, sys_virt_map);
+        };
+        let mut realsyslist = Vec::new();
+        for text in crate::pyset::str_set_order(&profile.system_set) {
+            let Ok(x) = crate::atom::Atom::parse(&text) else {
+                continue;
+            };
+            for atom in crate::depgraph::expand_new_virt(&self.installed, &text) {
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                if atom.cp() != x.cp() {
+                    sys_virt_map.insert(atom.cp(), x.cp());
+                }
+                realsyslist.push(atom);
+            }
+        }
+        let virtuals = if realsyslist.iter().any(|atom| atom.category == "virtual") {
+            self.profile_dir_virtuals()
+        } else {
+            Vec::new()
+        };
+        for atom in realsyslist {
+            let mycp = atom.cp();
+            let providers = mycp
+                .starts_with("virtual/")
+                .then(|| virtuals.iter().find(|(key, _)| *key == mycp))
+                .flatten();
+            match providers {
+                Some((_, providers)) => {
+                    let installed: Vec<&String> = providers
+                        .iter()
+                        .filter(|provider| {
+                            self.installed
+                                .match_str(provider)
+                                .is_ok_and(|matched| !matched.is_empty())
+                        })
+                        .collect();
+                    if let [provider] = installed.as_slice() {
+                        syslist.push((*provider).clone());
+                    }
+                }
+                None => syslist.push(mycp),
+            }
+        }
+        (syslist, sys_virt_map)
+    }
+
     /// The preview `unmerge` prints for depclean's ordered cleanlist
     /// (`unmerge(root_config, myopts, "unmerge", cleanlist, ...)`):
     /// `entries` holds one pkgmap entry per argument, each with the cpvs it
@@ -379,10 +440,16 @@ impl Session {
     /// - "All selected packages:" joins `all_selected`, then the
     ///   'Selected'/'Protected' legend.
     ///
-    /// Not ported here: the "is part of your system profile" warning
-    /// (:501-521, which needs expand_new_virt over the @system atoms) and
-    /// the "still listed in the following package sets" note (:331-447),
-    /// which only checks sets nested in the world_sets file.
+    /// - an entry whose cp is in [`Self::unmerge_syslist`] and that has
+    ///   nothing protected or omitted gets the "!!! '<cp>' is part of your
+    ///   system profile." warning on stderr before its cp line
+    ///   (writemsg_level at level WARNING, noiselevel -1, so under --quiet
+    ///   too; :501-521), with " (<virtual>)" when a new-style virtual of
+    ///   the @system set expanded to that cp.
+    ///
+    /// Not ported here: the "still listed in the following package sets"
+    /// note (:331-447), which only checks sets nested in the world_sets
+    /// file.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn unmerge_display(
         &self,
@@ -479,6 +546,7 @@ impl Session {
                 .map(str::to_string)
                 .unwrap_or(version)
         };
+        let (syslist, sys_virt_map) = self.unmerge_syslist();
         let mut unmerge_order: Vec<String> = Vec::new();
         for entry in &pkgmap {
             if entry.selected.is_empty() {
@@ -508,6 +576,17 @@ impl Session {
                 })
                 .collect();
             omitted.sort_by(|left, right| crate::version::cpv_cmp(left, right));
+            // unmerge.py:501-521.
+            if protected.is_empty() && omitted.is_empty() && syslist.contains(&cp) {
+                let cp_info = match sys_virt_map.get(&cp) {
+                    Some(virt_cp) => format!("'{cp}' ({virt_cp})"),
+                    None => format!("'{cp}'"),
+                };
+                err.push_str(&format!(
+                    "\n\n!!! {cp_info} is part of your system profile.\n"
+                ));
+                err.push_str("!!! Unmerging it may be damaging to your system.\n\n");
+            }
             if quiet {
                 out.push_str(&format!("{cp}: "));
             } else {

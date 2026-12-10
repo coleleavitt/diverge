@@ -1,0 +1,54 @@
+[
+  {
+    "thread": "T594",
+    "root_cause": "For -pC (and every _unmerge_display caller) on a package whose cp is in the @system set, directly or through a new-style virtual, with nothing protected or omitted, emerge writes \"!!! '<cp>' [(virtual)] is part of your system profile. / Unmerging it may be damaging\" to stderr (unmerge.py:501-521), but the port's unmerge_display left that branch unported, so its stderr was shorter.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/foo-1": {}
+      },
+      "installed": {
+        "app-misc/foo-1": {}
+      },
+      "world": [],
+      "profile": {
+        "packages": [
+          "*app-misc/foo"
+        ]
+      },
+      "args": [
+        "-pC",
+        "app-misc/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T594",
+    "root_cause": "For -pC (and every _unmerge_display caller) on a package whose cp is in the @system set, directly or through a new-style virtual, with nothing protected or omitted, emerge writes \"!!! '<cp>' [(virtual)] is part of your system profile. / Unmerging it may be damaging\" to stderr (unmerge.py:501-521), but the port's unmerge_display left that branch unported, so its stderr was shorter.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/foo-1": {},
+        "virtual/bar-1": {
+          "RDEPEND": "app-misc/foo"
+        }
+      },
+      "installed": {
+        "app-misc/foo-1": {},
+        "virtual/bar-1": {
+          "RDEPEND": "app-misc/foo"
+        }
+      },
+      "world": [],
+      "profile": {
+        "packages": [
+          "*virtual/bar"
+        ]
+      },
+      "args": [
+        "-pC",
+        "=app-misc/foo-1"
+      ]
+    }
+  }
+]

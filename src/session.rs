@@ -14448,7 +14448,7 @@ impl Session {
     /// each list reversed (:111-113). The vartree adds none
     /// (`vartree.get_all_provides()` returns `{}`, vartree.py:1804-1805),
     /// so `_compile_virtuals` returns these lists unchanged.
-    fn profile_dir_virtuals(&self) -> Vec<(String, Vec<String>)> {
+    pub(crate) fn profile_dir_virtuals(&self) -> Vec<(String, Vec<String>)> {
         let Ok(mut profiles) = profile_paths(&self.config_root) else {
             return Vec::new();
         };
