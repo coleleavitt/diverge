@@ -2956,8 +2956,13 @@ impl Session {
     ) -> Result<Vec<crate::depgraph::BinaryPackageCandidate>, SessionError> {
         let include_remote = request.options.getbinpkg.is_yes();
         let signature = self.binary_signature_policy();
-        let mut candidates =
-            crate::session_binpkg::binary_candidates(self, include_remote, signature)?.packages;
+        let mut candidates = crate::session_binpkg::binary_candidates(
+            self,
+            include_remote,
+            signature,
+            request.options.pretend,
+        )?
+        .packages;
         if request.options.nobindeps {
             let requested = self
                 .requested_cps(request)
@@ -7171,6 +7176,7 @@ impl Session {
             self,
             request.options.getbinpkg.is_yes(),
             self.binary_signature_policy(),
+            request.options.pretend,
         )
         .map(|populated| populated.warnings)
         .unwrap_or_default()

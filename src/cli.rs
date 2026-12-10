@@ -2411,6 +2411,16 @@ impl EmergeRequest {
     /// before it acts, in its order: an unsupported `--pkg-format`
     /// (emerge_main answers --help, --moo and --status before run_action),
     /// then [`Self::argument_checks`].
+    /// run_action's FEATURES=getbinpkg branch (actions.py:3981-3983): it
+    /// sets --getbinpkg unless the command line gave --getbinpkg=n, and
+    /// --getbinpkg sets --usepkg (:3991-3992).
+    pub fn apply_getbinpkg_feature(&mut self) {
+        if self.options.getbinpkg != YesNo::No {
+            self.options.getbinpkg = YesNo::Yes;
+            self.options.usepkg = true;
+        }
+    }
+
     pub fn run_action_checks(&self) -> Result<(), CliError> {
         // parse_opts stores an argument option only when its value is
         // non-empty, so `--pkg-format=` leaves it unset.

@@ -1636,11 +1636,31 @@ fn parse_bool(value: &str) -> bool {
     value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
 }
 
+/// `_populate_remote_repo`'s pkgindex_file (bintree.py:1470-1484):
+/// `${EROOT}/var/cache/edb/binhost/<hostname>/<url path>/Packages`, with
+/// `urlparse`'s hostname (userinfo and port dropped, lowercased). Empty,
+/// `.` and `..` path components are left out so the cache stays below its
+/// directory.
 fn index_cache_path(eroot: &Path, uri: &str) -> PathBuf {
-    eroot
-        .join("var/cache/edb/binhost")
-        .join(crate::manifest::checksum_str(uri.as_bytes(), "MD5").unwrap())
-        .join("Packages")
+    let (host, path) = match uri.split_once("://") {
+        Some((_, rest)) => rest.split_at(rest.find('/').unwrap_or(rest.len())),
+        None => ("", uri),
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed
+            .split_once(']')
+            .map_or(bracketed, |(host, _)| host),
+        None => host.split_once(':').map_or(host, |(host, _)| host),
+    };
+    let mut cache = eroot.join("var/cache/edb/binhost");
+    for component in std::iter::once(host.to_ascii_lowercase())
+        .chain(path.split('/').map(str::to_string))
+        .filter(|component| !matches!(component.as_str(), "" | "." | ".."))
+    {
+        cache.push(component);
+    }
+    cache.join("Packages")
 }
 
 fn configured_fetch_command(uri: &str, variables: &HashMap<String, String>) -> Option<String> {
@@ -1718,6 +1738,73 @@ fn parse_transfer_command(
 }
 
 fn load_index(repo: &BinRepo, refresh: IndexRefresh) -> Result<PackagesIndex, BinRepoError> {
+    load_index_with_source(repo, refresh).map(|(index, _)| index)
+}
+
+/// Where [`load_index_with_source`] took an index from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexSource {
+    /// `UseCachedCopyOfRemoteIndex(desc)` (bintree.py:1510-1525, 1603): the
+    /// cached copy, for the reason `desc` names ("frozen", "" without a
+    /// refresh, "within TTL", "up-to-date").
+    Cached(&'static str),
+    /// The binhost was asked; the index is its answer or, when the cached
+    /// copy is not older, the cached copy (bintree.py:1728-1732).
+    Fetched,
+}
+
+/// What bintree.populate read from one binhost (`_populate_remote_repo`):
+/// its index, unless it could not be read, and what it wrote while
+/// reading it.
+#[derive(Debug, Clone, Default)]
+pub struct PopulatedRemoteIndex {
+    pub index: Option<PackagesIndex>,
+    pub messages: String,
+}
+
+/// `_populate_remote_repo` with `getbinpkg_refresh=True`, as run_action
+/// populates the bintree (actions.py:4024-4028): the index from the cache
+/// or the binhost, and the messages it writes. A failed read
+/// (bintree.py:1775-1794) reports the error and, under --pretend, keeps the
+/// cached copy. `extra_info` of an up-to-date cache under --verbose (the
+/// local and remote times, :1593-1601) is not written.
+pub fn populate_remote_index(repo: &BinRepo, pretend: bool) -> PopulatedRemoteIndex {
+    match load_index_with_source(repo, IndexRefresh::IfExpired) {
+        Ok((index, source)) => PopulatedRemoteIndex {
+            index: Some(index),
+            messages: match source {
+                IndexSource::Cached(desc) => format!(
+                    "[{}] Local copy of remote index is {desc} and will be used.\n",
+                    repo.name
+                ),
+                IndexSource::Fetched => String::new(),
+            },
+        },
+        Err(err) => {
+            let mut messages = format!(
+                "\n\n!!! [{name}] Error fetching binhost package info from '{uri}'\n\
+                 !!! [{name}] {err}\n\n",
+                name = repo.name,
+                uri = redact_url(&repo.sync_uri),
+            );
+            let index = if pretend {
+                messages.push_str(&format!(
+                    "[{}] Local copy of unavailable remote index will be used due to --pretend\n",
+                    repo.name
+                ));
+                load_cached_index(&repo.index_cache).ok().flatten()
+            } else {
+                None
+            };
+            PopulatedRemoteIndex { index, messages }
+        }
+    }
+}
+
+fn load_index_with_source(
+    repo: &BinRepo,
+    refresh: IndexRefresh,
+) -> Result<(PackagesIndex, IndexSource), BinRepoError> {
     let cached = load_cached_index(&repo.index_cache)?;
     // _populate_remote_repo: a frozen repository, or no refresh, uses the
     // cached copy only when it has a TIMESTAMP (`if local_timestamp and
@@ -1728,13 +1815,25 @@ fn load_index(repo: &BinRepo, refresh: IndexRefresh) -> Result<PackagesIndex, Bi
             .as_ref()
             .filter(|index| index.header.contains_key("TIMESTAMP"))
     {
-        return Ok(cached.clone());
+        let desc = if repo.frozen { "frozen" } else { "" };
+        return Ok((cached.clone(), IndexSource::Cached(desc)));
     }
     if refresh == IndexRefresh::IfExpired
         && let Some(cached) = cached.as_ref().filter(|index| index_cache_fresh(index))
     {
-        return Ok(cached.clone());
+        return Ok((cached.clone(), IndexSource::Cached("within TTL")));
     }
+    fetch_index(repo, cached)
+}
+
+/// The binhost part of [`load_index_with_source`]: Packages.gz, else
+/// Packages, conditional on the cached copy.
+fn fetch_index(
+    repo: &BinRepo,
+    cached: Option<PackagesIndex>,
+) -> Result<(PackagesIndex, IndexSource), BinRepoError> {
+    let up_to_date = |index| (index, IndexSource::Cached("up-to-date"));
+    let fetched = |index| (index, IndexSource::Fetched);
 
     let conditional_cache = cached.as_ref().map(|_| repo.index_cache.as_path());
     let cached_validators = cached
@@ -1760,7 +1859,8 @@ fn load_index(repo: &BinRepo, refresh: IndexRefresh) -> Result<PackagesIndex, Bi
                 &resource,
                 validators,
                 cached_validators.as_ref(),
-            );
+            )
+            .map(up_to_date);
         }
         Ok(IndexRead::Modified {
             bytes,
@@ -1789,7 +1889,8 @@ fn load_index(repo: &BinRepo, refresh: IndexRefresh) -> Result<PackagesIndex, Bi
                         &resource,
                         validators,
                         cached_validators.as_ref(),
-                    );
+                    )
+                    .map(up_to_date);
                 }
                 IndexRead::Modified {
                     bytes,
@@ -1806,25 +1907,50 @@ fn load_index(repo: &BinRepo, refresh: IndexRefresh) -> Result<PackagesIndex, Bi
         let cached_timestamp = cached.cache_metadata()?.timestamp;
         let remote_timestamp = index.cache_metadata()?.timestamp;
         if cached_timestamp > remote_timestamp {
-            return Ok(cached);
+            return Ok(fetched(cached));
         }
         if cached_timestamp == remote_timestamp {
             if let Some((resource, validators)) = validator_update {
-                return refresh_revalidated_cache(repo, cached, &resource, &validators);
+                return refresh_revalidated_cache(repo, cached, &resource, &validators)
+                    .map(fetched);
             }
-            return Ok(cached);
+            return Ok(fetched(cached));
         }
     }
     index
         .header
         .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
-    write_atomic(&repo.index_cache, render_index(&index)?.as_bytes())?;
     let timestamp = index.cache_metadata()?.timestamp;
-    set_modified_time(&repo.index_cache, timestamp)?;
-    if let Some((resource, validators)) = validator_update {
-        persist_http_validators(repo, &resource, timestamp, &validators)?;
+    let rendered = render_index(&index)?;
+    tolerate_unwritable_cache(repo, || {
+        write_atomic(&repo.index_cache, rendered.as_bytes())?;
+        set_modified_time(&repo.index_cache, timestamp)?;
+        if let Some((resource, validators)) = validator_update {
+            persist_http_validators(repo, &resource, timestamp, &validators)?;
+        }
+        Ok(())
+    })?;
+    Ok(fetched(index))
+}
+
+/// The cache write of `_populate_remote_repo` (bintree.py:1799-1808): a
+/// failure is an error only when the user may write the cache directory;
+/// otherwise the user just cannot cache the index ("but that's alright").
+fn tolerate_unwritable_cache(
+    repo: &BinRepo,
+    write: impl FnOnce() -> Result<(), BinRepoError>,
+) -> Result<(), BinRepoError> {
+    match write() {
+        Err(err)
+            if repo
+                .index_cache
+                .parent()
+                .is_none_or(crate::util::writable_by_this_process) =>
+        {
+            Err(err)
+        }
+        _ => Ok(()),
     }
-    Ok(index)
 }
 
 enum IndexRead {
@@ -1954,18 +2080,20 @@ fn refresh_not_modified_cache(
     cached_validators: Option<&CachedHttpValidators>,
 ) -> Result<PackagesIndex, BinRepoError> {
     let timestamp = cached.cache_metadata()?.timestamp;
-    cached
-        .header
-        .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
-    write_atomic(&repo.index_cache, render_index(&cached)?.as_bytes())?;
-    set_modified_time(&repo.index_cache, timestamp)?;
-
     let mut validators = cached_validators
         .filter(|cached| cached.resource == resource && cached.index_timestamp == timestamp)
         .map(|cached| cached.validators.clone())
         .unwrap_or_default();
     validators.merge(response_validators);
-    persist_http_validators(repo, resource, timestamp, &validators)?;
+    cached
+        .header
+        .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
+    let rendered = render_index(&cached)?;
+    tolerate_unwritable_cache(repo, || {
+        write_atomic(&repo.index_cache, rendered.as_bytes())?;
+        set_modified_time(&repo.index_cache, timestamp)?;
+        persist_http_validators(repo, resource, timestamp, &validators)
+    })?;
     Ok(cached)
 }
 
@@ -1979,9 +2107,12 @@ fn refresh_revalidated_cache(
     cached
         .header
         .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
-    write_atomic(&repo.index_cache, render_index(&cached)?.as_bytes())?;
-    set_modified_time(&repo.index_cache, timestamp)?;
-    persist_http_validators(repo, resource, timestamp, validators)?;
+    let rendered = render_index(&cached)?;
+    tolerate_unwritable_cache(repo, || {
+        write_atomic(&repo.index_cache, rendered.as_bytes())?;
+        set_modified_time(&repo.index_cache, timestamp)?;
+        persist_http_validators(repo, resource, timestamp, validators)
+    })?;
     Ok(cached)
 }
 
