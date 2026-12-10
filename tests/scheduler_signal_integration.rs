@@ -71,6 +71,7 @@ impl PhaseSpawner for WaitingSpawner {
         };
         fs::write(&self.exit_status, rendered).expect("record package worker status");
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: status.success(),
             message: None,

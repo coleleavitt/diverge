@@ -74,6 +74,7 @@ impl PhaseSpawner for BadCompileFails {
         let pf = env.get("PF").map(String::as_str).unwrap_or_default();
         let success = !(pf == "bad-1" && phase == Phase::SrcCompile);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: (!success).then(|| "bad compile failed".to_string()),

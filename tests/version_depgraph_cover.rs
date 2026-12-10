@@ -90,6 +90,7 @@ fn scheduler_merge_phase_failure_recorded() {
     impl PhaseSpawner for FailMerge {
         fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: phase != Phase::PkgPreinst,
                 message: if phase == Phase::PkgPreinst {

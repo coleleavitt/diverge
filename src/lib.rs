@@ -133,6 +133,7 @@ where
     S: Into<String>,
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
+    search::set_locale_from_environment();
     // emerge_main's first, silent parse_opts pass: only the options that
     // locate the config matter here. The search-term and target checks belong
     // to run_action/action_search, after the second pass below.

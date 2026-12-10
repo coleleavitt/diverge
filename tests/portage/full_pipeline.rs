@@ -24,6 +24,7 @@ impl PhaseSpawner for OkSpawner {
         self.ran
             .push((env.get("PF").cloned().unwrap_or_default(), phase));
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

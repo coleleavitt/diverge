@@ -68,6 +68,7 @@ impl PhaseSpawner for UncooperativeSpawner {
             self.0.changed.notify_all();
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -94,6 +95,7 @@ impl PhaseSpawner for CancellationSpawner {
             }
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -126,6 +128,7 @@ impl PhaseSpawner for GatedSpawner {
             }
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

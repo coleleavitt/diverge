@@ -32,6 +32,7 @@ impl PhaseSpawner for RecordingSpawner {
         self.runs.push((phase, env.clone()));
         let success = self.fail_at != Some(phase);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: None,

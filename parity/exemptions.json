@@ -28,5 +28,27 @@
     ],
     "reason": "emerge --version prints `Portage <portage.VERSION> (python <sys.version_info>, <profile>, <gcc-config>, <libc>, <uname -r> <uname -m>)`. In this repro that is 'Portage 3.0.79.dev6+g8b4aa64b8 (python 3.13.14-final-0, default/linux/x86/test_profile, gcc-15, unavailable, 7.3.0-rc7-... x86_64)'. Diverge prints 'diverge 0.1.0 (emerge-compatible)'. The first two fields describe the legacy implementation itself: the setuptools-scm dev version of the Portage checkout, including its git hash, and the version of the Python interpreter that runs it. Diverge is not Portage and does not run on Python. To match those bytes it would have to hardcode a fake Portage git describe string and a Python version. That is a name/version shortcut. It would also break the next time the reference checkout or the interpreter changes. The banner identifies the program, so this difference is deliberate. The other fields (profile, gcc, libc, kernel) could be emulated, but the line still can't match while its first fields name a different program. The same header starts --info output (fingerprint 009f0f05cc, same shape), so it should be covered by the same decision.",
     "approved_by": "auto-approve (--auto-approve); stratum narrowed by engineer"
+  },
+  {
+    "thread": "bug-612488",
+    "family": "stdout / stdout / port_longer",
+    "stratum": [
+      "kind_emerge",
+      "cli_slot_operator"
+    ],
+    "reason": "Portage bugs 612488 and 907849 (open, reproduced on 3.0.83): when a sub-slot rebuild is in the graph and an argument atom carries a slot operator (a CLI atom such as app-misc/P:0=, bug 612488, or an atom of a user set such as @balsa = app-misc/P:=, bug 907849), display_problems() calls _compute_abi_rebuild_info (research/portage/lib/_emerge/depgraph.py:11288-11290), which walks _slot_operator_deps and reads dep.parent.installed (depgraph.py:1076); for an argument dependency the parent is an AtomArg/SetArg, which has no 'installed' attribute, so emerge prints the merge list, then 'AttributeError: 'AtomArg' object has no attribute 'installed'' with a traceback on stderr and exits 1. Unchanged on gentoo/master (depgraph.py:1099). Repro (emerge case): installed dev-libs/L-1 SLOT 0/1, app-misc/P-1 SLOT 0/1 RDEPEND dev-libs/L:0/1=, app-misc/Q-1 RDEPEND app-misc/P:0/1=; ebuilds L-2 SLOT 0/2, P-2 SLOT 0/2 RDEPEND dev-libs/L:=; args -p -1 dev-libs/L app-misc/P:0=. diverge prints the same merge list followed by 'The following packages are causing rebuilds:' and exits 0. Copying a Python AttributeError traceback is not parity worth having: this difference is deliberate. Stratum: cli_slot_operator marks a case whose argument or user-set atom has a slot operator; theseus/scenario/cases.py does not emit it yet, so the record applies once a generator does.",
+    "approved_by": "engineer (bug-parity), on the lead's instruction"
+  },
+  {
+    "thread": "bug-753149",
+    "family": "stdout / stdout / port_longer",
+    "stratum": [
+      "kind_binpkg",
+      "opt_K",
+      "opt_ignore_soname_deps",
+      "opt_rebuild_if_new_ver"
+    ],
+    "reason": "Portage bug 753149 (open, reproduced on 3.0.83): with --usepkgonly (-K), --ignore-soname-deps=n and --rebuild-if-new-ver, _resolve calls self._rebuild.trigger_rebuilds() (research/portage/lib/_emerge/depgraph.py:5707 -> :574), and _trigger_rebuild calls bintree.get_pkgindex_uri(parent.cpv) (depgraph.py:504) on the root's 'bintree', which is a DummyTree there, so emerge dies with 'AttributeError: 'DummyTree' object has no attribute 'get_pkgindex_uri'' (traceback on stderr, exit 1) after printing only the header. Still on gentoo/master (depgraph.py:518). Repro (emerge case): installed dev-libs/L-1 and app-misc/P-1 (DEPEND/RDEPEND dev-libs/L), binpkgs L-2 and P-1, world app-misc/P, args -pK --ignore-soname-deps=n --rebuild-if-new-ver -uD @world. diverge resolves and prints a merge list instead of crashing; copying the traceback is not parity worth having, so this difference is deliberate.",
+    "approved_by": "engineer (bug-parity), on the lead's instruction"
   }
 ]

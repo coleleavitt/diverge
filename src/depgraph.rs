@@ -6740,23 +6740,29 @@ impl<'a> Resolver<'a> {
             .into_iter()
             .filter(|installed| package_slot_key(self.installed, installed) == selected_slot)
             .collect();
-        if policy.if_unbuilt && !metadata.is_binary() {
-            return true;
-        }
-        if policy.if_new_revision && !installed_in_slot.iter().any(|installed| installed == cpv) {
-            return true;
-        }
-        if policy.if_new_version {
-            let (_, selected_version) = crate::version::split_cpv(cpv);
-            if selected_version.is_some_and(|selected| {
-                let selected = version_without_revision(&selected);
-                !installed_in_slot.iter().any(|installed| {
-                    crate::version::split_cpv(installed)
-                        .1
-                        .is_some_and(|version| version_without_revision(&version) == selected)
-                })
-            }) {
+        // _rebuild_config._needs_rebuild (depgraph.py:445-447): "if
+        // dep_pkg.built or dep_root_slot in self.orig_rebuild_list: return
+        // False", so a binary package is no reason to rebuild its parents.
+        if !metadata.is_binary() {
+            if policy.if_unbuilt {
                 return true;
+            }
+            if policy.if_new_revision && !installed_in_slot.iter().any(|installed| installed == cpv)
+            {
+                return true;
+            }
+            if policy.if_new_version {
+                let (_, selected_version) = crate::version::split_cpv(cpv);
+                if selected_version.is_some_and(|selected| {
+                    let selected = version_without_revision(&selected);
+                    !installed_in_slot.iter().any(|installed| {
+                        crate::version::split_cpv(installed)
+                            .1
+                            .is_some_and(|version| version_without_revision(&version) == selected)
+                    })
+                }) {
+                    return true;
+                }
             }
         }
         if policy.if_new_slot {
@@ -9884,7 +9890,7 @@ pub(crate) fn eapi_supports_iuse_effective(eapi: &str) -> bool {
     )
 }
 
-fn matching_rules<'a>(
+pub(crate) fn matching_rules<'a>(
     rules: &'a [PackageRule],
     cpv: &str,
     metadata: &crate::dbapi::PackageMetadata,

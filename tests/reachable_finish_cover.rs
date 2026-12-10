@@ -21,6 +21,7 @@ fn run_merge_phases_runs_preinst_postinst() {
         fn run_phase(&mut self, phase: Phase, _e: &BTreeMap<String, String>) -> PhaseOutcome {
             self.ran.push(phase);
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: true,
                 message: None,

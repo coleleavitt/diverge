@@ -163,6 +163,7 @@ struct SuccessfulSpawner;
 impl PhaseSpawner for SuccessfulSpawner {
     fn run_phase(&mut self, phase: Phase, _environment: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -733,6 +734,7 @@ fn session_populates_build_identity_and_owns_standard_build_directories() {
         ) -> PhaseOutcome {
             self.environments.push(environment.clone());
             PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: true,
                 message: None,

@@ -21,6 +21,7 @@ impl PhaseSpawner for RecordingSpawner {
             ));
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
