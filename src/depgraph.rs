@@ -3258,6 +3258,16 @@ impl Committed<'_> {
 /// `|| ( )` groups.
 type DependencyParts = (Vec<DependencyAtom>, Vec<StringDisjunctions>);
 
+/// Which USE an ebuild is matched with: its own configured USE
+/// (`atom.match(pkg)`, `pkg.use.enabled`), or that USE with the autounmask
+/// USE changes recorded for it (`pkg.with_use(self._pkg_use_enabled(pkg))`,
+/// depgraph.py:7697-7716). A built package always has its own USE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageUse {
+    Own,
+    Enabled,
+}
+
 /// The `|| ( )` groups of one dependency string, as `dependency_parts`
 /// collects them.
 #[derive(Debug, Clone)]
@@ -6323,6 +6333,31 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         installed: bool,
     ) -> bool {
+        self.parent_atom_matches_using(entry, cpv, installed, PackageUse::Own)
+    }
+
+    /// `atom.match(pkg.with_use(self._pkg_use_enabled(pkg)))` for a
+    /// `_parent_atoms` entry: like [`Self::parent_atom_matches`], but an
+    /// ebuild's USE includes the autounmask USE changes recorded for it
+    /// (`_pkg_use_enabled`, depgraph.py:7697-7716; a built package keeps its
+    /// own USE, :7707-7708). `_solve_non_slot_operator_slot_conflicts`
+    /// matches the conflict packages this way (depgraph.py:1931).
+    pub(crate) fn parent_atom_matches_enabled(
+        &self,
+        entry: &crate::slot_conflict::ParentAtom,
+        cpv: &str,
+        installed: bool,
+    ) -> bool {
+        self.parent_atom_matches_using(entry, cpv, installed, PackageUse::Enabled)
+    }
+
+    fn parent_atom_matches_using(
+        &self,
+        entry: &crate::slot_conflict::ParentAtom,
+        cpv: &str,
+        installed: bool,
+        package_use: PackageUse,
+    ) -> bool {
         // An installed graph package is a vardb (FakeVartree) package, which
         // runtime_pkg_mask does not remove (`vardb`).
         let db = if installed {
@@ -6344,7 +6379,7 @@ impl<'a> Resolver<'a> {
             self.params.valid_iuse_flags(metadata)
         };
         required.iter().all(|flag| valid.contains(flag.as_str()))
-            && self.package_matches_with_own_use(&entry.atom, cpv, installed)
+            && self.package_matches_using(&entry.atom, cpv, installed, package_use)
     }
 
     /// The `DependencyArg` `_resolve` selects argument `atom` for: its
@@ -6546,6 +6581,17 @@ impl<'a> Resolver<'a> {
         cpv: &str,
         installed: bool,
     ) -> bool {
+        self.package_matches_using(atom, cpv, installed, PackageUse::Own)
+    }
+
+    /// `match_from_list(atom, [pkg])` with the USE `package_use` names.
+    fn package_matches_using(
+        &self,
+        atom: &Atom,
+        cpv: &str,
+        installed: bool,
+        package_use: PackageUse,
+    ) -> bool {
         if installed {
             return self.vardb.cpv_matches_atom(cpv, atom);
         }
@@ -6569,7 +6615,11 @@ impl<'a> Resolver<'a> {
         let use_enabled = if metadata.is_binary() {
             metadata.use_enabled.iter().cloned().collect()
         } else {
-            self.effective_use_with_overrides(cpv, metadata, None)
+            let overrides = match package_use {
+                PackageUse::Own => None,
+                PackageUse::Enabled => self.params.use_overrides.get(cpv),
+            };
+            self.effective_use_with_overrides(cpv, metadata, overrides)
         };
         self.matches_with_use(cpv, atom, &use_enabled)
     }
@@ -8360,18 +8410,19 @@ impl<'a> Resolver<'a> {
                         }
                     }
                     match solved {
-                        // Only the keyword term of the need_config_change gate
-                        // is left out here: when the keyword-relaxed run's
-                        // conflict has a version every parent accepts,
-                        // Portage still ends with that version for every
-                        // parent and the keyword change recorded (legacy
-                        // reports backtrack: 0/20 for it), so a recorded
-                        // keyword change must not leave the conflict
-                        // unsolved. The USE-change gate stays as it was.
-                        Some(solved)
-                            if !recorded_use_change(&trace)
-                                && attempt < self.params.backtrack_limit =>
-                        {
+                        // No need_config_change gate here: Portage solves
+                        // these conflicts inside the run itself
+                        // (`_process_slot_conflicts` ->
+                        // `_solve_non_slot_operator_slot_conflicts`,
+                        // depgraph.py:2123-2147, 1789-2121, called from
+                        // `_resolve`/`altlist` before `_backtrack_depgraph`
+                        // asks need_config_change, :12405-12413). So a
+                        // recorded autounmask change (keyword, p_mask or
+                        // USE, `_have_autounmask_changes` :11887-11904) does
+                        // not leave a conflict unsolved that one version
+                        // settles: legacy reports backtrack: 0/20 and that
+                        // version for every parent.
+                        Some(solved) if attempt < self.params.backtrack_limit => {
                             for (key, kept, removed) in solved {
                                 // "Record missed updates." (depgraph.py:2102-2121)
                                 // for the packages the solution removes.
@@ -9768,8 +9819,10 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        // `atom.match(pkg.with_use(self._pkg_use_enabled(pkg)))`
+        // (depgraph.py:2193).
         let matches = |entry: &crate::slot_conflict::ParentAtom, package: &PackageInstance| {
-            self.parent_atom_matches(entry, &package.cpv, package.installed)
+            self.parent_atom_matches_enabled(entry, &package.cpv, package.installed)
         };
         let unmatched = |package: &PackageInstance| -> Vec<&crate::slot_conflict::ParentAtom> {
             all_parents
@@ -11891,10 +11944,22 @@ impl GraphBuilder<'_> {
         if !required_use_failed {
             let mut previously_added = self.trace.tracker.contains(&package);
             if let Some(existing) = self.trace.tracker.lowest_in_slot(&cp, &slot).cloned() {
+                // `_check_slot_conflict`: `atom.match(existing_node.with_use(
+                // self._pkg_use_enabled(existing_node)))` (depgraph.py:3559-
+                // 3561). A pair replayed from before a LateUseChange was
+                // matched before that change existed, so it keeps the
+                // package's own USE.
                 let matches = existing == package
-                    || self
-                        .resolver
-                        .parent_atom_matches(&entry, &existing.cpv, existing.installed);
+                    || if before_change {
+                        self.resolver
+                            .parent_atom_matches(&entry, &existing.cpv, existing.installed)
+                    } else {
+                        self.resolver.parent_atom_matches_enabled(
+                            &entry,
+                            &existing.cpv,
+                            existing.installed,
+                        )
+                    };
                 if matches {
                     package = existing;
                     previously_added = true;
@@ -12226,10 +12291,14 @@ impl GraphBuilder<'_> {
                     let present = parent_atoms[package]
                         .iter()
                         .any(|other| other.parent == entry.parent && other.atom == entry.atom);
+                    // `if atom.match(pkg.with_use(self._pkg_use_enabled(pkg)))`
+                    // (depgraph.py:2193).
                     if !present
-                        && self
-                            .resolver
-                            .parent_atom_matches(entry, &package.cpv, package.installed)
+                        && self.resolver.parent_atom_matches_enabled(
+                            entry,
+                            &package.cpv,
+                            package.installed,
+                        )
                     {
                         parent_atoms
                             .get_mut(package)
@@ -16630,10 +16699,15 @@ impl GraphBuilder<'_> {
                 let matched: Vec<PackageInstance> = conflict
                     .packages
                     .iter()
+                    // `if atom.match(pkg.with_use(self._pkg_use_enabled(pkg)))
+                    // and not (is_arg_parent and pkg.installed)`
+                    // (depgraph.py:1931-1933).
                     .filter(|package| {
-                        self.resolver
-                            .parent_atom_matches(entry, &package.cpv, package.installed)
-                            && !(is_arg_parent && package.installed)
+                        self.resolver.parent_atom_matches_enabled(
+                            entry,
+                            &package.cpv,
+                            package.installed,
+                        ) && !(is_arg_parent && package.installed)
                     })
                     .cloned()
                     .collect();
@@ -16900,12 +16974,16 @@ impl GraphBuilder<'_> {
                 let own = self.trace.tracker.parent_atoms(package);
                 let mut all_match = true;
                 for entry in &slot_parent_atoms {
+                    // `atom.match(pkg.with_use(self._pkg_use_enabled(pkg)))`
+                    // (depgraph.py:2190-2197).
                     if own
                         .iter()
                         .any(|other| other.parent == entry.parent && other.atom == entry.atom)
-                        || self
-                            .resolver
-                            .parent_atom_matches(entry, &package.cpv, package.installed)
+                        || self.resolver.parent_atom_matches_enabled(
+                            entry,
+                            &package.cpv,
+                            package.installed,
+                        )
                     {
                         continue;
                     }
