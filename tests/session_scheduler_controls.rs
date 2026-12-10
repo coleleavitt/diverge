@@ -257,10 +257,6 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
         ("--with-bdeps-auto=y", "--with-bdeps-auto"),
         ("--sysroot=/tmp/sysroot", "--sysroot"),
         ("--autounmask-backtrack=y", "--autounmask-backtrack"),
-        (
-            "--autounmask-unrestricted-atoms=y",
-            "--autounmask-unrestricted-atoms",
-        ),
         ("--autounmask-use=y", "--autounmask-use"),
         ("--autounmask-keep-masks=y", "--autounmask-keep-masks"),
     ];
@@ -305,6 +301,9 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
         // create_depgraph_params.py:120, read by _merge_order_bias
         // (depgraph.py:9322) and _serialize_tasks (:10112-10118).
         "--implicit-system-deps=n",
+        // _display_autounmask's check_if_latest atoms (depgraph.py:
+        // 10864-10876, 10913-10921).
+        "--autounmask-unrestricted-atoms=y",
     ];
     for option in wired {
         let output =

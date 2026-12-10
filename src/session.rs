@@ -37,6 +37,11 @@ use crate::depgraph::{
 };
 use crate::profile::{ProfileStack, StackedProfile};
 use crate::repository::Repository;
+use crate::session_autounmask_write::{
+    AutounmaskMessages,
+    AutounmaskWriteSettings,
+    DisplayedAutounmask,
+};
 use crate::session_binpkg::ExtractedBinary;
 use crate::session_resume::{ResumePlan, render_dropped_resume_tasks, render_unsatisfied_resume};
 use crate::vardb;
@@ -106,6 +111,22 @@ pub struct Session {
     /// Per-repository configuration parsed from `repos.conf` (location +
     /// sync settings), in declaration order.
     pub repos: Vec<RepoConfig>,
+}
+
+/// What `Session::continue_autounmask` did.
+enum ContinuedAutounmask {
+    /// Not an --autounmask-continue run, or nothing to change.
+    NotApplicable,
+    /// The changes were written: merge `request` with the reloaded config,
+    /// after `stderr` (the displayed changes).
+    Written {
+        request: Box<EmergeRequest>,
+        /// The merge list displayed while resolving.
+        merge_list: String,
+        stderr: String,
+    },
+    /// Nothing was written: the failed resolution's display.
+    NotWritten { stdout: String, stderr: String },
 }
 
 /// What the runs of one resolution (its backtrack reruns, autounmask USE
@@ -1364,13 +1385,7 @@ impl Session {
             .as_ref()
             .map(|profile| profile.use_mask.clone())
             .unwrap_or_default();
-        let mut accept_keywords = self.accept_keywords();
-        // Portage's backtrack_depgraph (what --pretend and ResolverPlayground
-        // run) only records the keyword changes; only action_build, after
-        // --autounmask-continue wrote them, resolves again with them applied.
-        if request.options.autounmask_continue_applied {
-            accept_keywords.push(format!("~{}", self.arch()));
-        }
+        let accept_keywords = self.accept_keywords();
         let (mut use_tokens, conf_use_tokens) = self.global_use_layers();
         use_tokens.extend(conf_use_tokens.iter().cloned());
         if self
@@ -4684,7 +4699,8 @@ impl Session {
             // with _show_merge_list (depgraph.py:1606-1610, 1665-1669), which
             // displays the serialized merge list nothing displayed yet
             // (:10644-10650).
-            let (stderr, missed_shown) = self.resolved_display_problems(request, &resolved);
+            let (stderr, missed_shown, autounmask_stdout) =
+                self.resolved_display_problems(request, &resolved);
             let stdout = if missed_shown {
                 render_plan_streams(
                     request,
@@ -4701,7 +4717,7 @@ impl Session {
             } else {
                 resolution_preamble(request, stats)
             };
-            return (stdout, stderr, false);
+            return (stdout + &autounmask_stdout, stderr, false);
         }
         // display_problems: _show_unsatisfied_blockers shows the merge list
         // `_serialize_tasks` cached before it raised, then the blocker
@@ -4779,7 +4795,10 @@ impl Session {
             Some(&resolved.display_graph),
         );
         if success {
-            stderr.push_str(&self.resolved_display_problems(request, &resolved).0);
+            let (problems, _, autounmask_stdout) =
+                self.resolved_display_problems(request, &resolved);
+            stderr.push_str(&problems);
+            stdout.push_str(&autounmask_stdout);
             if buildpkgonly_failed {
                 stderr.push_str(
                     "\n!!! --buildpkgonly requires all dependencies to be merged.\n\
@@ -4794,7 +4813,9 @@ impl Session {
             // The relaxed run that needs_config_change stopped: its
             // _display_autounmask (:11296) comes before the missing
             // arguments render_plan_streams wrote (:11332-11346).
-            stderr.insert_str(0, &self.display_unmask_changes(request, &resolved));
+            let shown = self.display_unmask_changes(request, &resolved);
+            stderr.insert_str(0, &shown.stderr);
+            stdout.push_str(&shown.stdout);
         }
         render_abi_rebuild_info(
             &mut stdout,
@@ -4814,26 +4835,78 @@ impl Session {
         &self,
         request: &EmergeRequest,
         resolved: &SessionResolveOutcome,
-    ) -> String {
+    ) -> DisplayedAutounmask {
         if !resolved.outcome.needs_autounmask() {
-            return String::new();
+            return DisplayedAutounmask::default();
         }
         let params = self.resolve_params(request);
-        let available = self.resolver_available(request);
-        let installed = self.resolver_installed(request);
-        let resolver = Resolver::new(&available, &installed, params.clone());
-        let arguments = AtomArguments::new(self, request);
-        let sections = unmask_change_sections(
+        self.display_autounmask_messages(
             request,
-            self,
-            &resolver,
-            &available,
-            &params,
-            &arguments,
-            &resolved.outcome,
-            &resolved.unmask_change_chains,
-        );
-        sections.before_use + &sections.license + &sections.notes
+            &autounmask_messages(request, self, &params, resolved, &[]),
+            false,
+        )
+    }
+
+    /// `_display_autounmask` (depgraph.py:10781-11247) for `messages`: the
+    /// sections, the --ask question, the --autounmask-write writes and the
+    /// messages after them. Under --autounmask-continue without --pretend,
+    /// _resolve already made the call (`_display_autounmask(
+    /// autounmask_continue=True)`, :5809-5818, see `continue_autounmask`),
+    /// so display_problems' call returns at once (`_displayed_autounmask`,
+    /// :10787-10790).
+    fn display_autounmask_messages(
+        &self,
+        request: &EmergeRequest,
+        messages: &AutounmaskMessages,
+        autounmask_continue: bool,
+    ) -> DisplayedAutounmask {
+        if request.options.autounmask_displayed {
+            return DisplayedAutounmask::default();
+        }
+        let enter_invalid = request.options.ask_enter_invalid;
+        crate::session_autounmask_write::display_autounmask(
+            &self.autounmask_write_settings(request, autounmask_continue),
+            messages,
+            &mut |prompt, shown| {
+                // The question comes after what was displayed so far.
+                eprint!("{shown}");
+                shown.clear();
+                user_query(prompt, enter_invalid).unwrap_or(false)
+            },
+        )
+    }
+
+    /// What `_display_autounmask` reads from myopts and the root's settings
+    /// (depgraph.py:10792-10803, 11134-11143).
+    fn autounmask_write_settings(
+        &self,
+        request: &EmergeRequest,
+        autounmask_continue: bool,
+    ) -> AutounmaskWriteSettings {
+        let options = &request.options;
+        // run_action drops --ask under --pretend (actions.py:4188-4190).
+        let ask = options.ask.is_yes() && !options.pretend;
+        AutounmaskWriteSettings {
+            autounmask_write: crate::session_autounmask_write::autounmask_write(
+                options.autounmask_write,
+                ask,
+                autounmask_continue,
+            ),
+            autounmask_continue,
+            pretend: options.pretend,
+            quiet: options.quiet.is_yes(),
+            ask,
+            config_root: self.config_root.clone(),
+            eroot: self.eroot.clone(),
+            config_protect: self.configured_tokens("CONFIG_PROTECT"),
+            config_protect_mask: self.configured_tokens("CONFIG_PROTECT_MASK"),
+            case_insensitive: self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "case-insensitive-fs"),
+            writes_allowed: self.config_root != Path::new("/")
+                || std::env::var_os("DIVERGE_ALLOW_ROOT").is_some(),
+        }
     }
 
     /// `depgraph._display_problems` for a run that resolved, in its order:
@@ -4843,12 +4916,12 @@ impl Session {
     /// members. The failure sections a resolved run cannot have (circular
     /// deps, slot conflicts, unsatisfied blockers and deps) are rendered on
     /// the failure paths. Also says whether a skipped-update report was
-    /// written.
+    /// written, and returns what _display_autounmask wrote to stdout.
     fn resolved_display_problems(
         &self,
         request: &EmergeRequest,
         resolved: &SessionResolveOutcome,
-    ) -> (String, bool) {
+    ) -> (String, bool, String) {
         let params = self.resolve_params(request);
         let mut stderr = String::new();
         render_missed_updates(
@@ -4866,7 +4939,8 @@ impl Session {
             &resolved.ignored_binaries,
             &resolved.plan,
         );
-        stderr.push_str(&self.display_unmask_changes(request, resolved));
+        let autounmask = self.display_unmask_changes(request, resolved);
+        stderr.push_str(&autounmask.stderr);
         render_argument_problems(&mut stderr, request, &resolved.argument_problems);
         render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         render_unsatisfied_set_members(
@@ -4876,7 +4950,7 @@ impl Session {
             &params,
             &resolved.unsatisfied_set_members,
         );
-        (stderr, missed_shown)
+        (stderr, missed_shown, autounmask.stdout)
     }
 
     /// Portage's autounmask USE path: when an atom with USE dependencies
@@ -7020,18 +7094,38 @@ impl Session {
     fn execute_merge_request_streams(&self, request: &EmergeRequest) -> (String, String, bool) {
         // action_build's chk_updated_cfg_files; under --ask the pretend
         // display before the question already showed it.
-        let cfg_notice = if request.options.ask.is_yes() {
+        // A run reloaded after --autounmask-continue wrote is the same
+        // action_build going on (actions.py:330-335): it showed this already.
+        let cfg_notice = if request.options.ask.is_yes() || request.options.autounmask_displayed {
             String::new()
         } else {
             self.updated_config_notice()
         };
         let changed_deps_report = self.changed_deps_report(request);
-        let mut request = request.clone();
-        let request = &mut request;
-        match self.prepare_autounmask(request) {
-            Ok(Some(output)) => return (output, String::new(), false),
-            Ok(None) => {}
-            Err(error) => return (format!("!!! {error}\n"), String::new(), true),
+        match self.continue_autounmask(request) {
+            ContinuedAutounmask::NotApplicable => {}
+            ContinuedAutounmask::Written {
+                request,
+                merge_list,
+                stderr,
+            } => {
+                // action_build's chk_updated_cfg_files, then the reloaded
+                // session's output with the merge list the resolution
+                // displayed after the spinner's begin notice.
+                let (stdout, merge_stderr, failed) = match self.reloaded() {
+                    Ok(reloaded) => reloaded.execute_merge_request_streams(&request),
+                    Err(error) => (String::new(), format!("!!! {error}\n"), true),
+                };
+                let notice = resolution_notice_start(&request);
+                let stdout = match stdout.strip_prefix(&notice) {
+                    Some(rest) => format!("{notice}{merge_list}{rest}"),
+                    None => merge_list + &stdout,
+                };
+                return (cfg_notice + &stdout, stderr + &merge_stderr, failed);
+            }
+            ContinuedAutounmask::NotWritten { stdout, stderr } => {
+                return (cfg_notice + &stdout, stderr, true);
+            }
         }
         let jobs = requested_job_count(&request.options);
         // One control can track only one live process group, so reuse it only
@@ -7704,34 +7798,73 @@ impl Session {
         output
     }
 
-    fn prepare_autounmask(
-        &self,
-        request: &mut EmergeRequest,
-    ) -> Result<Option<String>, SessionError> {
-        if !autounmask_params(&request.options).autounmask
-            || (!request.options.autounmask_write.is_yes()
-                && !request.options.autounmask_continue.is_yes())
+    /// `_resolve`'s --autounmask-continue step (depgraph.py:5801-5819).
+    /// When autounmask changes are all that is left (`_have_autounmask_changes`,
+    /// after every other failure returned) and --pretend is not given,
+    /// `_display_autounmask(autounmask_continue=True)` displays the changes
+    /// and writes them without CONFIG_PROTECT (:11135, :11161); when that
+    /// wrote, _resolve succeeds and action_build reloads the config
+    /// (`_reload_config`, actions.py:330-335) and goes on to merge. When it
+    /// did not (a problem, or No to --ask), _resolve fails and
+    /// display_problems shows the rest (actions.py:342-345).
+    fn continue_autounmask(&self, request: &EmergeRequest) -> ContinuedAutounmask {
+        let options = &request.options;
+        if !options.autounmask_continue.is_yes()
+            || options.pretend
+            || options.autounmask_displayed
             || is_empty_resume_request(request)
         {
-            return Ok(None);
+            return ContinuedAutounmask::NotApplicable;
         }
-        let outcome = self.autounmask_probe(request);
-        if !outcome.needs_autounmask() {
-            return Ok(None);
+        let started = std::time::Instant::now();
+        let resolution = self.resolve_with_autounmask_use(request);
+        if !matches!(
+            resolution.0.outcome.error,
+            None | Some(ResolveFailure::AutounmaskRequired | ResolveFailure::AutounmaskUseRequired)
+        ) {
+            return ContinuedAutounmask::NotApplicable;
         }
-        let paths = self.write_autounmask_changes(request, &outcome)?;
-        if request.options.autounmask_continue.is_yes() {
-            request.options.autounmask_continue_applied = true;
-            return Ok(None);
+        let params = self
+            .resolve_params(request)
+            .with_use_overrides(&resolution.2);
+        let messages = autounmask_messages(request, self, &params, &resolution.0, &resolution.1);
+        if messages == AutounmaskMessages::default() {
+            return ContinuedAutounmask::NotApplicable;
         }
-        let mut output = render_plan(request, &outcome, self);
-        for path in paths {
-            output.push_str(&format!(
-                ">>> Autounmask changes written to {}.\n",
-                path.display()
-            ));
+        let shown = self.display_autounmask_messages(request, &messages, true);
+        let mut displayed = request.clone();
+        displayed.options.autounmask_displayed = true;
+        let (stdout, stderr, _) = self.pretend_streams_planned(&displayed, started, resolution);
+        if shown.written {
+            // The merge list _display_autounmask's _show_merge_list
+            // displayed (:10842), inside the spinner's "Calculating
+            // dependencies ..." of this resolution.
+            return ContinuedAutounmask::Written {
+                merge_list: strip_resolution_preamble(&displayed, &stdout).to_string(),
+                request: Box::new(displayed),
+                stderr: shown.stderr,
+            };
         }
-        Ok(Some(output))
+        ContinuedAutounmask::NotWritten {
+            stdout,
+            stderr: shown.stderr + &stderr,
+        }
+    }
+
+    /// `_reload_config` (actions.py:133-160, `load_emerge_config` again): the
+    /// session loaded again from the same roots and calling environment, so
+    /// it reads the config files --autounmask-continue wrote.
+    fn reloaded(&self) -> Result<Session, SessionError> {
+        Ok(Session::load_with_depcachedir(
+            &self.config_root,
+            &self.eroot,
+            &self.eprefix,
+            self.calling_environment
+                .get("PORTAGE_DEPCACHEDIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+        )?
+        .with_calling_environment(self.calling_environment.clone()))
     }
 
     fn autounmask_only_action(&self, request: &EmergeRequest) -> String {
@@ -7739,115 +7872,12 @@ impl Session {
         let outcome = resolved.outcome.clone();
         let mut output = render_plan(request, &outcome, self);
         // `if "--autounmask-only" in myopts: mydepgraph.display_problems()`
-        // (actions.py:337-338), whose _display_autounmask lists the changes.
-        output.push_str(&self.display_unmask_changes(request, &resolved));
-        if !request.options.pretend
-            && request.options.autounmask_write.is_yes()
-            && outcome.needs_autounmask()
-        {
-            match self.write_autounmask_changes(request, &outcome) {
-                Ok(paths) => {
-                    for path in paths {
-                        output.push_str(&format!(
-                            ">>> Autounmask changes written to {}.\n",
-                            path.display()
-                        ));
-                    }
-                }
-                Err(error) => return format!("!!! {error}\n"),
-            }
-        }
+        // (actions.py:337-338), whose _display_autounmask lists the changes
+        // and, under --autounmask-write, writes them.
+        let autounmask = self.display_unmask_changes(request, &resolved);
+        output.push_str(&autounmask.stderr);
+        output.push_str(&autounmask.stdout);
         output
-    }
-
-    /// The depgraph run whose autounmask changes --autounmask-write/-only/
-    /// -continue act on. It keeps the request's own --autounmask setting:
-    /// create_depgraph_params decides from it which autounmask levels exist
-    /// (see autounmask_keep_keywords), so forcing --autounmask=y here would
-    /// propose keyword changes Portage never makes.
-    fn autounmask_probe(&self, request: &EmergeRequest) -> ResolveOutcome {
-        self.resolve(request)
-    }
-
-    /// `_display_autounmask`'s writes (depgraph.py:11192-11226) of the
-    /// keyword, package.mask and license changes of packages in the graph,
-    /// each kind to its file (`package.accept_keywords`, `package.unmask`,
-    /// `package.license`, :11060-11084), skipping a line the file already
-    /// holds. Returns the files written.
-    fn write_autounmask_changes(
-        &self,
-        request: &EmergeRequest,
-        outcome: &ResolveOutcome,
-    ) -> Result<Vec<PathBuf>, SessionError> {
-        if !self.mutation_allowed() {
-            return Err(SessionError::Io(
-                "refusing to write autounmask changes for ROOT=/ (set DIVERGE_ALLOW_ROOT to override)"
-                    .to_string(),
-            ));
-        }
-        let in_graph = |cpv: &String| outcome.mergelist.contains(cpv);
-        let keywords: Vec<String> = outcome
-            .graph_unstable_keywords()
-            .map(|cpv| format!("={cpv} ~{}", self.arch()))
-            .collect();
-        let unmasks: Vec<String> = outcome
-            .p_mask_changes
-            .iter()
-            .filter(|cpv| in_graph(cpv))
-            .map(|cpv| format!("={cpv}"))
-            .collect();
-        let available = self.resolver_available(request);
-        let installed = self.resolver_installed(request);
-        let resolver = Resolver::new(&available, &installed, self.resolve_params(request));
-        let licenses: Vec<String> = outcome
-            .license_changes
-            .iter()
-            .filter(|change| in_graph(&change.cpv))
-            .map(|change| {
-                let licenses: Vec<&str> = change.licenses.iter().map(String::as_str).collect();
-                format!(
-                    "{} {}",
-                    latest_atom(self, &resolver, &change.cpv, false),
-                    licenses.join(" ")
-                )
-            })
-            .collect();
-        let mut written = Vec::new();
-        for (file, lines) in [
-            ("package.accept_keywords", keywords),
-            ("package.unmask", unmasks),
-            ("package.license", licenses),
-        ] {
-            if !lines.is_empty() {
-                written.push(self.write_autounmask_lines(file, &lines)?);
-            }
-        }
-        Ok(written)
-    }
-
-    fn write_autounmask_lines(
-        &self,
-        file: &str,
-        lines: &[String],
-    ) -> Result<PathBuf, SessionError> {
-        let base = self.config_root.join("etc/portage").join(file);
-        let path = if base.is_dir() {
-            base.join("zz-diverge-autounmask")
-        } else {
-            base
-        };
-        let mut content = std::fs::read_to_string(&path).unwrap_or_default();
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        for line in lines {
-            if !content.lines().any(|existing| existing.trim() == line) {
-                content.push_str(line);
-                content.push('\n');
-            }
-        }
-        write_selected_file(&path, &content)?;
-        Ok(path)
     }
 
     /// Dispatches a parsed request to the matching action renderer, returning
@@ -13800,10 +13830,6 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             "--autounmask-backtrack",
             options.autounmask_backtrack.is_yes(),
         ),
-        (
-            "--autounmask-unrestricted-atoms",
-            options.autounmask_unrestricted_atoms.is_yes(),
-        ),
         ("--autounmask-use", options.autounmask_use.is_yes()),
         (
             "--autounmask-keep-masks",
@@ -14258,6 +14284,12 @@ fn ask_user_to_continue(request: &EmergeRequest) -> Result<bool, SessionError> {
     } else {
         "Would you like to merge these packages?"
     };
+    user_query(prompt, request.options.ask_enter_invalid)
+}
+
+/// `UserQuery.query(prompt, enter_invalid)` with the Yes/No responses:
+/// whether the answer was Yes.
+fn user_query(prompt: &str, enter_invalid: bool) -> Result<bool, SessionError> {
     loop {
         print!("{prompt} [Yes/No] ");
         std::io::stdout()
@@ -14273,7 +14305,7 @@ fn ask_user_to_continue(request: &EmergeRequest) -> Result<bool, SessionError> {
             return Ok(false);
         }
         let answer = answer.trim();
-        if !answer.is_empty() || !request.options.ask_enter_invalid {
+        if !answer.is_empty() || !enter_invalid {
             if "yes".starts_with(&answer.to_ascii_lowercase()) {
                 return Ok(true);
             }
@@ -15006,6 +15038,27 @@ fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> Strin
         }
     }
     out
+}
+
+/// `stdout` without the [`resolution_preamble`] it starts with: the
+/// spinner's notice, `" done!"` and the timing line, as that function
+/// writes them for `request`.
+fn strip_resolution_preamble<'a>(request: &EmergeRequest, stdout: &'a str) -> &'a str {
+    let Some(rest) = stdout.strip_prefix(&resolution_notice_start(request)) else {
+        return stdout;
+    };
+    if request.options.quiet.is_yes() || !shows_dependency_spinner(&request.options) {
+        return rest;
+    }
+    let Some(rest) = rest.strip_prefix(" done!\n") else {
+        return rest;
+    };
+    match rest.split_once('\n') {
+        Some((timing, rest)) if timing.starts_with("Dependency resolution took ") => {
+            rest.strip_prefix('\n').unwrap_or(rest)
+        }
+        _ => rest,
+    }
 }
 
 /// What emerge writes to stdout once the dependency calculation starts:
@@ -15829,49 +15882,25 @@ fn render_use_change_streams(
             resolved.conflict_graph.as_ref(),
         ));
     }
-    let available = session.resolver_available(request);
-    let installed = session.resolver_installed(request);
-    let resolver = Resolver::new(&available, &installed, params.clone());
     let arguments = AtomArguments::new(session, request);
-    // `_display_autounmask` writes the keyword and package.mask sections
-    // before the USE section and the license section after it
-    // (depgraph.py:11118-11132).
-    let unmask = unmask_change_sections(
+    // `_display_autounmask` (:11296): the keyword and package.mask
+    // sections, the USE section, then the license section (:11118-11132).
+    let autounmask = session.display_autounmask_messages(
         request,
-        session,
-        &resolver,
-        &available,
-        params,
-        &arguments,
-        &resolved.outcome,
-        &resolved.unmask_change_chains,
+        &autounmask_messages(request, session, params, resolved, changes),
+        false,
     );
-    problems.push_str(&unmask.before_use);
-    problems.push_str("\nThe following USE changes are necessary to proceed:\n");
-    problems.push_str(" (see \"package.use\" in the portage(5) man page for more details)\n");
-    for change in changes {
-        // _display_autounmask reads the chain from the graph it displays
-        // (`_get_dep_chain_as_comment(pkg, unsatisfied_dependency=True)`,
-        // depgraph.py:10950-10952), not from the run that recorded the
-        // change; the recorded one stands in when the walk met a SetArg.
-        let chain = resolved
-            .use_change_chains
-            .get(&change.package.cpv)
-            .unwrap_or(&change.chain);
-        problems.push_str(&dep_chain_comment(
-            &resolver,
-            &available,
-            params,
-            &arguments,
-            Some(chain),
-        ));
-        problems.push_str(&use_change_line(session, &resolver, change));
-    }
-    problems.push_str(&unmask.license);
-    problems.push_str(&unmask.notes);
+    problems.push_str(&autounmask.stderr);
+    // What chk_updated_cfg_files printed after a write goes after the
+    // merge list display on stdout.
+    let finish = |(stdout, problems): (String, String)| (stdout + &autounmask.stdout, problems);
 
-    match &resolved.outcome.error {
-        Some(ResolveFailure::AutounmaskUseRequired) | None => {
+    let streams = match &resolved.outcome.error {
+        // _resolve failed on the autounmask changes alone (the USE changes,
+        // or the keyword/mask/license ones beside them, :5806-5819): the
+        // graph is complete, and _display_autounmask's _show_merge_list
+        // (:10842, :10882, :10930, :10971) displays its merge list.
+        Some(ResolveFailure::AutounmaskUseRequired | ResolveFailure::AutounmaskRequired) | None => {
             let mut outcome = resolved.outcome.clone();
             outcome.error = None;
             let (stdout, missing) = render_plan_streams(
@@ -15989,7 +16018,7 @@ fn render_use_change_streams(
                         target,
                         resolved.unsatisfied_chain.as_ref(),
                     );
-                    return (resolution_preamble(request, stats), problems);
+                    return finish((resolution_preamble(request, stats), problems));
                 }
                 ResolveFailure::RequiredUseUnsatisfied { cpv, .. } => {
                     render_required_use_unsatisfied(
@@ -16001,7 +16030,7 @@ fn render_use_change_streams(
                         resolved.unsatisfied_chain.as_ref(),
                         &resolved.argument_problems,
                     );
-                    return (resolution_preamble(request, stats), problems);
+                    return finish((resolution_preamble(request, stats), problems));
                 }
                 ResolveFailure::Blocked { .. } if blocked.is_some() => {}
                 ResolveFailure::CircularDependency(_) if circular_shown.is_some() => {}
@@ -16022,7 +16051,8 @@ fn render_use_change_streams(
             };
             (stdout, problems)
         }
-    }
+    };
+    finish(streams)
 }
 
 /// The package.use line `_display_autounmask` suggests (depgraph.py:
@@ -16137,131 +16167,111 @@ fn dep_chain_comment(
     format!("# {}\n", comment.join("\n# "))
 }
 
-/// `depgraph._display_autounmask`'s keyword, package.mask and license
-/// sections and the notes after them (depgraph.py:10839-10923,
-/// 10966-10990, 11118-11132, 11176-11185, 11240-11247), split around the
-/// USE section the caller writes. `before_use` holds the keyword and mask
-/// sections, `license` the license section, `notes` the
-/// --autounmask-keep-masks note and the --autounmask-write hint.
-struct UnmaskChangeSections {
-    before_use: String,
-    license: String,
-    notes: String,
-}
-
-/// `_display_autounmask` for the keyword, package.mask and license
-/// changes `outcome` records, each only for a package in the graph (`if
-/// pkg in self._dynamic_config.digraph`, :10843, :10883, :10972), with the
-/// dep chain the run recorded for it (`chains`, `_get_dep_chain_as_comment`).
-/// Every root is the one ROOT, so no "For <config>:" line is written
-/// (:11108-11109).
-#[allow(clippy::too_many_arguments)]
-fn unmask_change_sections(
+/// `depgraph._display_autounmask`'s message lists (depgraph.py:
+/// 10839-10990) for the changes `resolved` records, each only for a package
+/// in the graph (`if pkg in self._dynamic_config.digraph`, :10843, :10883,
+/// :10931, :10972), with the dep chain the run recorded for it
+/// (`_get_dep_chain_as_comment`). `changes` are the run's USE changes,
+/// `params` the resolve params with them applied. The display, the --ask
+/// question and the writes are `Session::display_autounmask_messages`.
+fn autounmask_messages(
     request: &EmergeRequest,
     session: &Session,
-    resolver: &Resolver<'_>,
-    available: &PackageDb,
     params: &ResolveParams,
-    arguments: &AtomArguments<'_>,
-    outcome: &ResolveOutcome,
-    chains: &BTreeMap<String, crate::depgraph::MissingChain>,
-) -> UnmaskChangeSections {
-    let options = &request.options;
+    resolved: &SessionResolveOutcome,
+    changes: &[NeededUseChange],
+) -> AutounmaskMessages {
+    let available = session.resolver_available(request);
+    let installed = session.resolver_installed(request);
+    let resolver = Resolver::new(&available, &installed, params.clone());
+    let arguments = AtomArguments::new(session, request);
+    let outcome = &resolved.outcome;
+    let unrestricted = request.options.autounmask_unrestricted_atoms.is_yes();
     let in_graph = |cpv: &String| outcome.mergelist.contains(cpv);
-    let comment =
-        |cpv: &String| dep_chain_comment(resolver, available, params, arguments, chains.get(cpv));
-    let header = |reason: &str, file: &str| {
-        format!(
-            "\nThe following {reason} are necessary to proceed:\n \
-             (see \"{file}\" in the portage(5) man page for more details)\n"
+    let comment = |cpv: &String| {
+        dep_chain_comment(
+            &resolver,
+            &available,
+            params,
+            &arguments,
+            resolved.unmask_change_chains.get(cpv),
         )
     };
-    let mut sections = UnmaskChangeSections {
-        before_use: String::new(),
-        license: String::new(),
-        notes: String::new(),
+    // `if autounmask_unrestricted_atoms:` the check_if_latest(pkg) atom
+    // (:10864-10876, :10913-10921), else `={pkg.cpv}` (:10878, :10923).
+    let atom = |cpv: &String| {
+        if unrestricted {
+            latest_atom(session, &resolver, cpv, false)
+        } else {
+            format!("={cpv}")
+        }
     };
-    // :10839-10878, without --autounmask-unrestricted-atoms (unwired).
-    let mut masked_by_missing_keywords = false;
-    let mut keyword_lines = String::new();
+    let mut messages = AutounmaskMessages::default();
+    // :10839-10878.
     for cpv in outcome.unstable_keywords.iter().filter(|cpv| in_graph(cpv)) {
         let Some(keyword) = resolver.unstable_keyword_hint(cpv) else {
             continue;
         };
-        masked_by_missing_keywords |= keyword == "**";
-        keyword_lines.push_str(&comment(cpv));
-        keyword_lines.push_str(&format!("={cpv} {keyword}\n"));
-    }
-    if !keyword_lines.is_empty() {
-        sections
-            .before_use
-            .push_str(&header("keyword changes", "package.accept_keywords"));
-        sections.before_use.push_str(&keyword_lines);
+        messages.masked_by_missing_keywords |= keyword == "**";
+        messages.keywords.push_str(&comment(cpv));
+        messages
+            .keywords
+            .push_str(&format!("{} {keyword}\n", atom(cpv)));
     }
     // :10880-10923: the `getmaskingreason` location and comment lines.
-    let mut mask_lines = String::new();
     for cpv in outcome.p_mask_changes.iter().filter(|cpv| in_graph(cpv)) {
         let Some(mask_atom) = resolver.package_mask_atom(cpv) else {
             continue;
         };
-        mask_lines.push_str(&comment(cpv));
+        messages.p_mask.push_str(&comment(cpv));
         let repo = available
             .metadata(cpv)
             .and_then(|metadata| metadata.repo.clone())
             .unwrap_or_default();
         if let Some((reason, location)) = package_mask_comment(session, &mask_atom, &repo) {
-            mask_lines.push_str(&format!("# {location}:\n"));
+            messages.p_mask.push_str(&format!("# {location}:\n"));
             for line in reason.lines().filter(|line| !line.is_empty()) {
-                mask_lines.push_str(&format!("{line}\n"));
+                messages.p_mask.push_str(&format!("{line}\n"));
             }
         }
-        mask_lines.push_str(&format!("={cpv}\n"));
+        messages.p_mask.push_str(&format!("{}\n", atom(cpv)));
     }
-    if !mask_lines.is_empty() {
-        sections
-            .before_use
-            .push_str(&header("mask changes", "package.unmask"));
-        sections.before_use.push_str(&mask_lines);
+    // :10925-10964.
+    for change in changes {
+        // _display_autounmask reads the chain from the graph it displays
+        // (`_get_dep_chain_as_comment(pkg, unsatisfied_dependency=True)`,
+        // depgraph.py:10950-10952), not from the run that recorded the
+        // change; the recorded one stands in when the walk met a SetArg.
+        let chain = resolved
+            .use_change_chains
+            .get(&change.package.cpv)
+            .unwrap_or(&change.chain);
+        messages.use_changes.push_str(&dep_chain_comment(
+            &resolver,
+            &available,
+            params,
+            &arguments,
+            Some(chain),
+        ));
+        messages
+            .use_changes
+            .push_str(&use_change_line(session, &resolver, change));
     }
     // :10966-10990: `check_if_latest(pkg)`, the licenses sorted.
-    let mut license_lines = String::new();
     for change in outcome
         .license_changes
         .iter()
         .filter(|change| in_graph(&change.cpv))
     {
-        license_lines.push_str(&comment(&change.cpv));
+        messages.license.push_str(&comment(&change.cpv));
         let licenses: Vec<&str> = change.licenses.iter().map(String::as_str).collect();
-        license_lines.push_str(&format!(
+        messages.license.push_str(&format!(
             "{} {}\n",
-            latest_atom(session, resolver, &change.cpv, false),
+            latest_atom(session, &resolver, &change.cpv, false),
             licenses.join(" ")
         ));
     }
-    if !license_lines.is_empty() {
-        sections
-            .license
-            .push_str(&header("license changes", "package.license"));
-        sections.license.push_str(&license_lines);
-    }
-    // :11176-11185.
-    if !options.quiet.is_yes() && (!mask_lines.is_empty() || masked_by_missing_keywords) {
-        sections.notes.push_str(
-            "\nNOTE: The --autounmask-keep-masks option will prevent emerge\n      \
-             from creating package.unmask or ** keyword changes.\n",
-        );
-    }
-    // :11240-11247: `elif not pretend and not autounmask_write and roots`.
-    let any = !keyword_lines.is_empty() || !mask_lines.is_empty() || !license_lines.is_empty();
-    if any && !options.pretend && !options.autounmask_write.is_yes() {
-        sections.notes.push_str(
-            "\nUse --autounmask-write to write changes to config files (honoring\n\
-             CONFIG_PROTECT). Carefully examine the list of proposed changes,\n\
-             paying special attention to mask or keyword changes that may expose\n\
-             experimental or unstable packages.\n",
-        );
-    }
-    sections
+    messages
 }
 
 /// `resolver/output.py` `PackageCounters`, printed after the merge list at
@@ -17264,11 +17274,15 @@ impl MergeListDisplay {
         attrs.push(flag(new_version, 'U'));
         attrs.push(flag(downgrade, 'D'));
         if !quiet {
-            attrs.push(
-                metadata
-                    .and_then(|metadata| params.keyword_mask_display(metadata))
-                    .unwrap_or(' '),
-            );
+            // `gen_mask_str` (output.py:128-147): `#` for a package a
+            // package.mask atom matches, package.unmask or not
+            // (Package.isHardMasked, Package.py:543-547), else the keyword
+            // mask.
+            attrs.push(match metadata {
+                Some(metadata) if params.raw_mask_atom(cpv, metadata).is_some() => '#',
+                Some(metadata) => params.keyword_mask_display(metadata).unwrap_or(' '),
+                None => ' ',
+            });
         }
         // `convert_myoldbest`: at verbosity 3 each old version carries its
         // slot (as `_append_slot` decides) and repository.

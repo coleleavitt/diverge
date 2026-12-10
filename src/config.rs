@@ -909,9 +909,9 @@ impl RootedReader {
         for entry in entries {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.')
-                || name.ends_with('~')
-                || matches!(name.as_ref(), "CVS" | ".git" | ".svn")
+            // _recursive_file_list (util/__init__.py:648-665).
+            if !crate::util::recursive_basename_filter(&name)
+                || (crate::util::VCS_DIRS.contains(&name.as_ref()) && entry.path().is_dir())
             {
                 continue;
             }

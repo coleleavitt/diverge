@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::IniConfig;
+use crate::util::VCS_DIRS;
 
 /// What `SetConfig` reads besides the files: the settings its parser gets as
 /// defaults, the repositories (`trees["porttree"].dbapi.repositories` and
@@ -20,9 +21,6 @@ pub(crate) struct SetConfigInputs<'a> {
     pub(crate) repositories: Vec<(String, PathBuf)>,
     pub(crate) installed: &'a crate::dbapi::PackageDb,
 }
-
-/// const.py VCS_DIRS.
-const VCS_DIRS: &[&str] = &["CVS", "RCS", "SCCS", ".bzr", ".git", ".hg", ".svn"];
 
 /// The keys of the `trees[root]` dict emerge builds: create_trees' vartree,
 /// porttree and bintree, and the root_config load_emerge_config adds.

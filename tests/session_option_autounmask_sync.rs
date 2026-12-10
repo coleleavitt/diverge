@@ -44,8 +44,13 @@ fn autounmask_only_reports_keyword_changes_without_merging() {
     assert!(!root.path().join("var/db/pkg").exists());
 }
 
+/// `_display_autounmask`'s write_changes (depgraph.py:11145-11174) appends
+/// the change list, its dep chain comment included, to what the file holds;
+/// it never looks for a line already there, so a second run that still
+/// needs the change appends it again. Without CONFIG_PROTECT the file itself
+/// is written.
 #[test]
-fn autounmask_write_persists_deduplicated_keywords_and_stops() {
+fn autounmask_write_appends_the_changes_each_run_and_stops() {
     let root = tempfile::tempdir().unwrap();
     let session = unstable_session(root.path());
     let request = diverge::parse([
@@ -59,10 +64,15 @@ fn autounmask_write_persists_deduplicated_keywords_and_stops() {
     let second = session.dispatch(&request);
 
     assert!(first.contains("package.accept_keywords"), "{first}");
+    assert!(
+        first.contains("Autounmask changes successfully written."),
+        "{first}"
+    );
     assert!(second.contains("package.accept_keywords"), "{second}");
     let content =
         fs::read_to_string(root.path().join("etc/portage/package.accept_keywords")).unwrap();
-    assert_eq!(content, "=app-misc/unstable-1 ~amd64\n");
+    let change = "# required by app-misc/unstable (argument)\n=app-misc/unstable-1 ~amd64\n";
+    assert_eq!(content, format!("{change}{change}"));
     assert!(!root.path().join("var/db/pkg").exists());
 }
 
@@ -85,26 +95,6 @@ fn autounmask_continue_does_not_relax_the_depgraph_run() {
 
     assert!(!outcome.is_success(), "outcome: {outcome:?}");
     assert_eq!(outcome.unstable_keywords, ["app-misc/unstable-1"]);
-    assert_eq!(outcome.mergelist, ["app-misc/unstable-1"]);
-}
-
-/// The merge action applies the change it wrote, the way action_build re-runs
-/// the depgraph after --autounmask-continue.
-#[test]
-fn autounmask_continue_applied_relaxes_the_rerun() {
-    let root = tempfile::tempdir().unwrap();
-    let session = unstable_session(root.path());
-    let mut request = diverge::parse([
-        "--autounmask=y",
-        "--autounmask-continue=y",
-        "app-misc/unstable",
-    ])
-    .unwrap();
-    request.options.autounmask_continue_applied = true;
-
-    let outcome = session.resolve(&request);
-
-    assert!(outcome.is_success(), "outcome: {outcome:?}");
     assert_eq!(outcome.mergelist, ["app-misc/unstable-1"]);
 }
 

@@ -244,6 +244,16 @@ pub fn stack_dictlist(
     result
 }
 
+/// `portage.const.VCS_DIRS` (const.py:279): version control directories
+/// that recursive config reads and `find_config_file` skip.
+pub(crate) const VCS_DIRS: &[&str] = &["CVS", "RCS", "SCCS", ".bzr", ".git", ".hg", ".svn"];
+
+/// `portage.util._recursive_basename_filter` (util/__init__.py:625-626):
+/// a recursive config read skips dot files and `~` backups.
+pub(crate) fn recursive_basename_filter(name: &str) -> bool {
+    !name.starts_with('.') && !name.ends_with('~')
+}
+
 /// Writes through a temporary sibling and atomically renames it into place.
 ///
 /// The callback form makes write failures explicit: an error removes the

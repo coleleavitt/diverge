@@ -2088,6 +2088,35 @@ impl ResolveParams {
         keyword_tokens_visible(keywords, &accepted)
     }
 
+    /// The first `package.mask` atom matching `cpv`, package.unmask not
+    /// considered: `MaskManager.getRawMaskAtom` (MaskManager.py:332-347,
+    /// `_getMaskAtom` without `unmask_atoms`, :295-306), over the
+    /// package's repository masks composed with the profile and user ones
+    /// when its repository has a policy of its own.
+    pub(crate) fn raw_mask_atom(&self, cpv: &str, metadata: &PackageMetadata) -> Option<String> {
+        let cp = crate::version::split_cpv(cpv).0;
+        let first = |masks: &[String]| {
+            masks
+                .iter()
+                .filter(|mask| policy_text_may_match_cp(mask, &cp))
+                .find(|mask| {
+                    Atom::parse_with_options(mask, POLICY_ATOM_OPTIONS)
+                        .ok()
+                        .is_some_and(|atom| metadata.matches_atom(cpv, &atom))
+                })
+                .cloned()
+        };
+        if let Some(repository) = metadata.repo.as_deref()
+            && self.repository_policy.get(repository).is_some()
+            && let Ok(policy) = self
+                .repository_policy
+                .effective_masks(repository, &self.profile_policy)
+        {
+            return first(&policy.package_mask);
+        }
+        first(&self.masks)
+    }
+
     /// The keyword column emerge's merge list shows for an ebuild (`~` for a
     /// testing keyword, `*` for a missing one) when the global
     /// `ACCEPT_KEYWORDS` alone would not accept it, so only a
@@ -6165,24 +6194,7 @@ impl<'a> Resolver<'a> {
         if !self.package_mask_matches(cpv, metadata) {
             return None;
         }
-        let cp = crate::version::split_cpv(cpv).0;
-        let first = |masks: &[String]| {
-            masks
-                .iter()
-                .filter(|mask| policy_text_may_match_cp(mask, &cp))
-                .find(|mask| self.policy_atom_matches(mask, cpv, metadata))
-                .cloned()
-        };
-        if let Some(repository) = metadata.repo.as_deref()
-            && self.params.repository_policy.get(repository).is_some()
-            && let Ok(policy) = self
-                .params
-                .repository_policy
-                .effective_masks(repository, &self.params.profile_policy)
-        {
-            return first(&policy.package_mask);
-        }
-        first(&self.params.masks)
+        self.params.raw_mask_atom(cpv, metadata)
     }
 
     /// The packages of `graph_installed` (installed nodes of a final graph)
@@ -6257,12 +6269,6 @@ impl<'a> Resolver<'a> {
             .borrow_mut()
             .insert(repository.to_string(), prepared.clone());
         prepared
-    }
-
-    fn policy_atom_matches(&self, atom: &str, cpv: &str, metadata: &PackageMetadata) -> bool {
-        Atom::parse_with_options(atom, POLICY_ATOM_OPTIONS)
-            .ok()
-            .is_some_and(|atom| metadata.matches_atom(cpv, &atom))
     }
 
     fn policy_rejection(&self, cpv: &str) -> Option<PolicyRejection> {
