@@ -311,5 +311,52 @@
         "app-misc/parent"
       ]
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "need_config_change returns True when _success_without_autounmask is set (a run whose graph serialized with only autounmask changes), also under --autounmask-backtrack=y; the port only stopped on a recorded change without --autounmask-backtrack=y, so it backtracked past that run and reported the first run's failure with no merge list.",
+    "case": {
+      "args": [
+        "--autounmask=y",
+        "--autounmask-backtrack=y",
+        "--complete-graph",
+        "--deep=1",
+        "@world"
+      ],
+      "ebuilds": {
+        "dev-libs/A-1": {},
+        "dev-libs/A-2": {
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/B-1": {
+          "DEPEND": "dev-libs/A"
+        },
+        "dev-libs/C-1": {
+          "DEPEND": ">=dev-libs/A-2"
+        },
+        "dev-libs/D-1": {
+          "DEPEND": "dev-libs/A"
+        }
+      },
+      "features": {
+        "kind_upstream": true,
+        "upstream_mut_built_slot_operator": true,
+        "upstream_test_slot_conflict_unsatisfied_deep_deps": true
+      },
+      "installed": {
+        "dev-libs/broken-1": {
+          "RDEPEND": "dev-libs/A dev-libs/initially-unsatisfied"
+        }
+      },
+      "kind": "resolve",
+      "upstream": "test_slot_conflict_unsatisfied_deep_deps.py:89",
+      "world": [
+        "dev-libs/A",
+        "dev-libs/B",
+        "dev-libs/C",
+        "dev-libs/D",
+        "dev-libs/broken"
+      ]
+    }
   }
 ]

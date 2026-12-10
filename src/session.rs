@@ -1854,6 +1854,13 @@ impl Session {
         {
             return true;
         }
+        // `_success_without_autounmask` (depgraph.py:11843-11847): `_resolve`
+        // sets it when the graph serialized with nothing wrong but the
+        // autounmask changes of packages in it (:5806-5808), and it ends
+        // backtracking whatever --autounmask-backtrack says.
+        if resolved.outcome.error == Some(ResolveFailure::AutounmaskRequired) {
+            return true;
+        }
         !request.options.autounmask_backtrack.is_yes() && resolved.autounmask_change_recorded
     }
 

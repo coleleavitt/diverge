@@ -257,7 +257,7 @@ remain after the final file-level audit.
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_force_rebuild.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_mask_update.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_rebuild.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
-| ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_unsatisfied_deep_deps.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
+| ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_unsatisfied_deep_deps.py` | `tests/portage/resolver_slot_conflicts_full.rs`, `tests/autounmask_success_without_autounmask.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_update.py` | `tests/portage/resolver_backtracking_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_conflict_update_virt.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
 | ported-representative | `research/portage/lib/portage/tests/resolver/test_slot_operator_autounmask.py` | `tests/portage/resolver_slot_conflicts_full.rs` |
