@@ -355,9 +355,11 @@ fn profile_env_and_literal_sources_follow_portage_precedence() {
         ["env", "global", "profile", "user"]
     );
     assert_eq!(variables.get("ARCH"), Some("profile"));
+    // config.py:463 expands ${ROOT} to settings["ROOT"], which ends with a
+    // slash (LocationsManager.py:383-386).
     assert_eq!(
         variables.get("SEEN_ROOT"),
-        Some(root.to_string_lossy().as_ref())
+        Some(format!("{}/", root.to_string_lossy()).as_str())
     );
     assert_eq!(variables.get("ROOT"), None);
 }

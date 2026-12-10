@@ -13,7 +13,7 @@ use crate::binrepo::{
     acquire_selected_package_with_refresh,
     emit_gpkg,
     emit_tbz2,
-    load_binrepos,
+    load_binrepos_with_roots,
     populate_remote_index,
 };
 use crate::dbapi::PackageMetadata;
@@ -125,8 +125,9 @@ pub(crate) fn extract_selected_binary_package(
     } else if !allow_remote {
         return Ok(None);
     } else {
-        let repos = load_binrepos(&session.config_root, &session.eroot, &session.variables)
-            .map_err(|err| SessionError::Config(err.to_string()))?;
+        let repos =
+            load_binrepos_with_roots(&session.portage_roots(), &session.eroot, &session.variables)
+                .map_err(|err| SessionError::Config(err.to_string()))?;
         let mut first_error = None;
         let mut acquired = None;
         for repo in repos.iter().rev() {
@@ -617,8 +618,9 @@ fn populate_binary_candidates(
     let local_keys: HashSet<_> = local.iter().map(instance_key).collect();
     let mut packages = binary_candidates_from_entries(local, false);
     if include_remote {
-        let repos = load_binrepos(&session.config_root, &session.eroot, &session.variables)
-            .map_err(|error| SessionError::Config(error.to_string()))?;
+        let repos =
+            load_binrepos_with_roots(&session.portage_roots(), &session.eroot, &session.variables)
+                .map_err(|error| SessionError::Config(error.to_string()))?;
         if repos.is_empty() {
             // bintree.populate (bintree.py:950-958).
             warnings.push_str(&crate::dbapi::BinaryTreeWarning::MissingBinrepo.to_string());
@@ -1298,7 +1300,8 @@ mod tests {
             &root.join("etc/portage/binrepos.conf"),
             format!("[local]\nsync-uri = file://{}\n", binhost.display()).as_bytes(),
         );
-        let repos = load_binrepos(root, root, &std::collections::HashMap::new()).unwrap();
+        let repos =
+            crate::binrepo::load_binrepos(root, root, &std::collections::HashMap::new()).unwrap();
         let packages = || {
             remote_index(&repos[0], true)
                 .index

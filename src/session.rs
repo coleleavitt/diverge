@@ -999,16 +999,6 @@ struct ResolutionStats {
 }
 
 impl Session {
-    /// Loads a session from a config root and install root. Pass `/` for both
-    /// to operate on the host system (read-only until an explicit merge).
-    /// The session with Portage's `EPREFIX`: `eroot` is `ROOT` with it
-    /// appended (see `session_roots`).
-    #[must_use]
-    pub fn with_eprefix(mut self, eprefix: impl Into<String>) -> Self {
-        self.eprefix = eprefix.into();
-        self
-    }
-
     /// The session with the environment emerge was started with (see
     /// [`Self::calling_environment`]).
     #[must_use]
@@ -1022,24 +1012,26 @@ impl Session {
 
     /// `ROOT`: `eroot` without the `EPREFIX` at its end.
     pub(crate) fn target_root(&self) -> PathBuf {
-        let prefix = Path::new(self.eprefix.trim_start_matches('/'));
-        if self.eprefix.is_empty() {
-            return self.eroot.clone();
-        }
-        let mut root = self.eroot.clone();
-        if root.ends_with(prefix) {
-            for _ in prefix.components() {
-                root.pop();
-            }
-        }
-        root
+        target_root_of(&self.eroot, &self.eprefix)
     }
 
+    /// The config root, ROOT and EPREFIX this session's config was read
+    /// with.
+    pub(crate) fn portage_roots(&self) -> crate::config::PortageRoots {
+        crate::config::PortageRoots {
+            config_root: self.config_root.clone(),
+            target_root: self.target_root(),
+            eprefix: self.eprefix.clone(),
+        }
+    }
+
+    /// Loads a session from a config root and install root. Pass `/` for both
+    /// to operate on the host system (read-only until an explicit merge).
     pub fn load(
         config_root: impl AsRef<Path>,
         eroot: impl AsRef<Path>,
     ) -> Result<Self, SessionError> {
-        Self::load_with_depcachedir(config_root, eroot, None)
+        Self::load_with_depcachedir(config_root, eroot, "", None)
     }
 
     /// [`Session::load`] with `PORTAGE_DEPCACHEDIR` taken from the
@@ -1050,16 +1042,27 @@ impl Session {
     /// when that is not writable; diverge always stays under ROOT, so a run
     /// against a separate ROOT never writes the host's cache. Either location
     /// changes only which ebuilds are regenerated, not the metadata.
+    ///
+    /// `eprefix` is Portage's `EPREFIX`: `eroot` is `ROOT` with it appended
+    /// (see `session_roots`), and the config's root variables are expanded
+    /// with ROOT, not EROOT (config.py:457-464).
     pub fn load_with_depcachedir(
         config_root: impl AsRef<Path>,
         eroot: impl AsRef<Path>,
+        eprefix: &str,
         depcachedir: Option<PathBuf>,
     ) -> Result<Self, SessionError> {
         let config_root = config_root.as_ref().to_path_buf();
         let eroot = eroot.as_ref().to_path_buf();
+        let eprefix = eprefix.to_string();
 
         let (profile, profile_paths) = load_profile(&config_root)?;
-        let config = PortageConfig::load(&config_root, &profile_paths)
+        let roots = crate::config::PortageRoots {
+            config_root: config_root.clone(),
+            target_root: target_root_of(&eroot, &eprefix),
+            eprefix: eprefix.clone(),
+        };
+        let config = PortageConfig::load_with_roots(&roots, &profile_paths)
             .map_err(|error| SessionError::Config(error.to_string()))?;
         let variables: HashMap<String, String> =
             config.variables.values.clone().into_iter().collect();
@@ -1103,7 +1106,7 @@ impl Session {
         Ok(Self {
             config_root,
             eroot,
-            eprefix: String::new(),
+            eprefix,
             variables,
             calling_environment: BTreeMap::new(),
             available,
@@ -6474,7 +6477,7 @@ impl Session {
     }
 
     fn typed_config(&self) -> Result<PortageConfig, SessionError> {
-        PortageConfig::load(&self.config_root, profile_paths(&self.config_root)?)
+        PortageConfig::load_with_roots(&self.portage_roots(), profile_paths(&self.config_root)?)
             .map_err(|error| SessionError::Config(error.to_string()))
     }
 
@@ -13909,6 +13912,21 @@ fn load_repositories(
         combined.merge_owned(database);
     }
     Ok(combined)
+}
+
+/// `ROOT`: `eroot` without the `EPREFIX` at its end.
+fn target_root_of(eroot: &Path, eprefix: &str) -> PathBuf {
+    let prefix = Path::new(eprefix.trim_start_matches('/'));
+    if eprefix.is_empty() {
+        return eroot.to_path_buf();
+    }
+    let mut root = eroot.to_path_buf();
+    if root.ends_with(prefix) {
+        for _ in prefix.components() {
+            root.pop();
+        }
+    }
+    root
 }
 
 fn target_root_paths_differ(config_root: &Path, eroot: &Path) -> bool {

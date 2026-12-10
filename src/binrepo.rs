@@ -397,19 +397,38 @@ pub fn indexed_package_candidates(
 
 /// Loads `binrepos.conf` and appends implicit repositories from
 /// `PORTAGE_BINHOST`, matching Portage's priority and de-duplication rules.
+///
+/// The interpolation defaults are BinRepoConfigLoader's (binrepo/config.py:
+/// 103-109): settings' PORTAGE_CONFIGROOT, ROOT and EROOT, each ending with
+/// a slash, so `%(ROOT)s` is ROOT ("/" under PORTAGE_OVERRIDE_EPREFIX), not
+/// EROOT. EPREFIX is `eroot` without the slash, which is settings["EPREFIX"]
+/// when ROOT is "/".
 pub fn load_binrepos(
     config_root: &Path,
     eroot: &Path,
     variables: &HashMap<String, String>,
 ) -> Result<Vec<BinRepo>, BinRepoError> {
+    let roots = crate::config::PortageRoots {
+        config_root: config_root.to_path_buf(),
+        target_root: eroot.to_path_buf(),
+        eprefix: String::new(),
+    };
+    load_binrepos_with_roots(&roots, eroot, variables)
+}
+
+/// [`load_binrepos`] for a session's config root, ROOT and EPREFIX
+/// (`roots`); `eroot` is ROOT with EPREFIX appended.
+pub fn load_binrepos_with_roots(
+    roots: &crate::config::PortageRoots,
+    eroot: &Path,
+    variables: &HashMap<String, String>,
+) -> Result<Vec<BinRepo>, BinRepoError> {
+    let config_root = roots.config_root.as_path();
     let mut defaults = BTreeMap::from([
         ("frozen".to_string(), "false".to_string()),
-        (
-            "PORTAGE_CONFIGROOT".to_string(),
-            config_root.display().to_string(),
-        ),
-        ("ROOT".to_string(), eroot.display().to_string()),
-        ("EROOT".to_string(), eroot.display().to_string()),
+        ("PORTAGE_CONFIGROOT".to_string(), roots.config_root()),
+        ("ROOT".to_string(), roots.root()),
+        ("EROOT".to_string(), roots.eroot()),
         ("EPREFIX".to_string(), eroot.display().to_string()),
     ]);
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();

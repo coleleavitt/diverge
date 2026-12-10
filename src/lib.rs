@@ -176,12 +176,12 @@ where
         session::Session::load_with_depcachedir(
             &config_root,
             &eroot,
+            &eprefix,
             std::env::var_os("PORTAGE_DEPCACHEDIR")
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from),
         )
         .map_err(RunError::Session)?
-        .with_eprefix(eprefix)
         .with_calling_environment(std::env::vars_os().filter_map(|(name, value)| {
             Some((name.into_string().ok()?, value.into_string().ok()?))
         }));

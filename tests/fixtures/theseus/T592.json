@@ -1,0 +1,60 @@
+[
+  {
+    "thread": "T592",
+    "root_cause": "make.conf/make.globals/make.defaults expansion (config.rs root_expansion) and binrepos.conf interpolation (binrepo.rs load_binrepos) used the tree path, which is EROOT, for ${ROOT}/%(ROOT)s (and SYSROOT, and EROOT/ESYSROOT/PORTAGE_CONFIGROOT without the trailing slash). Portage expands ROOT to settings[\"ROOT\"], which is \"/\" under PORTAGE_OVERRIDE_EPREFIX, and gives EROOT and the others a trailing slash. So a make.conf variable built from ${ROOT} reached the build env as the tree path, and a binrepo with sync-uri file://%(EROOT)spkgdir pointed at '<tree>pkgdir'.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\nsrc_install() {\n\techo \"V1=${V1}|V2=${V2}|V3=${V3}|V4=${V4}|V5=${V5}|V6=${V6}|V7=${V7}|\"\n}"
+        }
+      },
+      "user_config": {
+        "make.conf": [
+          "V1=\"${ROOT}\"",
+          "V2=\"${EROOT}\"",
+          "V4=\"${BROOT}\"",
+          "V5=\"${SYSROOT}\"",
+          "V6=\"${ESYSROOT}\"",
+          "V7=\"${PORTAGE_CONFIGROOT}\""
+        ]
+      },
+      "args": [
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T592",
+    "root_cause": "make.conf/make.globals/make.defaults expansion (config.rs root_expansion) and binrepos.conf interpolation (binrepo.rs load_binrepos) used the tree path, which is EROOT, for ${ROOT}/%(ROOT)s (and SYSROOT, and EROOT/ESYSROOT/PORTAGE_CONFIGROOT without the trailing slash). Portage expands ROOT to settings[\"ROOT\"], which is \"/\" under PORTAGE_OVERRIDE_EPREFIX, and gives EROOT and the others a trailing slash. So a make.conf variable built from ${ROOT} reached the build env as the tree path, and a binrepo with sync-uri file://%(EROOT)spkgdir pointed at '<tree>pkgdir'.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7"
+        }
+      },
+      "binpkgs": [
+        [
+          "dev-libs/a-1",
+          {
+            "EAPI": "7",
+            "BUILD_ID": "1"
+          }
+        ]
+      ],
+      "user_config": {
+        "binrepos.conf": [
+          "[r2]",
+          "sync-uri = file://%(EROOT)spkgdir"
+        ]
+      },
+      "args": [
+        "-pv",
+        "--getbinpkgonly",
+        "dev-libs/a"
+      ]
+    }
+  }
+]

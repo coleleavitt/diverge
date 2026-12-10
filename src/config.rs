@@ -1397,17 +1397,29 @@ pub struct VariableConfig {
 }
 
 impl VariableConfig {
+    /// [`Self::load_with_roots`] for a config root that is also ROOT, with
+    /// no EPREFIX.
     pub fn load(
         config_root: impl AsRef<Path>,
         profiles: &[PathBuf],
     ) -> Result<Self, ConfigLoadError> {
+        Self::load_with_roots(&PortageRoots::rooted(config_root.as_ref()), profiles)
+    }
+
+    /// Loads the variables of `roots.config_root`, expanding the root
+    /// variables to `roots`' values (config.py:457-464).
+    pub fn load_with_roots(
+        roots: &PortageRoots,
+        profiles: &[PathBuf],
+    ) -> Result<Self, ConfigLoadError> {
+        let config_root: &Path = &roots.config_root;
         if profiles.len() > MAX_PROFILES {
             return Err(ConfigLoadError::InvalidFile {
-                path: config_root.as_ref().to_path_buf(),
+                path: config_root.to_path_buf(),
                 message: format!("profile stack exceeds {MAX_PROFILES} entries"),
             });
         }
-        let mut reader = RootedReader::new(config_root.as_ref())?;
+        let mut reader = RootedReader::new(config_root)?;
         let mut expansion = HashMap::new();
         let mut layers = Vec::<BTreeMap<String, String>>::new();
 
@@ -1430,7 +1442,7 @@ impl VariableConfig {
             } else {
                 None
             };
-        expansion.extend(root_expansion(reader.root()));
+        expansion.extend(root_expansion(roots));
 
         let globals = reader.root().join("usr/share/portage/config/make.globals");
         if let Some((path, content)) = reader.read_optional(&globals)? {
@@ -1574,16 +1586,97 @@ fn stacked_layer_tokens(layers: &[BTreeMap<String, String>], name: &str) -> BTre
     stack_lists(&values, true).into_iter().collect()
 }
 
-fn root_expansion(root: &Path) -> HashMap<String, String> {
-    let value = root.to_string_lossy().into_owned();
+/// The roots a config is loaded for, as Portage's LocationsManager derives
+/// them (portage/package/ebuild/_config/LocationsManager.py): the config
+/// root, `ROOT` (settings["ROOT"], the target root, "/" unless `--root` or
+/// `ROOT` says otherwise) and `EPREFIX` (PORTAGE_OVERRIDE_EPREFIX). The
+/// harness runs emerge with PORTAGE_OVERRIDE_EPREFIX=<tree>, so ROOT is "/"
+/// while EROOT is the tree: the two must never be confused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortageRoots {
+    pub config_root: PathBuf,
+    pub target_root: PathBuf,
+    pub eprefix: String,
+}
+
+impl PortageRoots {
+    /// A root with no EPREFIX that is both the config root and ROOT.
+    pub fn rooted(root: &Path) -> Self {
+        Self {
+            config_root: root.to_path_buf(),
+            target_root: root.to_path_buf(),
+            eprefix: String::new(),
+        }
+    }
+
+    /// `normalize_path(...).rstrip(os.sep) + os.sep` (LocationsManager.py:
+    /// 80-83, :383-386).
+    fn with_slash(path: &Path) -> String {
+        format!("{}/", path.to_string_lossy().trim_end_matches('/'))
+    }
+
+    /// settings["ROOT"], ending with a slash (LocationsManager.py:381-386).
+    pub fn root(&self) -> String {
+        Self::with_slash(&self.target_root)
+    }
+
+    /// settings["EROOT"]: `target_root.rstrip(os.sep) + eprefix + os.sep`
+    /// (LocationsManager.py:402).
+    pub fn eroot(&self) -> String {
+        format!(
+            "{}{}/",
+            self.target_root.to_string_lossy().trim_end_matches('/'),
+            self.eprefix
+        )
+    }
+
+    /// settings["PORTAGE_CONFIGROOT"] (LocationsManager.py:80-83).
+    pub fn config_root(&self) -> String {
+        Self::with_slash(&self.config_root)
+    }
+
+    /// settings["BROOT"]: `portage.const.EPREFIX`, which
+    /// PORTAGE_OVERRIDE_EPREFIX sets (LocationsManager.py:97-99).
+    pub fn broot(&self) -> String {
+        self.eprefix.clone()
+    }
+
+    /// settings["SYSROOT"]: "/" when no sysroot is given
+    /// (LocationsManager.py:89-90); diverge takes no SYSROOT.
+    pub fn sysroot(&self) -> String {
+        "/".to_string()
+    }
+
+    /// settings["ESYSROOT"] (LocationsManager.py:406-411): with SYSROOT "/",
+    /// `sysroot.rstrip(os.sep) + eprefix + os.sep` when ROOT is "/" too,
+    /// else `broot + os.sep`.
+    pub fn esysroot(&self) -> String {
+        let sysroot = self.sysroot();
+        if sysroot == self.root() {
+            format!("{}{}/", sysroot.trim_end_matches('/'), self.eprefix)
+        } else {
+            format!("{}/", self.broot())
+        }
+    }
+}
+
+/// The root variables config.__init__ puts in the expand map make.globals,
+/// make.defaults and make.conf are read with (config.py:457-464):
+/// BROOT, EPREFIX, EROOT, ESYSROOT, PORTAGE_CONFIGROOT, ROOT and SYSROOT.
+///
+/// EPREFIX stays empty here: diverge reads the make.globals paths written
+/// as `${EPREFIX}/var/...` (PKGDIR, DISTDIR, PORTAGE_TMPDIR, ...) relative
+/// to its config root and roots them itself, so they name the same
+/// directories as Portage's `<EPREFIX>/var/...`.
+fn root_expansion(roots: &PortageRoots) -> HashMap<String, String> {
     HashMap::from([
-        ("BROOT".to_string(), value.clone()),
+        ("BROOT".to_string(), roots.broot()),
         ("EPREFIX".to_string(), String::new()),
-        ("EROOT".to_string(), value.clone()),
-        ("ESYSROOT".to_string(), value.clone()),
-        ("PORTAGE_CONFIGROOT".to_string(), value.clone()),
-        ("ROOT".to_string(), value.clone()),
-        ("SYSROOT".to_string(), value),
+        ("EROOT".to_string(), roots.eroot()),
+        ("ESYSROOT".to_string(), roots.esysroot()),
+        ("PORTAGE_CONFIGROOT".to_string(), roots.config_root()),
+        ("ROOT".to_string(), roots.root()),
+        ("SYSROOT".to_string(), roots.sysroot()),
     ])
 }
 
@@ -2724,16 +2817,26 @@ impl PortageConfig {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
+        Self::load_with_roots(&PortageRoots::rooted(config_root.as_ref()), profiles)
+    }
+
+    /// Loads `roots.config_root`'s configuration with the root variables
+    /// expanded to `roots`' values (see [`VariableConfig::load_with_roots`]).
+    pub fn load_with_roots<I, P>(roots: &PortageRoots, profiles: I) -> Result<Self, ConfigLoadError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let config_root: &Path = &roots.config_root;
         let profiles: Vec<PathBuf> = profiles
             .into_iter()
             .map(|profile| profile.as_ref().to_path_buf())
             .collect();
-        let variables = VariableConfig::load(config_root.as_ref(), &profiles)?;
-        let repositories = RepositoryConfigSet::load(config_root.as_ref(), &variables)?;
-        let mirrors = MirrorPolicy::load(config_root.as_ref(), &repositories)?;
-        let package_environment =
-            PackageEnvironment::load_with_variables(config_root.as_ref(), &variables)?;
-        let bashrc = BashrcSelection::load(config_root.as_ref(), &profiles)?;
+        let variables = VariableConfig::load_with_roots(roots, &profiles)?;
+        let repositories = RepositoryConfigSet::load(config_root, &variables)?;
+        let mirrors = MirrorPolicy::load(config_root, &repositories)?;
+        let package_environment = PackageEnvironment::load_with_variables(config_root, &variables)?;
+        let bashrc = BashrcSelection::load(config_root, &profiles)?;
         Ok(Self {
             variables,
             repositories,
