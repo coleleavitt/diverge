@@ -3894,12 +3894,9 @@ impl Session {
     /// (its dependencies are traversed and can cause blockers, slot
     /// conflicts and backtracking), so an atom whose matching ebuilds all
     /// exist but are masked stays a target as well, as it did before this
-    /// report was added. Known gap: emerge keeps the installed package in
-    /// the graph also when no ebuild exists at all, but this port drops such
-    /// a target, because keeping it would turn a built `:slot/sub=` dep the
-    /// port cannot satisfy into a failure where emerge skips the rebuild
-    /// with its "updates/rebuilds have been skipped due to a dependency
-    /// conflict" warning, which the port does not model yet.
+    /// report was added. The same holds when no ebuild exists at all but an
+    /// installed package matches (depgraph.py:5541-5575); only an atom
+    /// nothing matches is dropped (:5581, :5618-5619).
     fn resolution_targets(
         &self,
         request: &EmergeRequest,
@@ -3948,7 +3945,14 @@ impl Session {
                 if !has_visible && !usepkgonly_installed {
                     let world_file_entry = self.is_world_file_target(request, &target);
                     resolution.push_missing(&target, world_file_entry);
-                    if !atom.is_some_and(|atom| !available.match_atom(&atom).is_empty()) {
+                    // depgraph.py:5561-5575 appends the atom to
+                    // _missing_args and still adds the installed pkg
+                    // _select_package returned; only `if not pkg:`
+                    // (:5581, :5618-5619) `continue`s before the graph.
+                    if !atom.is_some_and(|atom| {
+                        !available.match_atom(&atom).is_empty()
+                            || !self.installed.match_atom(&atom).is_empty()
+                    }) {
                         continue;
                     }
                 }
