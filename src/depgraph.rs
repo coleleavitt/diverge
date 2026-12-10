@@ -3066,6 +3066,14 @@ const MAX_BACKTRACK: usize = 16;
 
 pub(crate) type SlotKey = (String, String);
 
+/// The packages each slot is pinned to for a rerun: the package
+/// `_solve_non_slot_operator_slot_conflicts` keeps in a conflict it solves
+/// (the others are `_remove_pkg`'d, depgraph.py:2073-2080). A Package is
+/// its instance, not its cpv (`Package._gen_hash_key`, Package.py:299-318),
+/// so keeping the installed instance of a cpv whose ebuild conflicts with it
+/// pins the installed package.
+type Pins = BTreeMap<SlotKey, PackageInstance>;
+
 /// The `(cp, slot)` of a slot atom `cp:slot` (`pkg.slot_atom`).
 fn slot_key_of_atom(slot_atom: &str) -> Option<SlotKey> {
     slot_atom
@@ -3533,8 +3541,8 @@ struct GraphBuilder<'a> {
     /// Blockers collected as (blocker atom, owning cpv, whether the owner is
     /// the installed package rather than the one selected for merge).
     blockers: Vec<(Atom, String, bool)>,
-    /// Backtracking pins: cp+slot -> the single cpv allowed in that slot.
-    pins: BTreeMap<SlotKey, String>,
+    /// Backtracking pins: cp+slot -> the single package allowed in that slot.
+    pins: Pins,
     /// OR branches and package versions already rejected by earlier passes.
     rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>>,
     rejected_versions: BTreeMap<SlotKey, BTreeSet<String>>,
@@ -4524,7 +4532,7 @@ impl<'a> Resolver<'a> {
     fn select_available_search(
         &self,
         atom: &Atom,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) -> Option<String> {
         self.select_available_search_for(atom, &BTreeSet::new(), pins, rejected)
@@ -4534,13 +4542,13 @@ impl<'a> Resolver<'a> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) -> Option<String> {
         let mut matches = self.matching_visible_for(atom, required_iuse);
         matches.retain(|cpv| {
             let key = package_slot_key(self.available, cpv);
-            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+            pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
                 && rejected
                     .get(&key)
                     .is_none_or(|versions| !versions.contains(cpv))
@@ -4771,7 +4779,7 @@ impl<'a> Resolver<'a> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) {
         if self.params.autounmask_strict_accept_keywords.is_none() || atom.blocker.is_some() {
@@ -4790,7 +4798,7 @@ impl<'a> Resolver<'a> {
             .rev()
             .filter(|cpv| {
                 let key = package_slot_key(self.available, cpv);
-                pins.get(&key).is_none_or(|pinned| cpv == pinned)
+                pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
                     && rejected
                         .get(&key)
                         .is_none_or(|versions| !versions.contains(cpv))
@@ -4869,7 +4877,7 @@ impl<'a> Resolver<'a> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) -> bool {
         let Some(use_deps) = atom.parsed_use_deps() else {
@@ -4879,7 +4887,7 @@ impl<'a> Resolver<'a> {
         structural.use_deps = None;
         let candidate_allowed = |cpv: &String| {
             let key = package_slot_key(self.available, cpv);
-            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+            pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
                 && rejected
                     .get(&key)
                     .is_none_or(|versions| !versions.contains(cpv))
@@ -4946,7 +4954,7 @@ impl<'a> Resolver<'a> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
         caller: SelectionCaller,
     ) -> bool {
@@ -4963,7 +4971,7 @@ impl<'a> Resolver<'a> {
     fn select_soname_provider_pinned(
         &self,
         atom: &SonameAtom,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
     ) -> Result<Option<String>, ResolveFailure> {
         let mut matches = self
@@ -4979,7 +4987,7 @@ impl<'a> Resolver<'a> {
         });
         matches.retain(|cpv| {
             let key = package_slot_key(self.available, cpv);
-            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+            pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
                 && rejected
                     .get(&key)
                     .is_none_or(|versions| !versions.contains(cpv))
@@ -5859,7 +5867,7 @@ impl<'a> Resolver<'a> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
     ) -> Option<(String, String)> {
         let mut matches = self.matching_available_for(atom, required_iuse);
         matches.retain(|cpv| {
@@ -5871,7 +5879,7 @@ impl<'a> Resolver<'a> {
         });
         matches.retain(|cpv| {
             let key = package_slot_key(self.available, cpv);
-            pins.get(&key).is_none_or(|pinned| cpv == pinned)
+            pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
         });
         // An ebuild whose metadata Package._validate_deps finds invalid is
         // only masked (get_masking_status: `invalid: ...`): with nothing else
@@ -6712,7 +6720,7 @@ impl<'a> Resolver<'a> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
         want_update: &dyn Fn(&str) -> bool,
     ) -> bool {
@@ -7412,13 +7420,13 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        let mut pins: BTreeMap<SlotKey, String> = BTreeMap::new();
+        let mut pins: Pins = BTreeMap::new();
         // For each slot pinned on a conflict: the pinned package and the
         // `_conflict_missed_update` entries of the conflict packages the pin
         // removes, in the order the pins were taken.
         let mut conflict_missed: Vec<(
             SlotKey,
-            String,
+            PackageInstance,
             Vec<crate::slot_conflict::ConflictMissedUpdate>,
         )> = Vec::new();
         let mut rejected_choices: BTreeMap<ChoiceKey, BTreeSet<usize>> = BTreeMap::new();
@@ -7943,30 +7951,32 @@ impl<'a> Resolver<'a> {
                     // The broken installed SONAME constraint
                     // (`first_broken_installed_constraint`, no conflict
                     // instances) keeps the version every constraint accepts.
-                    let solved: Option<Vec<(SlotKey, String, Vec<PackageInstance>)>> =
+                    let solved: Option<Vec<(SlotKey, PackageInstance, Vec<PackageInstance>)>> =
                         if instances.is_empty() {
                             self.shared_version(&slot_key, &constraints, &rejected_versions)
-                                .filter(|cpv| pins.get(&slot_key) != Some(cpv))
-                                .map(|cpv| vec![(slot_key.clone(), cpv, Vec::new())])
+                                .map(PackageInstance::available)
+                                .filter(|package| pins.get(&slot_key) != Some(package))
+                                .map(|package| vec![(slot_key.clone(), package, Vec::new())])
                         } else {
-                            let mut solved: Vec<(SlotKey, String, Vec<PackageInstance>)> = trace
-                                .conflict_solution
-                                .iter()
-                                .filter(|solved| solved.kept.len() == 1)
-                                .filter_map(|solved| {
-                                    let kept = &solved.kept[0];
-                                    let key = slot_key_of_atom(&solved.conflict.slot_atom)?;
-                                    let removed = solved
-                                        .conflict
-                                        .packages
-                                        .iter()
-                                        .filter(|package| *package != kept)
-                                        .cloned()
-                                        .collect();
-                                    (pins.get(&key) != Some(&kept.cpv))
-                                        .then(|| (key, kept.cpv.clone(), removed))
-                                })
-                                .collect();
+                            let mut solved: Vec<(SlotKey, PackageInstance, Vec<PackageInstance>)> =
+                                trace
+                                    .conflict_solution
+                                    .iter()
+                                    .filter(|solved| solved.kept.len() == 1)
+                                    .filter_map(|solved| {
+                                        let kept = &solved.kept[0];
+                                        let key = slot_key_of_atom(&solved.conflict.slot_atom)?;
+                                        let removed = solved
+                                            .conflict
+                                            .packages
+                                            .iter()
+                                            .filter(|package| *package != kept)
+                                            .cloned()
+                                            .collect();
+                                        (pins.get(&key) != Some(kept))
+                                            .then(|| (key, kept.clone(), removed))
+                                    })
+                                    .collect();
                             // A slot the pass found two selections in while the
                             // package tracker holds one package there: Portage's
                             // `_add_pkg` reused that package for the later atom
@@ -7983,9 +7993,9 @@ impl<'a> Resolver<'a> {
                                 .any(|conflict| conflict.slot_atom == slot_atom)
                                 && let Some(existing) =
                                     trace.tracker.lowest_in_slot(&slot_key.0, &slot_key.1)
-                                && pins.get(&slot_key) != Some(&existing.cpv)
+                                && pins.get(&slot_key) != Some(existing)
                             {
-                                solved.push((slot_key.clone(), existing.cpv.clone(), Vec::new()));
+                                solved.push((slot_key.clone(), existing.clone(), Vec::new()));
                             }
                             // A conflict the solver leaves several packages of
                             // ends the run (`_process_slot_conflict`, then
@@ -8072,7 +8082,7 @@ impl<'a> Resolver<'a> {
                             if !recorded_use_change(&trace)
                                 && attempt < self.params.backtrack_limit =>
                         {
-                            for (key, cpv, removed) in solved {
+                            for (key, kept, removed) in solved {
                                 // "Record missed updates." (depgraph.py:2102-2121)
                                 // for the packages the solution removes.
                                 let missed: Vec<crate::slot_conflict::ConflictMissedUpdate> =
@@ -8088,8 +8098,8 @@ impl<'a> Resolver<'a> {
                                         None => Vec::new(),
                                     };
                                 conflict_missed.retain(|(other, _, _)| *other != key);
-                                conflict_missed.push((key.clone(), cpv.clone(), missed));
-                                pins.insert(key, cpv);
+                                conflict_missed.push((key.clone(), kept.clone(), missed));
+                                pins.insert(key, kept);
                             }
                             pin_steps += 1;
                         }
@@ -8418,7 +8428,7 @@ impl<'a> Resolver<'a> {
     fn resolve_pass(
         &self,
         targets: &[Atom],
-        pins: &BTreeMap<SlotKey, String>,
+        pins: &Pins,
         rejected_choices: &BTreeMap<ChoiceKey, BTreeSet<usize>>,
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
         circular_dependency: &CircularDependency,
@@ -8954,7 +8964,7 @@ impl<'a> Resolver<'a> {
     fn mask_slot_operator_conflict_child(
         &self,
         trace: &SearchTrace,
-        pins: &mut BTreeMap<SlotKey, String>,
+        pins: &mut Pins,
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
     ) -> bool {
@@ -9241,7 +9251,7 @@ impl<'a> Resolver<'a> {
     fn retry_parent_version(
         &self,
         trace: &SearchTrace,
-        pins: &mut BTreeMap<SlotKey, String>,
+        pins: &mut Pins,
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
         include_targets: bool,
@@ -9356,7 +9366,7 @@ impl<'a> Resolver<'a> {
     fn mask_missing_parent(
         &self,
         trace: &SearchTrace,
-        pins: &mut BTreeMap<SlotKey, String>,
+        pins: &mut Pins,
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
     ) -> Option<String> {
@@ -9378,7 +9388,7 @@ impl<'a> Resolver<'a> {
     fn reject_version_choice(
         &self,
         choice: &VersionChoice,
-        pins: &mut BTreeMap<SlotKey, String>,
+        pins: &mut Pins,
         rejected_versions: &mut BTreeMap<SlotKey, BTreeSet<String>>,
         rejected_choices: &mut BTreeMap<ChoiceKey, BTreeSet<usize>>,
     ) -> bool {
@@ -10688,6 +10698,27 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> bool {
+        // The rerun of a conflict `_solve_non_slot_operator_slot_conflicts`
+        // solved by keeping the installed package: the other instance was
+        // `_remove_pkg`'d (depgraph.py:2073-2080) and the atom stays on the
+        // installed one, which a pin by cpv alone cannot tell from the
+        // ebuild of the same cpv (a --newuse reinstall).
+        if self.pinned_installed_satisfies(atom, required_iuse) {
+            return true;
+        }
+        // `_select_pkg_highest_available_imp` (depgraph.py:7549-7551): with
+        // autounmask, an installed package `_want_installed_pkg` refuses
+        // because a force_reinstall argument matches it (:7321-7323) is
+        // dropped, so the autounmask levels select: a visible ebuild, or one
+        // with a USE change. The installed package comes back when they
+        // select nothing (`return default_selection`, :7583-7586).
+        if self.resolver.params.autounmask
+            && self.installed_force_reinstalled(atom, required_iuse)
+            && (self.select_with_iuse(atom, required_iuse).is_some()
+                || self.resolver.use_change_candidate(atom).is_some())
+        {
+            return false;
+        }
         let installed_wanted = self.resolver.installed_satisfies_for(atom, required_iuse)
             && (!is_target
                 || self.resolver.selective_target()
@@ -10737,6 +10768,40 @@ impl GraphBuilder<'_> {
                     .avoid_update_passes_over_installed(atom, required_iuse))
             && (!self.resolver.reconsider_at_depth(atom, is_target, depth)
                 || !self.wants_reinstall(atom, required_iuse, is_target, depth))
+    }
+
+    /// Whether the installed package `_select_package` would return for
+    /// `atom` (the highest installed match) is matched by a force_reinstall
+    /// argument (`@__auto_slot_operator_replace_installed__`), so
+    /// `_want_installed_pkg` refuses it (depgraph.py:7319-7323).
+    fn installed_force_reinstalled(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
+        if self.resolver.auto_replace_atoms.borrow().is_empty() {
+            return false;
+        }
+        let Some(cpv) = self
+            .resolver
+            .installed_matches_for(atom, required_iuse)
+            .pop()
+        else {
+            return false;
+        };
+        let visible = |atom: &Atom| self.visible_packages(atom);
+        self.resolver
+            .arguments_for_package(&cpv, true, &self.greedy_argument_atoms, &visible)
+            .iter()
+            .any(|(_, argument)| is_force_reinstall(argument))
+    }
+
+    /// Whether an installed package matching `atom` is the package its slot
+    /// is pinned to (see [`Pins`]).
+    fn pinned_installed_satisfies(&self, atom: &Atom, required_iuse: &BTreeSet<String>) -> bool {
+        self.resolver
+            .installed_matches_for(atom, required_iuse)
+            .into_iter()
+            .any(|cpv| {
+                let key = package_slot_key(self.resolver.installed, &cpv);
+                self.pins.get(&key) == Some(&PackageInstance::installed(cpv))
+            })
     }
 
     /// The find_existing_node pass of `_wrapped_select_pkg_highest_available_imp`

@@ -1453,6 +1453,224 @@ https://wiki.gentoo.org/wiki/Handbook:X86/Working/Portage#Blocked_packages
     );
 }
 
+/// The util/zlib tree of the next two tests: glib-1 wants zlib[ssl] (zlib-2,
+/// USE=ssl from make.conf), the installed world package util-1 was built
+/// against zlib:0/1 with -ssl.
+fn ssl_conflict_tree(root: &Path, glib_iuse: bool) {
+    let glib: &[(&str, &str)] = if glib_iuse {
+        &[
+            ("EAPI", "7"),
+            ("KEYWORDS", "x86"),
+            ("IUSE", "ssl"),
+            ("RDEPEND", "ssl? ( dev-libs/zlib[ssl] )"),
+        ]
+    } else {
+        &[
+            ("EAPI", "7"),
+            ("KEYWORDS", "x86"),
+            ("RDEPEND", "dev-libs/zlib[ssl]"),
+        ]
+    };
+    tree(
+        root,
+        &[
+            ("dev-libs/glib-1", glib),
+            (
+                "dev-libs/zlib-1",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("SLOT", "0/1"),
+                    ("IUSE", "ssl"),
+                ],
+            ),
+            (
+                "dev-libs/zlib-2",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("SLOT", "0/2"),
+                    ("IUSE", "ssl"),
+                ],
+            ),
+            (
+                "dev-libs/util-1",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "dev-libs/zlib:=[-ssl]"),
+                ],
+            ),
+        ],
+        &[
+            (
+                "dev-libs/zlib-1",
+                &[
+                    ("EAPI", "7"),
+                    ("SLOT", "0/1"),
+                    ("IUSE", "ssl"),
+                    ("USE", ""),
+                    ("COUNTER", "2"),
+                ],
+            ),
+            (
+                "dev-libs/util-1",
+                &[
+                    ("EAPI", "7"),
+                    ("RDEPEND", "dev-libs/zlib:0/1=[-ssl]"),
+                    ("COUNTER", "3"),
+                ],
+            ),
+        ],
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=\"x86\"\nACCEPT_KEYWORDS=\"x86\"\nUSE=\"ssl\"\n",
+    );
+    write(&root.join("var/lib/portage/world"), "dev-libs/util\n");
+}
+
+/// Run 1 ends on the zlib:0 conflict, and `_slot_conflict_backtrack_abi`
+/// (depgraph.py:2297-2330) schedules util and zlib for replacement: a
+/// config restart (`backtracked += 1`, :12414-12416). In run 2 the installed
+/// zlib-1 is matched by the force_reinstall `@__auto_slot_operator_replace_installed__`
+/// argument (:5487-5498), so `_select_pkg_highest_available_imp` drops it for
+/// util's `zlib:=[-ssl]` (`not self._want_installed_pkg(pkg)`, :7549-7551)
+/// and the USE level records `-ssl` for zlib-2, which glib's `zlib[ssl]`
+/// contradicts. need_config_change stops backtracking, and
+/// `autounmask_breakage_detected` (:12441-12459) reruns the root parameters
+/// without autounmask: the conflict with the installed util is shown, and the
+/// count stays at that one restart.
+#[test]
+fn an_autounmask_breakage_after_an_abi_restart_keeps_its_backtrack_count() {
+    let dir = tempfile::tempdir().unwrap();
+    ssl_conflict_tree(dir.path(), false);
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/glib"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 1/20).\n\n\
+         [ebuild     U  ] dev-libs/zlib-2 [1] USE=\"ssl*\" \n\
+         [ebuild  N     ] dev-libs/glib-1 \n"
+    );
+    assert!(
+        stderr.contains(
+            "    dev-libs/zlib:=[-ssl] required by (dev-libs/util-1:0/0::test_repo, installed) USE=\"\"\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("USE changes"), "{stderr}");
+}
+
+/// The same tree under --newuse with glib's `ssl? ( zlib[ssl] )`: glib-1 is
+/// reinstalled with ssl and the run takes the same restart.
+#[test]
+fn an_autounmask_breakage_after_an_abi_restart_under_newuse() {
+    let dir = tempfile::tempdir().unwrap();
+    ssl_conflict_tree(dir.path(), true);
+    write(&dir.path().join("var/db/pkg/dev-libs/glib-1/IUSE"), "ssl\n");
+    write(&dir.path().join("var/db/pkg/dev-libs/glib-1/USE"), "\n");
+    write(&dir.path().join("var/db/pkg/dev-libs/glib-1/EAPI"), "7\n");
+    write(
+        &dir.path().join("var/db/pkg/dev-libs/glib-1/COUNTER"),
+        "1\n",
+    );
+    write(
+        &dir.path().join("var/db/pkg/dev-libs/glib-1/repository"),
+        "test_repo\n",
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "dev-libs/glib\ndev-libs/util\n",
+    );
+    let (stdout, _) = streams(dir.path(), &["-pN", "dev-libs/glib"]);
+    assert!(
+        stdout.contains("Dependency resolution took ? s (backtrack: 1/20).\n"),
+        "{stdout}"
+    );
+}
+
+/// `_solve_non_slot_operator_slot_conflicts` (depgraph.py:1789-2121) keeps
+/// the installed media-libs/foo-1 (bar's `foo[-gtk]` matches only it) and
+/// removes the --newuse reinstall of the same cpv; under selective the
+/// installed package is wanted, so nothing is merged and the skipped
+/// update is reported. The kept package is the installed instance, not the
+/// cpv (`Package._gen_hash_key`, Package.py:299-318): pinning the cpv
+/// selected the ebuild again and left the conflict unsolved.
+#[test]
+fn a_newuse_reinstall_conflicting_with_its_installed_instance_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "media-libs/foo-1",
+                &[("EAPI", "7"), ("KEYWORDS", "x86"), ("IUSE", "gtk")],
+            ),
+            (
+                "media-libs/bar-1",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("IUSE", "doc"),
+                    ("RDEPEND", "media-libs/foo[-gtk]"),
+                ],
+            ),
+        ],
+        &[
+            (
+                "media-libs/foo-1",
+                &[
+                    ("EAPI", "7"),
+                    ("IUSE", "gtk"),
+                    ("USE", ""),
+                    ("COUNTER", "1"),
+                ],
+            ),
+            (
+                "media-libs/bar-1",
+                &[
+                    ("EAPI", "7"),
+                    ("IUSE", "doc"),
+                    ("USE", ""),
+                    ("RDEPEND", "media-libs/foo[-gtk]"),
+                    ("COUNTER", "2"),
+                ],
+            ),
+        ],
+    );
+    write(
+        &dir.path().join("etc/portage/make.conf"),
+        "ARCH=\"x86\"\nACCEPT_KEYWORDS=\"x86\"\nUSE=\"gtk\"\n",
+    );
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "media-libs/bar\n",
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-pN", "media-libs/foo"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 0/20).\n\n"
+    );
+    assert!(
+        stderr.contains(
+            "WARNING: One or more updates/rebuilds have been skipped due to a dependency conflict:\n"
+        ),
+        "{stderr}"
+    );
+    // This test's ROOT is the tree, so the slot line ends with " for <root>".
+    assert!(
+        stderr.contains(
+            "  (media-libs/foo-1:0/0::test_repo, ebuild scheduled for merge) USE=\"gtk\" conflicts with\n\
+             \x20   media-libs/foo[-gtk] required by (media-libs/bar-1:0/0::test_repo, installed) USE=\"-doc\"\n"
+        ),
+        "{stderr}"
+    );
+}
+
 /// Slot conflicts left after backtracking, where base-2 blocks the older
 /// modules: the installed instances stay digraph nodes (blocked or not),
 /// so `_validate_blockers` leaves their blockers unsolved without an

@@ -1026,5 +1026,177 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When _slot_conflict_backtrack_abi's restart scheduled an installed child for replacement, the port kept that installed package for a USE-dep atom that autounmask drops it for (it is matched by a force_reinstall arg), and its USE-change rerun restarted from the root at count 0. Separately, slot pins were keyed by cpv, so a conflict solved by keeping an installed package re-selected the ebuild of the same cpv (for example a --newuse reinstall).",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-pN",
+        "dev-libs/glib"
+      ],
+      "ebuilds": {
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "RDEPEND": "ssl? ( dev-libs/zlib[ssl] )"
+        },
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl"
+        },
+        "dev-libs/zlib-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "ssl",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:=[-ssl]"
+        }
+      },
+      "installed": {
+        "dev-libs/glib-1": {
+          "COUNTER": "1",
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "USE": "",
+          "RDEPEND": ""
+        },
+        "dev-libs/zlib-1": {
+          "COUNTER": "2",
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl",
+          "USE": ""
+        },
+        "dev-libs/util-1": {
+          "COUNTER": "3",
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:0/1=[-ssl]"
+        }
+      },
+      "world": [
+        "dev-libs/glib",
+        "dev-libs/util"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE=\"ssl\""
+        ],
+        "package.accept_keywords": [
+          "dev-libs/zlib ~x86"
+        ]
+      }
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When _slot_conflict_backtrack_abi's restart scheduled an installed child for replacement, the port kept that installed package for a USE-dep atom that autounmask drops it for (it is matched by a force_reinstall arg), and its USE-change rerun restarted from the root at count 0. Separately, slot pins were keyed by cpv, so a conflict solved by keeping an installed package re-selected the ebuild of the same cpv (for example a --newuse reinstall).",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "dev-libs/glib"
+      ],
+      "ebuilds": {
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib[ssl]"
+        },
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl"
+        },
+        "dev-libs/zlib-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "ssl"
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:=[-ssl]"
+        }
+      },
+      "installed": {
+        "dev-libs/zlib-1": {
+          "COUNTER": "2",
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl",
+          "USE": ""
+        },
+        "dev-libs/util-1": {
+          "COUNTER": "3",
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:0/1=[-ssl]"
+        }
+      },
+      "world": [
+        "dev-libs/util"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE=\"ssl\""
+        ]
+      }
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "When _slot_conflict_backtrack_abi's restart scheduled an installed child for replacement, the port kept that installed package for a USE-dep atom that autounmask drops it for (it is matched by a force_reinstall arg), and its USE-change rerun restarted from the root at count 0. Separately, slot pins were keyed by cpv, so a conflict solved by keeping an installed package re-selected the ebuild of the same cpv (for example a --newuse reinstall).",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-pN",
+        "media-libs/foo"
+      ],
+      "ebuilds": {
+        "media-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "gtk"
+        },
+        "media-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "gtk",
+          "KEYWORDS": "~x86"
+        },
+        "media-libs/bar-1": {
+          "EAPI": "7",
+          "IUSE": "doc",
+          "RDEPEND": "media-libs/foo[-gtk]"
+        }
+      },
+      "installed": {
+        "media-libs/foo-1": {
+          "COUNTER": "1",
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "gtk",
+          "USE": ""
+        },
+        "media-libs/bar-1": {
+          "COUNTER": "2",
+          "EAPI": "7",
+          "IUSE": "doc",
+          "USE": "",
+          "RDEPEND": "media-libs/foo[-gtk]"
+        }
+      },
+      "world": [
+        "media-libs/bar"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE=\"gtk\""
+        ]
+      }
+    }
   }
 ]

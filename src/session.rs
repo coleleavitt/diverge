@@ -4544,10 +4544,16 @@ impl Session {
         // keep the runtime_pkg_mask that run was resolved with.
         let masks = resolved.runtime_masks.clone();
         let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|mask| mask.mask.clone()).collect();
-        let node = resolved.backtrack_config.clone();
+        // The run that recorded the change is the node the resolver's own
+        // `_feedback_config` restarts reached (e.g. the
+        // slot_operator_replace_installed atoms of `_slot_conflict_backtrack_abi`,
+        // backtracking.py:209-260), so the reruns start from its parameters.
+        let node = resolved.node_config();
         // The USE reruns continue that run, so _backtrack_depgraph's counter
-        // stays where the backtracker left it.
-        let steps = resolved.backtrack_steps;
+        // stays where the backtracker left it, those restarts included
+        // (`backtracked += 1` for each, depgraph.py:12414-12416); the rerun
+        // starts from their parameters and takes none of them again.
+        let steps = resolved.backtrack_steps + resolved.config_steps;
         // The resolver's databases are built once, and only when a run is
         // left with an unsatisfied atom: building them walks the whole tree.
         let mut dbs = None;
