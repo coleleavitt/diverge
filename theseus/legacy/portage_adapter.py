@@ -191,7 +191,9 @@ def playground(case):
         distfiles=distfiles,
         world=case.get("world", []),
         profile=case.get("profile", {}),
+        repo_configs=case.get("repo_configs", {}),
         user_config=case.get("user_config", {}),
+        sets=case.get("sets", {}),
         eclasses=case.get("eclasses", {}),
     )
     # Files already in the root before the command (config files a merge may
