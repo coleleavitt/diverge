@@ -1004,7 +1004,7 @@ impl Session {
     }
 
     /// `ROOT`: `eroot` without the `EPREFIX` at its end.
-    fn target_root(&self) -> PathBuf {
+    pub(crate) fn target_root(&self) -> PathBuf {
         let prefix = Path::new(self.eprefix.trim_start_matches('/'));
         if self.eprefix.is_empty() {
             return self.eroot.clone();
@@ -4679,14 +4679,14 @@ impl Session {
         image: &Path,
         oneshot: bool,
     ) -> Result<crate::executor::MergeResult, SessionError> {
-        self.install_image_with_options(cpv, image, oneshot, false, None, None)
+        self.install_image_with_options(cpv, image, oneshot, false, None, None, None)
     }
 
-    /// `built_use` is the USE the image was built with: the package database
-    /// records it (the build's PORTAGE_USE, IUSE_EFFECTIVE-filtered), not the
-    /// ebuild's IUSE defaults. A binary package's vdb entry is its own
-    /// metadata (`binary`, its build-info: dblink.treewalk copies the
-    /// build-info directory, vartree.py), not the ebuild's.
+    /// `inforoot` is the build-info directory of the build or the binary
+    /// package: dblink.treewalk records the package from it
+    /// ([`crate::vardb::record_install_from_build_info`]). Without one (an
+    /// image no build produced), the vdb entry comes from the ebuild's
+    /// metadata, with `built_use`, the USE the image was built with.
     fn install_image_with_options(
         &self,
         cpv: &str,
@@ -4694,7 +4694,8 @@ impl Session {
         oneshot: bool,
         noconfmem: bool,
         built_use: Option<&[String]>,
-        binary: Option<&crate::dbapi::PackageMetadata>,
+        inforoot: Option<&Path>,
+        mut removal_phases: Option<(&mut dyn crate::executor::PhaseSpawner, &mut String)>,
     ) -> Result<crate::executor::MergeResult, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
@@ -4702,20 +4703,26 @@ impl Session {
             ));
         }
         let _lock = self.package_transaction_lock()?;
-        let mut metadata = binary
-            .or_else(|| self.available.metadata(cpv))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(built_use) = built_use {
-            let mut enabled = built_use.to_vec();
-            enabled.sort();
-            metadata.use_enabled = enabled;
-        }
-        self.add_image_soname_metadata(image, &mut metadata)?;
         let fresh_installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
-        self.realize_slot_operator_dependencies(cpv, &fresh_installed, &mut metadata)?;
-        self.inject_libc_dependency(cpv, image, &fresh_installed, &mut metadata)?;
+        let mut metadata = match inforoot {
+            // dblink.treewalk reads the package from its build-info
+            // (inforoot): the build's or the binary package's metadata.
+            Some(inforoot) => crate::vardb::read_package_dir(inforoot),
+            None => {
+                let mut metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
+                if let Some(built_use) = built_use {
+                    let mut enabled = built_use.to_vec();
+                    enabled.sort();
+                    metadata.use_enabled = enabled;
+                }
+                self.add_image_soname_metadata(image, &mut metadata)?;
+                self.realize_slot_operator_dependencies(cpv, &fresh_installed, &mut metadata)?;
+                self.inject_libc_dependency(cpv, image, &fresh_installed, &mut metadata)?;
+                metadata
+            }
+        };
+        let built_needed = metadata.raw("NEEDED.ELF.2").map(str::to_string);
         let slot = metadata.slot.as_deref().unwrap_or("0");
         let vdb = crate::vardb::vdb_path(&self.eroot);
         let replaced = self.replaced_instances(cpv, &metadata, &fresh_installed)?;
@@ -4843,14 +4850,42 @@ impl Session {
             ));
         }
 
-        // Record into the VDB using the available metadata (or a default).
-        if let Err(error) = crate::vardb::record_install_with_prefix(
-            &vdb,
-            &self.eprefix,
-            cpv,
-            &metadata,
-            &pending.result().contents,
-        ) {
+        // dblink.unmerge of each replaced instance runs its pkg_prerm and
+        // pkg_postrm from its own vdb entry, which the new entry may
+        // replace (the same cpv): stage them first.
+        let mut lifecycles = BTreeMap::new();
+        if removal_phases.is_some() {
+            for (old_cpv, old_metadata, _) in &replaced {
+                if let Some(lifecycle) = self.installed_lifecycle_of(old_cpv, old_metadata)? {
+                    lifecycles.insert(old_cpv.clone(), lifecycle);
+                }
+            }
+        }
+        let recorded = match inforoot {
+            Some(inforoot) => {
+                // The libraries preserve-libs keeps belong to the new entry.
+                let needed = metadata
+                    .raw("NEEDED.ELF.2")
+                    .filter(|needed| Some(*needed) != built_needed.as_deref())
+                    .map(|needed| format!("{needed}\n"));
+                crate::vardb::record_install_from_build_info(
+                    &vdb,
+                    &self.eprefix,
+                    cpv,
+                    inforoot,
+                    needed.as_deref(),
+                    &pending.result().contents,
+                )
+            }
+            None => crate::vardb::record_install_with_prefix(
+                &vdb,
+                &self.eprefix,
+                cpv,
+                &metadata,
+                &pending.result().contents,
+            ),
+        };
+        if let Err(error) = recorded {
             let memory_restore = crate::vardb::write_config_memory(&vdb, &original_config_memory)
                 .err()
                 .map(|error| error.to_string());
@@ -4873,7 +4908,41 @@ impl Session {
             .iter()
             .flat_map(|(_, paths)| paths.iter().map(String::as_str))
             .collect();
+        // treewalk unmerges each other instance in the slot with
+        // REPLACED_BY_VERSION set (vartree.py:5123-5143): pkg_prerm, its
+        // files, pkg_postrm (dblink.unmerge, :2622-2665), from the staged
+        // entry. A failed phase does not stop the removal or the merge
+        // (failures += 1 only). Not ported: its report (`!!! FAILED prerm:
+        // <exit value>` and the eerror block of :2669-2715); a
+        // PhaseOutcome does not carry the exit value, so the outcome's own
+        // message is printed.
+        let replaced_by_version = crate::version::split_cpv(cpv).1.unwrap_or_default();
+        let mut removal_phase = |old_cpv: &str, phase: crate::executor::Phase| {
+            let (Some((spawner, console)), Some(lifecycle)) =
+                (removal_phases.as_mut(), lifecycles.get(old_cpv))
+            else {
+                return;
+            };
+            let run = match phase {
+                crate::executor::Phase::PkgPrerm => lifecycle.run_prerm,
+                _ => lifecycle.run_postrm,
+            };
+            if !run {
+                return;
+            }
+            let mut environment = lifecycle.context.environment(phase);
+            environment.insert(
+                "REPLACED_BY_VERSION".to_string(),
+                replaced_by_version.clone(),
+            );
+            let outcome = spawner.run_phase(phase, &environment);
+            console.push_str(&phase_console(&lifecycle.context, &[phase]));
+            if !outcome.success {
+                eprintln!("!!! {}", phase_failure_message(&outcome));
+            }
+        };
         for (old_cpv, _, old_contents) in &replaced {
+            removal_phase(old_cpv, crate::executor::Phase::PkgPrerm);
             let stale: Vec<_> = old_contents
                 .iter()
                 .filter(|entry| {
@@ -4887,6 +4956,7 @@ impl Session {
                 &remaining_owned_paths,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
+            removal_phase(old_cpv, crate::executor::Phase::PkgPostrm);
             if old_cpv != cpv {
                 crate::vardb::remove_install(&vdb, old_cpv)
                     .map_err(|err| SessionError::Vardb(err.to_string()))?;
@@ -5264,22 +5334,12 @@ impl Session {
             return Ok(());
         }
 
-        let providers = self.installed_libc_providers(installed)?;
-        let package = crate::version::split_cpv(cpv).0;
-        if providers
-            .iter()
-            .any(|provider| crate::version::split_cpv(provider).0 == package)
-        {
-            return Ok(());
-        }
-
         let mut rdepend = metadata
             .raw("RDEPEND")
             .unwrap_or_default()
             .trim()
             .to_string();
-        for provider in providers {
-            let atom = format!(">={provider}");
+        for atom in crate::session_build_info::libc_dependencies(installed, cpv) {
             if !rdepend.split_whitespace().any(|existing| existing == atom) {
                 if !rdepend.is_empty() {
                     rdepend.push(' ');
@@ -5899,11 +5959,23 @@ impl Session {
     }
 
     fn installed_lifecycle(&self, cpv: &str) -> Result<Option<InstalledLifecycle>, SessionError> {
+        match self.installed.metadata(cpv) {
+            Some(metadata) => self.installed_lifecycle_of(cpv, metadata),
+            None => Ok(None),
+        }
+    }
+
+    /// The removal phases of the installed `cpv` (`metadata`, its vdb
+    /// entry): its vdb ebuild and environment.bz2 staged in a build
+    /// directory of their own, which dblink.unmerge runs pkg_prerm and
+    /// pkg_postrm from (vartree.py:2545-2665).
+    fn installed_lifecycle_of(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Result<Option<InstalledLifecycle>, SessionError> {
         use crate::executor::{BuildDirs, PhaseContext};
 
-        let Some(metadata) = self.installed.metadata(cpv) else {
-            return Ok(None);
-        };
         let defined = metadata.raw("DEFINED_PHASES").unwrap_or_default();
         let phase_is_defined = |name: &str| {
             defined.trim().is_empty()
@@ -5937,7 +6009,11 @@ impl Session {
             }
         }
 
-        let build_dir = self.eroot.join("var/tmp/portage").join(cpv);
+        // prerm and postrm get a build directory of their own under
+        // PKG_TMPDIR (${PORTAGE_TMPDIR}/portage/._unmerge_), since they may
+        // overlap the preinst and postinst of the package replacing them
+        // (doebuild.py:534-546).
+        let build_dir = self.eroot.join("var/tmp/portage/._unmerge_").join(cpv);
         let staging_dir = create_lifecycle_staging_dir(&build_dir)?;
         let staged_ebuild = staging_dir.join(format!("{pf}.ebuild"));
         if let Err(error) = std::fs::copy(&installed_ebuild, &staged_ebuild) {
@@ -6141,15 +6217,17 @@ impl Session {
             sources: self
                 .available
                 .iter()
-                .filter_map(|(cpv, metadata)| {
-                    let src_uri = metadata.deps.get("SRC_URI")?;
-                    Some((
+                .map(|(cpv, metadata)| {
+                    let raw = |key: &str| metadata.deps.get(key).cloned().unwrap_or_default();
+                    (
                         cpv.to_string(),
                         crate::session_phase_env::PackageSources {
-                            src_uri: src_uri.clone(),
+                            src_uri: raw("SRC_URI"),
+                            properties: raw("PROPERTIES"),
+                            restrict: raw("RESTRICT"),
                             eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
                         },
-                    ))
+                    )
                 })
                 .collect(),
             repo_revisions: self.repo_revisions(),
@@ -6265,8 +6343,12 @@ impl Session {
 
     fn phase_environment(&self) -> BTreeMap<String, String> {
         let (default_uid, default_gid) = root_owner_ids(&self.eroot);
+        let features = self.phase_features(None);
         let mut environment = BTreeMap::from([
-            ("FEATURES".to_string(), self.phase_features(None)),
+            // config.environ exports FEATURES as PORTAGE_FEATURES too
+            // (config.py:3285-3289).
+            ("PORTAGE_FEATURES".to_string(), features.clone()),
+            ("FEATURES".to_string(), features),
             (
                 "PORTAGE_BUILD_UID".to_string(),
                 self.configured_value("PORTAGE_BUILD_UID")
@@ -9656,7 +9738,6 @@ impl Session {
                     buildpkgonly,
                     oneshot,
                     &request.options,
-                    binary_image(binary_images.get(cpv)).map(|binary| &binary.metadata),
                     spawner,
                     command_runner,
                     &mut report,
@@ -10264,7 +10345,6 @@ impl Session {
                     buildpkgonly,
                     oneshot,
                     &request.options,
-                    binary_image(binary_images.get(&cpv)).map(|binary| &binary.metadata),
                     merge_spawner,
                     command_runner,
                     report,
@@ -10777,7 +10857,6 @@ impl Session {
         buildpkgonly: bool,
         oneshot: bool,
         options: &EmergeOptions,
-        binary: Option<&crate::dbapi::PackageMetadata>,
         spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
         report: &mut MergeReport,
@@ -10791,20 +10870,54 @@ impl Session {
         // gets what doebuild writes after src_install, and a binary package
         // made from it takes that directory as its metadata.
         let built = image == context.dirs.image_dir;
+        // Binpkg runs the clean phase on the build directory before it
+        // merges a binary package (Binpkg.py:306-315), so nothing an
+        // earlier build left there (its ${T}/environment) is used.
+        if !built {
+            spawner.run_phase(
+                crate::executor::Phase::Clean,
+                &context.environment(crate::executor::Phase::Clean),
+            );
+        }
         if built {
             crate::session_build_info::write_post_install_metadata(self, cpv, context)?;
+            let messages = crate::session_build_info::write_soname_metadata(self, cpv, context)?;
+            let console = &mut report.console.entry(cpv.to_string()).or_default().install;
+            for line in messages {
+                console.push_str(&format!("{line}\n"));
+            }
         }
+        // EbuildBinpkg sets BUILD_ID in the settings under
+        // binpkg-multi-instance (EbuildBinpkg.py:47-48), which every later
+        // phase of the package gets.
+        let mut build_id = None;
         if buildpkg {
             let build_info = crate::session_build_info::build_info_dir(context);
-            crate::session_binpkg::write_binary_package_with_format(
+            let emitted = crate::session_binpkg::write_binary_package_with_format(
                 self,
                 cpv,
                 image,
                 pkg_format,
                 built.then_some(build_info.as_path()),
             )?;
+            if built {
+                crate::session_build_info::record_binpkg_info(&build_info, &emitted)?;
+            }
+            build_id = emitted.build_id;
             report.packaged.push(cpv.to_string());
         }
+        let phase_environment = |phase: crate::executor::Phase| {
+            let mut environment = context.environment(phase);
+            if let Some(build_id) = build_id {
+                environment.insert("BUILD_ID".to_string(), build_id.to_string());
+            }
+            // doebuild_environment marks a binary package's phases
+            // (doebuild.py:1310-1313): they start from its saved environment.
+            if !built {
+                environment.insert("EMERGE_FROM".to_string(), "binary".to_string());
+            }
+            environment
+        };
         if buildpkgonly {
             return Ok(true);
         }
@@ -10829,7 +10942,7 @@ impl Session {
         }
         let preinst = spawner.run_phase(
             crate::executor::Phase::PkgPreinst,
-            &context.environment(crate::executor::Phase::PkgPreinst),
+            &phase_environment(crate::executor::Phase::PkgPreinst),
         );
         report
             .console
@@ -10846,6 +10959,7 @@ impl Session {
         let cp = crate::version::split_cpv(cpv).0;
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
         let symlinks = crate::executor::merge::image_symlinks_in_merge_order(image, &self.eprefix);
+        let mut removal_console = String::new();
         // The image holds the files under ${D}${EPREFIX} (ED), which
         // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
@@ -10854,8 +10968,17 @@ impl Session {
             oneshot || !requested_cps.contains(&cp),
             noconfmem,
             Some(&context.use_flags),
-            binary,
+            Some(&image.with_file_name("build-info"))
+                .filter(|inforoot| inforoot.is_dir())
+                .map(PathBuf::as_path),
+            Some((&mut *spawner, &mut removal_console)),
         )?;
+        report
+            .console
+            .entry(cpv.to_string())
+            .or_default()
+            .install
+            .push_str(&removal_console);
         // dblink.mergeme, once it merged a symlink (vartree.py:5676-5691):
         //
         //     if not (os.path.lexists(myrealto)
@@ -10885,10 +11008,26 @@ impl Session {
         if record_world {
             report.world_recorded.push((cpv.to_string(), cp.clone()));
         }
-        let postinst = spawner.run_phase(
-            crate::executor::Phase::PkgPostinst,
-            &context.environment(crate::executor::Phase::PkgPostinst),
+        // dblink.merge runs pkg_postinst with PORTAGE_UPDATE_ENV naming the
+        // new entry's environment.bz2 (vartree.py:5264-5280): the phase
+        // saves its environment there (phase-functions.sh:1091-1101).
+        let mut postinst_environment = phase_environment(crate::executor::Phase::PkgPostinst);
+        let update_environment = crate::vardb::vdb_path(&self.eroot)
+            .join(cpv)
+            .join("environment.bz2");
+        postinst_environment.insert(
+            "PORTAGE_UPDATE_ENV".to_string(),
+            update_environment.to_string_lossy().into_owned(),
         );
+        let postinst =
+            spawner.run_phase(crate::executor::Phase::PkgPostinst, &postinst_environment);
+        if postinst.success {
+            crate::session_build_info::update_installed_environment(
+                self,
+                context,
+                &update_environment,
+            )?;
+        }
         report
             .console
             .entry(cpv.to_string())
@@ -10910,6 +11049,20 @@ impl Session {
             return Err(SessionError::Io(format!(
                 "{cpv} was merged into the filesystem and VDB; post-transaction hook failed: {error}"
             )));
+        }
+        // dblink.merge cleans the build directory once the package is
+        // merged, unless pkg_postinst failed (bug #704866) or FEATURES has
+        // noclean (vartree.py:6136-6154).
+        if postinst.success
+            && !self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "noclean")
+        {
+            spawner.run_phase(
+                crate::executor::Phase::Clean,
+                &context.environment(crate::executor::Phase::Clean),
+            );
         }
         Ok(postinst.success)
     }

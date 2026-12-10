@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::cli::{EmergeRequest, YesNo};
-use crate::dep::{Dep, UseReduceOptions, use_reduce_checked};
+use crate::dep::{UseReduceOptions, use_reduce_checked};
 use crate::depgraph::{ResolveParams, Resolver};
 use crate::pyregex::{PyRegex, PyRegexError};
 use crate::session::Session;
@@ -115,8 +115,7 @@ fn uri_map_distfiles(
         ..UseReduceOptions::default()
     };
     let reduced = use_reduce_checked(src_uri, &options).map_err(|error| error.message)?;
-    let mut tokens = Vec::new();
-    flatten(&reduced, &mut tokens);
+    let tokens = crate::dep::flatten(&reduced);
     let mut distfiles: Vec<String> = Vec::new();
     let mut position = 0;
     while position < tokens.len() {
@@ -139,15 +138,6 @@ fn uri_map_distfiles(
         }
     }
     Ok(distfiles)
-}
-
-fn flatten(nodes: &[Dep], out: &mut Vec<String>) {
-    for node in nodes {
-        match node {
-            Dep::Token(token) => out.push(token.clone()),
-            Dep::Group(children) => flatten(children, out),
-        }
-    }
 }
 
 /// One `search` instance (`search.__init__`).

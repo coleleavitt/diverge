@@ -357,6 +357,12 @@ enum SavedEnvironmentFilter {
     /// --filter-path --filter-sandbox` (phase-functions.sh:205), then
     /// __save_ebuild_env.
     Preprocess,
+    /// The build-info environment __dyn_install saves: `__save_ebuild_env
+    /// --exclude-init-phases | __filter_readonly_variables --filter-path
+    /// --filter-sandbox --allow-extra-vars` (phase-functions.sh:766-768).
+    /// The driver unsets the --exclude-init-phases variables before its
+    /// dump.
+    BuildInfo,
 }
 
 /// The names (exact, or with a trailing `.*`) a saved environment drops:
@@ -366,6 +372,7 @@ enum SavedEnvironmentFilter {
 fn saved_environment_filters(
     eapi: Option<u8>,
     filter: SavedEnvironmentFilter,
+    binary: bool,
 ) -> Vec<&'static str> {
     let mut filters: Vec<&str> = Vec::new();
     filters.extend(PORTAGE_READONLY_VARS);
@@ -388,7 +395,9 @@ fn saved_environment_filters(
     if eapi < 7 {
         filters.extend(["PORTDIR", "ECLASSDIR"]);
     }
-    filters.extend(["FEATURES", "PORTAGE_FEATURES"]);
+    if filter != SavedEnvironmentFilter::BuildInfo {
+        filters.extend(["FEATURES", "PORTAGE_FEATURES"]);
+    }
     match filter {
         SavedEnvironmentFilter::AfterPhase => filters.extend([
             "SANDBOX_DEBUG_LOG",
@@ -399,6 +408,10 @@ fn saved_environment_filters(
             "SANDBOX_LOG",
             "SANDBOX_ON",
         ]),
+        SavedEnvironmentFilter::BuildInfo => {
+            filters.push("SANDBOX_.*");
+            filters.push("PATH");
+        }
         SavedEnvironmentFilter::Preprocess => {
             filters.push("SANDBOX_.*");
             filters.push("PATH");
@@ -416,17 +429,57 @@ fn saved_environment_filters(
             ]);
         }
     }
+    // phase-functions.sh:178-191: nothing more with --allow-extra-vars;
+    // for EMERGE_FROM=binary only the package-name variables (a package
+    // rename may apply to the binary package); otherwise
     // portage_mutable_filtered_vars and portage_saved_readonly_vars
-    // (phase-functions.sh:39-47, 186-190; EMERGE_FROM is never "binary"
-    // for an ebuild phase here).
-    filters.extend([
-        "AA", "HOSTNAME", "A", "CATEGORY", "PVR", "PF", "PN", "PR", "PV", "P",
-    ]);
+    // (:39-47).
+    if filter != SavedEnvironmentFilter::BuildInfo {
+        if binary {
+            filters.extend(["CATEGORY", "PVR", "PF", "PN", "PR", "PV", "P"]);
+        } else {
+            filters.extend([
+                "AA", "HOSTNAME", "A", "CATEGORY", "PVR", "PF", "PN", "PR", "PV", "P",
+            ]);
+        }
+    }
     filters.extend(SAVE_EBUILD_ENV_UNSET);
-    filters.extend(["DIVERGE_.*", "__DIVERGE_.*"]);
+    // The driver's own state: its DIVERGE_* variables, the build user and
+    // group it runs as, the helpers' group default and ebegin/eend count
+    // (a local of __ebuild_phase in Portage, phase-functions.sh:262).
+    filters.extend([
+        "DIVERGE_.*",
+        "__DIVERGE_.*",
+        "PORTAGE_BUILD_UID",
+        "PORTAGE_BUILD_GID",
+        "PORTAGE_BIN_GROUP",
+        "__EBEGIN_EEND_COUNT",
+    ]);
     filters.sort_unstable();
     filters.dedup();
     filters
+}
+
+/// The build-info `environment` of a package from the raw dump the driver
+/// wrote at __dyn_install's point (`build-info/.environment.raw`), filtered
+/// as [`SavedEnvironmentFilter::BuildInfo`]; the dump is removed.
+pub(crate) fn save_build_info_environment(
+    eapi: Option<&str>,
+    raw_environment: &Path,
+    environment: &Path,
+) -> io::Result<()> {
+    let filters = saved_environment_filters(
+        eapi.and_then(eapi_number),
+        SavedEnvironmentFilter::BuildInfo,
+        false,
+    );
+    let filtered = (|| -> io::Result<()> {
+        let input = BufReader::new(File::open(raw_environment)?);
+        let output = File::create(environment)?;
+        filter_bash_environment(&filters, input, output)
+    })();
+    let _ = std::fs::remove_file(raw_environment);
+    filtered
 }
 
 /// Failure from a bounded `bash -n` source validation.
@@ -1351,13 +1404,13 @@ docinto() { if [ "$1" = "/" ]; then __E_DOCDESTTREE=""; else __E_DOCDESTTREE="/$
 
 dodir() { mkdir -p $DIROPTIONS "${__DIVERGE_ED}/${1#/}" || die "dodir $1"; while [ $# -gt 1 ]; do shift; mkdir -p $DIROPTIONS "${__DIVERGE_ED}/${1#/}" || die "dodir $1"; done; }
 # Portage bin/ebuild-helpers/keepdir: the marker is .keep_<category>_<PN>-<SLOT>.
-keepdir() { for d in "$@"; do dodir "$d"; : >> "${__DIVERGE_ED}/${d#/}/.keep_${CATEGORY}_${PN}-${SLOT%/*}" || die "keepdir $d"; done; }
+keepdir() { local d; for d in "$@"; do dodir "$d"; : >> "${__DIVERGE_ED}/${d#/}/.keep_${CATEGORY}_${PN}-${SLOT%/*}" || die "keepdir $d"; done; }
 
-dobin() { dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
-dosbin() { dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
-doexe() { dodir "${__E_EXEDESTTREE}"; for f in "$@"; do install $EXEOPTIONS "$f" "${__DIVERGE_ED}/${__E_EXEDESTTREE#/}/" || die "doexe $f"; done; }
+dobin() { local f; dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
+dosbin() { local f; dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
+doexe() { local f; dodir "${__E_EXEDESTTREE}"; for f in "$@"; do install $EXEOPTIONS "$f" "${__DIVERGE_ED}/${__E_EXEDESTTREE#/}/" || die "doexe $f"; done; }
 doins() {
-	local recur=
+	local recur= f
 	if [ "$1" = "-r" ]; then recur=1; shift; fi
 	dodir "${__E_INSDESTTREE}"
 	for f in "$@"; do
@@ -1368,7 +1421,7 @@ doins() {
 		fi
 	done
 }
-dolib() { dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
+dolib() { local f; dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
 dolib_so() { dolib "$@"; }
 dolib_a() { dolib "$@"; }
 # Portage bin/ebuild-helpers/dosym; -r (EAPI 8) makes the target relative.
@@ -1535,7 +1588,7 @@ domo() {
 	done
 	(( ret == 0 )) || die "domo failed"
 }
-fperms() { local mode="$1"; shift; for f in "$@"; do chmod "$mode" "${__DIVERGE_ED}/${f#/}" || die "fperms $f"; done; }
+fperms() { local mode="$1" f; shift; for f in "$@"; do chmod "$mode" "${__DIVERGE_ED}/${f#/}" || die "fperms $f"; done; }
 fowners() {
 	local owner=$1 file
 	shift
@@ -1596,13 +1649,49 @@ __diverge_unprivileged_owner() {
 	fi
 	return 0
 }
+# Functions the driver defines after the helper library that are its own,
+# not the ebuild's: a saved environment leaves them out.
+declare -A ___diverge_private_functions=()
 __diverge_enable_unprivileged_ownership() {
 	if (( EUID != 0 )) && __diverge_env_has_word unprivileged "${FEATURES:-}" \
 		&& ! __diverge_env_has_word fakeroot "${FEATURES:-}"; then
 		chown() { __diverge_unprivileged_owner chown "$@"; }
 		chgrp() { __diverge_unprivileged_owner chgrp "$@"; }
+		___diverge_private_functions[chown]=1
+		___diverge_private_functions[chgrp]=1
 	fi
 }
+# __save_ebuild_env (save-ebuild-env.sh): with --exclude-init-phases the
+# variables of :19-46 are unset first; then every variable (the session
+# filters the dump with __filter_readonly_variables and drops what :47-176
+# unsets) and every function but the helper library's (the ones :178-...
+# unsets), the default* ones and the driver's own.
+__diverge_save_ebuild_env() (
+	if [[ ${1:-} == --exclude-init-phases ]]; then
+		unset -v MAKEFLAGS PORTAGE_DOCOMPRESS PORTAGE_DOCOMPRESS_SIZE_LIMIT \
+			PORTAGE_DOCOMPRESS_SKIP PORTAGE_DOSTRIP PORTAGE_DOSTRIP_SKIP S \
+			__E_DESTTREE __E_DOCDESTTREE __E_EXEDESTTREE __E_INSDESTTREE
+		if [[ -n ${PYTHONPATH} &&
+			${PYTHONPATH%%:*} -ef ${PORTAGE_PYM_PATH} ]] ; then
+			if [[ ${PYTHONPATH} == *:* ]] ; then
+				export PYTHONPATH=${PYTHONPATH#*:}
+			else
+				unset -v PYTHONPATH
+			fi
+		fi
+		unset MAKEOPTS NINJAOPTS
+	fi
+	declare -p
+	local ___diverge_name
+	while IFS=$' \t\n' read -r _ _ ___diverge_name; do
+		[[ -n ${___diverge_name} ]] || continue
+		[[ -n ${___diverge_helper_functions[${___diverge_name}]} \
+			|| -n ${___diverge_private_functions[${___diverge_name}]} \
+			|| ${___diverge_name} == default || ${___diverge_name} == default_* \
+			|| ${___diverge_name} == __diverge_* ]] \
+			|| declare -f "${___diverge_name}"
+	done < <(declare -F)
+)
 __elog_base() {
 	local kind=$1 line log
 	shift
@@ -1693,10 +1782,40 @@ __vecho() {
 }
 # phase-functions.sh's __dyn_<phase>: the pre_ hook, the phase's opening
 # line, the phase, its closing line, then the post_ hook.
+# phase-functions.sh:600-626, as written: __dyn_install adds QA_PREBUILT to
+# the QA_* lists (as regular expressions for the ones that take them)
+# before pre_src_install.
+__diverge_install_qa_prebuilt() {
+	if [[ -n ${QA_PREBUILT} ]] ; then
+		# These ones support fnmatch patterns
+		QA_EXECSTACK+=" ${QA_PREBUILT}"
+		QA_TEXTRELS+=" ${QA_PREBUILT}"
+		QA_WX_LOAD+=" ${QA_PREBUILT}"
+
+		# These ones support regular expressions, so translate
+		# fnmatch patterns to regular expressions
+		for x in QA_DT_NEEDED QA_FLAGS_IGNORED QA_PRESTRIPPED \
+			QA_SONAME QA_SONAME_NO_SYMLINK; do
+			if [[ ${!x@a} == *a* ]]; then
+				eval "${x}=(\"\${${x}[@]}\" ${QA_PREBUILT//\*/.*})"
+			else
+				eval "${x}+=\" ${QA_PREBUILT//\*/.*}\""
+			fi
+		done
+
+		unset x
+	fi
+
+	# This needs to be exported since prepstrip is a separate shell script.
+	[[ -n ${QA_PRESTRIPPED} ]] && export QA_PRESTRIPPED
+	eval "[[ -n \${QA_PRESTRIPPED_${ARCH/-/_}} ]] && \
+		export QA_PRESTRIPPED_${ARCH/-/_}"
+}
 __diverge_phase_with_hooks() {
-	local phase=$1
-	__diverge_phase_call "pre_${phase}" || return $?
-	case ${phase} in
+	local ___diverge_phase=$1  # ___* stays out of a saved environment
+	[[ ${___diverge_phase} != src_install ]] || __diverge_install_qa_prebuilt
+	__diverge_phase_call "pre_${___diverge_phase}" || return $?
+	case ${___diverge_phase} in
 		src_unpack) __vecho ">>> Unpacking source..." ;;
 		src_prepare) __vecho ">>> Preparing source in ${PWD} ..." ;;
 		src_configure) __vecho ">>> Configuring source in ${PWD} ..." ;;
@@ -1707,8 +1826,8 @@ __diverge_phase_with_hooks() {
 			__vecho ">>> Install ${CATEGORY}/${PF} into ${D}"
 			;;
 	esac
-	__diverge_phase_call "${phase}" || return $?
-	case ${phase} in
+	__diverge_phase_call "${___diverge_phase}" || return $?
+	case ${___diverge_phase} in
 		src_unpack) __vecho ">>> Source unpacked in ${WORKDIR}" ;;
 		src_prepare) __vecho ">>> Source prepared." ;;
 		src_configure) __vecho ">>> Source configured." ;;
@@ -1719,52 +1838,72 @@ __diverge_phase_with_hooks() {
 			__vecho
 			;;
 	esac
-	__diverge_phase_call "post_${phase}" || return $?
+	__diverge_phase_call "post_${___diverge_phase}" || return $?
 	# phase-functions.sh:673-729: __dyn_install records the sizes of
 	# WORKDIR and D after post_src_install.
-	[[ ${phase} != src_install ]] || { __diverge_install_sizes && __diverge_install_build_info; }
+	[[ ${___diverge_phase} != src_install ]] || { __diverge_install_sizes && __diverge_install_build_info; }
 }
 # phase-functions.sh:731-784, as written: __dyn_install stores these
-# variables in build-info for the binary package and the vdb. The saved
-# environment (environment.bz2) is written by the driver from ${T}/environment.
+# variables in build-info for the binary package and the vdb, with the
+# saved environment (environment.bz2).
 __diverge_install_build_info() {
 	mkdir -p -- "${PORTAGE_BUILDDIR}"/build-info || die "could not create build-info"
-	(
-		cd "${PORTAGE_BUILDDIR}"/build-info || die
-		set -f
-		local f x
-		IFS=$' \t\n\r'
-		for f in CATEGORY DEFINED_PHASES FEATURES INHERITED IUSE \
-			PF PKGUSE SLOT KEYWORDS HOMEPAGE DESCRIPTION \
-			ASFLAGS CBUILD CC CFLAGS CHOST CTARGET CXX \
-			CXXFLAGS EXTRA_ECONF EXTRA_EINSTALL EXTRA_MAKE \
-			LDFLAGS LIBCFLAGS LIBCXXFLAGS QA_CONFIGURE_OPTIONS \
-			QA_DESKTOP_FILE QA_PREBUILT PROVIDES_EXCLUDE REQUIRES_EXCLUDE \
-			PKG_INSTALL_MASK; do
-			# Collapse whitespace into single spaces.
-			printf -v x '%s ' ${!f}
-			x=${x% }
-			[[ -n ${x} ]] && echo "${x}" > ${f}
-		done
-		# whitespace preserved
-		for f in QA_AM_MAINTAINER_MODE ; do
-			[[ -n ${!f} ]] && echo "${!f}" > ${f}
-		done
-		echo "${USE}"       > USE
-		echo "${EAPI:-0}"   > EAPI
-		# ___eapi_has_prefix_variables: every EAPI but 0, 1 and 2.
-		if [[ ${EAPI:-0} != [012] && -n ${EPREFIX} ]]; then
-			echo "${EPREFIX}" > EPREFIX
-		fi
-		set +f
-		cp "${EBUILD}" "${PF}.ebuild"
-		[[ -n "${PORTAGE_REPO_NAME}" ]]  && echo "${PORTAGE_REPO_NAME}" > repository
-		[[ -n ${PORTAGE_REPO_REVISIONS} ]] && echo "${PORTAGE_REPO_REVISIONS}" > REPO_REVISIONS
-		if contains_word nostrip "${FEATURES} ${PORTAGE_RESTRICT}" || contains_word strip "${PORTAGE_RESTRICT}"; then
-			: >> DEBUGBUILD
-		fi
-		true
-	) || die "could not write build-info"
+	# As written, in the function's own scope: `local f x` and the later
+	# `unset f` leave `declare -- f` and x in the saved environment, as
+	# they do in Portage's. The driver returns to its directory afterwards.
+	local ___diverge_pwd=${PWD}
+	cd "${PORTAGE_BUILDDIR}"/build-info || die
+	set -f
+	local f x
+
+	IFS=$' \t\n\r'
+	for f in CATEGORY DEFINED_PHASES FEATURES INHERITED IUSE \
+		PF PKGUSE SLOT KEYWORDS HOMEPAGE DESCRIPTION \
+		ASFLAGS CBUILD CC CFLAGS CHOST CTARGET CXX \
+		CXXFLAGS EXTRA_ECONF EXTRA_EINSTALL EXTRA_MAKE \
+		LDFLAGS LIBCFLAGS LIBCXXFLAGS QA_CONFIGURE_OPTIONS \
+		QA_DESKTOP_FILE QA_PREBUILT PROVIDES_EXCLUDE REQUIRES_EXCLUDE \
+		PKG_INSTALL_MASK; do
+
+		# Collapse whitespace into single spaces.
+		# shellcheck disable=SC2086
+		printf -v x '%s ' ${!f}
+		x=${x% }
+		[[ -n ${x} ]] && echo "${x}" > ${f}
+	done
+	# whitespace preserved
+	for f in QA_AM_MAINTAINER_MODE ; do
+		[[ -n ${!f} ]] && echo "${!f}" > ${f}
+	done
+	echo "${USE}"       > USE
+	echo "${EAPI:-0}"   > EAPI
+
+	# Save EPREFIX, since it makes it easy to use chpathtool to
+	# adjust the content of a binary package so that it will
+	# work in a different EPREFIX from the one is was built for.
+	# (___eapi_has_prefix_variables: every EAPI but 0, 1 and 2.)
+	if [[ ${EAPI:-0} != [012] && -n ${EPREFIX} ]]; then
+		echo "${EPREFIX}" > EPREFIX
+	fi
+
+	set +f
+
+	# local variables can leak into the saved environment.
+	unset f
+
+	# phase-functions.sh:766-772: __save_ebuild_env --exclude-init-phases;
+	# the session filters the dump (__filter_readonly_variables
+	# --filter-path --filter-sandbox --allow-extra-vars) and bzip2s it.
+	__diverge_save_ebuild_env --exclude-init-phases \
+		> "${PORTAGE_BUILDDIR}"/build-info/.environment.raw || die "__save_ebuild_env failed"
+
+	cp "${EBUILD}" "${PF}.ebuild"
+	[[ -n "${PORTAGE_REPO_NAME}" ]]  && echo "${PORTAGE_REPO_NAME}" > repository
+	[[ -n ${PORTAGE_REPO_REVISIONS} ]] && echo "${PORTAGE_REPO_REVISIONS}" > REPO_REVISIONS
+	if contains_word nostrip "${FEATURES} ${PORTAGE_RESTRICT}" || contains_word strip "${PORTAGE_RESTRICT}"; then
+		: >> DEBUGBUILD
+	fi
+	cd "${___diverge_pwd}" || die
 }
 # phase-functions.sh:676-729, as written.
 __diverge_install_sizes() {
@@ -2120,6 +2259,91 @@ __diverge_post_phase() {
 		: > "${DIVERGE_POST_PHASE_FILE}" || die "could not record the post phase"
 	fi
 }
+# install_qa_check's NEEDED records (misc-functions.sh:160-252), as written:
+# scanelf's view of every ELF object in ${D} goes to build-info/NEEDED and
+# NEEDED.ELF.2 (arch;obj;soname;rpath;needed), regardless of
+# RESTRICT=binchecks. It runs after the binpkg-docompress compression and
+# before the binpkg-dostrip stripping (:149-153, :254-267). The die
+# messages name misc-functions.sh, the script install_qa_check runs in
+# (${0##*/} there).
+__diverge_install_needed() {
+	type -P scanelf > /dev/null || return 0
+	local scanelf_output l arch obj soname rpath needed x f desc
+	# Save NEEDED information after removing self-contained providers
+	rm -f "${PORTAGE_BUILDDIR}"/build-info/NEEDED{,.ELF.2}
+	# We don't use scanelf -q, since that would omit libraries like
+	# musl's /usr/lib/libc.so which do not have any DT_NEEDED or
+	# DT_SONAME settings. Since we don't use scanelf -q, we have to
+	# handle the special rpath value "  -  " below.
+	scanelf_output=$(scanelf -yRBF '%a;%p;%S;%r;%n' "${D%/}/")
+	case $? in
+		0)
+			# Proceed
+			;;
+		159)
+			# Unknown syscall
+			eerror "Failed to run scanelf (unknown syscall)"
+			if [[ -z ${PORTAGE_NO_SCANELF_CHECK} ]]; then
+				# Abort only if the special recovery variable isn't set
+				eerror "Please upgrade pax-utils with:"
+				eerror " PORTAGE_NO_SCANELF_CHECK=1 emerge -v1 app-misc/pax-utils"
+				eerror "Aborting to avoid corrupting metadata"
+				die "misc-functions.sh: Failed to run scanelf! Update pax-utils?"
+			fi
+			;;
+		*)
+			# Failed in another way
+			eerror "Failed to run scanelf (returned: $?)!"
+			if [[ -z ${PORTAGE_NO_SCANELF_CHECK} ]]; then
+				# Abort only if the special recovery variable isn't set
+				eerror "Please report this bug at https://bugs.gentoo.org/!"
+				eerror "It may be possible to re-emerge pax-utils with:"
+				eerror " PORTAGE_NO_SCANELF_CHECK=1 emerge -v1 app-misc/pax-utils"
+				eerror "Aborting to avoid corrupting metadata"
+				die "misc-functions.sh: Failed to run scanelf!"
+			fi
+			;;
+	esac
+	if [[ -n ${scanelf_output} ]]; then
+		local -a no_soname
+		local -A shared_object
+		# Find which objects lacking a DT_SONAME are shared libraries.
+		while IFS=';' read -r _ obj soname _; do
+			[[ -z ${soname} ]] && no_soname+=( "${D%/}/${obj}" )
+		done <<< "${scanelf_output}"
+		if (( ${#no_soname[@]} )); then
+			while IFS= read -r -d '' f && IFS= read -r desc; do
+				[[ ${desc} == *"SB shared object"* ]] && shared_object[${f}]=1
+			done < <(printf '%s\n' "${no_soname[@]}" | file -S -r -0 -f -)
+		fi
+		while IFS= read -r l; do
+			arch=${l%%;*}; l=${l#*;}
+			obj="/${l%%;*}"; l=${l#*;}
+			soname=${l%%;*}; l=${l#*;}
+			rpath=${l%%;*}; l=${l#*;}; [[ "${rpath}" = "  -  " ]] && rpath=""
+			needed=${l%%;*}; l=${l#*;}
+			# Infer implicit soname from basename (bug 715162).
+			if [[ -z ${soname} && ${shared_object[${D%/}${obj}]} ]]; then
+				soname=${obj##*/}
+			fi
+			echo "${obj} ${needed}"	>> "${PORTAGE_BUILDDIR}"/build-info/NEEDED
+			echo "${arch#EM_};${obj};${soname};${rpath};${needed}" >> "${PORTAGE_BUILDDIR}"/build-info/NEEDED.ELF.2
+		done <<< ${scanelf_output}
+	fi
+	[[ -n "${QA_SONAME_NO_SYMLINK}" ]] && \
+		echo "${QA_SONAME_NO_SYMLINK}" > \
+		"${PORTAGE_BUILDDIR}"/build-info/QA_SONAME_NO_SYMLINK
+	if [[ -s ${PORTAGE_BUILDDIR}/build-info/NEEDED.ELF.2 ]]; then
+		if grep -qs '<stabilize-allarches/>' "${EBUILD%/*}/metadata.xml"; then
+			eqawarn "QA Notice: <stabilize-allarches/> found on package installing ELF files"
+		fi
+		if contains_word binchecks "${PORTAGE_RESTRICT}"; then
+			eqawarn "QA Notice: RESTRICT=binchecks prevented checks on these ELF files:"
+			eqawarn "$(while read -r x; do x=${x#*;} ; x=${x%%;*} ; echo "${x#${EPREFIX}}" ; done < "${PORTAGE_BUILDDIR}"/build-info/NEEDED.ELF.2)"
+		fi
+	fi
+	return 0
+}
 __diverge_install_postprocess() {
 	if [[ -e ${PORTAGE_BUILDDIR}/.instprepped ]]; then
 		einfo "${PF} is already instprepped; skipping"
@@ -2131,6 +2355,7 @@ __diverge_install_postprocess() {
 	__diverge_builtin_install_qa
 	__diverge_install_qa_hooks
 	__diverge_env_has_word binpkg-docompress "${FEATURES:-}" && __diverge_compress_image
+	__diverge_install_needed
 	__diverge_env_has_word binpkg-dostrip "${FEATURES:-}" && __diverge_strip_image
 	__diverge_env_has_word binpkg-docompress "${FEATURES:-}" || __diverge_compress_image
 	__diverge_env_has_word binpkg-dostrip "${FEATURES:-}" || __diverge_strip_image
@@ -2180,7 +2405,7 @@ __diverge_should_run_test() {
 	fi
 	return 0
 }
-has() { local n="$1"; shift; for x in "$@"; do [ "$x" = "$n" ] && return 0; done; return 1; }
+has() { local n="$1" x; shift; for x in "$@"; do [ "$x" = "$n" ] && return 0; done; return 1; }
 use() {
 	local invert=0 flag="$1" enabled=1 x
 	if [[ ${flag} == !* ]]; then flag=${flag:1}; invert=1; fi
@@ -2536,7 +2761,10 @@ eapply_user() {
 	fi
 }
 econf() {
-	local source=${ECONF_SOURCE:-.} prefix=${EPREFIX:-} conf_help arg
+	# phase-helpers.sh:545 sets ECONF_SOURCE itself, so a saved environment
+	# keeps it.
+	: ${ECONF_SOURCE:=.}
+	local source=${ECONF_SOURCE} prefix=${EPREFIX:-} conf_help arg
 	[[ -e ${source}/configure ]] || die "econf: no configure script found"
 	[[ -f ${source}/configure && -x ${source}/configure ]] || \
 		die "econf: configure is not an executable regular file"
@@ -3868,7 +4096,13 @@ impl EbuildSpawner {
         env: &BTreeMap<String, String>,
         ebuild: &Path,
     ) -> Result<(), String> {
-        if !matches!(phase, Phase::PkgConfig | Phase::PkgPrerm | Phase::PkgPostrm) {
+        // The removal and config phases of an installed package, and every
+        // phase of a binary package (Binpkg._unpack_metadata's
+        // BinpkgEnvExtractor, Binpkg.py:448-455; doebuild's
+        // _prepare_env_file, doebuild.py:1296-1299), start from the saved
+        // environment.bz2 beside EBUILD.
+        let binary = env.get("EMERGE_FROM").is_some_and(|from| from == "binary");
+        if !binary && !matches!(phase, Phase::PkgConfig | Phase::PkgPrerm | Phase::PkgPostrm) {
             return Ok(());
         }
         let temp_dir = env
@@ -3876,7 +4110,12 @@ impl EbuildSpawner {
             .map(PathBuf::from)
             .ok_or_else(|| "no T in phase environment".to_string())?;
         let environment = temp_dir.join("environment");
+        // doebuild's _prepare_env_file keeps an existing ${T}/environment
+        // (doebuild.py:1753-1775), but EbuildPhase extracts the saved one for
+        // prerm whatever T holds (EbuildPhase.py:257-266): a replaced
+        // instance's removal runs from its own environment.bz2.
         match std::fs::symlink_metadata(&environment) {
+            Ok(metadata) if metadata.file_type().is_file() && phase == Phase::PkgPrerm => {}
             Ok(metadata) if metadata.file_type().is_file() => return Ok(()),
             Ok(_) => {
                 return Err(format!(
@@ -3914,6 +4153,18 @@ impl EbuildSpawner {
             }
         }
 
+        if phase == Phase::PkgPrerm {
+            match std::fs::remove_file(&environment) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "could not replace {}: {error}",
+                        environment.display()
+                    ));
+                }
+            }
+        }
         let path = self.effective_path(env);
         let cwd = Self::phase_working_dir(phase, env);
         let bzip2 = Self::require_tool("bzip2", "bzip2", path, &cwd, phase)?;
@@ -3981,7 +4232,8 @@ impl EbuildSpawner {
         environment: &Path,
     ) -> io::Result<()> {
         let eapi = env.get("EAPI").and_then(|eapi| eapi_number(eapi));
-        let filters = saved_environment_filters(eapi, filter);
+        let binary = env.get("EMERGE_FROM").is_some_and(|from| from == "binary");
+        let filters = saved_environment_filters(eapi, filter, binary);
         let filtered = (|| -> io::Result<()> {
             let input = BufReader::new(File::open(raw_environment)?);
             let output = OpenOptions::new()
@@ -4027,6 +4279,7 @@ impl EbuildSpawner {
 
     fn isolated_command(
         &self,
+        phase: Phase,
         isolation: IsolationRequest,
         env: &BTreeMap<String, String>,
         build_dir: &Path,
@@ -4038,6 +4291,21 @@ impl EbuildSpawner {
             "requested ebuild isolation backend 'bwrap' is unavailable".to_string()
         })?;
         let mut command = Command::new(bwrap);
+        // __ebuild_main runs these phases with SANDBOX_ON=0 (phase-
+        // functions.sh:1079-1083, 1167-1171): they may write anywhere the
+        // user can, ROOT included (pkg_postinst updating caches). Every other
+        // phase sees the filesystem read-only but for its build directory.
+        let outside_sandbox = matches!(
+            phase,
+            Phase::PkgPrerm
+                | Phase::PkgPostrm
+                | Phase::PkgPreinst
+                | Phase::PkgPostinst
+                | Phase::PkgConfig
+                | Phase::PkgInfo
+                | Phase::PkgPretend
+                | Phase::PkgSetup
+        );
         command.args([
             "--die-with-parent",
             "--new-session",
@@ -4045,14 +4313,19 @@ impl EbuildSpawner {
             "--disable-userns",
             "--cap-drop",
             "ALL",
-            "--ro-bind",
-            "/",
-            "/",
         ]);
+        command
+            .arg(if outside_sandbox {
+                "--bind"
+            } else {
+                "--ro-bind"
+            })
+            .args(["/", "/"]);
         // bwrap applies mounts in order and a later one covers an earlier one:
         // ROOT (read-only) first, then the build directory, which can live
         // under it (a prefix's EPREFIX/var/tmp/portage), writable on top.
-        if let Some(root) = env.get("ROOT")
+        if !outside_sandbox
+            && let Some(root) = env.get("ROOT")
             && let Ok(root) = std::fs::canonicalize(root)
             && root != Path::new("/")
         {
@@ -4832,7 +5105,6 @@ __DIVERGE_RUNNING_PHASE=$1
 __DIVERGE_QA_CHECK_DIR=${BASH_SOURCE[0]%/*}
 [[ ${__DIVERGE_QA_CHECK_DIR} == /* ]] || __DIVERGE_QA_CHECK_DIR=${PWD}/${__DIVERGE_QA_CHECK_DIR}
 __DIVERGE_QA_CHECK_DIR+=/install-qa-check.d
-__diverge_phase_funcs "$EAPI" "$1"
 # The install helpers write under ${ED} (doebuild.py:557-561), which is
 # ${D} before EAPI 3 (bin/ebuild-helpers: ED=${D} without prefix support).
 __DIVERGE_ED=${ED-${D}}
@@ -4840,6 +5112,83 @@ __DIVERGE_ED=${__DIVERGE_ED%/}
 # ebuild.sh:190-193: temporary files go in ${T}.
 if [[ -w ${T} ]]; then
 	export TEMP=${T} TMP=${T} TMPDIR=${T}
+fi
+# isolated-functions.sh:25-32, which __save_ebuild_env keeps in the saved
+# environment (save-ebuild-env.sh does not unset it): defined after the
+# helper library so the driver's environment dump keeps it too.
+__pipestatus() {
+	local status=( "${PIPESTATUS[@]}" ) s ret=0
+	for s in "${status[@]}"; do
+		[[ ${s} -ne 0 ]] && ret=${s}
+	done
+	return "${ret}"
+}
+# ebuild.sh:502-566, as written: the QA interceptors.
+if [[ ${EBUILD_PHASE} == depend ]] ; then
+	QA_INTERCEPTORS="awk bash cc egrep equery fgrep g++
+		gawk gcc grep javac java-config nawk perl
+		pkg-config python python-config sed"
+elif [[ ${EBUILD_PHASE} == clean* ]] ; then
+	unset QA_INTERCEPTORS
+else
+	QA_INTERCEPTORS="autoconf automake aclocal libtoolize"
+fi
+if [[ -n ${QA_INTERCEPTORS} ]] ; then
+	# shellcheck disable=SC2086
+	for BIN in ${QA_INTERCEPTORS}; do
+		BIN_PATH=
+		PATH_REST=${PATH}:
+		while [[ -n ${PATH_REST} ]]; do
+			PATH_DIR=${PATH_REST%%:*}
+			PATH_REST=${PATH_REST#*:}
+			if [[ -f ${PATH_DIR:-.}/${BIN} && -x ${PATH_DIR:-.}/${BIN} ]]; then
+				BIN_PATH=${PATH_DIR:-.}/${BIN}
+				break
+			fi
+		done
+		if [[ -z ${BIN_PATH} ]]; then
+			BODY="echo \"*** missing command: ${BIN}\" >&2; return 127"
+		else
+			BODY="${BIN_PATH} \"\$@\"; return \$?"
+		fi
+		if [[ ${EBUILD_PHASE} == depend ]] ; then
+			FUNC_SRC="${BIN} () {
+				if [[ \${ECLASS_DEPTH} -gt 0 ]]; then
+					eqawarn \"QA Notice: '${BIN}' called in global scope: eclass \${ECLASS}\"
+				else
+					eqawarn \"QA Notice: '${BIN}' called in global scope: \${CATEGORY}/\${PF}\"
+				fi
+			${BODY}
+			}"
+		elif [[ ${BIN} == @(autoconf|automake|aclocal|libtoolize) ]]; then
+			FUNC_SRC="${BIN} () {
+				case \${FUNCNAME[1]} in
+					eautoreconf           |\\
+					eaclocal              |\\
+					_elibtoolize          |\\
+					eautoheader           |\\
+					eautoconf             |\\
+					eautomake             |\\
+					autotools_run_tool    |\\
+					autotools_check_macro |\\
+					autotools_get_subdirs |\\
+					autotools_get_auxdir  )
+					;;
+				*)
+					eqawarn \"QA Notice: '${BIN}' called by \${FUNCNAME[1]}: \${CATEGORY}/\${PF}\"
+					eqawarn \"Use autotools.eclass instead of calling '${BIN}' directly.\"
+				esac
+			${BODY}
+			}"
+		else
+			FUNC_SRC="${BIN} () {
+				eqawarn \"QA Notice: '${BIN}' called by \${FUNCNAME[1]}: \${CATEGORY}/\${PF}\"
+			${BODY}
+			}"
+		fi
+		eval "${FUNC_SRC}" || echo "error creating QA interceptor ${BIN}" >&2
+	done
+	unset BIN_PATH BIN BODY FUNC_SRC PATH_DIR PATH_REST
 fi
 export EBUILD_MASTER_PID=${BASHPID}
 trap 'exit 1' SIGTERM
@@ -4869,7 +5218,37 @@ if [[ $1 != @(depend|fetch) && -f ${T}/environment && ! -f ${PORTAGE_BUILDDIR}/.
 	&& ! __diverge_env_has_word noauto "${FEATURES:-}"; then
 	___diverge_saved_bashopts=${BASHOPTS}
 	___diverge_saved_ifs=${IFS}
+	# ebuild.sh:585-618, as written: the colon-separated SANDBOX_* variables
+	# are cumulative across the saved environment.
+	for x in SANDBOX_DENY SANDBOX_READ SANDBOX_PREDICT SANDBOX_WRITE ; do
+		export PORTAGE_${x}="${!x}"
+	done
+	PORTAGE_SANDBOX_ON=${SANDBOX_ON}
+	export SANDBOX_ON=1
+
 	builtin source "${T}/environment" || die "error sourcing environment"
+
+	export SANDBOX_ON=0
+	declare -A seen
+	for x in SANDBOX_DENY SANDBOX_PREDICT SANDBOX_READ SANDBOX_WRITE; do
+		{
+			export "${x}="
+			seen=()
+			i=0
+			while IFS= read -rd : path; do
+				if [[ ${path} && ! ${seen[$path]} ]]; then
+					(( i++ > 0 )) && eval "${x}+=:"
+					eval "${x}+=${path@Q}"
+					seen[$path]=1
+				fi
+			done
+		} < <(y="PORTAGE_${x}"; printf '%s:%s:' "${!y}" "${!x}")
+		unset "PORTAGE_${x}"
+	done
+
+	unset path seen i x
+	export SANDBOX_ON=${PORTAGE_SANDBOX_ON}
+	unset PORTAGE_SANDBOX_ON
 	[[ ${BASHOPTS} == "${___diverge_saved_bashopts}" ]] || \
 		eqawarn "QA Notice: saved environment changed global shell options"
 	[[ ${IFS} == "${___diverge_saved_ifs}" ]] || \
@@ -4883,8 +5262,89 @@ fi
 if [[ $1 == pkg_setup || $1 == depend || ! -f ${T}/environment \
 	|| -f ${PORTAGE_BUILDDIR}/.ebuild_changed \
 	|| " ${FEATURES:-} " == *" noauto "* ]]; then
+	# ebuild.sh:644-690, as written (the failglob of EAPIs that enable it
+	# in global scope aside): the metadata variables are unset before the
+	# ebuild and its eclasses set them, and pre_source_sandbox is defined
+	# (and run for depend).
+	unset EAPI DEPEND RDEPEND PDEPEND BDEPEND PROPERTIES RESTRICT
+	unset INHERITED IUSE REQUIRED_USE ECLASS E_IUSE E_REQUIRED_USE
+	unset E_DEPEND E_RDEPEND E_PDEPEND E_BDEPEND E_IDEPEND E_PROPERTIES
+	unset E_RESTRICT PROVIDES_EXCLUDE REQUIRES_EXCLUDE
+	unset PORTAGE_EXPLICIT_INHERIT
+	pre_source_sandbox() {
+		export SANDBOX_ON=1
+		# DENY seems to take priority over READ+WRITE so
+		# don't use it.
+		#export SANDBOX_DENY="/"
+		export SANDBOX_PREDICT=""
+		export SANDBOX_READ="${EBUILD}:${BASH_SOURCE[1]}:${SANDBOX_LOG}"
+		export SANDBOX_WRITE="${SANDBOX_LOG}:/dev/null"
+		[[ ${PORTAGE_DEBUG} != 1 ]] || export SANDBOX_DEBUG=1
+
+		# We need inherit to work
+		local repo_location
+		for repo_location in "${PORTAGE_ECLASS_LOCATIONS[@]}"; do
+			local potential_location="${repo_location}/eclass"
+			if [[ -d ${potential_location} ]]; then
+				SANDBOX_READ+=":${potential_location}"
+			fi
+		done
+
+		# Give a nicer error message in case someone is confused
+		adddeny() { die "External commands disallowed while sourcing ebuild: ${FUNCNAME}" ; }
+		addpredict() { die "External commands disallowed while sourcing ebuild: ${FUNCNAME}" ; }
+		addread() { die "External commands disallowed while sourcing ebuild: ${FUNCNAME}" ; }
+		addwrite() { die "External commands disallowed while sourcing ebuild: ${FUNCNAME}" ; }
+
+		# Disallow any tampering
+		readonly SANDBOX_{ALLOW,ACTIVE,DENY,DEBUG,ON,PREDICT,READ,WRITE}
+	}
+	[[ ${EBUILD_PHASE} = depend ]] && pre_source_sandbox
 	__qa_source "$EBUILD" || die "failed to source ${EBUILD}"
+	# ebuild.sh:706-737: EAPI's default, the RDEPEND fallback, and outside
+	# depend PROPERTIES and RESTRICT from the package's (USE-reduced)
+	# PORTAGE_PROPERTIES and PORTAGE_RESTRICT. The eclasses' E_* metadata
+	# (:716-729) is already in the variables: this driver's inherit appends
+	# an eclass's IUSE, *DEPEND, REQUIRED_USE, PROPERTIES and RESTRICT to the
+	# package's directly. Not ported: :739-765, which recompute
+	# DEFINED_PHASES from the phase functions (the session passes the
+	# package's metadata value, which the depend phase computed the same
+	# way).
+	[[ -v EAPI ]] || EAPI=0
+	export EAPI
+	if [[ ${EAPI} == [0-3] ]]; then
+		# ___eapi_has_RDEPEND_DEPEND_fallback (eapi.sh:19)
+		export RDEPEND=${RDEPEND-${DEPEND}}
+	fi
+	unset ECLASS E_IUSE E_REQUIRED_USE E_DEPEND E_RDEPEND E_PDEPEND
+	unset E_BDEPEND E_PROPERTIES E_RESTRICT __INHERITED_QA_CACHE
+	if [[ "${EBUILD_PHASE}" != "depend" ]] ; then
+		PROPERTIES=${PORTAGE_PROPERTIES}
+		RESTRICT=${PORTAGE_RESTRICT}
+		[[ -e ${PORTAGE_BUILDDIR}/.ebuild_changed ]] && rm "${PORTAGE_BUILDDIR}/.ebuild_changed"
+	fi
 fi
+# ebuild.sh:819-841: outside depend, the package's metadata (phase-
+# functions.sh:11-15 portage_readonly_metadata), the prefix variables, BROOT
+# and USE are readonly for the phase. portage_readonly_vars are left
+# writable: the driver runs the post-phase commands in this process
+# (Portage's MiscFunctionsProcess is a new one), which unsets EBUILD_PHASE;
+# __filter_readonly_variables drops them from a saved environment anyway.
+if [[ $1 != @(depend|fetch) ]]; then
+	declare -r BDEPEND DEFINED_PHASES DESCRIPTION DEPEND EAPI HOMEPAGE INHERITED \
+		IDEPEND IUSE KEYWORDS LICENSE PDEPEND REQUIRED_USE REPOSITORY RESTRICT \
+		RDEPEND SRC_URI SLOT
+	if [[ ${EAPI} != [0-2] ]]; then
+		declare -r ED EPREFIX EROOT
+	fi
+	if [[ ${EAPI} != [0-6] ]]; then
+		declare -r BROOT
+	fi
+	declare -r USE
+fi
+# __ebuild_main (phase-functions.sh) calls __ebuild_phase_funcs once the
+# saved environment or the ebuild is sourced.
+__diverge_phase_funcs "$EAPI" "$1"
 # phase-functions.sh __has_phase_defined_up_to (:428-436): whether
 # DEFINED_PHASES names a src phase up to and including $1.
 __diverge_has_phase_defined_up_to() {
@@ -4960,6 +5420,16 @@ if (( ___diverge_phase_status != 0 )); then
 	__diverge_record_exit
 	exit "${___diverge_phase_status}"
 fi
+# __ebuild_main (phase-functions.sh:1091-1101): after prerm, postrm,
+# preinst, postinst, config or info, PORTAGE_UPDATE_ENV names an
+# environment.bz2 to update so installation phases can pass variables to
+# uninstallation phases. The driver dumps the environment as
+# `__save_ebuild_env --exclude-init-phases`; the session filters and bzip2s
+# it into PORTAGE_UPDATE_ENV.
+if [[ $1 == pkg_@(prerm|postrm|preinst|postinst|config|info) && -n ${PORTAGE_UPDATE_ENV} ]]; then
+	__diverge_save_ebuild_env --exclude-init-phases > "${T}/.update_environment.raw" \
+		|| die "__save_ebuild_env failed"
+fi
 # __ebuild_main (phase-functions.sh:1185-1190): pkg_setup records that
 # PATCHES is set, so the source phases are not skipped.
 if [[ $1 == pkg_setup && -n ${PATCHES} ]]; then
@@ -4970,6 +5440,13 @@ if [[ $1 == src_prepare ]] && (( EAPI >= 6 )) \
 	die "eapply_user (or default) must be called in src_prepare"
 fi
 if [[ $1 == src_install ]]; then
+	# _post_src_install_uid_fix (doebuild.py:2856-3041) runs when the
+	# install phase ends, before its post-phase commands strip and compress
+	# the image: build-info/SIZE is the size of every regular file in ${D},
+	# each inode counted once (:2983-2999, 3032-3041).
+	find "${D}" -type f -printf '%i %s\n' \
+		| awk '!seen[$1]++ { size += $2 } END { printf "%.0f\n", size }' \
+		> "${PORTAGE_BUILDDIR}"/build-info/SIZE || die "could not record SIZE"
 	__diverge_post_phase install __diverge_install_postprocess
 fi
 # phase-functions.sh's __ebuild_main saves the environment after each phase
@@ -4979,18 +5456,7 @@ fi
 # ebuild.sh phase, so neither saves one.
 case $1 in
 	depend|fetch|pkg_info|pkg_nofetch) ;;
-	*) {
-		declare -p
-		# __save_ebuild_env (save-ebuild-env.sh:178-...) leaves out the
-		# helper functions: here every function the helper library defined
-		# before the ebuild was sourced, and the default* ones.
-		while IFS=$' \t\n' read -r _ _ ___diverge_name; do
-			[[ -n ${___diverge_name} ]] || continue
-			[[ -n ${___diverge_helper_functions[${___diverge_name}]} \
-				|| ${___diverge_name} == default || ${___diverge_name} == default_* ]] \
-				|| declare -f "${___diverge_name}"
-		done < <(declare -F)
-	} > "${T}/.environment.raw" 2>/dev/null || : ;;
+	*) __diverge_save_ebuild_env > "${T}/.environment.raw" 2>/dev/null || : ;;
 esac
 __diverge_record_exit
 "#,
@@ -5015,6 +5481,7 @@ __diverge_record_exit
         let mut command = match isolation {
             Some(isolation) => {
                 match self.isolated_command(
+                    phase,
                     isolation,
                     &phase_env,
                     &build_dir,

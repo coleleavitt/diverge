@@ -309,6 +309,9 @@ pub fn move_slot_ent(
         moves += 1;
         let slot = moved_slot(from_slot, to_slot, entry.sub_slot.as_deref());
         write_atomic(&entry.path.join("SLOT"), format!("{slot}\n").as_bytes())?;
+        // move_slot_ent writes SLOT through aux_update (dbapi/__init__.py:
+        // 449-491), which rebuilds the metadata file.
+        crate::vardb::rebuild_metadata_file_after_update(&entry.path);
     }
     Ok(moves)
 }

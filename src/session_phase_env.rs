@@ -310,10 +310,35 @@ pub(crate) fn config_environment(session: &Session) -> BTreeMap<String, String> 
             environment.insert((*name).to_string(), tokens.join(" "));
         }
     }
+    // config.__init__ (config.py:1040-1051): USERLAND defaults to GNU
+    // (BSD on a BSD or DragonFly system).
+    environment
+        .entry("USERLAND".to_string())
+        .or_insert_with(|| {
+            if cfg!(any(
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            )) {
+                "BSD".to_string()
+            } else {
+                "GNU".to_string()
+            }
+        });
+    // config.__init__ (config.py:1036-1038): CBUILD defaults to CHOST.
+    if !environment.contains_key("CBUILD")
+        && let Some(chost) = environment.get("CHOST").cloned()
+    {
+        environment.insert("CBUILD".to_string(), chost);
+    }
     environment.insert(
         "ACCEPT_LICENSE".to_string(),
         session.accept_license().join(" "),
     );
+    // doebuild_environment reads the whole configuration, not only what
+    // config.environ exports.
+    let mut settings = environment.clone();
     environment.retain(|name, _| {
         ENVIRON_FILTER.binary_search(&name.as_str()).is_err()
             && !crate::config::PACKAGE_ENV_INTERNAL_VARIABLES.contains(&name.as_str())
@@ -328,7 +353,102 @@ pub(crate) fn config_environment(session: &Session) -> BTreeMap<String, String> 
             .entry("GNUMAKEFLAGS".to_string())
             .or_insert_with(|| format!("--load-average {jobs} --output-sync=line"));
     }
+    if let Some(makeopts) = environment.get("MAKEOPTS") {
+        settings.insert("MAKEOPTS".to_string(), makeopts.clone());
+    }
+    if let Some(command) = compression_command(&settings) {
+        environment.insert("PORTAGE_COMPRESSION_COMMAND".to_string(), command);
+    }
     environment
+}
+
+/// `_compressors[...]["compress"]` (util/compression_probe.py:9-50).
+fn compressor(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "bzip2" => "${PORTAGE_BZIP2_COMMAND} ${BINPKG_COMPRESS_FLAGS}",
+        "gzip" => "gzip ${BINPKG_COMPRESS_FLAGS}",
+        "lz4" => "lz4 ${BINPKG_COMPRESS_FLAGS}",
+        "lzip" => "lzip ${BINPKG_COMPRESS_FLAGS}",
+        "lzop" => "lzop ${BINPKG_COMPRESS_FLAGS}",
+        "xz" => "xz -T{JOBS} --memlimit-compress=50% -q ${BINPKG_COMPRESS_FLAGS}",
+        "zstd" => "zstd -T{JOBS} ${BINPKG_COMPRESS_FLAGS}",
+        _ => return None,
+    })
+}
+
+/// doebuild_environment's PORTAGE_COMPRESSION_COMMAND (doebuild.py:
+/// 727-780): BINPKG_COMPRESS's compressor (default bzip2) with
+/// BINPKG_COMPRESS_FLAGS_<NAME> in place of BINPKG_COMPRESS_FLAGS when set,
+/// {JOBS} from MAKEOPTS, expanded against the configuration; "cat" for an
+/// empty BINPKG_COMPRESS; unset for an unknown method or a compressor not
+/// on PATH (where Portage also writes a warning, which the port leaves out:
+/// it builds this environment once per phase, not once per doebuild).
+fn compression_command(environment: &BTreeMap<String, String>) -> Option<String> {
+    let name = environment
+        .get("BINPKG_COMPRESS")
+        .map_or("bzip2", String::as_str);
+    let Some(template) = compressor(name) else {
+        return name.is_empty().then(|| "cat".to_string());
+    };
+    let mut template = template.to_string();
+    let flags = format!("BINPKG_COMPRESS_FLAGS_{}", name.to_uppercase());
+    if environment.contains_key(&flags) {
+        template = template.replace("${BINPKG_COMPRESS_FLAGS}", &format!("${{{flags}}}"));
+    }
+    let template = template.replace(
+        "{JOBS}",
+        &makeopts_to_job_count(environment.get("MAKEOPTS").map_or("1", String::as_str)),
+    );
+    let settings: std::collections::HashMap<String, String> = environment
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let binary = shell_words::split(&crate::config::varexpand(&template, &settings))
+        .ok()?
+        .into_iter()
+        .next()?;
+    crate::sync::find_binary(&binary)?;
+    let words: Vec<String> = shell_words::split(&template)
+        .ok()?
+        .iter()
+        .map(|word| crate::config::varexpand(word, &settings))
+        .filter(|word| !word.is_empty())
+        .collect();
+    Some(words.join(" "))
+}
+
+/// `makeopts_to_job_count` (util/cpuinfo.py:55-70): the last `-jN` or
+/// `--jobs= N` count in MAKEOPTS, else the CPU count.
+fn makeopts_to_job_count(makeopts: &str) -> String {
+    let cpus = || {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .to_string()
+    };
+    if makeopts.is_empty() {
+        return cpus();
+    }
+    // re.match(r".*(j|--jobs=\s)\s*([0-9]+)", makeopts): the greedy `.*`
+    // takes the last place a "j" (or "--jobs=" and a space) is followed by
+    // optional whitespace and digits.
+    let bytes = makeopts.as_bytes();
+    for start in (0..bytes.len()).rev() {
+        let after = if bytes[start] == b'j' {
+            start + 1
+        } else if makeopts[start..].starts_with("--jobs=")
+            && bytes.get(start + 7).is_some_and(u8::is_ascii_whitespace)
+        {
+            start + 8
+        } else {
+            continue;
+        };
+        let rest = makeopts[after..].trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            return digits;
+        }
+    }
+    cpus()
 }
 
 /// What a session adds to a phase's own environment: config.environ()'s
@@ -349,6 +469,8 @@ pub(crate) struct SessionPhaseEnvironment {
 #[derive(Clone, Debug)]
 pub(crate) struct PackageSources {
     pub(crate) src_uri: String,
+    pub(crate) properties: String,
+    pub(crate) restrict: String,
     pub(crate) eapi: String,
 }
 
@@ -399,6 +521,33 @@ impl SessionPhaseEnvironment {
                     )
                 });
             configured.insert("A".to_string(), distfiles.unwrap_or_default());
+        }
+        // config._lazy_vars (config.py:1694-1705): PORTAGE_PROPERTIES and
+        // PORTAGE_RESTRICT are the package's PROPERTIES and RESTRICT reduced
+        // with its USE, flattened, deduplicated and sorted ("" when the
+        // string is invalid).
+        if let (Some(category), Some(pf)) = (configured.get("CATEGORY"), configured.get("PF"))
+            && let Some(sources) = self.sources.get(&format!("{category}/{pf}"))
+        {
+            let enabled_use: Vec<&str> = configured
+                .get("USE")
+                .map(|value| value.split_whitespace().collect())
+                .unwrap_or_default();
+            let options = crate::dep::UseReduceOptions {
+                uselist: &enabled_use,
+                ..crate::dep::UseReduceOptions::default()
+            };
+            let flattened = |value: &str| {
+                let tokens: std::collections::BTreeSet<String> =
+                    crate::dep::use_reduce(value, &options)
+                        .map(|reduced| crate::dep::flatten(&reduced).into_iter().collect())
+                        .unwrap_or_default();
+                tokens.into_iter().collect::<Vec<_>>().join(" ")
+            };
+            let properties = flattened(&sources.properties);
+            let restrict = flattened(&sources.restrict);
+            configured.insert("PORTAGE_PROPERTIES".to_string(), properties);
+            configured.insert("PORTAGE_RESTRICT".to_string(), restrict);
         }
         self.repo_revisions.apply(&mut configured);
         // EbuildPhase._setup_locale (EbuildPhase.py:51-56) for EAPIs with
@@ -496,7 +645,7 @@ impl crate::executor::PhaseQueries for InstalledQueries {
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use super::{SessionPhaseEnvironment, config_environment};
+    use super::{SessionPhaseEnvironment, config_environment, makeopts_to_job_count};
     use crate::dbapi::PackageDb;
     use crate::executor::Phase;
     use crate::session::Session;
@@ -529,6 +678,86 @@ mod tests {
     /// but environ_filter and env_blacklist, the calling environment above
     /// make.conf (USE_ORDER "env:..."), and doebuild's MAKEOPTS default
     /// (doebuild.py:675-683).
+    /// config.__init__ defaults CBUILD to CHOST (config.py:1036-1038) and
+    /// USERLAND to GNU on Linux (:1040-1051); config.environ exports
+    /// neither over a configured value.
+    #[test]
+    fn config_environment_defaults_cbuild_and_userland() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = config_environment(&session(
+            dir.path(),
+            &[("CHOST", "x86_64-pc-linux-gnu")],
+            &[],
+        ));
+        assert_eq!(environment["CBUILD"], "x86_64-pc-linux-gnu");
+        assert_eq!(environment["USERLAND"], "GNU");
+
+        let environment = config_environment(&session(
+            dir.path(),
+            &[
+                ("CHOST", "x86_64-pc-linux-gnu"),
+                ("CBUILD", "aarch64-unknown-linux-gnu"),
+            ],
+            &[("USERLAND", "BSD")],
+        ));
+        assert_eq!(environment["CBUILD"], "aarch64-unknown-linux-gnu");
+        assert_eq!(environment["USERLAND"], "BSD");
+        assert!(!config_environment(&session(dir.path(), &[], &[])).contains_key("CBUILD"));
+    }
+
+    /// doebuild_environment's PORTAGE_COMPRESSION_COMMAND (doebuild.py:
+    /// 727-780) from _compressors (util/compression_probe.py:9-50): the
+    /// BINPKG_COMPRESS compressor (bzip2 by default) expanded against the
+    /// configuration, {JOBS} from MAKEOPTS, the per-method flags in place of
+    /// BINPKG_COMPRESS_FLAGS; "cat" when BINPKG_COMPRESS is empty; nothing
+    /// for an unknown method.
+    #[test]
+    fn config_environment_sets_the_binpkg_compression_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = |variables: &[(&str, &str)]| {
+            config_environment(&session(dir.path(), variables, &[]))
+                .get("PORTAGE_COMPRESSION_COMMAND")
+                .cloned()
+        };
+        if crate::sync::find_binary("bzip2").is_some() {
+            assert_eq!(
+                command(&[
+                    ("PORTAGE_BZIP2_COMMAND", "bzip2"),
+                    ("BINPKG_COMPRESS_FLAGS", "-9")
+                ]),
+                Some("bzip2 -9".to_string())
+            );
+        }
+        if crate::sync::find_binary("zstd").is_some() {
+            assert_eq!(
+                command(&[
+                    ("BINPKG_COMPRESS", "zstd"),
+                    ("MAKEOPTS", "-j3 -l4"),
+                    ("BINPKG_COMPRESS_FLAGS", "-1"),
+                    ("BINPKG_COMPRESS_FLAGS_ZSTD", "-19"),
+                ]),
+                Some("zstd -T3 -19".to_string())
+            );
+        }
+        assert_eq!(command(&[("BINPKG_COMPRESS", "")]), Some("cat".to_string()));
+        assert_eq!(command(&[("BINPKG_COMPRESS", "brotli")]), None);
+    }
+
+    /// makeopts_to_job_count (util/cpuinfo.py:55-70): the last -jN or
+    /// "--jobs= N" count, else the CPU count.
+    #[test]
+    fn makeopts_job_count_takes_the_last_jobs_option() {
+        let cpus = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .to_string();
+        assert_eq!(makeopts_to_job_count("-j4"), "4");
+        assert_eq!(makeopts_to_job_count("-j2 -l3 -j 5"), "5");
+        assert_eq!(makeopts_to_job_count("--jobs= 6"), "6");
+        assert_eq!(makeopts_to_job_count("--jobs=6"), cpus);
+        assert_eq!(makeopts_to_job_count("-l3"), cpus);
+        assert_eq!(makeopts_to_job_count(""), cpus);
+    }
+
     #[test]
     fn config_environment_exports_configuration_without_filtered_variables() {
         let dir = tempfile::tempdir().unwrap();
@@ -712,6 +941,8 @@ mod tests {
                     src_uri: "http://h/a.tgz http://h/b.tgz http://m/a.tgz -> c.tgz \
                               doc? ( http://h/d.tgz )"
                         .to_string(),
+                    properties: String::new(),
+                    restrict: String::new(),
                     eapi: "8".to_string(),
                 },
             )]),
@@ -729,5 +960,38 @@ mod tests {
             .configure(crate::executor::Phase::Depend, &context)
             .unwrap();
         assert!(!configured.contains_key("A"));
+    }
+
+    /// config._lazy_vars (config.py:1694-1705): PORTAGE_PROPERTIES and
+    /// PORTAGE_RESTRICT are PROPERTIES and RESTRICT reduced with the
+    /// package's USE, flattened, deduplicated and sorted; an invalid string
+    /// gives "".
+    #[test]
+    fn portage_restrict_and_properties_are_the_reduced_sorted_tokens() {
+        let environment = SessionPhaseEnvironment {
+            config: BTreeMap::new(),
+            session: BTreeMap::new(),
+            packages: Ok(BTreeMap::new()),
+            repo_revisions: Default::default(),
+            sources: BTreeMap::from([(
+                "app-misc/p-1".to_string(),
+                super::PackageSources {
+                    src_uri: String::new(),
+                    properties: "live doc? ( interactive live ) !doc? ( test_network )".to_string(),
+                    restrict: "test strip test bindist? ( ( mirror ) ".to_string(),
+                    eapi: "8".to_string(),
+                },
+            )]),
+        };
+        let context = BTreeMap::from([
+            ("CATEGORY".to_string(), "app-misc".to_string()),
+            ("PF".to_string(), "p-1".to_string()),
+            ("USE".to_string(), "doc".to_string()),
+        ]);
+        let configured = environment
+            .configure(crate::executor::Phase::SrcCompile, &context)
+            .unwrap();
+        assert_eq!(configured["PORTAGE_PROPERTIES"], "interactive live");
+        assert_eq!(configured["PORTAGE_RESTRICT"], "");
     }
 }

@@ -107,6 +107,159 @@ impl NeededElfEntry {
     }
 }
 
+/// `str(NeededEntry)` (util/_dyn_libs/NeededEntry.py:73-90): the line
+/// `_post_src_install_soname_symlinks` writes back to NEEDED.ELF.2, with
+/// its multilib category, newline-terminated.
+impl fmt::Display for NeededElfEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "{};{};{};{};{};{}",
+            self.arch,
+            self.filename,
+            self.soname.as_deref().unwrap_or_default(),
+            self.runpaths.join(":"),
+            self.needed.join(","),
+            self.multilib_category.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+/// The ELF header fields `compute_multilib_category` reads
+/// (portage.util.elf.header.ELFHeader). `e_machine` and `e_flags` are None
+/// when the class or data encoding is not one Portage knows (header.py:33-48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElfHeader {
+    pub ei_class: u8,
+    pub e_machine: Option<u16>,
+    pub e_flags: Option<u32>,
+}
+
+const EI_CLASS: u64 = 4;
+const ELFCLASS32: u8 = 1;
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+const E_MACHINE: u64 = 18;
+const E_ENTRY: u64 = 24;
+
+impl ElfHeader {
+    /// ELFHeader.read (util/elf/header.py:23-62): EI_CLASS and EI_DATA, then
+    /// e_machine and e_flags (at E_ENTRY + 3 * sizeof(uintN)). A file too
+    /// short for a field is an error, as Python's `ord(b"")` and the
+    /// decoders raise there.
+    pub fn read(file: &mut (impl io::Read + io::Seek)) -> io::Result<Self> {
+        fn bytes<const N: usize>(
+            file: &mut (impl io::Read + io::Seek),
+            offset: u64,
+        ) -> io::Result<[u8; N]> {
+            let mut buffer = [0; N];
+            file.seek(io::SeekFrom::Start(offset))?;
+            file.read_exact(&mut buffer)?;
+            Ok(buffer)
+        }
+        let [ei_class, ei_data] = bytes::<2>(file, EI_CLASS)?;
+        let width = match ei_class {
+            ELFCLASS32 => Some(32),
+            ELFCLASS64 => Some(64),
+            _ => None,
+        };
+        let little = match ei_data {
+            ELFDATA2LSB => Some(true),
+            ELFDATA2MSB => Some(false),
+            _ => None,
+        };
+        let (Some(width), Some(little)) = (width, little) else {
+            return Ok(Self {
+                ei_class,
+                e_machine: None,
+                e_flags: None,
+            });
+        };
+        let machine = bytes::<2>(file, E_MACHINE)?;
+        let flags = bytes::<4>(file, E_ENTRY + 3 * width / 8)?;
+        let (e_machine, e_flags) = if little {
+            (u16::from_le_bytes(machine), u32::from_le_bytes(flags))
+        } else {
+            (u16::from_be_bytes(machine), u32::from_be_bytes(flags))
+        };
+        Ok(Self {
+            ei_class,
+            e_machine: Some(e_machine),
+            e_flags: Some(e_flags),
+        })
+    }
+}
+
+/// `compute_multilib_category` (dep/soname/multilib_category.py:154-185)
+/// with `_machine_prefix_map` (:72-100) and the loong, mips and riscv
+/// suffix functions (:120-151): `<prefix>_<suffix>`, or None when the
+/// machine or ABI is not a recognized category.
+pub fn compute_multilib_category(header: &ElfHeader) -> Option<String> {
+    let machine = header.e_machine?;
+    let prefix = match machine {
+        3 | 62 => "x86",
+        4 => "m68k",
+        183 | 40 => "arm",
+        0x9026 => "alpha",
+        224 => "amdgpu",
+        113 => "nios2",
+        45 | 93 | 195 | 255 | 253 => "arc",
+        247 => "bpf",
+        50 => "ia64",
+        258 => "loong",
+        175 => "e2k",
+        8 => "mips",
+        15 => "hppa",
+        20 | 21 => "ppc",
+        243 => "riscv",
+        22 => "s390",
+        42 => "sh",
+        2 | 18 | 43 => "sparc",
+        _ => return None,
+    };
+    let flags = header.e_flags.unwrap_or_default();
+    let suffix = match prefix {
+        // _compute_suffix_loong: EF_LOONGARCH_ABI_MASK (0x07).
+        "loong" => match flags & 0x07 {
+            0b001 => Some("lp64s"),
+            0b010 => Some("lp64f"),
+            0b011 => Some("lp64d"),
+            0b101 => Some("ilp32s"),
+            0b110 => Some("ilp32f"),
+            0b111 => Some("ilp32d"),
+            _ => None,
+        },
+        // _compute_suffix_mips: EF_MIPS_ABI (0xF000), then EF_MIPS_ABI2.
+        "mips" => match flags & 0x0000_F000 {
+            0 if flags & 0x20 != 0 => Some("n32"),
+            0 if header.ei_class == ELFCLASS64 => Some("n64"),
+            0 => None,
+            0x1000 => Some("o32"),
+            0x2000 => Some("o64"),
+            0x3000 => Some("eabi32"),
+            0x4000 => Some("eabi64"),
+            _ => None,
+        },
+        // _compute_suffix_riscv: EF_RISCV_RVC (0x1), EF_RISCV_FLOAT_ABI_DOUBLE (0x4).
+        "riscv" => match (header.ei_class, flags) {
+            (ELFCLASS64, 0x1) => Some("lp64"),
+            (ELFCLASS64, 0x5) => Some("lp64d"),
+            (ELFCLASS32, 0x1) => Some("ilp32"),
+            (ELFCLASS32, 0x5) => Some("ilp32d"),
+            _ => None,
+        },
+        _ => match header.ei_class {
+            ELFCLASS64 => Some("64"),
+            // EM_X86_64 with ELFCLASS32 is x32.
+            ELFCLASS32 if machine == 62 => Some("x32"),
+            ELFCLASS32 => Some("32"),
+            _ => None,
+        },
+    }?;
+    Some(format!("{prefix}_{suffix}"))
+}
+
 /// Typed PROVIDES and REQUIRES atoms for one package.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SonameDeps {

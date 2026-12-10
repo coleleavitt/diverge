@@ -1874,7 +1874,7 @@ fn passwd_name(uid: u32) -> Option<String> {
 
 /// `portage.process.find_binary`: the first `<dir>/<name>` on PATH that is an
 /// executable file.
-fn find_binary(name: &str) -> Option<String> {
+pub(crate) fn find_binary(name: &str) -> Option<String> {
     let path = std::env::var("PATH").unwrap_or_default();
     path.split(':')
         .map(|directory| format!("{directory}/{name}"))
