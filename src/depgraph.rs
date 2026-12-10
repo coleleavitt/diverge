@@ -4275,6 +4275,17 @@ impl<'a> Resolver<'a> {
                 .get(&cpv)
                 .cloned()
                 .unwrap_or_default();
+            // _pkg_use_enabled never reverts a change it already recorded:
+            // `if new_changes.get(flag) == False: return old_use` and
+            // `if new_changes.get(flag) == True: return old_use`
+            // (depgraph.py:7734-7744), so the package keeps its changed USE,
+            // fails the atom, and the walk goes on to the next candidate.
+            if changes
+                .iter()
+                .any(|(flag, wanted)| overrides.get(flag) == Some(&!*wanted))
+            {
+                continue;
+            }
             overrides.extend(changes.clone());
             let changed = self.effective_use_with_overrides(&cpv, metadata, Some(&overrides));
             if self.matches_with_use(&cpv, atom, &changed) {
@@ -4282,6 +4293,42 @@ impl<'a> Resolver<'a> {
             }
         }
         None
+    }
+
+    /// `_show_unsatisfied_dep(..., check_autounmask_breakage=True)` for an
+    /// unsatisfied `atom` (depgraph.py:6535-6640, 6725-6729): whether an
+    /// ebuild matching `atom.without_use` (`match-all-cpv-only`, masked ones
+    /// included, depgraph.py:6543) with valid metadata of a supported EAPI
+    /// (:6573-6599) fails the atom's USE deps with its autounmask-changed
+    /// USE (`violated_conditionals(self._pkg_use_enabled(pkg), ...)`,
+    /// :6625-6633) while `atom.match(pkg)` holds with its own USE
+    /// (:6635-6636). Only a package autounmask changed can differ between
+    /// the two, and `_pkg_use_enabled` returns a built package's own USE
+    /// (:7707-7708).
+    pub fn autounmask_broke_use_dep(&self, atom: &Atom) -> bool {
+        if atom.use_deps.is_none() {
+            return false;
+        }
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        self.available
+            .match_atom(&structural)
+            .into_iter()
+            .any(|cpv| {
+                let Some(changes) = self.params.use_overrides.get(&cpv) else {
+                    return false;
+                };
+                let Some(metadata) = self.available.metadata(&cpv) else {
+                    return false;
+                };
+                if metadata.is_binary() || !self.params.invalid_metadata(metadata).is_empty() {
+                    return false;
+                }
+                let own = self.effective_use_with_overrides(&cpv, metadata, None);
+                let changed = self.effective_use_with_overrides(&cpv, metadata, Some(changes));
+                self.matches_with_use(&cpv, atom, &own)
+                    && !self.matches_with_use(&cpv, atom, &changed)
+            })
     }
 
     /// The autounmask USE change Portage records for an argument it then
@@ -10805,8 +10852,11 @@ impl GraphBuilder<'_> {
     /// so `_add_dep` does not select again), and the cp's atoms are yielded
     /// built slot-operator atoms first, then those whose child conflicts
     /// with the package already in its slot, then the rest, each group in
-    /// the order Python iterates the `cp_atoms` set. Other atoms keep their
-    /// place and select their package as usual.
+    /// the order Python iterates the `cp_atoms` set. Once a string has two
+    /// atoms with a package, its selected atoms are yielded grouped by cp, in
+    /// the order the cps are first reached, and a cp with one package yields
+    /// its atoms in `pkg_atom_map` set order; those atoms select their
+    /// package as usual.
     fn minimize_packages(
         &mut self,
         dependencies: Vec<DependencyAtom>,
@@ -10836,6 +10886,19 @@ impl GraphBuilder<'_> {
                         .map(|package| (*index, package))
                 })
                 .collect();
+            // `if len(atom_pkg_map) < 2: yield from atom_pkg_map.items()`
+            // (depgraph.py:4788-4790): atom_pkg_map is keyed by the atom.
+            let distinct_atoms: BTreeSet<String> = selected
+                .iter()
+                .map(|(index, _)| dependencies[*index].atom.to_string())
+                .collect();
+            if distinct_atoms.len() < 2 {
+                continue;
+            }
+            // `for pkgs in cp_pkg_map.values()` (:4792-4798): the atoms are
+            // yielded grouped by the cp of their package, the cps in the
+            // order atom_pkg_map first reaches them, so a later atom of a cp
+            // comes before an atom of another cp listed between them.
             let mut cps: Vec<String> = Vec::new();
             for (_, package) in &selected {
                 let cp = crate::version::split_cpv(&package.cpv).0;
@@ -10843,6 +10906,7 @@ impl GraphBuilder<'_> {
                     cps.push(cp);
                 }
             }
+            let mut yielded: Vec<DependencyAtom> = Vec::with_capacity(selected.len());
             for cp in cps {
                 let cp_selected: Vec<&(usize, PackageInstance)> = selected
                     .iter()
@@ -10855,6 +10919,25 @@ impl GraphBuilder<'_> {
                     }
                 }
                 if packages.len() < 2 {
+                    // `if len(pkgs) < 2: for pkg in pkgs: for atom in
+                    // pkg_atom_map[pkg]: yield (atom, pkg)` (:4799-4803):
+                    // the atoms in the order Python iterates the
+                    // pkg_atom_map set (Atom.__hash__ is hash(str),
+                    // dep/__init__.py:1683-1684).
+                    let atom_strings: Vec<String> = cp_selected
+                        .iter()
+                        .map(|(index, _)| dependencies[*index].atom.to_string())
+                        .collect();
+                    for atom_string in crate::pyset::str_set_order(&atom_strings) {
+                        yielded.extend(
+                            cp_selected
+                                .iter()
+                                .filter(|(index, _)| {
+                                    dependencies[*index].atom.to_string() == atom_string
+                                })
+                                .map(|(index, _)| dependencies[*index].clone()),
+                        );
+                    }
                     continue;
                 }
                 let atom_indices: Vec<usize> =
@@ -10942,29 +11025,27 @@ impl GraphBuilder<'_> {
                         normal.push(index);
                     }
                 }
-                let reordered: Vec<DependencyAtom> = abi
-                    .into_iter()
-                    .chain(conflict)
-                    .chain(normal)
-                    .map(|index| {
-                        let mut matched = children
-                            .iter()
-                            .find(|(other, _)| *other == index)
-                            .expect("atom child list")
-                            .1
-                            .clone();
-                        matched
-                            .sort_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv));
-                        let mut dependency = dependencies[index].clone();
-                        dependency.child = matched.pop();
-                        dependency
-                    })
-                    .collect();
-                let mut slots = atom_indices.clone();
-                slots.sort_unstable();
-                for (slot, dependency) in slots.into_iter().zip(reordered) {
-                    dependencies[slot] = dependency;
-                }
+                yielded.extend(abi.into_iter().chain(conflict).chain(normal).map(|index| {
+                    let mut matched = children
+                        .iter()
+                        .find(|(other, _)| *other == index)
+                        .expect("atom child list")
+                        .1
+                        .clone();
+                    matched.sort_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv));
+                    let mut dependency = dependencies[index].clone();
+                    dependency.child = matched.pop();
+                    dependency
+                }));
+            }
+            // The selected atoms come after the string's blockers and
+            // missing atoms (yielded inside the first loop, :4776-4785,
+            // already first here), so they fill their own places in the
+            // order the generator yields them.
+            let mut slots: Vec<usize> = selected.iter().map(|(index, _)| *index).collect();
+            slots.sort_unstable();
+            for (slot, dependency) in slots.into_iter().zip(yielded) {
+                dependencies[slot] = dependency;
             }
         }
         dependencies

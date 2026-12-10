@@ -83,6 +83,38 @@ fn dependencies_follow_atom_order_and_dependency_kind_order() {
     );
 }
 
+/// `depgraph._minimize_children` (depgraph.py:4792-4870) yields the atoms of
+/// a dependency string grouped by the cp of their package (`cp_pkg_map`, in
+/// the order the cps are first reached), so a later atom of a cp joins the
+/// digraph before an atom of another cp listed between them. Inside a cp with
+/// several packages the atoms come in the order Python iterates the
+/// `cp_atoms` set of atom strings. Checked against emerge for both atom
+/// orders.
+#[test]
+fn atoms_of_one_cp_are_yielded_together_at_its_first_place() {
+    for rdepend in [
+        "dev-libs/B:1 dev-libs/C dev-libs/B:2",
+        "dev-libs/B:2 dev-libs/C >=dev-libs/C-1 dev-libs/B:1",
+    ] {
+        let available = db(&[
+            ("dev-libs/A-1", pkg(&[("RDEPEND", rdepend)])),
+            ("dev-libs/B-1", pkg_slot("1", &[])),
+            ("dev-libs/B-2", pkg_slot("2", &[])),
+            ("dev-libs/C-1", pkg(&[])),
+        ]);
+        assert_eq!(
+            mergelist(&available, &["dev-libs/A"], ResolveParams::default()),
+            [
+                "dev-libs/B-2",
+                "dev-libs/B-1",
+                "dev-libs/C-1",
+                "dev-libs/A-1"
+            ],
+            "{rdepend}"
+        );
+    }
+}
+
 #[test]
 fn the_dependency_stack_is_last_in_first_out() {
     let available = db(&[

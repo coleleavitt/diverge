@@ -341,5 +341,64 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "When a later dependency wanted a USE flag the other way from an autounmask change already recorded (e.g. s2's lib[foo] records +foo, then s1's lib[-foo]), the port reversed the change and resolved with a merge list. Portage's _pkg_use_enabled never reverts a recorded change, so the atom stays unsatisfied. backtrack_depgraph's autounmask_breakage_detected then reruns the depgraph with autounmask off, which has no merge list and no use_changes.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[-foo]"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/c",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T03",
+    "root_cause": "When a later dependency wanted a USE flag the other way from an autounmask change already recorded (e.g. s2's lib[foo] records +foo, then s1's lib[-foo]), the port reversed the change and resolved with a merge list. Portage's _pkg_use_enabled never reverts a recorded change, so the atom stays unsatisfied. backtrack_depgraph's autounmask_breakage_detected then reruns the depgraph with autounmask off, which has no merge list and no use_changes.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/top-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/s1 dev-libs/s2"
+        },
+        "dev-libs/s1-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[-foo]"
+        },
+        "dev-libs/s2-1": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/lib[foo]"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "5",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "dev-libs/top"
+      ]
+    }
   }
 ]
