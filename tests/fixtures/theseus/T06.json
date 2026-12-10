@@ -98,5 +98,34 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T06",
+    "root_cause": "When one dependency string had atoms selecting two packages of one cp (e.g. RDEPEND=\"B:1 C B:2\"), Portage's _minimize_children yields each cp's atoms together at the cp's first place (cp_pkg_map dict order, depgraph.py:4792-4803), so B-1 and B-2 join the digraph before C, while the port left each atom at its own index, so C was inserted between them and the greedy leaf pop listed C before the second B.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/B:1 dev-libs/C dev-libs/B:2"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "dev-libs/A"
+      ]
+    }
   }
 ]
