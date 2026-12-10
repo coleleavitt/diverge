@@ -349,8 +349,26 @@ impl NewsManager {
         env: &NewsEnvironment,
         allow_host_root: bool,
     ) -> Result<NewsUpdate, NewsError> {
-        self.guard_mutation(allow_host_root)?;
-        let state_dir = self.checked_state_directory(true)?.unwrap();
+        // updateItems (news.py:119-133) returns without scanning when
+        // ensure_dirs cannot create the unread directory or it is not
+        // writable; getUnreadItems then only counts the unread file
+        // (:221-236). diverge never writes news state under ROOT=/ without
+        // the opt-in, which takes the same early return.
+        if self.guard_mutation(allow_host_root).is_err() {
+            return self.unread_without_update();
+        }
+        let state_dir = match self.checked_state_directory(true) {
+            Ok(state_dir) => state_dir.unwrap(),
+            Err(NewsError::Io { source, .. })
+                if source.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                return self.unread_without_update();
+            }
+            Err(error) => return Err(error),
+        };
+        if !crate::util::writable_by_this_process(&state_dir) {
+            return self.unread_without_update();
+        }
         let _lock = self.lock_state(&state_dir)?;
         let discovery = self.discover_internal()?;
         let unread_path = self.unread_path();
@@ -383,6 +401,24 @@ impl NewsManager {
                 })
                 .collect(),
             issues: discovery.issues,
+        })
+    }
+
+    /// getUnreadItems after updateItems returned early: the unread file as
+    /// it is, with a PermissionDenied read counting as empty
+    /// (news.py:232-236).
+    fn unread_without_update(&self) -> Result<NewsUpdate, NewsError> {
+        let unread = match self.unread_items() {
+            Err(NewsError::Io { source, .. })
+                if source.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Vec::new()
+            }
+            other => other?,
+        };
+        Ok(NewsUpdate {
+            unread,
+            issues: Vec::new(),
         })
     }
 
