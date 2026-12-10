@@ -191,7 +191,9 @@ def playground(case):
         distfiles=distfiles,
         world=case.get("world", []),
         profile=case.get("profile", {}),
+        repo_configs=case.get("repo_configs", {}),
         user_config=case.get("user_config", {}),
+        sets=case.get("sets", {}),
         eclasses=case.get("eclasses", {}),
     )
     # Files already in the root before the command (config files a merge may
@@ -379,6 +381,63 @@ def merge_output(text, eprefix):
     return "\n".join(l for l in text.split("\n") if not re.match(r"^>>> Jobs: |.*Load avg: ", l))
 
 
+# What a vdb entry holds that changes from run to run: the merge's time and
+# COUNTER, and the MD5 of a binary package (its tar members carry the build's
+# mtimes); the installed step's CONTENTS lines already leave out mtimes.
+# Only their presence is compared.
+VDB_RUN_KEYS = ("BINPKGMD5", "BUILD_TIME", "COUNTER")
+
+
+def vdb_entry(d, cpv, eprefix):
+    """Every file of one installed package's vdb entry (dblink.treewalk copies
+    the build-info directory, then writes COUNTER, CONTENTS and the
+    consolidated metadata file, vartree.py:5002-5012, 5161), as lines.
+    CONTENTS is the installed step's."""
+    lines = [f"{cpv}:"]
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if name == "CONTENTS":
+            lines.append("  CONTENTS (installed step)")
+            continue
+        if not os.path.isfile(p) or os.path.islink(p):
+            lines.append(f"  {name}: not a regular file")
+            continue
+        data = open(p, "rb").read()
+        if name.endswith(".bz2"):
+            try:
+                data = bz2.decompress(data)
+            except (OSError, ValueError) as e:
+                lines.append(f"  {name}: not bzip2: {e}")
+                continue
+        text = data.decode("utf-8", "replace").replace(eprefix, "${EPREFIX}")
+        if name == "environment.bz2":
+            # The saved environment's values name per-run paths (the gpg
+            # home, temp dirs): what it defines is compared, by name.
+            # PYTHONPATH is the harness's (emerge_env gives both sides
+            # Portage's lib, for the legacy): Portage drops it as its own
+            # PORTAGE_PYM_PATH (save-ebuild-env.sh:35-42), which the port
+            # has no counterpart of.
+            variables = sorted({m.group(1) for m in re.finditer(r"^declare (?:-\S+ )?([A-Za-z_][A-Za-z0-9_]*)", text, re.M)} - {"PYTHONPATH"})
+            functions = sorted({m.group(1) for m in re.finditer(r"^(\S+) \(\) $", text, re.M)})
+            text = "variables: " + " ".join(variables) + "\nfunctions: " + " ".join(functions)
+        elif name in VDB_RUN_KEYS:
+            text = f"<{'set' if text.strip() else 'empty'}>"
+        elif name == "metadata":
+            # The fields' values, BUILD_TIME and COUNTER masked, and whether
+            # the recorded directory mtime still validates (_read_metadata_file).
+            out = []
+            for l in text.split("\n"):
+                k, _, v = l.partition("=")
+                if k in VDB_RUN_KEYS:
+                    l = f"{k}=<set>"
+                elif k == "#dir_mtime":
+                    l = "#dir_mtime=" + ("valid" if v == str(os.stat(d).st_mtime_ns) else "stale")
+                out.append(l)
+            text = "\n".join(out)
+        lines.append(f"  {name}:" + "".join(f"\n    {l}" for l in text.split("\n")))
+    return lines
+
+
 def merge_state(eprefix):
     """The tree after a merge: installed packages (vdb), the world file, and every
     file the merges left, as steps."""
@@ -416,6 +475,11 @@ def merge_state(eprefix):
                     installed.append("  sym " + rel(" ".join(parts[1:-1])))
                 elif parts[0] == "dir":
                     installed.append("  dir " + rel(" ".join(parts[1:])))
+    vdb_entries = []
+    for cat in sorted(os.listdir(vdb)) if os.path.isdir(vdb) else []:
+        for pf in sorted(os.listdir(os.path.join(vdb, cat))) if os.path.isdir(os.path.join(vdb, cat)) else []:
+            if os.path.isdir(os.path.join(vdb, cat, pf)):
+                vdb_entries.extend(vdb_entry(os.path.join(vdb, cat, pf), f"{cat}/{pf}", eprefix))
     try:
         world = open(os.path.join(eprefix, "var", "lib", "portage", "world")).read()
     except OSError:
@@ -456,7 +520,8 @@ def merge_state(eprefix):
             if name != "Packages":
                 packages.append(os.path.relpath(os.path.join(dirpath, name), pkgdir))
     return [
-        {"step": "installed", "pieces": [piece("installed", "\n".join(installed))]},
+        {"step": "installed", "pieces": [piece("installed", "\n".join(installed)),
+                                         piece("vdb", "\n".join(vdb_entries))]},
         {"step": "world", "pieces": [piece("world", world)]},
         {"step": "files", "pieces": [piece("files", "\n".join(files))]},
         {"step": "packages", "pieces": [piece("packages", "\n".join(packages)), *(

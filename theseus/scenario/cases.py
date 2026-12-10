@@ -15,6 +15,10 @@ Merge cases install for real: plain merges, --jobs on a dependency chain,
 and real ::gentoo ebuilds copied from the host snapshot. Binary package
 cases resolve with binary packages present, install Portage-built ones
 (-k, -K, -g, -G) or build them (--buildpkg, --buildpkgonly).
+
+Edge shapes: a tenth of the resolver trees get a few of the inputs Portage's
+fixed bugs needed (edge_tree), and a few cases a pass are Portage's own
+resolver tests, mutated per seed (upstream.py).
 """
 
 import json
@@ -22,6 +26,8 @@ import os
 import random
 import re
 import sys
+
+import upstream
 
 
 def coverage_boosts():
@@ -220,7 +226,150 @@ def resolve_case(r):
         feats["package_mask"] = True
     case = {"kind": "resolve", "ebuilds": ebuilds, "installed": installed, "world": world,
             "user_config": user_config, "args": args + targets}
+    if r.random() < EDGE_RATE:
+        edge_tree(r, case, feats)
     return case, feats
+
+
+# Edge shapes the bug mining (Portage's fixed bugs) found the plain trees
+# never have. edge_tree() adds a few of them to a generated tree: a profile,
+# built slot-operator deps in the vdb, a virtual/*, IDEPEND, REQUIRED_USE,
+# LICENSE, RESTRICT, PROPERTIES, KEYWORDS ""/-*, =cp-1* and (-) USE-dep
+# defaults in deps, nested ||, an overlay repository, package.use,
+# FEATURES=test, the same name in two categories, an installed package
+# without an ebuild, and the options the plain cases never pass.
+EDGE_OPTIONS = [
+    "--exclude={cp}", "--backtrack=0", "--backtrack=3", "--deep=1", "--complete-graph=y", "--rebuild-if-new-rev=y",
+    "--rebuild-if-new-ver=y", "--rebuild-if-unbuilt=y", "--rebuild-if-new-slot=n", "--autounmask-backtrack=y",
+    "--autounmask-use=n", "--autounmask-keep-keywords=y", "--autounmask-license=y", "--onlydeps-with-rdeps=n",
+    "--onlydeps-with-ideps=y", "--ignore-built-slot-operator-deps=y", "--reinstall-atoms={cp}",
+    "--usepkg-exclude={cp}", "--dynamic-deps=n", "--complete-graph-if-new-use=y", "--verbose-missing-ebuilds=n",
+]
+
+
+EDGE_RATE = 0.1
+UPSTREAM_RATE = 0.07
+
+
+def edge_tree(r, case, feats):
+    ebuilds, installed = case["ebuilds"], case["installed"]
+    pkgs = sorted({cp_of(c) for c in ebuilds})
+
+    def add_dep(cpv, var, term):
+        meta = ebuilds[cpv]
+        meta[var] = (meta.get(var, "") + " " + term).strip()
+
+    def edge(name, p):
+        hit = r.random() < p
+        if hit:
+            feats["edge_" + name] = True
+        return hit
+
+    if edge("profile", 0.3):
+        profile = {}
+        for key in r.sample(["use.mask", "use.force", "package.use.mask", "package.use.force", "packages",
+                             "package.provided", "package.mask", "eapi"], r.randint(1, 3)):
+            cp, flag = r.choice(pkgs), r.choice(FLAGS)
+            profile[key] = {"use.mask": [flag], "use.force": [flag], "package.use.mask": [f"{cp} {flag}"],
+                            "package.use.force": [f"{cp} {flag}"], "packages": ["*" + cp],
+                            "package.provided": [r.choice(sorted(ebuilds))],
+                            "package.mask": [r.choice([cp, "<" + cp + "-2", ">=" + cp + "-2"])],
+                            "eapi": [r.choice(["5", "8"])]}[key]
+        case["profile"] = profile
+    if edge("virtual", 0.2) and len(pkgs) >= 2:
+        a, b = r.sample(pkgs, 2)
+        alt = r.choice([f"|| ( {a} {b} )", f"|| ( {a} {b} ) || ( {b} {a} )", f"|| ( ( {a} {b} ) {b} )"])
+        virtual = "virtual/" + r.choice(NAMES)
+        user = r.choice(sorted(ebuilds))
+        ebuilds[virtual + "-0"] = {"EAPI": "7", "RDEPEND": alt}
+        add_dep(user, r.choice(["RDEPEND", "DEPEND"]), virtual)
+    if edge("idepend", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        ebuilds[cpv]["EAPI"] = "8"
+        add_dep(cpv, "IDEPEND", r.choice([p for p in pkgs if p != cp_of(cpv)] or pkgs))
+    if edge("required_use", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        flags = r.sample(FLAGS, 2)
+        ebuilds[cpv]["IUSE"] = (ebuilds[cpv].get("IUSE", "") + " " + " ".join(
+            f for f in flags if f not in ebuilds[cpv].get("IUSE", ""))).strip()
+        a, b = flags
+        ebuilds[cpv]["REQUIRED_USE"] = r.choice([f"^^ ( {a} {b} )", f"|| ( {a} {b} )", f"?? ( {a} {b} )",
+                                                 f"{a}? ( {b} )", f"!{a}? ( !{b} )"])
+    if edge("license", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        ebuilds[cpv]["LICENSE"] = r.choice(["TEST", "GPL-2", "|| ( GPL-2 TEST )", "ssl? ( TEST )"])
+        if "ssl?" in ebuilds[cpv]["LICENSE"] and "ssl" not in ebuilds[cpv].get("IUSE", ""):
+            ebuilds[cpv]["IUSE"] = (ebuilds[cpv].get("IUSE", "") + " ssl").strip()
+        if r.random() < 0.6:
+            case["user_config"].setdefault("make.conf", []).append(
+                'ACCEPT_LICENSE="' + r.choice(["-*", "-* GPL-2", "* -@EULA", "-* @EULA"]) + '"')
+        if r.random() < 0.3:
+            case["user_config"]["package.license"] = [cp_of(cpv) + " TEST"]
+    if edge("restrict_properties", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        key = r.choice(["RESTRICT", "PROPERTIES"])
+        if key == "RESTRICT":
+            ebuilds[cpv]["IUSE"] = (ebuilds[cpv].get("IUSE", "") + (" test" if "test" not in ebuilds[cpv].get("IUSE", "") else "")).strip()
+            ebuilds[cpv][key] = r.choice(["test", "!test? ( test )", "fetch", "bindist mirror"])
+        else:
+            ebuilds[cpv][key] = r.choice(["interactive", "live", "test_network"])
+    if edge("keywords", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        ebuilds[cpv]["KEYWORDS"] = r.choice(["", "-*", "-* ~x86", "~amd64", "**"])
+        if r.random() < 0.4:
+            case["user_config"].setdefault("package.accept_keywords", []).append(
+                cp_of(cpv) + " " + r.choice(["**", "~x86", "*", ""]).strip())
+    if edge("wildcard_atom", 0.15) and len(pkgs) >= 2:
+        cpv = r.choice(sorted(ebuilds))
+        other = r.choice([p for p in pkgs if p != cp_of(cpv)])
+        add_dep(cpv, r.choice(["RDEPEND", "DEPEND"]), f"={other}-{r.choice(['1', '2', '1.5'])}*")
+    if edge("use_dep_default", 0.15) and len(pkgs) >= 2:
+        cpv = r.choice(sorted(ebuilds))
+        other = r.choice([p for p in pkgs if p != cp_of(cpv)])
+        f = r.choice(FLAGS)
+        add_dep(cpv, "RDEPEND", other + "[" + r.choice([f + "(-)", f + "(+)", "-" + f + "(-)", "-" + f + "(+)"]) + "]")
+    if edge("nested_any_of", 0.15) and len(pkgs) >= 3:
+        cpv = r.choice(sorted(ebuilds))
+        a, b, c = r.sample(pkgs, 3)
+        add_dep(cpv, r.choice(["RDEPEND", "DEPEND"]),
+                r.choice([f"|| ( {a} ( {b} {c} ) )", f"|| ( {a} {b} {c} )", f"|| ( {a} || ( {b} {c} ) )"]))
+    if edge("overlay", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        meta = dict(ebuilds[cpv])
+        if r.random() < 0.5:
+            cpv = cp_of(cpv) + "-" + (upstream.bump(cpv[len(cp_of(cpv)) + 1:], r) or "1")
+        ebuilds[cpv + "::overlay"] = meta
+        if r.random() < 0.3:
+            case["user_config"].setdefault("package.mask", []).append(cp_of(cpv) + "::" + r.choice(["overlay", "test_repo"]))
+    if edge("package_use", 0.2):
+        cp = r.choice(pkgs)
+        case["user_config"].setdefault("package.use", []).append(
+            cp + " " + " ".join(r.choice(["", "-"]) + f for f in r.sample(FLAGS, r.choice([1, 2]))))
+    if edge("features_test", 0.1):
+        case["user_config"].setdefault("make.conf", []).append('FEATURES="${FEATURES} test"')
+        if r.random() < 0.5:
+            case["user_config"]["make.conf"].append(r.choice(['USE="-test"', 'USE=""']))
+    if edge("two_categories", 0.15):
+        cpv = r.choice(sorted(ebuilds))
+        cat = r.choice([c for c in CATS if c != cpv.split("/")[0]])
+        ebuilds[cat + "/" + cpv.split("/", 1)[1]] = {"EAPI": "8"}
+    if edge("installed_no_ebuild", 0.15):
+        cp = r.choice(pkgs)
+        installed[cp + "-0.5"] = {"EAPI": "8", "COUNTER": str(len(installed) + 1),
+                                  **({"RDEPEND": r.choice(pkgs) + ":="} if r.random() < 0.4 else {})}
+        if r.random() < 0.7 and cp not in case["world"]:
+            case["world"] = sorted(case["world"] + [cp])
+    # Installed packages record their slot-operator deps built (:SLOT/SUB=),
+    # as merging writes them (vartree); without it the vdb holds the := of
+    # the ebuild, which no real merge leaves.
+    if installed and edge("built_slot_operator", 0.6):
+        for cpv in sorted(installed):
+            upstream.built_slot_operators(case, installed[cpv])
+    if edge("options", 0.5):
+        for opt in r.sample(EDGE_OPTIONS, r.choice([1, 1, 2])):
+            case["args"].insert(0, opt.format(cp=r.choice(pkgs)))
+            feats["opt_" + opt.lstrip("-").split("=")[0].replace("-", "_")] = True
+    return case
 
 
 EMERGE_COMMANDS = [
@@ -261,6 +410,22 @@ def emerge_case(r):
         inst = sorted({p for p in pkgs if any(c.startswith(p + "-") for c in tree["installed"])})
         args += r.sample(inst, min(len(inst), 1)) if inst else [pkgs[0]]
     feats["cmd_" + "_".join(a.lstrip("-").replace("-", "_").replace("=", "_") for a in head) if head else "cmd_none"] = True
+    if any(k.startswith("edge_") for k in feats) and targets:
+        # An edge tree's command: an option the plain cases never pass, a
+        # bare package name (two categories may have it), options after
+        # the targets.
+        named = [a for a in args if not a.startswith("-")]
+        opts = [a for a in args if a.startswith("-")]
+        if r.random() < 0.5:
+            opts.append(r.choice(EDGE_OPTIONS).format(cp=r.choice(pkgs)))
+        if named and r.random() < 0.3 and "/" in named[0]:
+            named[0] = named[0].split("/", 1)[1]
+            feats["edge_bare_name"] = True
+        if len(opts) > 1 and r.random() < 0.3:
+            args = opts[:1] + named + opts[1:]
+            feats["edge_options_after_targets"] = True
+        else:
+            args = opts + named
     tree["kind"] = "emerge"
     tree["args"] = args
     return tree, feats
@@ -871,6 +1036,12 @@ def make_case(r):
         gentoo = gentoo_alternatives()
         if gentoo:
             return gentoo_case(r, gentoo)
+    # A case from Portage's own resolver tests, mutated (upstream.py). The
+    # draw happens either way, as for host cases.
+    if r.random() < UPSTREAM_RATE * BOOST.get("resolve", 1.0):
+        found = upstream.scenarios()
+        if found:
+            return upstream.upstream_case(r, found)
     # Binary packages: a resolution with them present, or a real merge of
     # Portage-built ones (or building them).
     pick, weight = r.random(), BOOST.get("binpkg", 1.0)

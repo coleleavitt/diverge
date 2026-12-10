@@ -45,10 +45,12 @@ enum Node {
     Repeat(Box<Node>, usize, Option<usize>, bool),
 }
 
-/// A compiled case-insensitive pattern.
+/// A compiled pattern, case-insensitive unless compiled with
+/// [`PyRegex::compile_case_sensitive`].
 #[derive(Debug, Clone)]
 pub struct PyRegex {
     alternatives: Vec<Vec<Node>>,
+    ignore_case: bool,
 }
 
 struct Parser<'a> {
@@ -427,13 +429,14 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn class_item_matches(item: &ClassItem, c: char) -> bool {
+fn class_item_matches(item: &ClassItem, c: char, ignore_case: bool) -> bool {
     match item {
         ClassItem::Range(low, high) => {
             let in_range = |x: char| *low <= x && x <= *high;
             in_range(c)
-                || in_range(fold(c))
-                || c.to_uppercase().count() == 1 && c.to_uppercase().any(in_range)
+                || ignore_case
+                    && (in_range(fold(c))
+                        || c.to_uppercase().count() == 1 && c.to_uppercase().any(in_range))
         }
         ClassItem::Digit(positive) => c.is_numeric() == *positive,
         ClassItem::Word(positive) => is_word(c) == *positive,
@@ -444,6 +447,15 @@ fn class_item_matches(item: &ClassItem, c: char) -> bool {
 impl PyRegex {
     /// `re.compile(pattern, re.I)`.
     pub fn compile(pattern: &str) -> Result<Self, PyRegexError> {
+        Self::compile_with(pattern, true)
+    }
+
+    /// `re.compile(pattern)`, without `re.I`.
+    pub fn compile_case_sensitive(pattern: &str) -> Result<Self, PyRegexError> {
+        Self::compile_with(pattern, false)
+    }
+
+    fn compile_with(pattern: &str, ignore_case: bool) -> Result<Self, PyRegexError> {
         let chars: Vec<char> = pattern.chars().collect();
         let mut parser = Parser {
             chars: &chars,
@@ -453,7 +465,10 @@ impl PyRegex {
         if parser.pos < chars.len() {
             return parser.error("unbalanced parenthesis", parser.pos);
         }
-        Ok(Self { alternatives })
+        Ok(Self {
+            alternatives,
+            ignore_case,
+        })
     }
 
     /// `pattern.search(text) is not None`.
@@ -461,6 +476,13 @@ impl PyRegex {
         let text: Vec<char> = text.chars().collect();
         (0..=text.len())
             .any(|start| self.alternatives_match(&self.alternatives, &text, start, &|_| true))
+    }
+
+    /// `pattern.match(text) is not None`: a match that starts at the
+    /// beginning of `text`.
+    pub fn is_match_at_start(&self, text: &str) -> bool {
+        let text: Vec<char> = text.chars().collect();
+        self.alternatives_match(&self.alternatives, &text, 0, &|_| true)
     }
 
     fn alternatives_match(
@@ -500,11 +522,15 @@ impl PyRegex {
         let single =
             |test: &dyn Fn(char) -> bool| text.get(at).is_some_and(|c| test(*c)) && next(at + 1);
         match node {
-            Node::Char(expected) => single(&|c| fold(c) == fold(*expected)),
+            Node::Char(expected) if self.ignore_case => single(&|c| fold(c) == fold(*expected)),
+            Node::Char(expected) => single(&|c| c == *expected),
             Node::Any => single(&|c| c != '\n'),
-            Node::Class(items, negated) => {
-                single(&|c| items.iter().any(|item| class_item_matches(item, c)) != *negated)
-            }
+            Node::Class(items, negated) => single(&|c| {
+                items
+                    .iter()
+                    .any(|item| class_item_matches(item, c, self.ignore_case))
+                    != *negated
+            }),
             Node::Start => at == 0 && next(at),
             Node::End => {
                 (at == text.len() || (at + 1 == text.len() && text[at] == '\n')) && next(at)
@@ -565,6 +591,18 @@ mod tests {
     }
 
     // Python: re.compile(p, re.I).search(t) is not None.
+    // QA_SONAME_NO_SYMLINK is compiled without re.I and used with .match
+    // (doebuild.py:3165-3172, 3283-3286).
+    #[test]
+    fn case_sensitive_regex_matches_only_at_the_start() {
+        let pattern = PyRegex::compile_case_sensitive("^(usr/lib/libfoo.*)$").unwrap();
+        assert!(pattern.is_match_at_start("usr/lib/libfoo.so.1"));
+        assert!(!pattern.is_match_at_start("usr/lib/LIBFOO.so.1"));
+        let unanchored = PyRegex::compile_case_sensitive("lib").unwrap();
+        assert!(!unanchored.is_match_at_start("usr/lib"));
+        assert!(unanchored.is_match("usr/lib"));
+    }
+
     #[test]
     fn searches_case_insensitively() {
         assert!(found("^Lib", "libfoo"));

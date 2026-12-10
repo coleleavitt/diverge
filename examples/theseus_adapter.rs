@@ -143,8 +143,12 @@ impl Materializer {
         })
     }
 
-    fn materialize(&mut self, case: &Value) -> Result<Materialized, String> {
-        writeln!(self.stdin, "{case}").map_err(|e| e.to_string())?;
+    /// `case` is the case line as theseus sent it: re-serializing a parsed
+    /// `Value` would sort its keys, and ResolverPlayground writes an
+    /// ebuild's variables in the case's key order (the vdb compares the
+    /// ebuild file).
+    fn materialize(&mut self, case: &str) -> Result<Materialized, String> {
+        writeln!(self.stdin, "{}", case.trim()).map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         self.stdout
@@ -266,7 +270,11 @@ fn lines(items: &[String]) -> String {
     items.join("\n")
 }
 
-fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
+fn run_resolve(
+    case: &Value,
+    raw_case: &str,
+    materializer: &mut Materializer,
+) -> Result<Vec<Value>, String> {
     let args: Vec<String> = case
         .get("args")
         .and_then(Value::as_array)
@@ -277,7 +285,7 @@ fn run_resolve(case: &Value, materializer: &mut Materializer) -> Result<Vec<Valu
                 .collect()
         })
         .unwrap_or_default();
-    let tree = Tree(materializer.materialize(case)?.eprefix);
+    let tree = Tree(materializer.materialize(raw_case)?.eprefix);
     let root: &Path = &tree.0;
 
     let request = EmergeRequest::parse(args.iter().map(String::as_str))
@@ -427,8 +435,12 @@ fn case_args(case: &Value) -> Vec<String> {
 
 /// diverge's binary as a user runs it, on the case's tree: this executable
 /// re-run in `--emerge` mode, which is `src/main.rs` exactly.
-fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
-    let tree = materializer.materialize(case)?;
+fn run_emerge(
+    case: &Value,
+    raw_case: &str,
+    materializer: &mut Materializer,
+) -> Result<Vec<Value>, String> {
+    let tree = materializer.materialize(raw_case)?;
     let _cleanup = (!tree.keep).then(|| Tree(tree.eprefix.clone()));
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let output = Command::new(exe)
@@ -465,8 +477,12 @@ fn run_emerge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value
 
 /// diverge merging for real (no --pretend) into the case's tree, inside the
 /// same sandbox as the legacy; the result is read back by the legacy adapter.
-fn run_merge(case: &Value, materializer: &mut Materializer) -> Result<Vec<Value>, String> {
-    let tree = materializer.materialize(case)?;
+fn run_merge(
+    case: &Value,
+    raw_case: &str,
+    materializer: &mut Materializer,
+) -> Result<Vec<Value>, String> {
+    let tree = materializer.materialize(raw_case)?;
     let _cleanup = Tree(tree.eprefix.clone());
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let emerge = |args: Vec<String>| {
@@ -524,9 +540,9 @@ fn answer(line: &str, materializer: &mut Option<Materializer>) -> Value {
                 }
                 let m = materializer.as_mut().ok_or("no materializer")?;
                 let r = match kind {
-                    "resolve" => run_resolve(&case, m),
-                    "merge" => run_merge(&case, m),
-                    _ => run_emerge(&case, m),
+                    "resolve" => run_resolve(&case, line, m),
+                    "merge" => run_merge(&case, line, m),
+                    _ => run_emerge(&case, line, m),
                 };
                 if r.is_err() {
                     // A broken pipe or a stuck child is not carried into the next case.

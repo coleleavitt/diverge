@@ -1,0 +1,80 @@
+[
+  {
+    "thread": "T773",
+    "root_cause": "When a package joined a slot after another package (a slot conflict, e.g. bar-1 pulled by `<bar-2` next to bar-2), the port still recorded its blocker atoms and appended them to the failed merge list as unsolvable blockers. Portage's _add_dep (depgraph.py:3367-3378) creates no Blocker for a parent in `conflict.pkgs[1:]`, so emerge's merge list has no such blocker line.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "IUSE": "+ssl",
+          "RDEPEND": "sys-apps/baz dev-libs/bar[ssl] ssl? ( sys-apps/qux )"
+        },
+        "dev-libs/bar-1": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "RDEPEND": "!sys-apps/qux"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "7",
+          "IUSE": "ssl"
+        },
+        "dev-libs/bar-3": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "KEYWORDS": "~x86"
+        },
+        "sys-apps/baz-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/bar-2"
+        },
+        "sys-apps/qux-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        }
+      },
+      "args": [
+        "dev-libs/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T773",
+    "root_cause": "When a package joined a slot after another package (a slot conflict, e.g. bar-1 pulled by `<bar-2` next to bar-2), the port still recorded its blocker atoms and appended them to the failed merge list as unsolvable blockers. Portage's _add_dep (depgraph.py:3367-3378) creates no Blocker for a parent in `conflict.pkgs[1:]`, so emerge's merge list has no such blocker line.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "IUSE": "+ssl",
+          "RDEPEND": "ssl? ( app-misc/qux ) sys-apps/baz dev-libs/bar[ssl]"
+        },
+        "dev-libs/bar-1": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "RDEPEND": "!app-misc/qux"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "7",
+          "IUSE": "ssl"
+        },
+        "dev-libs/bar-3": {
+          "EAPI": "7",
+          "IUSE": "ssl",
+          "KEYWORDS": "~x86"
+        },
+        "sys-apps/baz-1": {
+          "EAPI": "7",
+          "RDEPEND": "<dev-libs/bar-2"
+        },
+        "app-misc/qux-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        }
+      },
+      "args": [
+        "dev-libs/foo"
+      ]
+    }
+  }
+]

@@ -459,9 +459,14 @@ impl std::fmt::Display for CliError {
             Self::InvalidTarget { target, reason } => {
                 write!(f, "invalid package atom {target:?}: {reason}")
             }
-            Self::InvalidOptionValue { option, value } if value.is_empty() => {
-                write!(f, "argument {option}: expected one argument")
-            }
+            // argparse's ArgumentError names the action by every option
+            // string it was registered with ("/".join(option_strings)), e.g.
+            // "--exclude/-X" (main.py:809-814 registers the shortopt).
+            Self::InvalidOptionValue { option, value } if value.is_empty() => write!(
+                f,
+                "argument {}: expected one argument",
+                argument_label(option)
+            ),
             Self::InvalidOptionValue { option, value } => match usage_choices(option) {
                 // argparse's _check_value: "argument <option strings>: invalid
                 // choice: <repr> (choose from <repr>, ...)".
@@ -514,7 +519,7 @@ impl std::fmt::Display for CliError {
             Self::EmptyParameter(option) => writeln!(f, "Invalid {option} parameter: ''"),
             Self::EmptyChoice(option) => match usage_choices(option) {
                 Some(choices) => write_invalid_choice(f, option, "", choices),
-                None => write!(f, "argument {option}: invalid choice: ''"),
+                None => write!(f, "argument {}: invalid choice: ''", argument_label(option)),
             },
         }
     }

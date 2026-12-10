@@ -663,6 +663,49 @@ fn with_test_deps_adds_the_installed_argument_packages_test_dependencies() {
     );
 }
 
+/// `_visible_pkgs` holds only what `_select_pkg_highest_available` returned
+/// (`cpv_inject(pkg)`, depgraph.py:7285-7288). Under --noreplace (selective)
+/// the argument `dev-libs/foo` keeps the installed foo-1 (SLOT 1;
+/// `avoid_update`, :8503-8508), so foo-2 (SLOT 2) is never injected,
+/// `_iter_atoms_for_pkg` (:4988-5012) finds no higher slot and `_is_argument`
+/// holds: under --deep `_add_pkg_deps` (:4181-4189) adds foo-1's test
+/// dependency and the run fails on it. Without --deep `_add_pkg` puts the
+/// installed argument on `_ignored_deps` instead of `_dep_stack`
+/// (`if pkg.installed and not recurse`, :3834-3842), so its dependencies,
+/// test ones included, are never added and nothing is merged.
+#[test]
+fn with_test_deps_kept_installed_argument_ignores_an_unselected_higher_slot() {
+    let mut foo_1 = pkg_slot("1", &[("RDEPEND", "test? ( app-misc/missing-test )")]);
+    foo_1.iuse = vec!["test".to_string()];
+    let installed = db(&[("dev-libs/foo-1", foo_1.clone())]);
+    let available = db(&[
+        ("dev-libs/foo-1", foo_1),
+        ("dev-libs/foo-2", pkg_slot("2", &[])),
+    ]);
+    let resolve = |deep: bool| {
+        Resolver::new(
+            &available,
+            &installed,
+            ResolveParams::default()
+                .with_selective(true)
+                .with_deep(deep)
+                .with_test_deps(true)
+                .with_argument_atoms([argument_atom("dev-libs/foo")]),
+        )
+        .resolve(&["dev-libs/foo"])
+    };
+
+    let deep = resolve(true);
+    assert_eq!(
+        unsatisfied_atom(&deep).as_deref(),
+        Some("app-misc/missing-test")
+    );
+
+    let shallow = resolve(false);
+    assert!(shallow.is_success(), "{:?}", shallow.error);
+    assert!(shallow.mergelist.is_empty(), "{:?}", shallow.mergelist);
+}
+
 /// Metadata with the given IUSE, for the dep_zapdeps unsat_use tests.
 fn pkg_iuse(iuse: &[&str], deps: &[(&str, &str)]) -> diverge::dbapi::PackageMetadata {
     let mut meta = pkg(deps);

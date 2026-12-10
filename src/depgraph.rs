@@ -3667,6 +3667,10 @@ struct GraphBuilder<'a> {
     /// Blockers collected as (blocker atom, owning cpv, whether the owner is
     /// the installed package rather than the one selected for merge).
     blockers: Vec<(Atom, String, bool)>,
+    /// The (blocker atom, owning cpv) pairs `_add_dep` dropped because the
+    /// owner was a slot collision node (`dep.parent in conflict.pkgs[1:]`,
+    /// depgraph.py:3367-3378); see [`Self::readd_slot_conflict_parent_blockers`].
+    slot_conflict_parent_blockers: Vec<(Atom, String)>,
     /// Backtracking pins: cp+slot -> the single cpv allowed in that slot.
     pins: BTreeMap<SlotKey, String>,
     /// OR branches and package versions already rejected by earlier passes.
@@ -8470,6 +8474,7 @@ impl<'a> Resolver<'a> {
             plain_children: BTreeSet::new(),
             expanded_selected: BTreeMap::new(),
             blockers: Vec::new(),
+            slot_conflict_parent_blockers: Vec::new(),
             pins: pins.clone(),
             rejected_choices: rejected_choices.clone(),
             rejected_versions: rejected_versions.clone(),
@@ -10482,7 +10487,21 @@ impl GraphBuilder<'_> {
                 .cpv_all()
                 .iter()
                 .any(|installed| installed == &cpv)
+            // `_want_installed_pkg` returns True under "selective" only after
+            // refusing a package a `force_reinstall` argument yields
+            // (`if arg.force_reinstall: return False`, depgraph.py:7319-7323):
+            // the `@__auto_slot_operator_replace_installed__` set's atoms,
+            // which a slot-operator rebuild backtrack adds as arguments.
+            && self.want_installed_pkg(&cpv)
         {
+            // `_select_package` returned the installed package for the
+            // argument; _resolve adds it to the graph (and
+            // `_select_pkg_highest_available` to `_visible_pkgs`) before any
+            // dependency, like the kept installed arguments below.
+            let root = PackageInstance::installed(cpv.clone());
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
             let node = self.track_package(PackageInstance::installed(cpv.clone()), atom, dep);
             // The installed package stays, but under --deep _add_pkg_deps
             // still traverses its (dynamic) dependencies.
@@ -11980,6 +11999,16 @@ impl GraphBuilder<'_> {
         let mut pushed: Vec<(usize, DeferredExpansion)> = Vec::new();
         for (index, dependency) in dep_atoms.iter().enumerate() {
             if dependency.blocker.is_some() {
+                // "Slot collision nodes are not allowed to block other
+                // packages since blocker validation is only able to account
+                // for one package per slot" (_add_dep, depgraph.py:3367-3378):
+                // no Blocker for a parent in `conflict.pkgs[1:]` of a slot
+                // conflict the tracker holds when its deps are added.
+                if self.is_slot_conflict_parent(&PackageInstance::available(cpv), &[]) {
+                    self.slot_conflict_parent_blockers
+                        .push((dependency.atom.clone(), cpv.to_string()));
+                    continue;
+                }
                 // Portage never merges an --onlydeps argument package, so
                 // _validate_blockers has no blocker of its to resolve.
                 if !(self.resolver.params.onlydeps && is_target && depth == 0) {
@@ -12367,19 +12396,22 @@ impl GraphBuilder<'_> {
 
     /// `depgraph._dynamic_config._visible_pkgs[root].match_pkgs(atom)`:
     /// `_select_pkg_highest_available` injects every visible package it
-    /// returns. depgraph._resolve selects each argument before any
-    /// dependency, so the argument atom's own selection is always there,
-    /// next to the packages already selected (merges) or kept (installed).
-    /// Each entry is `(cpv, installed)`.
+    /// returns (`cpv_inject(pkg)`, depgraph.py:7285-7288). depgraph._resolve
+    /// selects each argument before any dependency, so what the arguments
+    /// selected (`roots`: an ebuild, or the installed package `_select_package`
+    /// kept) is there, next to the packages already selected (merges) or
+    /// kept (installed). An ebuild no selection returned is not: under
+    /// --noreplace an argument that keeps its installed package injects that
+    /// package, not the best ebuild of another slot. Each entry is
+    /// `(cpv, installed)`.
     fn visible_packages(&self, atom: &Atom) -> Vec<(String, bool)> {
         let mut visible: BTreeSet<(String, bool)> = BTreeSet::new();
-        let argument_selection = self.resolver.select_available_search_for(
-            atom,
-            &BTreeSet::new(),
-            &self.pins,
-            &self.rejected_versions,
-        );
-        for cpv in self.selected.iter().cloned().chain(argument_selection) {
+        let argument_ebuilds = self
+            .roots
+            .iter()
+            .filter(|root| !root.installed)
+            .map(|root| root.cpv.clone());
+        for cpv in self.selected.iter().cloned().chain(argument_ebuilds) {
             if self
                 .resolver
                 .package_matches_with_own_use(atom, &cpv, false)
@@ -15663,6 +15695,7 @@ impl GraphBuilder<'_> {
         // slot's matching parent atoms (:2183-2197).
         let (solution, broken) = self.solve_non_slot_operator_slot_conflicts();
         self.trace.conflict_solution = solution;
+        self.readd_slot_conflict_parent_blockers();
         self.rewalk_after_conflict_solution(&broken);
         self.record_conflict_graph(true);
         self.slot_conflict_backtrack_abi(false);
@@ -15692,6 +15725,50 @@ impl GraphBuilder<'_> {
             instances,
             graph_installed,
             trace,
+        }
+    }
+
+    /// `_add_dep`'s `is_slot_conflict_parent` (depgraph.py:3370-3373):
+    /// `package` is in `conflict.pkgs[1:]` of a slot conflict of the package
+    /// tracker, whose packages `removed` (`_remove_pkg` ->
+    /// `_package_tracker.discard_pkg`, :4094) no longer counts.
+    fn is_slot_conflict_parent(
+        &self,
+        package: &PackageInstance,
+        removed: &[PackageInstance],
+    ) -> bool {
+        self.trace.tracker.slot_conflicts().iter().any(|conflict| {
+            let packages: Vec<&PackageInstance> = conflict
+                .packages
+                .iter()
+                .filter(|other| !removed.contains(other))
+                .collect();
+            packages.len() > 1 && packages[1..].contains(&package)
+        })
+    }
+
+    /// The end of `_solve_non_slot_operator_slot_conflicts`
+    /// (depgraph.py:2073-2100): after `_remove_pkg` of the packages it did
+    /// not keep, the kept ones (`broken_packages |= forced`) go back on
+    /// `_dep_stack` and `_create_graph` adds their dependencies again, so a
+    /// kept package that `_add_dep` refused blockers for as a slot
+    /// collision node gets them once its slot holds no other package. A
+    /// package the solver kept next to another one in its slot is still a
+    /// slot collision node then, and a removed one lost its blockers
+    /// (`_blocker_parents.discard(pkg)`, :4121).
+    fn readd_slot_conflict_parent_blockers(&mut self) {
+        let removed = self.trace.removed_by_conflict_solution();
+        let skipped = std::mem::take(&mut self.slot_conflict_parent_blockers);
+        for (atom, cpv) in skipped {
+            let owner = PackageInstance::available(&cpv);
+            if removed.contains(&owner) || self.is_slot_conflict_parent(&owner, &removed) {
+                self.slot_conflict_parent_blockers.push((atom, cpv));
+                continue;
+            }
+            let entry = (atom, cpv, false);
+            if !self.blockers.contains(&entry) {
+                self.blockers.push(entry);
+            }
         }
     }
 
@@ -16033,6 +16110,13 @@ impl GraphBuilder<'_> {
         {
             return self.complete_want_installed(cpv);
         }
+        self.want_installed_pkg(cpv)
+    }
+
+    /// `depgraph._want_installed_pkg(pkg)` (depgraph.py:7308-7330) for the
+    /// installed package `cpv`, with this pass's `_greedy_slots` atoms and
+    /// `_visible_pkgs` (see [`Resolver::want_installed_pkg`]).
+    fn want_installed_pkg(&self, cpv: &str) -> bool {
         let visible = |atom: &Atom| self.visible_packages(atom);
         self.resolver
             .want_installed_pkg(cpv, &self.greedy_argument_atoms, &visible)
@@ -19270,7 +19354,7 @@ fn strip_slots(nodes: &mut [Dep]) {
 /// package satisfies it. Each virtual's RDEPEND is reduced with its built
 /// USE; dep_check over the vartree takes the first `||` choice the vardb
 /// satisfies, else the first one.
-fn expand_new_virt(vardb: &PackageDb, atom: &str) -> Vec<Atom> {
+pub(crate) fn expand_new_virt(vardb: &PackageDb, atom: &str) -> Vec<Atom> {
     let mut yielded = Vec::new();
     let Ok(start) = Atom::parse_with_options(atom, DEPENDENCY_ATOM_OPTIONS) else {
         return yielded;
