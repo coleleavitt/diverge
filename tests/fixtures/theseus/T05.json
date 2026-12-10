@@ -432,5 +432,144 @@
         "app/a"
       ]
     }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "_slot_operator_update_backtrack masks the child of a missed slot ABI update when it is not installed, an ebuild included ('slot_operator_mask_built', depgraph.py:2438-2446), and _feedback_config puts it in the next node's runtime_pkg_mask (backtracking.py:237-240); the port masked only binary children, so the rerun selected the go-1.14.12 ebuild again for an installed package's optional BDEPEND and merged it.",
+    "case": {
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ],
+      "binpkgs": {
+        "app-emulation/buildah-1.16.1": {
+          "BDEPEND": "dev-lang/go:0/1.14.12=",
+          "EAPI": "7"
+        },
+        "app-emulation/libpod-2.1.0": {
+          "BDEPEND": "dev-lang/go:0/1.14.12=",
+          "EAPI": "7"
+        },
+        "dev-lang/go-1.14.12": {
+          "EAPI": "7",
+          "SLOT": "0/1.14.12"
+        },
+        "dev-lang/go-1.15.5": {
+          "EAPI": "7",
+          "SLOT": "0/1.15.5"
+        }
+      },
+      "ebuilds": {
+        "app-emulation/buildah-1.16.1": {
+          "BDEPEND": "dev-lang/go:=",
+          "EAPI": "7"
+        },
+        "dev-lang/go-1.14.12": {
+          "EAPI": "7",
+          "SLOT": "0/1.14.12"
+        },
+        "dev-lang/go-1.15.5": {
+          "EAPI": "7",
+          "SLOT": "0/1.15.5"
+        }
+      },
+      "installed": {
+        "app-emulation/buildah-1.16.1": {
+          "BDEPEND": "dev-lang/go:0/1.14.12=",
+          "EAPI": "7"
+        },
+        "app-emulation/libpod-2.1.0": {
+          "BDEPEND": "dev-lang/go:0/1.14.12=",
+          "EAPI": "7"
+        },
+        "dev-lang/go-1.15.5": {
+          "EAPI": "7",
+          "SLOT": "0/1.15.5"
+        }
+      },
+      "kind": "resolve",
+      "upstream": "test_slot_operator_bdeps.py:165",
+      "user_config": {
+        "make.conf": [
+          "BINPKG_FORMAT=\"xpak\""
+        ]
+      },
+      "world": [
+        "app-emulation/buildah",
+        "app-emulation/libpod"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "A --newuse reinstall that conflicts with its own installed instance: _solve_non_slot_operator_slot_conflicts keeps or removes Package instances (depgraph.py:2073-2080), and the installed instance forced by an installed parent's USE dep stays while the update is skipped; the port's cpv-keyed pins re-selected the ebuild (fixed by the T60 branch's Package-instance pins).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app/p-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b[-foo]"
+        },
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "app/p-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b[-foo]"
+        },
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--newuse",
+        "app/b",
+        "app/p"
+      ]
+    }
+  },
+  {
+    "thread": "T05",
+    "root_cause": "A --newuse reinstall that conflicts with its own installed instance: _solve_non_slot_operator_slot_conflicts keeps or removes Package instances (depgraph.py:2073-2080), and the installed instance forced by an installed parent's USE dep stays while the update is skipped; the port's cpv-keyed pins re-selected the ebuild (fixed by the T60 branch's Package-instance pins).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app/p-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b[-foo]"
+        },
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "+foo"
+        }
+      },
+      "installed": {
+        "app/p-1": {
+          "EAPI": "5",
+          "RDEPEND": "app/b[-foo]"
+        },
+        "app/b-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": ""
+        }
+      },
+      "world": [],
+      "user_config": {},
+      "args": [
+        "--newuse",
+        "app/b",
+        "app/p"
+      ]
+    }
   }
 ]

@@ -7906,31 +7906,61 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolves target atoms while retaining typed uninstall and merge items.
+    ///
+    /// A run that masked package instances ("slot_operator_mask_built",
+    /// `outcome.mask_built_restart`) restarts from the node that carries
+    /// them (`backtracked += 1`): `_feedback_config` puts them in the node's
+    /// runtime_pkg_mask (backtracking.py:237-240), so a masked binary
+    /// package leaves the binary selection and a masked ebuild leaves the
+    /// available db.
     pub fn resolve_plan(&self, targets: &[&str]) -> ResolvePlanOutcome {
-        if !self.needs_candidate_preparation() {
-            return self.resolve_core(targets);
-        }
         let mut params = self.params.clone();
         let mut restarts = 0;
+        let mut first = true;
         loop {
-            let prepared = Resolver::new(self.available, self.installed, params.clone())
-                .with_vardb(self.vardb)
-                .with_portdb(self.portdb)
-                .prepare_candidate_resolution(targets);
-            let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
-            let mut outcome =
-                Resolver::new(&prepared.available, self.installed, prepared.params.clone())
+            let masked_ebuilds: Vec<&str> = params
+                .slot_operator_mask_built
+                .iter()
+                .filter(|(_, source)| !source.is_binary())
+                .map(|(cpv, _)| cpv.as_str())
+                .collect();
+            let filtered;
+            let available = if masked_ebuilds.is_empty() {
+                self.available
+            } else {
+                let mut db = self.available.clone();
+                db.remove_all(masked_ebuilds);
+                filtered = db;
+                &filtered
+            };
+            let mut outcome = if self.needs_candidate_preparation() {
+                let prepared = Resolver::new(available, self.installed, params.clone())
                     .with_vardb(self.vardb)
                     .with_portdb(self.portdb)
-                    .resolve_core(&target_refs);
-            // The instances the selection passed over for the packages this
-            // run queried (`_dynamic_config.ignored_binaries`).
-            outcome.ignored_binaries = prepared.ignored_binaries();
+                    .prepare_candidate_resolution(targets);
+                let target_refs: Vec<&str> = prepared.targets.iter().map(String::as_str).collect();
+                let mut outcome =
+                    Resolver::new(&prepared.available, self.installed, prepared.params.clone())
+                        .with_vardb(self.vardb)
+                        .with_portdb(self.portdb)
+                        .resolve_core(&target_refs);
+                // The instances the selection passed over for the packages
+                // this run queried (`_dynamic_config.ignored_binaries`).
+                outcome.ignored_binaries = prepared.ignored_binaries();
+                outcome
+            } else if first && std::ptr::eq(available, self.available) {
+                self.resolve_core(targets)
+            } else {
+                Resolver::new(available, self.installed, params.clone())
+                    .with_vardb(self.vardb)
+                    .with_portdb(self.portdb)
+                    .resolve_core(targets)
+            };
+            first = false;
             if outcome.mask_built_restart {
-                // The run masked binary package instances
-                // ("slot_operator_mask_built"): the next run starts from the
-                // node that carries them, with its own selection of binary
-                // packages, and the restart counts (`backtracked += 1`).
+                // The next run starts from the node that carries the masks,
+                // with its own selection of binary packages, and the restart
+                // counts (`backtracked += 1`).
                 restarts += outcome.config_steps;
                 params.slot_operator_mask_built = outcome.slot_operator_mask_built;
                 params
@@ -18569,8 +18599,8 @@ impl GraphBuilder<'_> {
     /// `_replace_installed_atom(dep.parent)`) and, unless the update is to a
     /// new child slot, `_replace_installed_atom(child)` for an installed
     /// child go into `slot_operator_replace_installed`. A child that is not
-    /// installed would be masked ("slot_operator_mask_built", `if not
-    /// child.installed`) only when it is built; an ebuild child is not.
+    /// installed is masked ("slot_operator_mask_built", `if not
+    /// child.installed`).
     fn record_slot_operator_update_backtrack(
         &mut self,
         parent: &PackageInstance,
@@ -18578,12 +18608,13 @@ impl GraphBuilder<'_> {
         new_parent: Option<&str>,
         new_child_slot: bool,
     ) {
-        // "mask unwanted binary packages if necessary" (:2438-2446): a binary
-        // parent, and a binary child unless the update is to a new child
-        // slot, get "slot_operator_mask_built". The masking of an ebuild
-        // child the same lines call for is not modeled.
-        let child_masked = (!new_child_slot && !child.installed && self.is_binary_node(&child.cpv))
-            .then_some(child);
+        // "mask unwanted binary packages if necessary" (:2438-2446): a
+        // child that is not installed (`if not child.installed`, an ebuild
+        // or a binary package) unless the update is to a new child slot,
+        // and a binary parent, get "slot_operator_mask_built", which
+        // `_feedback_config` puts in the next node's runtime_pkg_mask
+        // (backtracking.py:237-240).
+        let child_masked = (!new_child_slot && !child.installed).then_some(child);
         let parent_masked =
             (!parent.installed && self.is_binary_node(&parent.cpv)).then_some(parent);
         for package in child_masked.into_iter().chain(parent_masked) {
