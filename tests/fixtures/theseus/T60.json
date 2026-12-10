@@ -1026,5 +1026,294 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg, and _select_pkg_highest_available_imp then walks the autounmask levels. The port kept the installed package without the levels' USE changes or ebuild picks, and its session USE reruns restarted from the root with the root's step count. So the backtrack N/20 digit differed.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib[ssl]"
+        },
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl"
+        },
+        "dev-libs/zlib-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "ssl"
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:=[-ssl]"
+        }
+      },
+      "installed": {
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl",
+          "USE": ""
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:0/1=[-ssl]"
+        }
+      },
+      "world": [
+        "dev-libs/util"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE=\"ssl\""
+        ]
+      },
+      "args": [
+        "-p",
+        "dev-libs/glib"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg, and _select_pkg_highest_available_imp then walks the autounmask levels. The port kept the installed package without the levels' USE changes or ebuild picks, and its session USE reruns restarted from the root with the root's step count. So the backtrack N/20 digit differed.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib[ssl]"
+        },
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl"
+        },
+        "dev-libs/zlib-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "ssl"
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:=[-ssl]"
+        }
+      },
+      "installed": {
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl",
+          "USE": ""
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:0/1=[-ssl]"
+        }
+      },
+      "world": [
+        "dev-libs/util"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE=\"ssl\""
+        ]
+      },
+      "args": [
+        "-pD",
+        "dev-libs/glib"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "The port had no license level in _autounmask_levels (depgraph.py:7509-7511): with --autounmask=y or --autounmask-license=y, Portage's _pkg_visibility_check selects a dependency whose only mask is its LICENSE and records _needed_license_changes (:7684-7693), so need_config_change stops with backtrack 0/20 and _display_autounmask lists package.license lines, while the port backtracked on a missing dependency.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app/b"
+        },
+        "app/b-1": {
+          "EAPI": "7",
+          "LICENSE": "TEST"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "ACCEPT_LICENSE=\"-* GPL-2\""
+        ]
+      },
+      "args": [
+        "-p",
+        "--autounmask=y",
+        "app/a"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "The port had no license level in _autounmask_levels (depgraph.py:7509-7511): with --autounmask=y or --autounmask-license=y, Portage's _pkg_visibility_check selects a dependency whose only mask is its LICENSE and records _needed_license_changes (:7684-7693), so need_config_change stops with backtrack 0/20 and _display_autounmask lists package.license lines, while the port backtracked on a missing dependency.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app/b"
+        },
+        "app/b-1": {
+          "EAPI": "7",
+          "LICENSE": "TEST",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "ACCEPT_LICENSE=\"-* GPL-2\""
+        ]
+      },
+      "args": [
+        "-p",
+        "--autounmask=y",
+        "app/a"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "_display_autounmask writes its keyword section to stderr with each package's _get_dep_chain_as_comment chain (depgraph.py:10839-10878, 11118-11120); the port printed a bare stub on stdout.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "app/b"
+        },
+        "app/b-1": {
+          "EAPI": "7",
+          "KEYWORDS": "~x86"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {},
+      "args": [
+        "-p",
+        "--autounmask=y",
+        "app/a"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "Under --update, _wrapped_select_pkg_highest_available_imp passes over an installed package whose ebuild is not visible (_equiv_ebuild_visible, depgraph.py:8016-8116) and keeps the installed package that ends the walk; the port kept the highest installed match and walked its missing dependencies, counting an extra backtrack.",
+    "case": {
+      "args": [
+        "-p",
+        "--update",
+        "--deep",
+        "@world"
+      ],
+      "ebuilds": {
+        "media-libs/zlib-1": {
+          "EAPI": "8"
+        }
+      },
+      "installed": {
+        "media-libs/zlib-1": {
+          "EAPI": "8",
+          "SLOT": "2"
+        },
+        "media-libs/zlib-2-r1": {
+          "EAPI": "7",
+          "RDEPEND": ">=media-libs/qux-1.5 media-libs/util media-libs/util"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "media-libs/zlib"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "Under --update, _wrapped_select_pkg_highest_available_imp passes over an installed package whose ebuild is not visible (_equiv_ebuild_visible, depgraph.py:8016-8116) and keeps the installed package that ends the walk; the port kept the highest installed match and walked its missing dependencies, counting an extra backtrack.",
+    "case": {
+      "args": [
+        "-p",
+        "--update",
+        "--deep",
+        "@world"
+      ],
+      "ebuilds": {
+        "media-libs/qux-2": {
+          "DEPEND": "media-libs/zlib:*[qt(+)]",
+          "EAPI": "8",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "<media-libs/zlib-3"
+        },
+        "media-libs/qux-3": {
+          "EAPI": "6",
+          "RDEPEND": "media-libs/util"
+        },
+        "media-libs/util-1.5": {
+          "EAPI": "8",
+          "KEYWORDS": "~x86",
+          "SLOT": "1"
+        },
+        "media-libs/util-2-r1": {
+          "EAPI": "8"
+        },
+        "media-libs/zlib-1": {
+          "BDEPEND": "=media-libs/qux-1 media-libs/util:1 =media-libs/util-1",
+          "EAPI": "8",
+          "IUSE": "+static-libs",
+          "SLOT": "2"
+        },
+        "media-libs/zlib-1.5": {
+          "DEPEND": "!gtk? ( media-libs/qux ) <media-libs/util-1.5:0=[doc(+)]",
+          "EAPI": "7",
+          "IUSE": "gtk",
+          "RDEPEND": ">=media-libs/util-1 || ( >=media-libs/util-1.5[-doc] media-libs/qux )"
+        },
+        "media-libs/zlib-2-r1": {
+          "EAPI": "7",
+          "IUSE": "+qt static-libs",
+          "KEYWORDS": "~x86",
+          "PDEPEND": "=media-libs/qux-1.5:0= media-libs/qux",
+          "RDEPEND": ">=media-libs/qux-1.5 media-libs/util media-libs/util"
+        }
+      },
+      "installed": {
+        "media-libs/zlib-1": {
+          "COUNTER": "1",
+          "EAPI": "8",
+          "IUSE": "+static-libs",
+          "SLOT": "2"
+        },
+        "media-libs/zlib-2-r1": {
+          "COUNTER": "2",
+          "EAPI": "7",
+          "IUSE": "+qt static-libs",
+          "RDEPEND": ">=media-libs/qux-1.5 media-libs/util media-libs/util",
+          "USE": "qt"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {},
+      "world": [
+        "media-libs/zlib"
+      ]
+    }
   }
 ]
