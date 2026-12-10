@@ -171,6 +171,18 @@ impl PackageTracker {
             .map(|(package, _)| package)
     }
 
+    /// The packages added for `cp`, each with its slot, in add order.
+    pub fn packages_with_slots_of(
+        &self,
+        cp: &str,
+    ) -> impl Iterator<Item = (&PackageInstance, &str)> {
+        self.cp_pkgs
+            .get(cp)
+            .into_iter()
+            .flatten()
+            .map(|(package, slot)| (package, slot.as_str()))
+    }
+
     /// `PackageTracker.add_pkg`.
     pub fn add(&mut self, package: PackageInstance, slot: String) {
         let cp = crate::version::split_cpv(&package.cpv).0;

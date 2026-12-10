@@ -983,5 +983,98 @@
         "dev-libs/foo"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a slot conflict turned on complete mode, Portage's _solve_non_slot_operator_slot_conflicts re-walks the kept packages and dep_zapdeps re-chooses their || groups over _graph_trees. There a graph choice is never circular, and a lower version of a slot in conflict is a conflict_downgrade. So emerge --emptytree on the rust tree re-picks =rust-1.47*, hits the self-cycle that circular_dependency already records, and stops (unsolved_cycle, no merge list). The port never re-chose, so it backtracked to rust-bin and succeeded.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-lang/rust-1.47.0-r2": {
+          "EAPI": "7",
+          "SLOT": "stable/1.47",
+          "BDEPEND": "|| ( =dev-lang/rust-1.46* =dev-lang/rust-bin-1.46* =dev-lang/rust-1.47* =dev-lang/rust-bin-1.47* )"
+        },
+        "dev-lang/rust-1.46.0": {
+          "EAPI": "7",
+          "SLOT": "stable/1.46",
+          "BDEPEND": "|| ( =dev-lang/rust-1.45* =dev-lang/rust-bin-1.45* =dev-lang/rust-1.46* =dev-lang/rust-bin-1.46* )"
+        },
+        "dev-lang/rust-bin-1.47.0": {
+          "EAPI": "7"
+        },
+        "dev-lang/rust-bin-1.46.0": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-lang/rust-1.46.0": {
+          "EAPI": "7",
+          "SLOT": "stable/1.46",
+          "BDEPEND": "|| ( =dev-lang/rust-1.45* =dev-lang/rust-bin-1.45* =dev-lang/rust-1.46* =dev-lang/rust-bin-1.46* )"
+        }
+      },
+      "world": [
+        "dev-lang/rust"
+      ],
+      "args": [
+        "--emptytree",
+        "dev-lang/rust"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "When a slot conflict turned on complete mode, Portage's _solve_non_slot_operator_slot_conflicts re-walks the kept packages and dep_zapdeps re-chooses their || groups over _graph_trees. There a graph choice is never circular, and a lower version of a slot in conflict is a conflict_downgrade. So emerge --emptytree on the rust tree re-picks =rust-1.47*, hits the self-cycle that circular_dependency already records, and stops (unsolved_cycle, no merge list). The port never re-chose, so it backtracked to rust-bin and succeeded.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( =dev-libs/lib-1 dev-libs/nothing1 )"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( =dev-libs/lib-2 dev-libs/nothing2 ) dev-libs/U[foo] dev-libs/Y"
+        },
+        "dev-libs/lib-1": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( =dev-libs/M-1 dev-libs/other )"
+        },
+        "dev-libs/lib-2": {
+          "EAPI": "7",
+          "RDEPEND": "|| ( =dev-libs/M-2 dev-libs/nothing3 )"
+        },
+        "dev-libs/M-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/M-2": {
+          "EAPI": "7"
+        },
+        "dev-libs/Y-1": {
+          "EAPI": "7",
+          "DEPEND": "dev-libs/Z"
+        },
+        "dev-libs/Z-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/U-1": {
+          "EAPI": "7",
+          "IUSE": "foo"
+        }
+      },
+      "installed": {
+        "dev-libs/other-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/Y"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "dev-libs/A",
+        "dev-libs/C"
+      ]
+    }
   }
 ]

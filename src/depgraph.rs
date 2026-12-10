@@ -3756,7 +3756,27 @@ struct GraphBuilder<'a> {
     /// `_select_atoms_highest_available` hands to dep_check as
     /// `mytrees["circular_dependency"]` (:6085-6087).
     circular_dependency: CircularDependency,
+    /// The trees dep_zapdeps reads: `self._select_atoms` is
+    /// `_select_atoms_highest_available` (`_filtered_trees`) until
+    /// `_complete_graph` switches it to `_select_atoms_from_graph`
+    /// (`_graph_trees`, depgraph.py:8704-8705).
+    choice_trees: ChoiceTrees,
     trace: SearchTrace,
+}
+
+/// The trees one dep_zapdeps call reads (`trees[myroot]`, dep_check.py:
+/// 404-420).
+#[derive(Clone, Default)]
+enum ChoiceTrees {
+    /// `_filtered_trees` (depgraph.py:773-802): porttree is the
+    /// `_dep_check_composite_db`, vartree the FakeVartree.
+    #[default]
+    Filtered,
+    /// `_graph_trees` (depgraph.py:751-771), which `_select_atoms_from_graph`
+    /// passes (:6009-6016): porttree, vartree and graph_db are all the
+    /// package tracker's `PackageTrackerDbapiWrapper`: the final db for an
+    /// atom's matches, [`GraphBuilder::graph_db_slot_packages`] for a slot's.
+    Graph { final_db: Rc<PackageDb> },
 }
 
 /// The installed (nomerge) packages of a resolved pass's graph: those of
@@ -8217,6 +8237,46 @@ impl<'a> Resolver<'a> {
                     } else {
                         Vec::new()
                     };
+                    // `altlist()` runs `_serialize_tasks` after
+                    // `_resolve_conflicts` (depgraph.py:9352-9361), so a cycle
+                    // it cannot break ends the run with the conflict:
+                    // `_serialize_tasks` records the circular_dependency
+                    // feedback, and a cycle node this run's parameter
+                    // already holds (unsolved_cycle), or a run without
+                    // backtracking, sets `_skip_restart` (:10293-10324).
+                    // need_restart() is False then (:11831-11832), so
+                    // `_backtrack_depgraph` does not feed the conflict back
+                    // either (:12407-12416) and the run is shown as it is,
+                    // its tasks never cached (no merge list).
+                    if solved.is_none()
+                        && let Some(recorded) = &trace.circular_dependency
+                    {
+                        let unsolved_cycle = recorded
+                            .keys()
+                            .any(|node| config.circular_dependency.contains_key(node));
+                        if unsolved_cycle || !self.params.allow_backtracking {
+                            let mut outcome = slot_conflict_outcome(
+                                &trace,
+                                self.masked_installed(&graph_installed),
+                            );
+                            outcome.circular_deps_for_display = true;
+                            outcome.mask_steps =
+                                attempt - pin_steps - config.steps - missing_dep_masks.len();
+                            outcome.missing_dep_masks.clone_from(&missing_dep_masks);
+                            outcome.use_changes_recorded = carried_use_changes;
+                            if recorded_autounmask_change(&trace) {
+                                return outcome.halted_on_config_change(&missing_dep_masks);
+                            }
+                            return outcome;
+                        }
+                        // _need_restart: `Backtracker.feedback` handles the
+                        // "config" info first (`_feedback_config(...,
+                        // explore=len(infos) == 1)`, backtracking.py:272-277),
+                        // so the nodes the conflict feedback adds next are
+                        // deep copies of the node that carries the
+                        // circular_dependency.
+                        merge_circular_dependency(&mut config.circular_dependency, recorded);
+                    }
                     if solved.is_none() {
                         let known_atoms = config.replace_atoms.len();
                         config
@@ -8633,6 +8693,7 @@ impl<'a> Resolver<'a> {
     ) -> PassResult {
         let mut builder = GraphBuilder {
             circular_dependency: circular_dependency.clone(),
+            choice_trees: ChoiceTrees::Filtered,
             resolver: self,
             complete_walk: None,
             complete_added: Vec::new(),
@@ -13575,31 +13636,13 @@ impl GraphBuilder<'_> {
                 .cloned()
                 .collect(),
         };
-        // dep_check runs `_overlap_dnf` on the dependency string and passes
-        // `minimize_slots=dnf` (dnf: the string was rewritten) to dep_zapdeps.
-        let (groups, minimize_slots) = overlap_dnf(
-            or_choices,
-            |dependency| {
-                if dependency.blocker.is_none() {
-                    vec![dependency.atom.cp()]
-                } else {
-                    Vec::new()
-                }
-            },
-            |dependency| {
-                format!(
-                    "{:?}{}",
-                    dependency.blocker,
-                    atom_to_request(&dependency.atom)
-                )
-            },
-        );
+        let (groups, minimize_slots) = string_or_groups(or_choices);
         for (index, branches) in &groups {
             // The group's place among all of the owner's groups (see
             // `dependency_parts`; a DNF group takes its first group's), so a
             // rejected choice keeps its key from one pass to the next.
             let key = (owner.to_string(), first_index + index);
-            let viable = self.viable_branch_indices(branches);
+            let viable = self.viable_branch_indices(owner, branches);
             let parent = CircularNode {
                 cpv: owner.to_string(),
                 installed: owner_installed,
@@ -13659,14 +13702,14 @@ impl GraphBuilder<'_> {
         // sort is stable.
         let slot_count = |branch: &[DependencyAtom]| {
             if minimize_slots {
-                self.new_slot_count(branch, committed)
+                self.new_slot_count(owner, branch, committed)
             } else {
                 0
             }
         };
         let minimize = |mut bin: Vec<(usize, &'b Vec<DependencyAtom>)>| {
             if minimize_slots {
-                bin.sort_by_cached_key(|(_, branch)| self.new_slot_count(branch, committed));
+                bin.sort_by_cached_key(|(_, branch)| self.new_slot_count(owner, branch, committed));
             }
             bin
         };
@@ -13723,16 +13766,17 @@ impl GraphBuilder<'_> {
             .enumerate()
             .filter(|(branch, _)| !viable.contains(branch) && !self.is_rejected(key, *branch))
             .filter_map(|(index, atoms)| {
-                self.unsat_use_choice_bin(atoms, committed).map(|bin| {
-                    // An unsat_use choice is all_available (USE deps are
-                    // ignored there, :467-478), so a circular_atom bins it
-                    // in `other` as well.
-                    if bin < ChoiceBin::OtherAvailable && circular(atoms) {
-                        (index, atoms, ChoiceBin::OtherAvailable)
-                    } else {
-                        (index, atoms, bin)
-                    }
-                })
+                self.unsat_use_choice_bin(owner, atoms, committed)
+                    .map(|bin| {
+                        // An unsat_use choice is all_available (USE deps are
+                        // ignored there, :467-478), so a circular_atom bins it
+                        // in `other` as well.
+                        if bin < ChoiceBin::OtherAvailable && circular(atoms) {
+                            (index, atoms, ChoiceBin::OtherAvailable)
+                        } else {
+                            (index, atoms, bin)
+                        }
+                    })
             })
             .collect();
         if let Some((selected, branch, _)) = unsat_use
@@ -13790,7 +13834,7 @@ impl GraphBuilder<'_> {
                     .filter(|(branch, _)| !self.is_rejected(key, *branch))
                     .min_by_key(|(_, atoms)| {
                         (
-                            self.unsat_use_choice_bin(atoms, committed)
+                            self.unsat_use_choice_bin(owner, atoms, committed)
                                 .unwrap_or_else(|| self.unavailable_choice_bin(atoms)),
                             slot_count(atoms),
                         )
@@ -13802,13 +13846,12 @@ impl GraphBuilder<'_> {
 
     /// The dep_zapdeps bin of a choice that is not all_available:
     /// other_installed, other_installed_some, other_installed_any_slot or
-    /// other. Like Portage, it asks the real vardb (vardb.match(atom), USE
-    /// deps included, then vardb.match(Atom(atom.cp))), whatever --emptytree
-    /// says.
+    /// other. Like Portage, it asks the vardb of the trees
+    /// ([`Self::choice_vardb_match`]: vardb.match(atom), USE deps included,
+    /// then vardb.match(Atom(atom.cp))), whatever --emptytree says.
     fn unavailable_choice_bin(&self, atoms: &[DependencyAtom]) -> ChoiceBin {
-        let installed = self.resolver.installed;
         unavailable_choice_bin(
-            |atom| !installed.match_atom(atom).is_empty(),
+            |atom| self.choice_vardb_match(atom),
             atoms
                 .iter()
                 .filter(|dependency| dependency.blocker.is_none())
@@ -13899,11 +13942,7 @@ impl GraphBuilder<'_> {
         children.iter().any(|child| {
             branch.iter().any(|dependency| {
                 dependency.blocker.is_none()
-                    && self
-                        .resolver
-                        .installed
-                        .match_atom(&dependency.atom)
-                        .is_empty()
+                    && !self.choice_vardb_match(&dependency.atom)
                     && self.resolver.package_matches_with_own_use(
                         &dependency.atom,
                         &child.cpv,
@@ -13918,31 +13957,83 @@ impl GraphBuilder<'_> {
     /// new-style virtuals here, but it sees them expanded into their own
     /// dependencies (_expand_new_virtuals), which this port does not do, so
     /// a virtual atom is judged like any other package.
+    ///
+    /// The test is `any(pkg in graph for pkg in graph_db.match_pkgs(atom))`
+    /// (dep_check.py:646). Over the graph trees ([`ChoiceTrees::Graph`]) it
+    /// reads the final db and the package tracker, the owner included (it
+    /// is in the graph); otherwise the packages this pass committed.
     fn choice_in_graph(&self, branch: &[DependencyAtom], committed: &Committed<'_>) -> bool {
         branch.iter().all(|dependency| {
             dependency.blocker.is_some()
-                || self
-                    .resolver
-                    .matching_available_for(&dependency.atom, &dependency.required_iuse)
-                    .iter()
-                    .any(|cpv| committed.contains(cpv))
+                || match &self.choice_trees {
+                    ChoiceTrees::Graph { final_db, .. } => self
+                        .final_db_matches(final_db, &dependency.atom)
+                        .iter()
+                        .any(|cpv| self.trace.tracker.contains(&self.graph_tree_instance(cpv))),
+                    ChoiceTrees::Filtered => self
+                        .resolver
+                        .matching_available_for(&dependency.atom, &dependency.required_iuse)
+                        .iter()
+                        .any(|cpv| committed.contains(cpv)),
+                }
         })
     }
 
     /// dep_zapdeps' `all_installed`: "The 'all installed' criterion is not
-    /// version or slot specific": every atom's cp has an installed package
-    /// in the real vardb (`vardb.match(Atom(atom.cp))`, whatever
-    /// --emptytree says). Virtual atoms are judged like any other package
-    /// (see `choice_in_graph`).
+    /// version or slot specific": every atom's cp has a package in the
+    /// trees' vardb (`vardb.match(Atom(atom.cp))`, dep_check.py:603-608; the
+    /// real vardb whatever --emptytree says, or the final db over the graph
+    /// trees). Virtual atoms are judged like any other package (see
+    /// `choice_in_graph`).
     fn choice_all_installed(&self, branch: &[DependencyAtom]) -> bool {
         branch.iter().all(|dependency| {
-            dependency.blocker.is_some()
-                || !self
-                    .resolver
-                    .installed
-                    .match_atom(&cp_only_atom(&dependency.atom))
-                    .is_empty()
+            dependency.blocker.is_some() || self.choice_vardb_match(&cp_only_atom(&dependency.atom))
         })
+    }
+
+    /// `vardb.match(atom)` of the trees dep_zapdeps reads (dep_check.py:
+    /// 420): `trees[myroot]["vartree"]` is the FakeVartree in
+    /// `_filtered_trees` (depgraph.py:798-800) and the package tracker's
+    /// `PackageTrackerDbapiWrapper` in `_graph_trees` (:767).
+    fn choice_vardb_match(&self, atom: &Atom) -> bool {
+        match &self.choice_trees {
+            ChoiceTrees::Graph { final_db, .. } => {
+                !self.final_db_matches(final_db, atom).is_empty()
+            }
+            ChoiceTrees::Filtered => !self.resolver.installed.match_atom(atom).is_empty(),
+        }
+    }
+
+    /// `graph_db.match_pkgs(slot_atom)` (dep_check.py:481, 584, and
+    /// mydbapi's at :532 over the graph trees): `graph_db` is the
+    /// `PackageTrackerDbapiWrapper` in both trees (depgraph.py:768, 796),
+    /// whose `PackageTracker.match` (resolver/package_tracker.py:230-258)
+    /// returns the tracker's packages of the slot plus the installed ones no
+    /// tracked package replaces (same slot_atom or cpv, :139-143), sorted
+    /// ascending by version (a stable sort).
+    fn graph_db_slot_packages(&self, slot: &SlotKey) -> Vec<PackageInstance> {
+        let (cp, slot_name) = slot;
+        let tracked: Vec<(&PackageInstance, &str)> =
+            self.trace.tracker.packages_with_slots_of(cp).collect();
+        let mut packages: Vec<PackageInstance> = tracked
+            .iter()
+            .filter(|(_, other)| other == slot_name)
+            .map(|(package, _)| (*package).clone())
+            .collect();
+        for installed in self.resolver.vardb.cp_list(cp) {
+            let (_, installed_slot) = package_slot_key(self.resolver.vardb, &installed);
+            let replaced = tracked
+                .iter()
+                .any(|(package, other)| *other == installed_slot || package.cpv == installed);
+            if installed_slot == *slot_name && !replaced {
+                packages.push(PackageInstance {
+                    cpv: installed,
+                    installed: true,
+                });
+            }
+        }
+        packages.sort_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv));
+        packages
     }
 
     /// Whether `branch` of the `|| ( )` group `key` was rejected by an
@@ -13957,14 +14048,27 @@ impl GraphBuilder<'_> {
     /// avail_pkg's `(cp, slot)` (`slots`) has an installed package
     /// (`vardb.match(slot_atom)`, dep_check.py:617-633).
     fn choice_all_installed_slots(&self, branch: &[DependencyAtom], slots: &[SlotKey]) -> bool {
-        self.choice_all_installed(branch) && {
-            let installed_slots = self.resolver.installed_slot_keys();
-            slots.iter().all(|slot| installed_slots.contains(slot))
-        }
+        self.choice_all_installed(branch)
+            && match &self.choice_trees {
+                ChoiceTrees::Graph { .. } => slots
+                    .iter()
+                    .all(|slot| !self.graph_db_slot_packages(slot).is_empty()),
+                ChoiceTrees::Filtered => {
+                    let installed_slots = self.resolver.installed_slot_keys();
+                    slots.iter().all(|slot| installed_slots.contains(slot))
+                }
+            }
     }
 
-    /// The db a `(cpv, installed)` package of a choice comes from.
-    fn choice_db(&self, installed: bool) -> &PackageDb {
+    /// The db a `(cpv, installed)` package of a choice comes from: over the
+    /// graph trees, the final db that holds it (a replaced child is only in
+    /// the vardb).
+    fn choice_db(&self, cpv: &str, installed: bool) -> &PackageDb {
+        if let ChoiceTrees::Graph { final_db, .. } = &self.choice_trees
+            && final_db.metadata(cpv).is_some()
+        {
+            return final_db;
+        }
         if installed {
             self.resolver.installed
         } else {
@@ -13974,10 +14078,35 @@ impl GraphBuilder<'_> {
 
     /// The package dep_zapdeps' `mydbapi_match_pkgs(atom)` returns for one
     /// atom of a satisfiable choice (its avail_pkg), and whether it is the
-    /// installed instance. Without --update, _select_pkg_highest_available
+    /// installed instance; for an atom without USE deps nothing matches,
+    /// the child `owner` replaces (`if not avail_pkg and replacing: avail_pkg
+    /// = [replacing]`, dep_check.py:461-471; the USE-dep match at :493 has no
+    /// such fallback).
+    fn choice_package(&self, owner: &str, dependency: &DependencyAtom) -> Option<(String, bool)> {
+        self.trees_choice_package(dependency).or_else(|| {
+            dependency
+                .atom
+                .use_deps
+                .is_none()
+                .then(|| self.replaced_child(owner, &dependency.atom))
+                .flatten()
+                .map(|child| (child, true))
+        })
+    }
+
+    /// `mydbapi_match_pkgs(atom)[-1]` of the trees. Over the graph trees
+    /// mydbapi is the `PackageTrackerDbapiWrapper` (depgraph.py:766), so the
+    /// highest final db match. Over the filtered trees it is the
+    /// `_dep_check_composite_db`: without --update, _select_pkg_highest_available
     /// avoids updates and returns the installed match; otherwise the best
     /// visible ebuild, falling back to the installed match.
-    fn choice_package(&self, dependency: &DependencyAtom) -> Option<(String, bool)> {
+    fn trees_choice_package(&self, dependency: &DependencyAtom) -> Option<(String, bool)> {
+        if let ChoiceTrees::Graph { final_db, .. } = &self.choice_trees {
+            return self
+                .final_db_matches(final_db, &dependency.atom)
+                .last()
+                .map(|cpv| (cpv.clone(), self.graph_tree_instance(cpv).installed));
+        }
         let installed = self
             .choice_installed_matches(dependency)
             .into_iter()
@@ -14053,11 +14182,17 @@ impl GraphBuilder<'_> {
                 .iter()
                 .filter(|dependency| dependency.blocker.is_none())
             {
-                let Some((cpv, installed)) = self.choice_package(dependency) else {
+                let Some((cpv, installed)) = self.choice_package(owner, dependency) else {
                     continue;
                 };
-                slots.push(package_slot_key(self.choice_db(installed), &cpv));
-                if self.want_update_pkg(owner, depth, &cpv, installed) {
+                slots.push(package_slot_key(self.choice_db(&cpv, installed), &cpv));
+                // The graph trees are read only in complete mode, where
+                // `_want_update_pkg` returns False (`not
+                // self._dynamic_config._complete_mode and ...`,
+                // depgraph.py:7358-7362).
+                if matches!(self.choice_trees, ChoiceTrees::Filtered)
+                    && self.want_update_pkg(owner, depth, &cpv, installed)
+                {
                     want_update = true;
                 }
                 let cp = dependency.atom.cp();
@@ -14078,22 +14213,31 @@ impl GraphBuilder<'_> {
         promote_preferred_choices(choices, facts)
     }
 
-    fn viable_branch_indices(&self, branches: &[Vec<DependencyAtom>]) -> BTreeSet<usize> {
+    fn viable_branch_indices(
+        &self,
+        owner: &str,
+        branches: &[Vec<DependencyAtom>],
+    ) -> BTreeSet<usize> {
         branches
             .iter()
             .enumerate()
             .filter(|(_, branch)| {
                 branch.iter().all(|dependency| {
-                    dependency.blocker.is_some() || self.choice_atom_available(dependency)
+                    dependency.blocker.is_some() || self.choice_atom_available(owner, dependency)
                 })
             })
             .map(|(index, _)| index)
             .collect()
     }
 
-    /// dep_zapdeps' per-atom `mydbapi_match_pkgs(atom)` test: a provided,
-    /// installed or visible package matches the atom.
-    fn choice_atom_available(&self, dependency: &DependencyAtom) -> bool {
+    /// dep_zapdeps' per-atom `mydbapi_match_pkgs(atom)` test (with the
+    /// replaced child, see [`Self::choice_package`]): over the graph trees a
+    /// final db package matches; otherwise a provided, installed or visible
+    /// package does.
+    fn choice_atom_available(&self, owner: &str, dependency: &DependencyAtom) -> bool {
+        if matches!(self.choice_trees, ChoiceTrees::Graph { .. }) {
+            return self.choice_package(owner, dependency).is_some();
+        }
         self.resolver.package_provided_satisfies(&dependency.atom)
             || !self.choice_installed_matches(dependency).is_empty()
             || self.select_dependency(dependency).is_some_and(|cpv| {
@@ -14112,6 +14256,8 @@ impl GraphBuilder<'_> {
                 // ranks after one that is visible as it is.
                 self.selected.contains(&cpv) || self.resolver.visible_without_autounmask(&cpv)
             })
+            || (dependency.atom.use_deps.is_none()
+                && self.replaced_child(owner, &dependency.atom).is_some())
     }
 
     /// dep_zapdeps' bins for a choice that is all_available (portage/dep/
@@ -14126,6 +14272,7 @@ impl GraphBuilder<'_> {
     /// any other choice.
     fn unsat_use_choice_bin(
         &self,
+        owner: &str,
         branch: &[DependencyAtom],
         committed: &Committed<'_>,
     ) -> Option<ChoiceBin> {
@@ -14139,14 +14286,14 @@ impl GraphBuilder<'_> {
             let mut without_use = dependency.clone();
             without_use.atom.use_deps = None;
             without_use.required_iuse.clear();
-            if !self.choice_atom_available(&without_use) {
+            if !self.choice_atom_available(owner, &without_use) {
                 return None;
             }
-            let avail = if self.choice_atom_available(dependency) {
-                self.choice_package(dependency)
+            let avail = if self.choice_atom_available(owner, dependency) {
+                self.choice_package(owner, dependency)
             } else {
                 all_use_satisfied = false;
-                let avail = self.choice_package(&without_use);
+                let avail = self.choice_package(owner, &without_use);
                 if let Some((cpv, installed)) = &avail
                     && self.use_change_masked(cpv, *installed, &dependency.atom)
                 {
@@ -14155,7 +14302,7 @@ impl GraphBuilder<'_> {
                 avail
             };
             if let Some((cpv, installed)) = avail {
-                slots.push(package_slot_key(self.choice_db(installed), &cpv));
+                slots.push(package_slot_key(self.choice_db(&cpv, installed), &cpv));
             }
         }
         if all_use_satisfied {
@@ -14180,7 +14327,7 @@ impl GraphBuilder<'_> {
     /// enabled is in `cpv`'s use.mask, or one it needs disabled is in its
     /// use.force and not masked.
     fn use_change_masked(&self, cpv: &str, installed: bool, atom: &Atom) -> bool {
-        let Some(metadata) = self.choice_db(installed).metadata(cpv) else {
+        let Some(metadata) = self.choice_db(cpv, installed).metadata(cpv) else {
             return false;
         };
         let current = self.resolver.effective_use_for(cpv, metadata);
@@ -14188,13 +14335,20 @@ impl GraphBuilder<'_> {
             .use_change_masked_for(cpv, metadata, &current, atom)
     }
 
-    /// dep_zapdeps' `installed_downgrade` for a choice of `owner`'s `||`
-    /// group (dep_check.py:531-541), skipped for an atom whose child the
-    /// parent replaces (`replacing`, dep_check.py:461-466).
+    /// dep_zapdeps' `conflict_downgrade or installed_downgrade` for a choice
+    /// of `owner`'s `||` group (dep_check.py:480-490, 531-541, binned in
+    /// `other` at :634-635), both skipped for an atom whose child the parent
+    /// replaces (`replacing`, dep_check.py:461-466).
     fn branch_downgrades_unmasked(&self, owner: &str, branch: &[DependencyAtom]) -> bool {
         branch.iter().any(|dependency| {
             if dependency.blocker.is_some() || self.will_replace_child(owner, &dependency.atom) {
                 return false;
+            }
+            if self.conflict_downgrade(owner, dependency) {
+                return true;
+            }
+            if let ChoiceTrees::Graph { .. } = &self.choice_trees {
+                return self.graph_installed_downgrade(owner, dependency);
             }
             let Some(candidate) = self.select_dependency(dependency) else {
                 return false;
@@ -14229,6 +14383,68 @@ impl GraphBuilder<'_> {
         })
     }
 
+    /// dep_zapdeps' `conflict_downgrade` for one atom (dep_check.py:480-490):
+    /// the avail_pkg (`mydbapi_match_pkgs(atom.without_use)[-1]`) is lower
+    /// than the highest of several graph_db packages of its slot and
+    /// `_downgrade_probe(avail_pkg)` is false: "If a downgrade is not
+    /// desirable, then avoid a choice that pulls in a lower version involved
+    /// in a slot conflict (bug #531656)". graph_db is the package tracker's
+    /// wrapper in both trees (depgraph.py:768, 796).
+    fn conflict_downgrade(&self, owner: &str, dependency: &DependencyAtom) -> bool {
+        // `len(slot_matches) > 1` needs two packages of the cp in the
+        // tracker or the vardb.
+        let cp = dependency.atom.cp();
+        if self.trace.tracker.packages_of(&cp).nth(1).is_none()
+            && self.resolver.vardb.cp_list(&cp).len() < 2
+        {
+            return false;
+        }
+        let mut without_use = dependency.clone();
+        without_use.atom.use_deps = None;
+        without_use.required_iuse.clear();
+        let Some((avail, installed)) = self.choice_package(owner, &without_use) else {
+            return false;
+        };
+        let slot = package_slot_key(self.choice_db(&avail, installed), &avail);
+        let slot_matches = self.graph_db_slot_packages(&slot);
+        slot_matches.len() > 1
+            && slot_matches.last().is_some_and(|highest| {
+                crate::version::cpv_cmp(&avail, &highest.cpv) == std::cmp::Ordering::Less
+            })
+            && !self.downgrade_probe(&PackageInstance {
+                cpv: avail,
+                installed,
+            })
+    }
+
+    /// dep_zapdeps' `installed_downgrade` for one atom over the graph trees
+    /// (dep_check.py:531-541): mydbapi is the package tracker's wrapper, so
+    /// `highest_in_slot` is the highest graph_db package of the avail_pkg's
+    /// slot (the USE-dep match when there is one, :492-529), and the choice
+    /// is a downgrade when the avail_pkg is lower, `_downgrade_probe` is
+    /// false and `highest_in_slot.installed or highest_in_slot in graph`.
+    fn graph_installed_downgrade(&self, owner: &str, dependency: &DependencyAtom) -> bool {
+        let mut without_use = dependency.clone();
+        without_use.atom.use_deps = None;
+        without_use.required_iuse.clear();
+        let Some((avail, installed)) = self
+            .choice_package(owner, dependency)
+            .or_else(|| self.choice_package(owner, &without_use))
+        else {
+            return false;
+        };
+        let slot = package_slot_key(self.choice_db(&avail, installed), &avail);
+        let Some(highest) = self.graph_db_slot_packages(&slot).pop() else {
+            return false;
+        };
+        crate::version::cpv_cmp(&avail, &highest.cpv) == std::cmp::Ordering::Less
+            && !self.downgrade_probe(&PackageInstance {
+                cpv: avail,
+                installed,
+            })
+            && (highest.installed || self.trace.tracker.contains(&highest))
+    }
+
     /// Whether `highest_in_slot = mydbapi_match_pkgs(avail_slot)[-1]`
     /// (dep_check.py:532-533) can be the installed package: the composite
     /// db returns what `_select_package` picks for the slot atom
@@ -14247,22 +14463,40 @@ impl GraphBuilder<'_> {
                 && self.resolver.equiv_ebuild_visible(installed))
     }
 
-    /// `depgraph._will_replace_child(parent, root, atom)`
-    /// (depgraph.py:7364-7385): the parent has the atom's cp and an
-    /// installed package matching the atom sits in the parent's slot.
+    /// Whether `owner` replaces a child matching `atom`
+    /// ([`Self::replaced_child`]).
     fn will_replace_child(&self, owner: &str, atom: &Atom) -> bool {
+        self.replaced_child(owner, atom).is_some()
+    }
+
+    /// `depgraph._will_replace_child(parent, root, atom)`
+    /// (depgraph.py:7364-7385), dep_zapdeps' `replacing` (dep_check.py:
+    /// 461-471): when the parent has the atom's cp, the first installed
+    /// package matching the atom in the parent's slot.
+    fn replaced_child(&self, owner: &str, atom: &Atom) -> Option<String> {
         let owner_db = if self.resolver.available.metadata(owner).is_some() {
             self.resolver.available
         } else {
             self.resolver.installed
         };
         let owner_slot = package_slot_key(owner_db, owner);
-        owner_slot.0 == atom.cp()
-            && self
-                .resolver
-                .installed_matches(atom)
-                .iter()
-                .any(|child| package_slot_key(self.resolver.installed, child) == owner_slot)
+        if owner_slot.0 != atom.cp() {
+            return None;
+        }
+        self.resolver
+            .installed_matches(atom)
+            .iter()
+            .find(|child| package_slot_key(self.resolver.installed, child) == owner_slot)
+            .cloned()
+    }
+
+    /// The graph node of a final db package (`PackageTrackerDbapiWrapper`):
+    /// a tracked merge, else the installed package.
+    fn graph_tree_instance(&self, cpv: &str) -> PackageInstance {
+        PackageInstance {
+            cpv: cpv.to_string(),
+            installed: !(self.selected.contains(cpv) && !self.onlydeps_node(cpv)),
+        }
     }
 
     /// dep_zapdeps' `new_slot_count` (portage/dep/dep_check.py): the choice's
@@ -14287,7 +14521,15 @@ impl GraphBuilder<'_> {
     /// `create_depgraph_params(myopts, "remove")` (create_depgraph_params.py
     /// :122-123) in _calc_depclean (actions.py:1266), which this resolver
     /// does not serve.
-    fn new_slot_count(&self, branch: &[DependencyAtom], committed: &Committed<'_>) -> usize {
+    ///
+    /// Over the graph trees the count reads `graph_db` directly
+    /// ([`Self::graph_db_slot_packages`]).
+    fn new_slot_count(
+        &self,
+        owner: &str,
+        branch: &[DependencyAtom],
+        committed: &Committed<'_>,
+    ) -> usize {
         let mut slot_map: BTreeSet<SlotKey> = BTreeSet::new();
         for dependency in branch
             .iter()
@@ -14296,20 +14538,22 @@ impl GraphBuilder<'_> {
             let mut without_use = dependency.clone();
             without_use.atom.use_deps = None;
             without_use.required_iuse.clear();
-            let Some(avail) = self.choice_package(&without_use) else {
+            let Some(avail) = self.choice_package(owner, &without_use) else {
                 break;
             };
             let (cpv, installed) = if dependency.atom.use_deps.is_some() {
-                self.choice_package(dependency).unwrap_or(avail)
+                self.choice_package(owner, dependency).unwrap_or(avail)
             } else {
                 avail
             };
-            let db = if installed {
-                self.resolver.installed
-            } else {
-                self.resolver.available
-            };
-            slot_map.insert(package_slot_key(db, &cpv));
+            slot_map.insert(package_slot_key(self.choice_db(&cpv, installed), &cpv));
+        }
+        if let ChoiceTrees::Graph { .. } = &self.choice_trees {
+            return slot_map
+                .iter()
+                .filter(|(cp, _)| !cp.starts_with("virtual/"))
+                .filter(|slot| self.graph_db_slot_packages(slot).is_empty())
+                .count();
         }
         let installed_slots = self.resolver.installed_slot_keys();
         slot_map
@@ -15966,6 +16210,12 @@ impl GraphBuilder<'_> {
         self.trace.conflict_solution = solution;
         self.readd_slot_conflict_parent_blockers();
         self.rewalk_after_conflict_solution(&broken);
+        if let Err(failure) = self.rechoose_disjunctions_after_conflict_solution(&broken) {
+            return PassResult::Failed {
+                failure,
+                trace: self.take_trace(false),
+            };
+        }
         self.record_conflict_graph(true);
         self.slot_conflict_backtrack_abi(false);
         self.skip_installed_constraints = skip_installed_constraints;
@@ -15975,12 +16225,19 @@ impl GraphBuilder<'_> {
         let forced_rebuilds = self.abi_rebuild_info();
         // A slot conflict fails `_resolve` before its --buildpkgonly check
         // (depgraph.py:5700-5705, 5731).
+        // `altlist()` serializes the graph after `_resolve_conflicts`
+        // (depgraph.py:9352-9361), so a cycle there records its
+        // circular_dependency feedback (:10293-10324) next to the slot
+        // conflict.
         let (plan, blocked) = match self.finish() {
             Ok((plan, _)) => (plan, None),
-            Err(failure) => match failure.blocked {
-                Some(blocked) => (blocked.plan.clone(), Some(*blocked)),
-                None => (Vec::new(), None),
-            },
+            Err(failure) => {
+                trace.circular_dependency = failure.circular_dependency;
+                match failure.blocked {
+                    Some(blocked) => (blocked.plan.clone(), Some(*blocked)),
+                    None => (Vec::new(), None),
+                }
+            }
         };
         trace.conflict_serialization = Some(ConflictSerialization {
             plan,
@@ -16332,10 +16589,11 @@ impl GraphBuilder<'_> {
     /// `_select_pkg_from_graph` (:8705-8710), so an installed parent's
     /// dependency on an installed package a later `_add_pkg` put in the
     /// tracker (after the parent's first walk dropped it as unsatisfied)
-    /// records the pair now. A merge's dependencies were selected by
+    /// records the pair now. A merge's plain dependencies were selected by
     /// `_select_pkg_highest_available`, whose `find_existing_node` pass
-    /// returns the same graph node again (:8223-8260), so its pairs are
-    /// already recorded.
+    /// returns the same graph node again (:8223-8260), so their pairs are
+    /// already recorded; its `|| ( )` groups are chosen again
+    /// ([`Self::rechoose_disjunctions_after_conflict_solution`]).
     fn rewalk_after_conflict_solution(&mut self, packages: &[PackageInstance]) {
         if !self.complete_mode() {
             return;
@@ -16349,6 +16607,181 @@ impl GraphBuilder<'_> {
         if installed.is_empty() {
             return;
         }
+        let mut walk = CompleteWalk {
+            seen: self.complete_walk_seen(),
+            ..CompleteWalk::default()
+        };
+        self.continue_complete_walk(&mut walk, installed);
+        for (package, entry) in walk.parent_atoms {
+            if self.trace.tracker.contains(&package) {
+                self.trace.tracker.add_parent_atom(&package, entry);
+            }
+        }
+    }
+
+    /// `_solve_non_slot_operator_slot_conflicts`' `_create_graph()` over the
+    /// broken and forced packages (depgraph.py:2082-2100), for the `|| ( )`
+    /// groups of the kept merges. `_add_pkg_deps` queues each dependency
+    /// string's groups again (`_queue_disjunctive_deps`, :4872-4910), and
+    /// `_pop_disjunction` hands them to `_add_pkg_dep_string`, whose
+    /// `_select_atoms` is `_select_atoms_from_graph` by then
+    /// (`_complete_graph`, :8704-8705, see [`Self::conflict_complete_mode`]).
+    /// dep_zapdeps then chooses over the graph trees: the one chooser
+    /// (`pick_branch`) reading [`ChoiceTrees::Graph`]. It can pick another
+    /// choice than the first walk did: a package already in the graph rather
+    /// than the one the circular_dependency feedback steered the first walk
+    /// to, or not a lower version of a slot in conflict (conflict_downgrade).
+    /// `_add_dep` selects with `_select_pkg_from_graph` (:8538-8559) and
+    /// `_add_pkg` records the edge and the (parent, atom) pair to that
+    /// package (:3784-3793). A package not in the graph yet is the installed
+    /// one `_select_pkg_from_installed` returns (:8557): `_add_pkg` adds it
+    /// to the package tracker (:3750-3751) and pushes it on `_dep_stack`
+    /// (:3841-3842), and `_create_graph` walks its dependencies in complete
+    /// mode ([`Self::continue_complete_walk`]).
+    ///
+    /// The plain atoms select the graph packages they selected before, whose
+    /// pairs are recorded.
+    fn rechoose_disjunctions_after_conflict_solution(
+        &mut self,
+        packages: &[PackageInstance],
+    ) -> Result<(), ResolveFailure> {
+        if !self.conflict_complete_mode() {
+            return Ok(());
+        }
+        let final_db = self.final_package_db();
+        // `self._select_atoms = self._select_atoms_from_graph`
+        // (depgraph.py:8704-8705).
+        self.choice_trees = ChoiceTrees::Graph {
+            final_db: Rc::clone(&final_db),
+        };
+        let chosen = self.graph_tree_choices(packages);
+        self.choice_trees = ChoiceTrees::Filtered;
+        let mut added: Vec<String> = Vec::new();
+        for (owner, dependency) in chosen? {
+            let Some(child) = self.select_pkg_from_graph(&final_db, &dependency.atom, |cpv| {
+                self.trace.tracker.contains(&self.graph_tree_instance(cpv))
+            }) else {
+                continue;
+            };
+            let node = self.graph_tree_instance(&child);
+            let previously_added = self.trace.tracker.contains(&node);
+            let parent = ConflictParent::Package(owner.clone());
+            let Some(node) = self.track_package(
+                node.clone(),
+                &dependency.atom,
+                DepParent {
+                    parent: &parent,
+                    unevaluated: &dependency.unevaluated,
+                    child: Some(&node),
+                },
+            ) else {
+                continue;
+            };
+            if !previously_added && node.installed && self.trace.tracker.contains(&node) {
+                self.complete_added.push(node.cpv.clone());
+                added.push(node.cpv.clone());
+            }
+            self.record_dependency_edge(&owner, &dependency, node);
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let mut walk = CompleteWalk {
+            seen: self.complete_walk_seen(),
+            ..CompleteWalk::default()
+        };
+        walk.seen.extend(added.iter().cloned());
+        added.reverse();
+        self.continue_complete_walk(&mut walk, added);
+        let mut tracked = 0;
+        self.track_complete_nodes(&walk, &mut tracked);
+        // `_add_pkg` puts each edge of the walked packages in the digraph
+        // (`digraph.add(pkg, dep.parent, priority=priority)`, depgraph.py:
+        // 3785), which `_serialize_tasks` orders; the walk records them as
+        // in `add_complete_mode_nodes`.
+        for (owner, child, kind, satisfied) in std::mem::take(&mut walk.edges) {
+            let owner = PackageInstance::installed(owner);
+            if owner != child {
+                self.add_edge(
+                    owner,
+                    child,
+                    DependencyPriority {
+                        kind,
+                        satisfied,
+                        slot_operator: false,
+                    },
+                );
+            }
+        }
+        for (package, entry) in walk.parent_atoms {
+            if self.trace.tracker.contains(&package) {
+                self.trace.tracker.add_parent_atom(&package, entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// The atoms dep_zapdeps chooses over the graph trees for the `|| ( )`
+    /// groups of each kept merge of `packages`, with their owner, in
+    /// `_add_pkg_deps` string order.
+    fn graph_tree_choices(
+        &self,
+        packages: &[PackageInstance],
+    ) -> Result<Vec<(PackageInstance, DependencyAtom)>, ResolveFailure> {
+        let mut chosen = Vec::new();
+        for package in packages
+            .iter()
+            .filter(|package| !package.installed && self.trace.tracker.contains(package))
+        {
+            let Some(metadata) = self.resolver.available.metadata(&package.cpv) else {
+                continue;
+            };
+            let argument_package = self.is_argument_package(&package.cpv, false);
+            let (_, strings) =
+                self.dependency_parts(&package.cpv, metadata, false, argument_package)?;
+            let parent = CircularNode {
+                cpv: package.cpv.clone(),
+                installed: false,
+            };
+            // Only the graph trees' packages count (`choice_in_graph`).
+            let committed = Committed {
+                selected: &self.selected,
+                owner: &package.cpv,
+                added: BTreeSet::new(),
+                onlydeps_nodes: BTreeSet::new(),
+            };
+            for string in &strings {
+                let (groups, minimize_slots) = string_or_groups(&string.choices);
+                for (index, branches) in &groups {
+                    let key = (package.cpv.clone(), string.first_choice + index);
+                    let viable = self.viable_branch_indices(&package.cpv, branches);
+                    // `depth` only feeds `_want_update_pkg`, which is False
+                    // in complete mode (see `promote_preferred`).
+                    let (_, branch) = self.pick_branch(
+                        &key,
+                        &parent,
+                        0,
+                        branches,
+                        &viable,
+                        &committed,
+                        minimize_slots,
+                    );
+                    chosen.extend(
+                        branch
+                            .into_iter()
+                            .filter(|dependency| dependency.blocker.is_none())
+                            .map(|dependency| (package.clone(), dependency)),
+                    );
+                }
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// The installed packages a complete-mode walk has reached: those of
+    /// the pass's last walk, and every installed package with a recorded
+    /// pair in the package tracker.
+    fn complete_walk_seen(&self) -> BTreeSet<String> {
         let mut seen: BTreeSet<String> = self
             .complete_walk
             .as_ref()
@@ -16362,16 +16795,7 @@ impl GraphBuilder<'_> {
                 .filter(|package| package.installed && self.trace.tracker.contains(package))
                 .map(|package| package.cpv.clone()),
         );
-        let mut walk = CompleteWalk {
-            seen,
-            ..CompleteWalk::default()
-        };
-        self.continue_complete_walk(&mut walk, installed);
-        for (package, entry) in walk.parent_atoms {
-            if self.trace.tracker.contains(&package) {
-                self.trace.tracker.add_parent_atom(&package, entry);
-            }
-        }
+        seen
     }
 
     /// `_want_installed_pkg(inst_pkg)` as `_solve_non_slot_operator_slot_conflicts`
@@ -16379,12 +16803,22 @@ impl GraphBuilder<'_> {
     /// conflict (depgraph.py:9474-9480) when backtracking is allowed, so
     /// `_complete_graph`'s `_set_args` made the required sets arguments.
     fn conflict_want_installed(&self, cpv: &str) -> bool {
-        if self.resolver.params.allow_backtracking && self.resolver.params.recurse
-            || self.complete_mode()
-        {
+        if self.conflict_complete_mode() {
             return self.complete_want_installed(cpv);
         }
         self.want_installed_pkg(cpv)
+    }
+
+    /// Whether a pass with a slot conflict is in complete mode when
+    /// `_process_slot_conflicts` runs: `_resolve_conflicts` sets "complete"
+    /// for a slot conflict when backtracking is allowed
+    /// (`_accept_blocker_conflicts()` is False then, depgraph.py:9308-9309,
+    /// 9474-9480), and `_complete_graph` switches to `_select_atoms_from_graph`
+    /// / `_select_pkg_from_graph` unless "recurse" is off (:8621-8622,
+    /// 8693-8710).
+    fn conflict_complete_mode(&self) -> bool {
+        self.resolver.params.allow_backtracking && self.resolver.params.recurse
+            || self.complete_mode()
     }
 
     /// `depgraph._want_installed_pkg(pkg)` (depgraph.py:7308-7330) for the
@@ -19783,6 +20217,32 @@ pub(crate) fn unavailable_choice_bin<'a>(
     } else {
         ChoiceBin::Other
     }
+}
+
+/// dep_check runs `_overlap_dnf` on a dependency string's `|| ( )` groups
+/// and passes `minimize_slots=dnf` (dnf: the string was rewritten) to
+/// dep_zapdeps (dep_check.py:917, 934), with the groups' atoms keyed by cp
+/// and compared by text.
+fn string_or_groups(
+    or_choices: &[Vec<Vec<DependencyAtom>>],
+) -> (Vec<(usize, Vec<Vec<DependencyAtom>>)>, bool) {
+    overlap_dnf(
+        or_choices,
+        |dependency| {
+            if dependency.blocker.is_none() {
+                vec![dependency.atom.cp()]
+            } else {
+                Vec::new()
+            }
+        },
+        |dependency| {
+            format!(
+                "{:?}{}",
+                dependency.blocker,
+                atom_to_request(&dependency.atom)
+            )
+        },
+    )
 }
 
 /// Portage `_overlap_dnf` (portage/dep/dep_check.py) over one dependency
