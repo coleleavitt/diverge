@@ -738,7 +738,7 @@ fn phase_failure_preserves_output_in_a_safe_phase_log() {
 src_compile() {
     echo stdout-marker
     echo stderr-marker >&2
-    return 23
+    exit 23
 }
 "#,
         "8",
@@ -796,9 +796,18 @@ fn eapi_1_default_compile_configures_then_builds() {
 fn helper_availability_and_arguments_follow_eapi() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    // usex is only defined from EAPI 5 (phase-helpers.sh:236-237); calling
+    // it in EAPI 4 is "command not found", whose status __ebuild_phase drops
+    // (phase-functions.sh:261-268), so the phase still succeeds, as emerge
+    // merges such a package.
+    let (_dir, context) = ebuild_fixture("src_compile() { usex foo; }\n", "4", &["foo"]);
+    let outcome =
+        EbuildSpawner::new().run_phase(Phase::SrcCompile, &context.environment(Phase::SrcCompile));
+    assert!(outcome.success, "{:?}", outcome.message);
+    // usev dies on too many arguments (one before EAPI 8, two from it).
     for (eapi, call, expected) in [
-        ("4", "usex foo", "usex"),
         ("7", "usev foo alternate", "at most 1"),
+        ("8", "usev foo alternate extra", "at most 2"),
     ] {
         let body = format!("src_compile() {{ {call}; }}\n");
         let (_dir, context) = ebuild_fixture(&body, eapi, &["foo"]);
@@ -841,7 +850,7 @@ fn isolated_phase_allows_build_writes_and_keeps_root_read_only() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let _unsafe_ebuild = UnsafeEbuildEnv::unset();
     let (_dir, context) = ebuild_fixture(
-        "src_compile() { : > \"${T}/allowed\"; : > \"${ROOT}/blocked\"; }\n",
+        "src_compile() { : > \"${T}/allowed\"; : > \"${ROOT}/blocked\" || die 'ROOT is read-only'; }\n",
         "8",
         &[],
     );
@@ -1169,7 +1178,7 @@ fn failed_isolated_phase_still_removes_its_proxy_socket() {
     let (_dir, context) = ebuild_fixture(
         r#"src_compile() {
             printf '%s\n' "${PORTAGE_SOCKS5_PROXY}" > "${T}/failed-proxy-path"
-            return 23
+            exit 23
         }
 "#,
         "8",
@@ -1934,7 +1943,7 @@ fn build_log_failure_summary_and_feature_failure_policy_are_routed() {
         r#"src_compile() {
     printf 'stdout-marker\n'
     printf 'stderr-marker\n' >&2
-    return 23
+    exit 23
 }
 "#,
         "8",

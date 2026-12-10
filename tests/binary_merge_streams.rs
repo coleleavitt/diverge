@@ -471,3 +471,79 @@ fn a_binary_package_merges_from_its_own_metadata() {
         "gentoo\n"
     );
 }
+
+/// Scheduler._pkg_needs_pretend (Scheduler.py:938-944) reads the merge
+/// task's own Package, so a binary package whose ebuild is gone still runs
+/// its pkg_pretend, from its build-info with EMERGE_FROM and MERGE_TYPE
+/// "binary" (_run_pkg_pretend_one, :1250-1263); --buildpkgonly runs it with
+/// EMERGE_FROM=ebuild, MERGE_TYPE=buildonly (:1271-1273). A failure stops
+/// the merge before any task (:1949-1969).
+#[cfg(unix)]
+#[test]
+fn a_binary_package_without_its_ebuild_runs_its_pkg_pretend() {
+    let _guard = EBUILD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _allow = UnsafeEbuild::enable();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    let metadata = "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n";
+    let ebuild = repo.join("app-misc/dep/dep-1.ebuild");
+    write(
+        &ebuild,
+        &format!(
+            "{metadata}S=\"${{WORKDIR}}\"\n\
+             pkg_pretend() {{\n\
+             \teinfo \"pretend ${{EMERGE_FROM}} ${{MERGE_TYPE}}\"\n\
+             \t[[ ${{MERGE_TYPE}} == binary && -e \"${{EROOT}}/refuse\" ]] && die refused\n\
+             }}\n"
+        ),
+    );
+    write(
+        &repo.join("metadata/md5-cache/app-misc/dep-1"),
+        &format!("{metadata}DEFINED_PHASES=pretend\n"),
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        &format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\nFEATURES=\"-binpkg-signing\"\n",
+    );
+    let (stdout, stderr, status) = Session::load(root, root).unwrap().dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "--buildpkgonly", "app-misc/dep"]).unwrap(),
+    );
+    // pkg_pretend's own status (1, from the false `[[ ... ]]`) is dropped
+    // by __ebuild_phase (phase-functions.sh:261-268): only die fails it.
+    assert_eq!(status, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains(" * pretend ebuild buildonly\n"), "{stdout}");
+    fs::remove_file(&ebuild).unwrap();
+    fs::remove_file(repo.join("metadata/md5-cache/app-misc/dep-1")).unwrap();
+
+    // The binary's pkg_pretend runs and passes: the package merges.
+    let (stdout, stderr, status) = Session::load(root, root).unwrap().dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "--oneshot", "-K", "app-misc/dep"]).unwrap(),
+    );
+    assert_eq!(status, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            ">>> Running pre-merge checks for app-misc/dep-1\n * pretend binary binary\n"
+        ),
+        "{stdout}"
+    );
+    let vdb = root.join("var/db/pkg/app-misc/dep-1");
+    assert!(vdb.is_dir());
+    fs::remove_dir_all(&vdb).unwrap();
+
+    // It fails: nothing is merged and emerge exits 1.
+    write(&root.join("refuse"), "");
+    let (stdout, stderr, status) = Session::load(root, root).unwrap().dispatch_streams_status(
+        &diverge::parse(["--quiet-build=y", "--oneshot", "-K", "app-misc/dep"]).unwrap(),
+    );
+    assert_eq!(status, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("failed (pretend phase)"), "{stdout}");
+    assert!(!vdb.exists());
+}

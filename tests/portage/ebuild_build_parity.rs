@@ -160,7 +160,7 @@ fn failed_ebuild_phase_logs_stdout_and_stderr() {
     let ebuild = dir.path().join("pkg-1.ebuild");
     write(
         &ebuild,
-        "src_compile() { printf 'stdout-marker\\n'; printf 'stderr-marker\\n' >&2; return 1; }\n",
+        "src_compile() { printf 'stdout-marker\\n'; printf 'stderr-marker\\n' >&2; die 'compile failed'; }\n",
     );
     let dirs = BuildDirs::new(dir.path().join("build"), dir.path());
     dirs.create().unwrap();
@@ -181,6 +181,42 @@ fn failed_ebuild_phase_logs_stdout_and_stderr() {
     let log = std::fs::read_to_string(dirs.temp_dir.join("src_compile.log")).unwrap();
     assert!(log.contains("stdout-marker"), "{log}");
     assert!(log.contains("stderr-marker"), "{log}");
+}
+
+/// A phase function's own exit status does not fail the phase: Portage's
+/// __ebuild_phase (phase-functions.sh:261-268) drops __qa_call's status and
+/// ebuild.sh ends with `__ebuild_main ${EBUILD_SH_ARGS}; exit 0`
+/// (ebuild.sh:850-851); only die fails a phase.
+#[test]
+fn a_phase_function_returning_nonzero_does_not_fail_the_phase() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    let dir = tempfile::tempdir().unwrap();
+    let ebuild = dir.path().join("pkg-1.ebuild");
+    write(
+        &ebuild,
+        "pre_src_compile() { false; }\n\
+         src_compile() { printf 'compiled\\n'; return 1; }\n\
+         post_src_compile() { [[ -n '' ]] && die never; }\n",
+    );
+    let dirs = BuildDirs::new(dir.path().join("build"), dir.path());
+    dirs.create().unwrap();
+    let context = PhaseContext {
+        ebuild,
+        cpv: "app-misc/pkg-1".to_string(),
+        eapi: "8".to_string(),
+        root: dir.path().join("root"),
+        eprefix: String::new(),
+        dirs: dirs.clone(),
+        use_flags: Vec::new(),
+    };
+
+    let outcome =
+        EbuildSpawner::new().run_phase(Phase::SrcCompile, &context.environment(Phase::SrcCompile));
+
+    assert!(outcome.success, "{:?}", outcome.message);
+    let log = std::fs::read_to_string(dirs.temp_dir.join("src_compile.log")).unwrap();
+    assert!(log.contains("compiled"), "{log}");
 }
 
 #[test]
