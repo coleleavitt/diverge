@@ -273,84 +273,103 @@ fn stale_cached_http_index_uses_conditional_refresh() {
     server.join().unwrap();
 }
 
+/// `_populate_remote_repo` prints "Local copy of remote index is
+/// up-to-date and will be used." only when urlopen raises the 304 of its
+/// If-Modified-Since request (bintree.py:1589-1603, 1766-1774). The request
+/// carries no other validator (util/_urlopen.py:44-49): an ETag from an
+/// earlier answer is never sent back as If-None-Match, so a server that
+/// answers 304 only to an exact Last-Modified answers 200 to the
+/// TIMESTAMP + 5 s request. A 200 whose index is not newer keeps the cache
+/// silently (:1700-1733), and a newer one replaces it (:1796-1803). Only
+/// the newer index rewrites the cache: a 304 leaves `changed` False and a
+/// kept cache is not `rmt_idx`.
 #[test]
-fn http_validators_survive_repo_reload_and_drive_304_refresh() {
+fn populate_says_up_to_date_only_for_a_304() {
     if Command::new("curl").arg("--version").output().is_err() {
         return;
     }
-    let package = b"validator package bytes\n".to_vec();
-    let index = gzip(&packages("app-misc/hello-1.gpkg.tar", &package));
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = listener.local_addr().unwrap();
-    let expected_package = package.clone();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let initial = read_request_text(&mut stream);
-        assert!(initial.starts_with("GET /Packages.gz "));
-        assert!(header(&initial, "If-None-Match").is_none());
-        respond(
-            &mut stream,
-            200,
-            &index,
-            &[
-                ("ETag", "\"packages-v1\"".to_string()),
-                ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
-            ],
-        );
-
-        let (mut stream, _) = listener.accept().unwrap();
-        assert_eq!(read_request(&mut stream).0, "/app-misc/hello-1.gpkg.tar");
-        respond(&mut stream, 200, &expected_package, &[]);
-
-        let (mut stream, _) = listener.accept().unwrap();
-        let conditional = read_request_text(&mut stream);
-        assert!(conditional.starts_with("GET /Packages.gz "));
-        assert_eq!(
-            header(&conditional, "If-None-Match").as_deref(),
-            Some("\"packages-v1\"")
-        );
-        assert_eq!(
-            header(&conditional, "If-Modified-Since").as_deref(),
-            Some("Wed, 21 Oct 2015 07:28:00 GMT")
-        );
-        respond(
-            &mut stream,
-            304,
-            &[],
-            &[("ETag", "\"packages-v1\"".to_string())],
-        );
-
-        let (mut stream, _) = listener.accept().unwrap();
-        assert_eq!(read_request(&mut stream).0, "/app-misc/hello-1.gpkg.tar");
-        respond(&mut stream, 200, &expected_package, &[]);
-    });
-    let root = tempfile::tempdir().unwrap();
-    let variables = HashMap::from([("PORTAGE_BINHOST".to_string(), format!("http://{address}"))]);
-    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
-    let pkgdir = root.path().join("pkgdir");
-
-    let first = acquire_package(&repos, "app-misc/hello-1", &pkgdir)
-        .unwrap()
-        .unwrap();
-    let validators = repos[0].index_cache.with_file_name("Packages.validators");
-    assert!(validators.is_file());
-    fs::remove_file(first).unwrap();
-    drop(repos);
-
-    let reloaded = load_binrepos(root.path(), root.path(), &variables).unwrap();
-    let second =
-        acquire_package_with_refresh(&reloaded, "app-misc/hello-1", &pkgdir, IndexRefresh::Always)
+    let cached = packages("app-misc/hello-1.gpkg.tar", b"x");
+    let not_newer = gzip(&packages("app-misc/other-1.gpkg.tar", b"y"));
+    let newer = gzip(
+        &String::from_utf8(packages("app-misc/other-1.gpkg.tar", b"y"))
             .unwrap()
-            .unwrap();
-
-    assert_eq!(fs::read(second).unwrap(), package);
-    let persisted = fs::read_to_string(validators).unwrap();
-    assert!(persisted.contains("packages-v1"), "{persisted}");
-    assert!(
-        persisted.contains("Wed, 21 Oct 2015 07:28:00 GMT"),
-        "{persisted}"
+            .replace("TIMESTAMP: 1710000000", "TIMESTAMP: 1710000100")
+            .into_bytes(),
     );
-    server.join().unwrap();
+    // The remote time is the Last-Modified when there is one (:1561-1566).
+    for (status, body, last_modified, expected_path, up_to_date) in [
+        (
+            304,
+            Vec::new(),
+            "16:00:00",
+            "app-misc/hello-1.gpkg.tar",
+            true,
+        ),
+        (
+            200,
+            not_newer,
+            "16:00:00",
+            "app-misc/hello-1.gpkg.tar",
+            false,
+        ),
+        (200, newer, "16:01:40", "app-misc/other-1.gpkg.tar", false),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_text(&mut stream);
+            assert!(request.starts_with("GET /Packages.gz "), "{request}");
+            assert_eq!(
+                header(&request, "If-Modified-Since").as_deref(),
+                Some("Sat, 09 Mar 2024 16:00:05 GMT")
+            );
+            assert!(header(&request, "If-None-Match").is_none(), "{request}");
+            respond(
+                &mut stream,
+                status,
+                &body,
+                &[
+                    ("ETag", "\"packages-v1\"".to_string()),
+                    (
+                        "Last-Modified",
+                        format!("Sat, 09 Mar 2024 {last_modified} GMT"),
+                    ),
+                ],
+            );
+        });
+        let root = tempfile::tempdir().unwrap();
+        let variables =
+            HashMap::from([("PORTAGE_BINHOST".to_string(), format!("http://{address}"))]);
+        let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+        write_file(&repos[0].index_cache, &cached);
+
+        let populated = populate_remote_index(&repos[0], true);
+        server.join().unwrap();
+
+        let index = populated.index.unwrap();
+        assert_eq!(index.packages[0].get("PATH"), Some(expected_path));
+        let expected = if up_to_date {
+            format!(
+                "[{}] Local copy of remote index is up-to-date and will be used.\n",
+                repos[0].name
+            )
+        } else {
+            String::new()
+        };
+        assert_eq!(populated.messages, expected, "status {status}");
+        let on_disk = fs::read(&repos[0].index_cache).unwrap();
+        assert_eq!(
+            on_disk == cached,
+            expected_path == "app-misc/hello-1.gpkg.tar"
+        );
+        assert!(
+            !repos[0]
+                .index_cache
+                .with_file_name("Packages.validators")
+                .exists()
+        );
+    }
 }
 
 #[test]
