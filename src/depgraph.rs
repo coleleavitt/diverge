@@ -2681,10 +2681,24 @@ impl ResolveOutcome {
         self.error.is_none()
     }
 
-    /// True when the resolution requires user-approved autounmask changes.
+    /// True when the resolution requires user-approved autounmask changes:
+    /// a keyword change of a package in the graph (`_display_autounmask`
+    /// shows and writes only `_needed_unstable_keywords` entries `if pkg in
+    /// self._dynamic_config.digraph`, depgraph.py:10841-10843).
     pub fn needs_autounmask(&self) -> bool {
-        !self.unstable_keywords.is_empty()
+        self.graph_unstable_keywords().next().is_some()
             && matches!(self.error, None | Some(ResolveFailure::AutounmaskRequired))
+    }
+
+    /// The recorded keyword changes of packages in the merge list, the
+    /// ones `_display_autounmask` shows (depgraph.py:10841-10843). A change
+    /// recorded for a package that never joined the graph (e.g. a
+    /// replacement parent `_slot_operator_update_probe_slot_conflict`
+    /// tried at an autounmask level) stays in `unstable_keywords` only.
+    pub fn graph_unstable_keywords(&self) -> impl Iterator<Item = &String> {
+        self.unstable_keywords
+            .iter()
+            .filter(|cpv| self.mergelist.contains(cpv))
     }
 }
 
@@ -4821,51 +4835,73 @@ impl<'a> Resolver<'a> {
         if !self.params.emptytree && self.installed_satisfies_for(atom, required_iuse) {
             return;
         }
-        let considered_has = |cpv: &String| self.autounmask_considered.borrow().contains(cpv);
         // `_select_pkg_highest_available_imp` (depgraph.py:7540-7588) tries
-        // the level-less call, then each `_autounmask_levels` level
-        // (:7503-7538): USE (unless --autounmask-use=n), then the unmasking
-        // levels in AutounmaskLevel's order. `_pkg_visibility_check` refuses a
-        // candidate whose masks the level does not allow (:7655-7668), and
-        // at any level accepts one whose changes this run already recorded
-        // ("Package has already been unmasked", :7636-7653).
-        let allows = |level: Option<AutounmaskLevel>, cpv: &String, needed: AutounmaskLevel| {
-            let Some(level) = level else {
-                return needed == AutounmaskLevel::None;
-            };
-            match needed {
-                AutounmaskLevel::None => true,
-                _ if considered_has(cpv) => true,
-                _ => level.allows(needed),
-            }
-        };
-        let use_level = self
-            .params
-            .autounmask_use_changes
-            .then_some(Some(AutounmaskLevel::None));
-        let levels = [None].into_iter().chain(use_level).chain([
-            Some(AutounmaskLevel::UnstableKeywords),
-            Some(AutounmaskLevel::MissingKeywords),
-            Some(AutounmaskLevel::PackageMasks),
-            Some(AutounmaskLevel::UnstableKeywordsAndPackageMasks),
-            Some(AutounmaskLevel::MissingKeywordsAndPackageMasks),
-        ]);
-        for level in levels {
+        // the level-less call, then each `_autounmask_levels` level.
+        for level in [None].into_iter().chain(self.autounmask_levels()) {
             for cpv in &candidates {
-                let needed = self.autounmask_level_needed(cpv);
-                if !allows(level, cpv, needed) {
+                if !self.autounmask_visibility_check(cpv, level) {
                     continue;
-                }
-                if needed != AutounmaskLevel::None
-                    && !self.autounmask_considered.borrow().contains(cpv)
-                {
-                    self.autounmask_considered.borrow_mut().push(cpv.clone());
                 }
                 if selectable(cpv, level) {
                     return;
                 }
             }
         }
+    }
+
+    /// The levels `depgraph._autounmask_levels` (depgraph.py:7503-7538)
+    /// yields, as the relaxed resolver tells them apart: USE (unless
+    /// --autounmask-use=n, `Some(AutounmaskLevel::None)`), then the
+    /// unmasking levels in AutounmaskLevel's order. A level the relaxed
+    /// resolver did not enable (--autounmask-keep-keywords/-masks) makes no
+    /// package visible that an earlier level did not.
+    fn autounmask_levels(&self) -> impl Iterator<Item = Option<AutounmaskLevel>> {
+        let use_level = self
+            .params
+            .autounmask_use_changes
+            .then_some(Some(AutounmaskLevel::None));
+        use_level.into_iter().chain([
+            Some(AutounmaskLevel::UnstableKeywords),
+            Some(AutounmaskLevel::MissingKeywords),
+            Some(AutounmaskLevel::PackageMasks),
+            Some(AutounmaskLevel::UnstableKeywordsAndPackageMasks),
+            Some(AutounmaskLevel::MissingKeywordsAndPackageMasks),
+        ])
+    }
+
+    /// `depgraph._pkg_visibility_check(pkg, autounmask_level)` (depgraph.py:
+    /// 7590-7695) for a package of the relaxed resolver's visible set,
+    /// without the `trust_graph` branch (:7594-7600, the caller's): a
+    /// visible package passes (:7591-7592); with no level (None) nothing
+    /// else does (:7602-7603); at a level, a package whose changes this run
+    /// already recorded passes ("Package has already been unmasked",
+    /// :7636-7653), one whose changes the level does not allow fails
+    /// (:7655-7668), and otherwise its change is recorded
+    /// (`_needed_unstable_keywords` / `_needed_p_mask_changes`, :7670-7682)
+    /// and it passes.
+    fn autounmask_visibility_check(&self, cpv: &str, level: Option<AutounmaskLevel>) -> bool {
+        let needed = self.autounmask_level_needed(cpv);
+        if needed == AutounmaskLevel::None {
+            return true;
+        }
+        let Some(level) = level else {
+            return false;
+        };
+        if self
+            .autounmask_considered
+            .borrow()
+            .iter()
+            .any(|recorded| recorded == cpv)
+        {
+            return true;
+        }
+        if !level.allows(needed) {
+            return false;
+        }
+        self.autounmask_considered
+            .borrow_mut()
+            .push(cpv.to_string());
+        true
     }
 
     /// Portage `depgraph._wrapped_select_pkg_highest_available_imp` collects
@@ -7340,10 +7376,13 @@ impl<'a> Resolver<'a> {
             mask_built: self.params.slot_operator_mask_built.clone(),
         };
         let mut outcome = self.resolve_runs(targets, &mut first_conflict, &mut config);
-        outcome.slot_conflict = first_conflict;
         // An outcome of a nested resolve_core (the argument pre-check, the
-        // relaxed autounmask resolver) already holds its own steps; those
-        // returns come before this one took any.
+        // relaxed autounmask resolver) already holds its own steps and its
+        // own runs' slot conflict backtrack data; those returns come before
+        // this one took any.
+        if !first_conflict.is_empty() {
+            outcome.slot_conflict = first_conflict;
+        }
         outcome.config_steps += config.steps;
         merge_circular_dependency(
             &mut outcome.circular_dependency,
@@ -15083,21 +15122,36 @@ impl GraphBuilder<'_> {
     /// (`if pkg.installed: continue`), and so are the runtime-masked ones
     /// (`if pkg in self._dynamic_config._runtime_pkg_mask: continue`) and the
     /// invisible ones (`_pkg_visibility_check`), which the available db and
-    /// `matching_visible` leave out.
+    /// `matching_visible` leave out. The check has no autounmask level
+    /// (`_pkg_visibility_check(pkg, autounmask_level=None)`, :3070), so on
+    /// the relaxed autounmask resolver a package only a level unmasks is
+    /// left out too, unless it is in the graph (`trust_graph`).
     fn similar_available(&self, cp: &str, atom: &Atom) -> Vec<String> {
+        let mut matches = self.similar_candidates(cp, atom);
+        matches.retain(|cpv| self.probe_visibility_check(cpv, None));
+        matches
+    }
+
+    /// The packages of `cp` matching `atom` in the resolver's visible set,
+    /// highest first, before `_iter_similar_available`'s
+    /// `_pkg_visibility_check` (see [`Self::probe_visibility_check`]).
+    fn similar_candidates(&self, cp: &str, atom: &Atom) -> Vec<String> {
         let mut matches = self.resolver.matching_visible(atom);
         matches.retain(|cpv| crate::version::split_cpv(cpv).0 == cp);
         matches.sort_by(|left, right| crate::version::cpv_cmp(right, left));
         matches
     }
 
-    /// [`Self::similar_available`] as package instances, in the order
+    /// [`Self::similar_candidates`] as package instances, in the order
     /// `_iter_match_pkgs_any` walks the depgraph's `dbs` (depgraph.py:
     /// 7113-7123, 813-821): every ebuild, then every binary package, each
     /// highest first. An instance is `(cpv, ebuild)`: `ebuild` names the
-    /// ebuild of a cpv whose binary package the available db shows.
+    /// ebuild of a cpv whose binary package the available db shows. The
+    /// caller runs `_iter_similar_available`'s visibility check on each, as
+    /// it walks them ([`Self::probe_visibility_check`]), since a check at an
+    /// autounmask level records a change for every package it reaches.
     fn similar_available_instances(&self, cp: &str, atom: &Atom) -> Vec<(String, bool)> {
-        let cpvs = self.similar_available(cp, atom);
+        let cpvs = self.similar_candidates(cp, atom);
         let mut ebuilds = Vec::new();
         let mut binaries = Vec::new();
         for cpv in cpvs {
@@ -15399,6 +15453,10 @@ impl GraphBuilder<'_> {
     /// `parent`'s built slot operator atom on `child`: the
     /// replacement parent and the new child of the first update found, or
     /// None. `walk` holds the `_parent_atoms` complete mode recorded.
+    /// `autounmask_level` is the level `_iter_similar_available` checks the
+    /// replacement parents at (None outside
+    /// `_slot_operator_update_probe_slot_conflict`'s level loop); the
+    /// children are always checked without one (:2692).
     fn slot_operator_update_probe(
         &self,
         parent: &PackageInstance,
@@ -15406,6 +15464,7 @@ impl GraphBuilder<'_> {
         new_child_slot: bool,
         slot_conflict: bool,
         walk: &CompleteWalk,
+        autounmask_level: Option<AutounmaskLevel>,
     ) -> Option<(String, String)> {
         let parent_slot = self.slot_atom_of(parent)?;
         let child_db = if child.installed {
@@ -15440,6 +15499,13 @@ impl GraphBuilder<'_> {
         for (replacement, ebuild_view) in
             self.similar_available_instances(&parent_slot.cp(), &parent_slot)
         {
+            // `_iter_similar_available`'s `_pkg_visibility_check(pkg,
+            // autounmask_level=autounmask_level)` (depgraph.py:3070), which
+            // records the change of a package a level unmasks as it is
+            // yielded.
+            if !self.probe_visibility_check(&replacement, autounmask_level) {
+                continue;
+            }
             let replacement_binary = !ebuild_view && self.is_binary_node(&replacement);
             // `if replacement_parent is dep.parent: continue`.
             if !parent.installed && replacement == parent.cpv && replacement_binary == parent_binary
@@ -15487,6 +15553,8 @@ impl GraphBuilder<'_> {
                 }
                 let mut atom_not_selected: Option<bool> = None;
                 let mut candidate_pkg_atoms: Vec<(String, Atom)> = Vec::new();
+                // `_iter_similar_available(dep.child, atom)` (:2692) checks
+                // visibility without an autounmask level.
                 for pkg in self.similar_available(&child_cp, &atom) {
                     let identity = package_slot_identity(self.resolver.available, &pkg);
                     // dep.atom.package: "If slot/sub-slot is identical, then
@@ -15600,6 +15668,48 @@ impl GraphBuilder<'_> {
             return selected.map(|(pkg, _)| (replacement, pkg));
         }
         None
+    }
+
+    /// `depgraph._pkg_visibility_check(pkg, autounmask_level)` (depgraph.py:
+    /// 7590-7695) for a package `similar_available` found: one in the graph
+    /// passes (`trust_graph`, :7594-7600) before the resolver's own check
+    /// (Resolver::autounmask_visibility_check). Outside the relaxed
+    /// autounmask resolver every package it finds is visible.
+    fn probe_visibility_check(&self, cpv: &str, autounmask_level: Option<AutounmaskLevel>) -> bool {
+        self.resolver.visible_without_autounmask(cpv)
+            || self.selected.contains(cpv)
+            || self
+                .resolver
+                .autounmask_visibility_check(cpv, autounmask_level)
+    }
+
+    /// `depgraph._slot_operator_update_probe_slot_conflict(dep)`
+    /// (depgraph.py:2468-2483): the probe without a level, then, when
+    /// `self._dynamic_config._autounmask is True`, at each
+    /// `_autounmask_levels` level until one finds an update. The port's
+    /// strict resolver sees no package a level could unmask, so the levels
+    /// only run on the relaxed autounmask resolver, where the packages
+    /// they unmask are recorded as Portage's `_pkg_visibility_check` does.
+    fn slot_operator_update_probe_slot_conflict(
+        &self,
+        parent: &PackageInstance,
+        child: &PackageInstance,
+        walk: &CompleteWalk,
+    ) -> Option<(String, String)> {
+        if let Some(update) =
+            self.slot_operator_update_probe(parent, child, false, true, walk, None)
+        {
+            return Some(update);
+        }
+        // Only the relaxed resolver (`autounmask_strict_accept_keywords`)
+        // sees packages a level unmasks.
+        self.resolver
+            .params
+            .autounmask_strict_accept_keywords
+            .as_ref()?;
+        self.resolver.autounmask_levels().find_map(|level| {
+            self.slot_operator_update_probe(parent, child, false, true, walk, level)
+        })
     }
 
     /// `depgraph._replace_installed_atom(inst_pkg)` (depgraph.py:3074-3102):
@@ -16103,15 +16213,13 @@ impl GraphBuilder<'_> {
     /// package tracker, in its order: a conflict package (one some parent
     /// atom of the slot does not match) is handled when a built parent's
     /// built slot operator atom among the conflict atoms can be updated
-    /// against another package of the slot (`_slot_operator_update_probe(
-    /// dep, slot_conflict=True)`), which `_slot_operator_update_backtrack`
+    /// against another package of the slot
+    /// (`_slot_operator_update_probe_slot_conflict(dep)`, which retries the
+    /// probe at each autounmask level), which `_slot_operator_update_backtrack`
     /// records as `slot_operator_replace_installed` atoms ("config":
     /// "slot_conflict_abi"). Only installed parents are built here.
     /// `_accept_blocker_conflicts()` is False whenever backtracking is
-    /// allowed (:9308-9309). `_slot_operator_update_probe_slot_conflict`
-    /// retries the probe at each autounmask level when `_autounmask is
-    /// True`; with no autounmask level relaxing an ebuild the probe sees,
-    /// that retry is not taken here.
+    /// allowed (:9308-9309).
     fn slot_conflict_backtrack_abi(&mut self, complete_added_only: bool) {
         if !self.resolver.params.allow_backtracking {
             return;
@@ -16203,7 +16311,7 @@ impl GraphBuilder<'_> {
                             continue;
                         }
                         if let Some((replacement, _)) =
-                            self.slot_operator_update_probe(parent, other, false, true, &walk)
+                            self.slot_operator_update_probe_slot_conflict(parent, other, &walk)
                         {
                             self.record_slot_operator_update_backtrack(
                                 parent,
@@ -16332,13 +16440,13 @@ impl GraphBuilder<'_> {
         for (parent, child) in deps {
             if self.resolver.params.complete_if_new.slot
                 && self
-                    .slot_operator_update_probe(&parent, &child, true, false, &walk)
+                    .slot_operator_update_probe(&parent, &child, true, false, &walk, None)
                     .is_some()
             {
                 self.record_slot_operator_update_backtrack(&parent, &child, None, true);
             }
             if self
-                .slot_operator_update_probe(&parent, &child, false, false, &walk)
+                .slot_operator_update_probe(&parent, &child, false, false, &walk, None)
                 .is_some()
             {
                 self.record_slot_operator_update_backtrack(&parent, &child, None, false);
@@ -16570,6 +16678,11 @@ impl GraphBuilder<'_> {
         for (replacement, ebuild_view) in
             self.similar_available_instances(&parent_slot.cp(), &parent_slot)
         {
+            // `_iter_similar_available(dep.parent, dep.parent.slot_atom)`
+            // (:2843-2845) checks visibility without an autounmask level.
+            if !self.probe_visibility_check(&replacement, None) {
+                continue;
+            }
             let metadata = if ebuild_view {
                 ebuild_metadata(self.resolver.available, &replacement)
             } else {
@@ -16706,7 +16819,7 @@ impl GraphBuilder<'_> {
                 && slot_operator_built
                 && !self.complete_want_installed(&package.cpv)
                 && let Some((replacement, _new_child)) =
-                    self.slot_operator_update_probe(&parent, &package, false, false, &walk)
+                    self.slot_operator_update_probe(&parent, &package, false, false, &walk, None)
             {
                 // "If pkg was already scheduled for rebuild by the previous
                 // calculation, then pulling in the installed instance will

@@ -7219,7 +7219,8 @@ impl Session {
         if !outcome.needs_autounmask() {
             return Ok(None);
         }
-        let path = self.write_autounmask_keywords(&outcome.unstable_keywords)?;
+        let keywords: Vec<String> = outcome.graph_unstable_keywords().cloned().collect();
+        let path = self.write_autounmask_keywords(&keywords)?;
         if request.options.autounmask_continue.is_yes() {
             request.options.autounmask_continue_applied = true;
             return Ok(None);
@@ -7239,7 +7240,8 @@ impl Session {
             && request.options.autounmask_write.is_yes()
             && outcome.needs_autounmask()
         {
-            match self.write_autounmask_keywords(&outcome.unstable_keywords) {
+            let keywords: Vec<String> = outcome.graph_unstable_keywords().cloned().collect();
+            match self.write_autounmask_keywords(&keywords) {
                 Ok(path) => output.push_str(&format!(
                     ">>> Autounmask changes written to {}.\n",
                     path.display()
@@ -14386,7 +14388,7 @@ fn render_plan_streams(
 
     if outcome.needs_autounmask() {
         out.push_str("\nThe following keyword changes are necessary to proceed:\n");
-        for cpv in &outcome.unstable_keywords {
+        for cpv in outcome.graph_unstable_keywords() {
             out.push_str(&format!("  ={cpv} ~{}\n", session.arch()));
         }
     }
