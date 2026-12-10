@@ -3541,6 +3541,10 @@ struct GraphBuilder<'a> {
     /// Blockers collected as (blocker atom, owning cpv, whether the owner is
     /// the installed package rather than the one selected for merge).
     blockers: Vec<(Atom, String, bool)>,
+    /// The (blocker atom, owning cpv) pairs `_add_dep` dropped because the
+    /// owner was a slot collision node (`dep.parent in conflict.pkgs[1:]`,
+    /// depgraph.py:3367-3378); see [`Self::readd_slot_conflict_parent_blockers`].
+    slot_conflict_parent_blockers: Vec<(Atom, String)>,
     /// Backtracking pins: cp+slot -> the single cpv allowed in that slot.
     pins: BTreeMap<SlotKey, String>,
     /// OR branches and package versions already rejected by earlier passes.
@@ -8446,6 +8450,7 @@ impl<'a> Resolver<'a> {
             plain_children: BTreeSet::new(),
             expanded_selected: BTreeMap::new(),
             blockers: Vec::new(),
+            slot_conflict_parent_blockers: Vec::new(),
             pins: pins.clone(),
             rejected_choices: rejected_choices.clone(),
             rejected_versions: rejected_versions.clone(),
@@ -11970,6 +11975,16 @@ impl GraphBuilder<'_> {
         let mut pushed: Vec<(usize, DeferredExpansion)> = Vec::new();
         for (index, dependency) in dep_atoms.iter().enumerate() {
             if dependency.blocker.is_some() {
+                // "Slot collision nodes are not allowed to block other
+                // packages since blocker validation is only able to account
+                // for one package per slot" (_add_dep, depgraph.py:3367-3378):
+                // no Blocker for a parent in `conflict.pkgs[1:]` of a slot
+                // conflict the tracker holds when its deps are added.
+                if self.is_slot_conflict_parent(&PackageInstance::available(cpv), &[]) {
+                    self.slot_conflict_parent_blockers
+                        .push((dependency.atom.clone(), cpv.to_string()));
+                    continue;
+                }
                 // Portage never merges an --onlydeps argument package, so
                 // _validate_blockers has no blocker of its to resolve.
                 if !(self.resolver.params.onlydeps && is_target && depth == 0) {
@@ -15656,6 +15671,7 @@ impl GraphBuilder<'_> {
         // slot's matching parent atoms (:2183-2197).
         let (solution, broken) = self.solve_non_slot_operator_slot_conflicts();
         self.trace.conflict_solution = solution;
+        self.readd_slot_conflict_parent_blockers();
         self.rewalk_after_conflict_solution(&broken);
         self.record_conflict_graph(true);
         self.slot_conflict_backtrack_abi(false);
@@ -15685,6 +15701,50 @@ impl GraphBuilder<'_> {
             instances,
             graph_installed,
             trace,
+        }
+    }
+
+    /// `_add_dep`'s `is_slot_conflict_parent` (depgraph.py:3370-3373):
+    /// `package` is in `conflict.pkgs[1:]` of a slot conflict of the package
+    /// tracker, whose packages `removed` (`_remove_pkg` ->
+    /// `_package_tracker.discard_pkg`, :4094) no longer counts.
+    fn is_slot_conflict_parent(
+        &self,
+        package: &PackageInstance,
+        removed: &[PackageInstance],
+    ) -> bool {
+        self.trace.tracker.slot_conflicts().iter().any(|conflict| {
+            let packages: Vec<&PackageInstance> = conflict
+                .packages
+                .iter()
+                .filter(|other| !removed.contains(other))
+                .collect();
+            packages.len() > 1 && packages[1..].contains(&package)
+        })
+    }
+
+    /// The end of `_solve_non_slot_operator_slot_conflicts`
+    /// (depgraph.py:2073-2100): after `_remove_pkg` of the packages it did
+    /// not keep, the kept ones (`broken_packages |= forced`) go back on
+    /// `_dep_stack` and `_create_graph` adds their dependencies again, so a
+    /// kept package that `_add_dep` refused blockers for as a slot
+    /// collision node gets them once its slot holds no other package. A
+    /// package the solver kept next to another one in its slot is still a
+    /// slot collision node then, and a removed one lost its blockers
+    /// (`_blocker_parents.discard(pkg)`, :4121).
+    fn readd_slot_conflict_parent_blockers(&mut self) {
+        let removed = self.trace.removed_by_conflict_solution();
+        let skipped = std::mem::take(&mut self.slot_conflict_parent_blockers);
+        for (atom, cpv) in skipped {
+            let owner = PackageInstance::available(&cpv);
+            if removed.contains(&owner) || self.is_slot_conflict_parent(&owner, &removed) {
+                self.slot_conflict_parent_blockers.push((atom, cpv));
+                continue;
+            }
+            let entry = (atom, cpv, false);
+            if !self.blockers.contains(&entry) {
+                self.blockers.push(entry);
+            }
         }
     }
 
