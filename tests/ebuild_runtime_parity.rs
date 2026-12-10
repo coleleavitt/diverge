@@ -515,14 +515,22 @@ src_install() {
     ] {
         assert!(raw.contains(defined), "missing {defined:?} in {raw}");
     }
-    // Portage's helpers (keepdir, has's loop variable) run in their own
-    // process or with locals: nothing of theirs leaks.
+    // __dyn_install's own `local f x` are in its dump (`unset f` leaves f
+    // declared, phase-functions.sh:733, 761-762), as in Portage's.
+    for kept in ["declare -- f\n", "declare -- x=\"\"\n"] {
+        assert!(raw.contains(kept), "missing {kept:?} in {raw}");
+    }
+    // `has` keeps its loop variable local (isolated-functions.sh), so the
+    // phase's own saved environment holds no x.
+    let saved = std::fs::read_to_string(context.dirs.temp_dir.join("environment")).unwrap();
+    assert!(!saved.contains("declare -- x="), "{saved}");
+    // Portage's helpers (keepdir) run in their own process: nothing of
+    // theirs leaks.
     for left_out in [
         "\n__diverge_",
         "declare -x MAKEOPTS=",
         "declare -- S=",
         "declare -- d=",
-        "declare -- x=",
     ] {
         assert!(!raw.contains(left_out), "{left_out:?} in {raw}");
     }
