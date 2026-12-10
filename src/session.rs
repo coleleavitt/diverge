@@ -12160,13 +12160,20 @@ fn preserved_libs_error(error: crate::preserved_libs::PreservedLibsError) -> Ses
 
 /// Portage `FakeVartree._sync`, the installed packages the depgraph sees:
 /// one per slot atom (`PackageVirtualDbapi.cpv_inject` replaces a package
-/// of the same slot), keeping the highest COUNTER. A vardb holding two
-/// versions in one slot is damaged (a merge never leaves that); Portage keeps
-/// whichever its unordered cpv set visits last on a COUNTER tie, so a tie
-/// here keeps the higher version.
+/// of the same slot, _emerge/PackageVirtualDbapi.py:110-128), keeping the
+/// highest COUNTER. `_sync` walks `frozenset(real_vardb.cpv_all())`
+/// (FakeVartree.py:330, :342) and skips a package only when the slot's
+/// recorded counter is higher (`if other_counter > pkg.counter: continue`,
+/// :361-364), so on a COUNTER tie (the playground writes COUNTER=0 for every
+/// installed package, ResolverPlayground.py:690) the cpv that frozenset
+/// visits last wins. That order is the CPython set order of the root's cpv
+/// strings (`_pkg_str` hashes as `str`), replayed with src/pyset.rs.
+/// `candidates` must be the root's whole vardb: the set's size decides its
+/// table, so a subset would visit in another order.
 pub(crate) fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::PackageCandidate>>(
     candidates: impl Iterator<Item = &'a C>,
 ) -> Vec<&'a C> {
+    let candidates: Vec<&'a C> = candidates.collect();
     let counter = |candidate: &crate::dbapi::PackageCandidate| {
         candidate
             .metadata
@@ -12181,11 +12188,38 @@ pub(crate) fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::Package
             c.metadata.slot.clone().unwrap_or_else(|| "0".to_string()),
         )
     };
+    // Position of each cpv in its root's `frozenset(cpv_all())` iteration,
+    // built only when a COUNTER tie needs it.
+    let mut visit_rank: Option<HashMap<(crate::dbapi::RootRole, String), usize>> = None;
+    let mut rank_of = |candidate: &crate::dbapi::PackageCandidate| -> usize {
+        let ranks = visit_rank.get_or_insert_with(|| {
+            let mut sets: BTreeMap<crate::dbapi::RootRole, crate::pyset::PySet<String>> =
+                BTreeMap::new();
+            for shared in &candidates {
+                let identity = &shared.borrow().identity;
+                sets.entry(identity.root)
+                    .or_default()
+                    .add(crate::pyset::str_hash(&identity.cpv), identity.cpv.clone());
+            }
+            sets.into_iter()
+                .flat_map(|(root, set)| {
+                    set.iter()
+                        .enumerate()
+                        .map(|(index, cpv)| ((root, cpv.clone()), index))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        });
+        ranks
+            .get(&(candidate.identity.root, candidate.identity.cpv.clone()))
+            .copied()
+            .unwrap_or_default()
+    };
     let mut kept: Vec<&C> = Vec::new();
     // Position in `kept` of each slot atom, so each candidate finds the one
     // it competes with without comparing against every kept package.
     let mut positions = HashMap::new();
-    for shared in candidates {
+    for shared in candidates.iter().copied() {
         let candidate = shared.borrow();
         let key = slot_atom(candidate);
         match positions.get(&key).copied() {
@@ -12195,17 +12229,12 @@ pub(crate) fn fake_vartree_view<'a, C: std::borrow::Borrow<crate::dbapi::Package
             }
             Some(index) => {
                 let other = kept[index].borrow();
-                let wins = counter(candidate)
-                    .cmp(&counter(other))
-                    .then_with(|| {
-                        let version = |c: &crate::dbapi::PackageCandidate| {
-                            crate::version::split_cpv(&c.identity.cpv)
-                                .1
-                                .unwrap_or_default()
-                        };
-                        crate::version::vercmp(&version(candidate), &version(other))
-                    })
-                    .is_gt();
+                // The package `_sync` keeps: the higher COUNTER, else the
+                // one its frozenset visits later.
+                let wins = match counter(candidate).cmp(&counter(other)) {
+                    std::cmp::Ordering::Equal => rank_of(candidate) > rank_of(other),
+                    ordering => ordering.is_gt(),
+                };
                 if wins {
                     kept[index] = shared;
                 }
@@ -16234,15 +16263,13 @@ impl MergeListDisplay {
         let type_name = if binary { "binary" } else { "ebuild" };
         // Display reads the depgraph's FakeVartree (`_frozen_config.trees`),
         // which holds one installed package per slot (FakeVartree._sync).
-        let in_fake_vartree: BTreeSet<&str> = fake_vartree_view(
-            session
-                .installed
-                .candidates()
-                .filter(|candidate| crate::version::split_cpv(&candidate.identity.cpv).0 == cp),
-        )
-        .into_iter()
-        .map(|candidate| candidate.identity.cpv.as_str())
-        .collect();
+        // The whole vardb goes in: _sync's tie order is that of the root's
+        // whole cpv frozenset.
+        let in_fake_vartree: BTreeSet<&str> = fake_vartree_view(session.installed.candidates())
+            .into_iter()
+            .map(|candidate| candidate.identity.cpv.as_str())
+            .filter(|cpv| crate::version::split_cpv(cpv).0 == cp)
+            .collect();
         let mut installed = session.installed.match_str(&cp).unwrap_or_default();
         installed.retain(|other| in_fake_vartree.contains(other.as_str()));
         installed.sort_by(|a, b| {
@@ -19152,13 +19179,62 @@ mod fake_vartree_tests {
             kept(&slots),
             ["dev-libs/a-1", "dev-libs/a-2", "dev-libs/b-1"]
         );
-        // A COUNTER tie (Portage's pick depends on set order) keeps the
-        // higher version.
+        // A COUNTER tie keeps the cpv `frozenset(cpv_all())` visits last;
+        // in {a-1, a-2} that is a-2.
         let tie = [
             installed("dev-libs/a-2", "0", "0"),
             installed("dev-libs/a-1", "0", "0"),
         ];
         assert_eq!(kept(&tie), ["dev-libs/a-2"]);
+    }
+
+    // FakeVartree.py:330-367: on a COUNTER tie the later cpv of the root's
+    // whole cpv frozenset wins, whatever the versions. With these eight
+    // installed packages (COUNTER=0, as ResolverPlayground.py:690 writes),
+    // emerge keeps p-1, q-1 and r-1 but s-2 (local_check of `-pv app-misc/p
+    // app-misc/q app-misc/r app-misc/s` shows p, q, r as upgrades from 1 and
+    // s-2 as a reinstall).
+    #[test]
+    fn counter_tie_follows_the_whole_vardb_set_order() {
+        let cpvs = [
+            "app-misc/p-1",
+            "app-misc/p-2",
+            "app-misc/q-1",
+            "app-misc/q-2",
+            "app-misc/r-1",
+            "app-misc/r-2",
+            "app-misc/s-1",
+            "app-misc/s-2",
+        ];
+        let candidates: Vec<_> = cpvs.iter().map(|cpv| installed(cpv, "0", "0")).collect();
+        let mut view = kept(&candidates);
+        view.sort();
+        assert_eq!(
+            view,
+            [
+                "app-misc/p-1",
+                "app-misc/q-1",
+                "app-misc/r-1",
+                "app-misc/s-2"
+            ]
+        );
+        // The order the vardb lists them in doesn't decide it.
+        let reversed: Vec<_> = cpvs
+            .iter()
+            .rev()
+            .map(|cpv| installed(cpv, "0", "0"))
+            .collect();
+        let mut view = kept(&reversed);
+        view.sort();
+        assert_eq!(
+            view,
+            [
+                "app-misc/p-1",
+                "app-misc/q-1",
+                "app-misc/r-1",
+                "app-misc/s-2"
+            ]
+        );
     }
 }
 

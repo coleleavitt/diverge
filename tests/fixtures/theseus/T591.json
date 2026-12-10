@@ -1,0 +1,102 @@
+[
+  {
+    "thread": "T591",
+    "root_cause": "When two installed packages share a slot and a COUNTER (the playground writes COUNTER=0 for all of them), fake_vartree_view kept the higher version, a guessed rule, while FakeVartree._sync keeps the cpv that frozenset(cpv_all()) visits last. So for some vardbs emerge sees the lower version (it updates it, or shows [1] as the old version) and the port saw the higher one.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/b-1": {},
+        "dev-libs/b-2": {},
+        "dev-libs/c-1": {},
+        "dev-libs/c-2": {},
+        "dev-libs/d-1": {},
+        "dev-libs/d-2": {},
+        "dev-libs/e-1": {},
+        "dev-libs/e-2": {}
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/b-2": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/c-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/c-2": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/d-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/d-2": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/e-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/e-2": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "--update",
+        "dev-libs/b",
+        "dev-libs/c",
+        "dev-libs/d",
+        "dev-libs/e"
+      ]
+    }
+  },
+  {
+    "thread": "T591",
+    "root_cause": "When two installed packages share a slot and a COUNTER (the playground writes COUNTER=0 for all of them), fake_vartree_view kept the higher version, a guessed rule, while FakeVartree._sync keeps the cpv that frozenset(cpv_all()) visits last. So for some vardbs emerge sees the lower version (it updates it, or shows [1] as the old version) and the port saw the higher one.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/b-1": {},
+        "dev-libs/b-2": {},
+        "dev-libs/c-1": {},
+        "dev-libs/c-2": {},
+        "dev-libs/d-1": {},
+        "dev-libs/d-2": {},
+        "dev-libs/e-1": {},
+        "dev-libs/e-2": {}
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/b-2": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/c-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/c-2": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/d-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/d-2": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/e-1": {
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/e-2": {
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [],
+      "args": [
+        "-pv",
+        "dev-libs/b",
+        "dev-libs/c"
+      ]
+    }
+  }
+]
