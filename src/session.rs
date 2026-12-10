@@ -2978,7 +2978,7 @@ impl Session {
     fn binary_candidates(
         &self,
         request: &EmergeRequest,
-    ) -> Result<Vec<crate::depgraph::BinaryPackageCandidate>, SessionError> {
+    ) -> Result<crate::depgraph::BinaryPackages, SessionError> {
         let include_remote = request.options.getbinpkg.is_yes();
         let signature = self.binary_signature_policy();
         let mut candidates = crate::session_binpkg::binary_candidates(
@@ -3006,7 +3006,7 @@ impl Session {
     fn binary_selection_policy(
         &self,
         request: &EmergeRequest,
-        candidates: Vec<crate::depgraph::BinaryPackageCandidate>,
+        candidates: crate::depgraph::BinaryPackages,
     ) -> crate::depgraph::BinarySelectionPolicy {
         use crate::depgraph::{
             BinaryChangedDeps,
@@ -18025,8 +18025,8 @@ impl Session {
             cpvs.extend(
                 self.binary_candidates(request)
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|candidate| candidate.cpv),
+                    .iter()
+                    .map(|candidate| candidate.cpv.clone()),
             );
         }
         cpvs

@@ -15,7 +15,7 @@ use crate::binrepo::{
     populate_remote_index,
 };
 use crate::dbapi::PackageMetadata;
-use crate::depgraph::BinaryPackageCandidate;
+use crate::depgraph::{BinaryPackageCandidate, BinaryPackages};
 use crate::gpkg::{Gpkg, GpkgCompression, GpkgError, GpkgSignaturePolicy, GpkgSigningConfig};
 use crate::session::{Session, SessionError};
 use crate::session_binpkg_archive::{
@@ -432,9 +432,107 @@ pub(crate) fn local_package_path_selected(
 
 /// What bintree.populate found: the binary package candidates, and the
 /// warnings it wrote while reading PKGDIR's and the binhosts' indexes.
+#[derive(Clone)]
 pub(crate) struct BinaryCandidates {
-    pub(crate) packages: Vec<BinaryPackageCandidate>,
+    pub(crate) packages: BinaryPackages,
     pub(crate) warnings: String,
+}
+
+/// What one [`binary_candidates`] call read, and the inputs it read it for.
+struct Population {
+    key: PopulationKey,
+    populated: BinaryCandidates,
+}
+
+#[derive(PartialEq)]
+struct PopulationKey {
+    config_root: PathBuf,
+    eroot: PathBuf,
+    pkgdir: PathBuf,
+    /// PKGDIR's Packages file as it was read (size and mtime): a package
+    /// built later in the run rewrites it.
+    local_index: Option<(u64, std::time::SystemTime)>,
+    include_remote: bool,
+    signature: GpkgSignaturePolicy,
+    pretend: bool,
+}
+
+thread_local! {
+    /// The populations of the current [`PopulationScope`], if one is open.
+    static POPULATIONS: std::cell::RefCell<Option<Vec<Population>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, [`binary_candidates`] reads each bintree once. emerge
+/// populates the bintree once per run (run_action's `bintree.populate`,
+/// actions.py:4023-4029); the depgraph and the display then query the
+/// populated bindbapi, which populates only `if not
+/// self.bintree.populated` (bintree.py:164-186). The port asks for the
+/// packages at each resolve and display step instead. One scope covers
+/// one `run`, so a later run reads the indexes afresh.
+pub(crate) struct PopulationScope(());
+
+impl PopulationScope {
+    pub(crate) fn enter() -> Self {
+        POPULATIONS.with(|populations| *populations.borrow_mut() = Some(Vec::new()));
+        Self(())
+    }
+}
+
+impl Drop for PopulationScope {
+    fn drop(&mut self) {
+        POPULATIONS.with(|populations| *populations.borrow_mut() = None);
+    }
+}
+
+fn local_index_stamp(pkgdir: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = std::fs::metadata(pkgdir.join("Packages")).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+/// bintree.populate (see [`populate_binary_candidates`]), read once per
+/// [`PopulationScope`] for the same inputs.
+pub(crate) fn binary_candidates(
+    session: &Session,
+    include_remote: bool,
+    signature: GpkgSignaturePolicy,
+    pretend: bool,
+) -> Result<BinaryCandidates, SessionError> {
+    let pkgdir = pkgdir_path(session);
+    let key = PopulationKey {
+        config_root: session.config_root.clone(),
+        eroot: session.eroot.clone(),
+        local_index: local_index_stamp(&pkgdir),
+        pkgdir,
+        include_remote,
+        signature,
+        pretend,
+    };
+    let known = POPULATIONS.with(|populations| {
+        populations.borrow().as_ref().map(|populations| {
+            populations
+                .iter()
+                .find(|population| population.key == key)
+                .map(|population| population.populated.clone())
+        })
+    });
+    match known {
+        Some(Some(populated)) => Ok(populated),
+        Some(None) => {
+            let populated =
+                populate_binary_candidates(session, include_remote, signature, pretend)?;
+            POPULATIONS.with(|populations| {
+                if let Some(populations) = populations.borrow_mut().as_mut() {
+                    populations.push(Population {
+                        key,
+                        populated: populated.clone(),
+                    });
+                }
+            });
+            Ok(populated)
+        }
+        None => populate_binary_candidates(session, include_remote, signature, pretend),
+    }
 }
 
 /// bintree.populate: PKGDIR's packages (_populate_local), then with
@@ -447,7 +545,7 @@ pub(crate) struct BinaryCandidates {
 /// (gpkg_only, :1395), skipping first a remote instance whose instance key
 /// a local package has (:1832-1835), then warning once per binhost
 /// (:1837-1859).
-pub(crate) fn binary_candidates(
+fn populate_binary_candidates(
     session: &Session,
     include_remote: bool,
     signature: GpkgSignaturePolicy,
@@ -519,7 +617,10 @@ pub(crate) fn binary_candidates(
         }
         packages.extend(binary_candidates_from_entries(remote, true));
     }
-    Ok(BinaryCandidates { packages, warnings })
+    Ok(BinaryCandidates {
+        packages: packages.into(),
+        warnings,
+    })
 }
 
 /// fakedbapi._instance_key_multi_instance (dbapi/virtual.py:53-55):

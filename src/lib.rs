@@ -214,6 +214,7 @@ where
         print!("{}", cli::usage_banner(colored));
         return Ok(0);
     }
+    let _bintree = session_binpkg::PopulationScope::enter();
     // run_action's early checks (--resume arguments, set expansion,
     // --tree/--columns, --emptytree/--noreplace, --ask without a terminal,
     // actions.py:4129-4198) come before the usage it prints for an empty
