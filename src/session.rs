@@ -2151,6 +2151,16 @@ impl Session {
                 unsatisfied_set_members.push(target);
                 continue;
             }
+            // `if not pkg:` (depgraph.py:5581): `_select_package` never
+            // selects an excluded ebuild (:7932-7938), and an argument atom
+            // any of whose matches (`_iter_match_pkgs_any`) `--exclude` names
+            // is skipped (:5597-5607) before an argument other than
+            // @selected/@world fails (:5609-5616) or a set member is listed
+            // in _missing_args (:5618-5619).
+            if self.target_is_explicitly_excluded(atom, &request.options.exclude) {
+                targets.targets.remove(index);
+                continue;
+            }
             if !targets.targets[index].allows_missing_ebuild() {
                 break resolved;
             }
@@ -3946,9 +3956,6 @@ impl Session {
                 continue;
             }
             if target.allows_missing_ebuild() {
-                if self.target_is_explicitly_excluded(&target.atom, &request.options.exclude) {
-                    continue;
-                }
                 let atom =
                     Atom::parse_with_options(&target.atom, SESSION_DEPENDENCY_ATOM_OPTIONS).ok();
                 let has_visible = atom
@@ -3963,16 +3970,34 @@ impl Session {
                         .as_ref()
                         .is_some_and(|atom| !self.installed.match_atom(atom).is_empty());
                 if !has_visible && !usepkgonly_installed {
-                    let world_file_entry = self.is_world_file_target(request, &target);
-                    resolution.push_missing(&target, world_file_entry);
+                    let selectable = atom.as_ref().is_some_and(|atom| {
+                        !available.match_atom(atom).is_empty()
+                            || !self.installed.match_atom(atom).is_empty()
+                    });
+                    // `if not pkg:` (depgraph.py:5581): an atom any of whose
+                    // matches `--exclude` names is skipped (:5597-5607)
+                    // before it can be listed in _missing_args (:5618-5619).
+                    if !selectable
+                        && self
+                            .target_is_explicitly_excluded(&target.atom, &request.options.exclude)
+                    {
+                        continue;
+                    }
                     // depgraph.py:5561-5575 appends the atom to
-                    // _missing_args and still adds the installed pkg
-                    // _select_package returned; only `if not pkg:`
-                    // (:5581, :5618-5619) `continue`s before the graph.
-                    if !atom.is_some_and(|atom| {
-                        !available.match_atom(&atom).is_empty()
-                            || !self.installed.match_atom(&atom).is_empty()
-                    }) {
+                    // _missing_args, unless the installed pkg _select_package
+                    // returned is excluded (:5571-5573), and still adds that
+                    // pkg; only `if not pkg:` (:5581, :5618-5619) `continue`s
+                    // before the graph.
+                    let installed_excluded = atom.as_ref().is_some_and(|atom| {
+                        self.installed.match_atom(atom).pop().is_some_and(|cpv| {
+                            self.package_matches_option_atoms(&cpv, &request.options.exclude)
+                        })
+                    });
+                    if !installed_excluded {
+                        let world_file_entry = self.is_world_file_target(request, &target);
+                        resolution.push_missing(&target, world_file_entry);
+                    }
+                    if !selectable {
                         continue;
                     }
                 }

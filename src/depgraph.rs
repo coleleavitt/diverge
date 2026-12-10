@@ -6393,15 +6393,21 @@ impl<'a> Resolver<'a> {
     ///
     /// Every kind of argument counts (SetArg included): the AtomArg/PackageArg
     /// filter belongs to `_is_argument` only. `excluded_pkgs` (--exclude) is
-    /// not in ResolveParams (the resolver gets no --exclude atoms) and
-    /// Session applies --reinstall-atoms itself; the `force_reinstall`
-    /// argument here is `@__auto_slot_operator_replace_installed__`.
+    /// the installed cpvs Session found it matching
+    /// ([`ResolveParams::excluded_installed`]). Session applies
+    /// --reinstall-atoms itself; the `force_reinstall` argument here is
+    /// `@__auto_slot_operator_replace_installed__`.
     fn want_installed_pkg(
         &self,
         cpv: &str,
         greedy_atoms: &[(Atom, ArgumentParent)],
         visible: &dyn Fn(&Atom) -> Vec<(String, bool)>,
     ) -> bool {
+        // `if self._frozen_config.excluded_pkgs.findAtomForPackage(pkg, ...):
+        // return True` (depgraph.py:7314-7317).
+        if self.params.excluded_installed.contains(cpv) {
+            return true;
+        }
         // Only `@__auto_slot_operator_replace_installed__` is a
         // force_reinstall argument.
         if !self.auto_replace_atoms.borrow().is_empty()
@@ -11046,10 +11052,19 @@ impl GraphBuilder<'_> {
         is_target: bool,
         depth: usize,
     ) -> bool {
-        let installed_wanted = self.resolver.installed_satisfies_for(atom, required_iuse)
-            && (!is_target
-                || self.resolver.selective_target()
-                || self.resolver.params.installed_set_members.contains(atom));
+        // `_want_installed_pkg` (depgraph.py:7308-7330) for an argument's
+        // installed package: wanted when --exclude names it (:7314-7317),
+        // in selective mode, or for a set member nothing visible satisfies.
+        let argument_keeps = !is_target
+            || self.resolver.selective_target()
+            || self.resolver.params.installed_set_members.contains(atom)
+            || self
+                .resolver
+                .installed_matches(atom)
+                .last()
+                .is_some_and(|cpv| self.resolver.params.excluded_installed.contains(cpv));
+        let installed_wanted =
+            self.resolver.installed_satisfies_for(atom, required_iuse) && argument_keeps;
         // `_select_pkg_highest_available_imp` (depgraph.py:7540-7588) first
         // selects without an autounmask level, and keeps that package when
         // it is an installed one `_want_installed_pkg` accepts (:7550-7551,
@@ -11082,10 +11097,7 @@ impl GraphBuilder<'_> {
                 reconsidered: self.resolver.reconsider_at_depth(atom, is_target, depth),
             },
         );
-        self.resolver.installed_satisfies_for(atom, required_iuse)
-            && (!is_target
-                || self.resolver.selective_target()
-                || self.resolver.params.installed_set_members.contains(atom))
+        installed_wanted
             && !installed_rejected
             && !self.force_reinstall_selected(atom, required_iuse)
             && !self.available_argument_reinstalls(atom, required_iuse)

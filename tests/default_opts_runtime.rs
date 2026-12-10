@@ -165,10 +165,14 @@ fn run_applies_default_actions_targets_repeats_and_no_args_rule() {
         Err(RunError::Cli(CliError::MultipleActions { .. }))
     ));
 
+    // --exclude appends, so the default's app-misc/hello stays excluded, and
+    // depgraph._resolve skips an argument whose matches it names
+    // (`if not pkg:` ... `if excluded: continue`, depgraph.py:5581-5607):
+    // emerge exits 0 with nothing to merge.
     set_default_opts(root.path(), "--pretend --exclude=app-misc/hello");
     assert_eq!(
         diverge::run(["--exclude=app-misc/missing", "app-misc/hello"]).unwrap(),
-        1
+        0
     );
 }
 

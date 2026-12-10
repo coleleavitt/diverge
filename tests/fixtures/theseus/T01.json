@@ -1173,5 +1173,115 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "An argument atom whose matches --exclude names (e.g. `--exclude dev-libs/a dev-libs/a`, or `--exclude 'dev-libs/*'`) failed the port's resolution with 'no ebuilds to satisfy', and an excluded argument's installed package was refused outside selective mode. Portage's depgraph._resolve skips such an argument under `if not pkg:` (depgraph.py:5597-5607), and _want_installed_pkg accepts an excluded installed package (:7314-7317).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "--exclude",
+        "dev-libs/a",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "An argument atom whose matches --exclude names (e.g. `--exclude dev-libs/a dev-libs/a`, or `--exclude 'dev-libs/*'`) failed the port's resolution with 'no ebuilds to satisfy', and an excluded argument's installed package was refused outside selective mode. Portage's depgraph._resolve skips such an argument under `if not pkg:` (depgraph.py:5597-5607), and _want_installed_pkg accepts an excluded installed package (:7314-7317).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c"
+        }
+      },
+      "world": [],
+      "args": [
+        "--exclude",
+        "dev-libs/a",
+        "--deep",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "An argument atom whose matches --exclude names (e.g. `--exclude dev-libs/a dev-libs/a`, or `--exclude 'dev-libs/*'`) failed the port's resolution with 'no ebuilds to satisfy', and an excluded argument's installed package was refused outside selective mode. Portage's depgraph._resolve skips such an argument under `if not pkg:` (depgraph.py:5597-5607), and _want_installed_pkg accepts an excluded installed package (:7314-7317).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/a-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/b !dev-libs/c"
+        },
+        "dev-libs/b-2": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "dev-libs/b-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/c"
+        },
+        "dev-libs/c-1": {
+          "EAPI": "7"
+        }
+      },
+      "world": [
+        "dev-libs/b"
+      ],
+      "args": [
+        "--exclude",
+        "dev-libs/*",
+        "--update",
+        "--deep",
+        "dev-libs/a"
+      ]
+    }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "An argument atom whose matches --exclude names (e.g. `--exclude dev-libs/a dev-libs/a`, or `--exclude 'dev-libs/*'`) failed the port's resolution with 'no ebuilds to satisfy', and an excluded argument's installed package was refused outside selective mode. Portage's depgraph._resolve skips such an argument under `if not pkg:` (depgraph.py:5597-5607), and _want_installed_pkg accepts an excluded installed package (:7314-7317).",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/hello-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {
+        "make.conf": [
+          "EMERGE_DEFAULT_OPTS=\"--pretend --exclude=app-misc/hello\""
+        ]
+      },
+      "args": [
+        "--exclude=app-misc/missing",
+        "app-misc/hello"
+      ]
+    }
   }
 ]
