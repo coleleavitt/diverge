@@ -499,7 +499,11 @@ impl SessionPhaseEnvironment {
             .collect();
         configured.extend(environment.clone());
         configured.extend(self.session.clone());
-        crate::session::apply_package_phase_environment(&mut configured, &self.packages)?;
+        crate::session::apply_package_phase_environment(
+            &mut configured,
+            &self.packages,
+            saved_environment,
+        )?;
         // doebuild (doebuild.py:604-624) puts A in the package's config layer
         // for every phase but depend: the distfiles of SRC_URI under the
         // package's USE.
@@ -1049,6 +1053,42 @@ mod tests {
 
         let clean = environment.configure(Phase::Clean, &phase).unwrap();
         assert_eq!(clean["CFLAGS"], "-O2");
+    }
+
+    /// config.environ applies the same whitelist to configdict["pkg"]
+    /// (config.py:3251-3268): the package's metadata (IUSE, KEYWORDS) comes
+    /// in only until ${T}/environment holds the saved environment, while a
+    /// whitelisted key (PKGUSE) always does.
+    #[test]
+    fn saved_environment_limits_package_metadata_to_the_whitelist() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let environment = SessionPhaseEnvironment {
+            config: BTreeMap::new(),
+            session: BTreeMap::new(),
+            packages: Ok(BTreeMap::from([(
+                "app-misc/tool-1".to_string(),
+                map(&[("IUSE", "doc"), ("KEYWORDS", "amd64"), ("PKGUSE", "doc")]),
+            )])),
+            sources: BTreeMap::new(),
+            repo_revisions: Default::default(),
+        };
+        let phase = map(&[
+            ("T", &temp.to_string_lossy()),
+            ("CATEGORY", "app-misc"),
+            ("PF", "tool-1"),
+        ]);
+
+        let before = environment.configure(Phase::PkgSetup, &phase).unwrap();
+        assert_eq!(before["IUSE"], "doc");
+        assert_eq!(before["KEYWORDS"], "amd64");
+
+        std::fs::write(temp.join("environment"), "").unwrap();
+        let after = environment.configure(Phase::SrcCompile, &phase).unwrap();
+        assert!(!after.contains_key("IUSE"));
+        assert!(!after.contains_key("KEYWORDS"));
+        assert_eq!(after["PKGUSE"], "doc");
     }
 
     /// EbuildPhase._setup_locale / split_LC_ALL: from EAPI 6 on LC_ALL

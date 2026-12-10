@@ -510,7 +510,9 @@ src_install() {
         "aclocal () \n",
         "__pipestatus () \n",
         "pre_source_sandbox () \n",
-        "declare -r DEPEND\n",
+        // ebuild.sh:717 `DEPEND+="${DEPEND:+ }${E_DEPEND}"` defines DEPEND
+        // even when neither the ebuild nor an eclass set it.
+        "declare -r DEPEND=\"\"\n",
         "declare -rx EAPI=\"8\"\n",
     ] {
         assert!(raw.contains(defined), "missing {defined:?} in {raw}");
@@ -2090,6 +2092,76 @@ fn install_postprocessing_compresses_docs_and_splits_debug() {
             .join("build-info/DEBUGBUILD")
             .exists()
     );
+}
+
+/// inherit (ebuild.sh:283-390) backs up and unsets the metadata set so far,
+/// collects what each eclass sets into E_* (PROPERTIES and RESTRICT only
+/// from EAPI 8, ___eapi_has_accumulated_PROPERTIES/RESTRICT, eapi.sh:21-22),
+/// restores the backup, and exports INHERITED with a space before each
+/// eclass, once per eclass; an eclass inherited twice is sourced twice.
+/// After the ebuild is sourced the E_* values are appended (:716-729), which
+/// defines every one of the variables, and :732-733 leaves E_IDEPEND set.
+#[test]
+fn inherit_collects_eclass_metadata_like_ebuild_sh() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _unsafe_ebuild = UnsafeEbuildEnv::set();
+    for (eapi, restrict) in [("8", "strip test"), ("7", "test")] {
+        let (dir, context) = ebuild_fixture(
+            "IUSE=\"doc\"\nRESTRICT=\"strip\"\ninherit outer inner\nS=${WORKDIR}\n",
+            eapi,
+            &[],
+        );
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("eclass")).unwrap();
+        std::fs::write(
+            repo.join("eclass/outer.eclass"),
+            "inherit inner\nIUSE=\"o1\"\nRESTRICT=\"test\"\nPROPERTIES=\"live\"\nIDEPEND=\"app-misc/x\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("eclass/inner.eclass"),
+            "IUSE=\"+i1\"\nRDEPEND=\"app-misc/y\"\nREQUIRED_USE=\"i1\"\n",
+        )
+        .unwrap();
+
+        let setup = EbuildSpawner::new()
+            .with_eclass_locations([&repo])
+            .run_phase(Phase::PkgSetup, &context.environment(Phase::PkgSetup));
+
+        assert!(setup.success, "{:?}", setup.message);
+        let saved = std::fs::read_to_string(context.dirs.temp_dir.join("environment")).unwrap();
+        for defined in [
+            "declare -x INHERITED=\" inner outer\"\n",
+            "declare IUSE=\"doc +i1 o1 +i1\"\n",
+            "declare RDEPEND=\"app-misc/y app-misc/y\"\n",
+            "declare REQUIRED_USE=\"i1 i1\"\n",
+            "declare DEPEND=\"\"\n",
+            "declare BDEPEND=\"\"\n",
+            "declare PDEPEND=\"\"\n",
+            "declare IDEPEND=\"app-misc/x\"\n",
+            "declare -- E_IDEPEND=\"app-misc/x\"\n",
+        ] {
+            assert!(
+                saved.contains(defined),
+                "EAPI {eapi}: missing {defined:?} in {saved}"
+            );
+        }
+        assert!(!saved.contains("E_IUSE="), "{saved}");
+
+        // Outside depend, PROPERTIES and RESTRICT become PORTAGE_PROPERTIES
+        // and PORTAGE_RESTRICT (ebuild.sh:735-738); depend keeps the
+        // collected values.
+        let depend = EbuildSpawner::new()
+            .with_eclass_locations([&repo])
+            .run_phase(Phase::Depend, &context.environment(Phase::Depend));
+        assert!(depend.success, "{:?}", depend.message);
+        let build_info = context.dirs.build_dir.join("build-info");
+        let read = |name: &str| std::fs::read_to_string(build_info.join(name)).unwrap();
+        assert_eq!(read("RESTRICT"), format!("{restrict}\n"), "EAPI {eapi}");
+        assert_eq!(read("PROPERTIES"), "live\n", "EAPI {eapi}");
+        assert_eq!(read("IUSE"), "doc +i1 o1 +i1\n", "EAPI {eapi}");
+        assert_eq!(read("INHERITED"), "inner outer\n", "EAPI {eapi}");
+    }
 }
 
 #[test]
