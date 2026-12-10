@@ -1029,7 +1029,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "When a slot_conflict_abi config restart was followed by a run in which autounmask recorded a USE change that a later atom broke, the port kept the installed child that Portage's _select_pkg_highest_available_imp drops for a force_reinstall argument, and it reran the USE loop from the root node with the root's step count. The backtrack N/20 digit differed (and, for a --newuse reinstall that conflicts with its own installed instance, cpv pins re-selected the ebuild).",
+    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg. The port then either kept it without running _select_pkg_highest_available_imp's autounmask levels, or (in the rejected version) guessed what they select. Either way it missed the USE change a level's walk records, or the ebuild a level returns. The session's USE reruns also restarted from the root node with the root's step count, so the backtrack N/20 digit differed.",
     "case": {
       "kind": "emerge",
       "ebuilds": {
@@ -1074,6 +1074,57 @@
       },
       "args": [
         "-p",
+        "dev-libs/glib"
+      ]
+    }
+  },
+  {
+    "thread": "T60",
+    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg. The port then either kept it without running _select_pkg_highest_available_imp's autounmask levels, or (in the rejected version) guessed what they select. Either way it missed the USE change a level's walk records, or the ebuild a level returns. The session's USE reruns also restarted from the root node with the root's step count, so the backtrack N/20 digit differed.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/glib-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib[ssl]"
+        },
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl"
+        },
+        "dev-libs/zlib-2": {
+          "EAPI": "7",
+          "SLOT": "0/2",
+          "IUSE": "ssl"
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:=[-ssl]"
+        }
+      },
+      "installed": {
+        "dev-libs/zlib-1": {
+          "EAPI": "7",
+          "SLOT": "0/1",
+          "IUSE": "ssl",
+          "USE": ""
+        },
+        "dev-libs/util-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/zlib:0/1=[-ssl]"
+        }
+      },
+      "world": [
+        "dev-libs/util"
+      ],
+      "user_config": {
+        "make.conf": [
+          "USE=\"ssl\""
+        ]
+      },
+      "args": [
+        "-pD",
         "dev-libs/glib"
       ]
     }

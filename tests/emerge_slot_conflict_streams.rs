@@ -1536,11 +1536,14 @@ fn ssl_conflict_tree(root: &Path, glib_iuse: bool) {
 /// zlib-1 is matched by the force_reinstall `@__auto_slot_operator_replace_installed__`
 /// argument (:5487-5498), so `_select_pkg_highest_available_imp` drops it for
 /// util's `zlib:=[-ssl]` (`not self._want_installed_pkg(pkg)`, :7549-7551)
-/// and the USE level records `-ssl` for zlib-2, which glib's `zlib[ssl]`
-/// contradicts. need_config_change stops backtracking, and
-/// `autounmask_breakage_detected` (:12441-12459) reruns the root parameters
-/// without autounmask: the conflict with the installed util is shown, and the
-/// count stays at that one restart.
+/// and runs the autounmask levels. The USE level's walk records `-ssl` for
+/// zlib-2 (`_pkg_use_enabled(pkg, target_use)`, :8148-8159), which glib's
+/// `zlib[ssl]` contradicts; the level itself returns the installed zlib-1
+/// (util's child at depth 1 is too deep, :8496-8501), which is discarded
+/// again (:7570-7575), so `default_selection` keeps it (:7583-7586).
+/// `autounmask_breakage_detected` (:12441-12459) then reruns with default
+/// parameters and without autounmask: the conflict with the installed util
+/// is shown, and the count stays at that one restart.
 #[test]
 fn an_autounmask_breakage_after_an_abi_restart_keeps_its_backtrack_count() {
     let dir = tempfile::tempdir().unwrap();
@@ -1561,6 +1564,132 @@ fn an_autounmask_breakage_after_an_abi_restart_keeps_its_backtrack_count() {
         "{stderr}"
     );
     assert!(!stderr.contains("USE changes"), "{stderr}");
+}
+
+/// The same tree under --deep: util's child is within the update depth
+/// (`_want_update_pkg(util, zlib-1)`, depgraph.py:7332-7362), so the USE
+/// level's `_wrapped_select_pkg_highest_available_imp` drops the installed
+/// zlib-1 for the replaced parent's `zlib:=` atom (:8416-8448) and returns
+/// zlib-2 with the `-ssl` change (:7562-7568): the level selects the ebuild,
+/// and the breakage rerun keeps the one restart as before.
+#[test]
+fn an_autounmask_level_selecting_the_ebuild_after_an_abi_restart_keeps_its_count() {
+    let dir = tempfile::tempdir().unwrap();
+    ssl_conflict_tree(dir.path(), false);
+    let (stdout, stderr) = streams(dir.path(), &["-pD", "dev-libs/glib"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 1/20).\n\n\
+         [ebuild     U  ] dev-libs/zlib-2 [1] USE=\"ssl*\" \n\
+         [ebuild  N     ] dev-libs/glib-1 \n"
+    );
+    assert!(!stderr.contains("USE changes"), "{stderr}");
+}
+
+/// No autounmask level selects anything for util's `zlib:=[-ssl]` after the
+/// abi restart: no zlib ebuild has `ssl` in IUSE, so the walks skip them
+/// (`get_missing_iuse`, depgraph.py:8139-8146) and every level returns the
+/// installed zlib-1 again, which is discarded (:7570-7575);
+/// `default_selection` keeps it (:7583-7586). The slot conflict with
+/// glib's zlib-2 stays, and backtracking goes on to its third run.
+#[test]
+fn an_autounmask_level_loop_selecting_nothing_keeps_the_installed_package() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(
+        dir.path(),
+        &[
+            (
+                "dev-libs/glib-1",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", ">=dev-libs/zlib-2"),
+                ],
+            ),
+            (
+                "dev-libs/zlib-1",
+                &[("EAPI", "7"), ("KEYWORDS", "x86"), ("SLOT", "0/1")],
+            ),
+            (
+                "dev-libs/zlib-2",
+                &[("EAPI", "7"), ("KEYWORDS", "x86"), ("SLOT", "0/2")],
+            ),
+            (
+                "dev-libs/util-1",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "dev-libs/zlib:=[-ssl]"),
+                ],
+            ),
+        ],
+        &[
+            (
+                "dev-libs/zlib-1",
+                &[
+                    ("EAPI", "7"),
+                    ("SLOT", "0/1"),
+                    ("IUSE", "ssl"),
+                    ("USE", ""),
+                    ("COUNTER", "2"),
+                ],
+            ),
+            (
+                "dev-libs/util-1",
+                &[
+                    ("EAPI", "7"),
+                    ("RDEPEND", "dev-libs/zlib:0/1=[-ssl]"),
+                    ("COUNTER", "3"),
+                ],
+            ),
+        ],
+    );
+    write(&dir.path().join("var/lib/portage/world"), "dev-libs/util\n");
+    let (stdout, stderr) = streams(dir.path(), &["-p", "dev-libs/glib"]);
+    assert!(
+        stdout.contains("Dependency resolution took ? s (backtrack: 3/20).\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(
+            "  (dev-libs/zlib-1:0/1::test_repo, installed) USE=\"-ssl\" pulled in by\n\
+             \x20   dev-libs/zlib:=[-ssl] required by (dev-libs/util-1:0/0::test_repo, "
+        ),
+        "{stderr}"
+    );
+}
+
+/// A visible ebuild that matches util's `zlib:=[-ssl]` as it is (zlib-2,
+/// no make.conf USE): after the abi restart, glib's `>=zlib-2` brings
+/// zlib-2 into the graph and util is rebuilt against it, as emerge shows.
+#[test]
+fn an_abi_restart_with_a_visible_matching_ebuild_rebuilds_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    ssl_conflict_tree(dir.path(), false);
+    write(
+        &dir.path()
+            .join("var/db/repos/test_repo/dev-libs/glib/glib-1.ebuild"),
+        "EAPI=7\nSLOT=0\nKEYWORDS=x86\nRDEPEND=\">=dev-libs/zlib-2\"\n",
+    );
+    write(
+        &dir.path().join("etc/portage/make.conf"),
+        "ARCH=\"x86\"\nACCEPT_KEYWORDS=\"x86\"\n",
+    );
+    let (stdout, _) = streams(dir.path(), &["-p", "dev-libs/glib"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 1/20).\n\n\
+         [ebuild  r  U  ] dev-libs/zlib-2 [1]\n\
+         [ebuild  N     ] dev-libs/glib-1 \n\
+         [ebuild  rR    ] dev-libs/util-1 \n\n\
+         The following packages are causing rebuilds:\n\n\
+         \x20 (dev-libs/zlib-2:0/2::test_repo, ebuild scheduled for merge) causes rebuilds for:\n\
+         \x20   (dev-libs/util-1:0/0::test_repo, ebuild scheduled for merge)\n"
+    );
 }
 
 /// The same tree under --newuse with glib's `ssl? ( zlib[ssl] )`: glib-1 is

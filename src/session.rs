@@ -4569,15 +4569,21 @@ impl Session {
         // keep the runtime_pkg_mask that run was resolved with.
         let masks = resolved.runtime_masks.clone();
         let runtime_masks: Vec<RuntimeMask> = masks.iter().map(|mask| mask.mask.clone()).collect();
-        // The run that recorded the change is the node the resolver's own
-        // `_feedback_config` restarts reached (e.g. the
-        // slot_operator_replace_installed atoms of `_slot_conflict_backtrack_abi`,
-        // backtracking.py:209-260), so the reruns start from its parameters.
+        // Each USE rerun below stands for the needed_use_config_changes
+        // restart: `_backtrack_depgraph` feeds the run that recorded the
+        // change back (`elif mydepgraph.need_restart(): backtracked += 1;
+        // backtracker.feedback(...)`, depgraph.py:12414-12416), and
+        // `_feedback_config` deep-copies the current node
+        // (`copy.deepcopy(self._current_node)`, backtracking.py:213) before
+        // adding the change (:232-234). The current node is the one the
+        // resolver's own `_feedback_config` restarts reached (e.g. the
+        // slot_operator_replace_installed atoms of
+        // `_slot_conflict_backtrack_abi`, :241-242), so the reruns start from
+        // its parameters.
         let node = resolved.node_config();
-        // The USE reruns continue that run, so _backtrack_depgraph's counter
-        // stays where the backtracker left it, those restarts included
-        // (`backtracked += 1` for each, depgraph.py:12414-12416); the rerun
-        // starts from their parameters and takes none of them again.
+        // The counter stays where the backtracker left it, those restarts
+        // included (`backtracked += 1` for each); the rerun starts from their
+        // parameters and takes none of them again.
         let steps = resolved.backtrack_steps + resolved.config_steps;
         // The resolver's databases are built once, and only when a run is
         // left with an unsatisfied atom: building them walks the whole tree.
@@ -4663,9 +4669,11 @@ impl Session {
         // mydepgraph.autounmask_breakage_detected()`, i.e. an unsatisfied
         // dependency fails only because of a USE change autounmask recorded,
         // `myparams["autounmask"] = False` and one more depgraph runs with
-        // `allow_backtracking=False` and fresh backtrack parameters; its
-        // result (no autounmask changes) is the one returned, with the
-        // backtrack count reached so far.
+        // `allow_backtracking=False` and no `backtrack_parameters`
+        // (depgraph.py:12449-12458), i.e. default parameters, not the node
+        // the USE reruns above started from; its result (no autounmask
+        // changes) is the one returned, with the backtrack count reached so
+        // far.
         if !overrides.is_empty()
             && let Some(ResolveFailure::Unsatisfied(atom)) = resolved.outcome.error.as_ref()
             && let Ok(parsed) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
