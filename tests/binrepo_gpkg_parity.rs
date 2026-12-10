@@ -585,6 +585,7 @@ impl PhaseSpawner for BinaryOnlySpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
         let success = matches!(phase, Phase::PkgPreinst | Phase::PkgPostinst);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: (!success).then(|| "source build must not run".to_string()),

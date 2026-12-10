@@ -326,6 +326,7 @@ struct CompileFailure;
 impl PhaseSpawner for CompileFailure {
     fn run_phase(&mut self, phase: Phase, _environment: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: phase != Phase::SrcCompile,
             message: None,

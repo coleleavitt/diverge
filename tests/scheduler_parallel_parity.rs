@@ -52,6 +52,7 @@ struct SuccessfulSpawner;
 impl PhaseSpawner for SuccessfulSpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -65,6 +66,7 @@ impl PhaseSpawner for CompileFailureSpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
         let success = phase != Phase::SrcCompile;
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: (!success).then(|| "compile failed".to_string()),
@@ -97,6 +99,7 @@ impl PhaseSpawner for GatedSpawner {
             }
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -130,6 +133,7 @@ impl PhaseSpawner for OrderedSpawner {
                 .unwrap();
             if waited.timed_out() {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some("B did not finish concurrently".to_string()),
@@ -145,6 +149,7 @@ impl PhaseSpawner for OrderedSpawner {
             }
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

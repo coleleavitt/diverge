@@ -399,3 +399,53 @@ fn version_helpers_are_eapi7_gated_and_use_pv_pvr_defaults() {
     assert!(defaults.status.success());
     assert_eq!(defaults.stdout, b"2.3\n1-2.3\n0\n");
 }
+
+/// phase-helpers.sh:6-14 and :39-85: EAPIs 0-6 (eapi.sh
+/// ___eapi_has_DESTTREE_INSDESTTREE) export DESTTREE and INSDESTTREE, which
+/// into/insinto keep in step and the helper programs read back
+/// (ebuild-helpers/dobin:16-22, doins:21-27); later EAPIs die when an
+/// ebuild exports either. domo follows into only in EAPIs 0-6
+/// (ebuild-helpers/domo:30-33, ___eapi_domo_respects_into).
+#[test]
+fn destination_trees_follow_the_eapi() {
+    let image = tempfile::tempdir().unwrap();
+    let run = |eapi: &str, body: &str| {
+        let output = run_helpers(
+            eapi,
+            &format!(
+                "PN=tool\n__DIVERGE_ED={}\ncd {}\necho x > b\necho m > a.mo\n{body}",
+                image.path().join(eapi).display(),
+                image.path().display()
+            ),
+        );
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    let installed = |eapi: &str, path: &str| image.path().join(eapi).join(path).is_file();
+
+    let (ok, stdout) = run(
+        "6",
+        "printf '%s|%s\\n' \"${DESTTREE}\" \"${INSDESTTREE-unset}\"\n\
+         into /opt; insinto /etc\nprintf '%s|%s\\n' \"${DESTTREE}\" \"${INSDESTTREE}\"\n\
+         dobin b; domo a.mo\nDESTTREE=/usr/local; dosbin b\nINSDESTTREE=/var; doins b",
+    );
+    assert!(ok);
+    assert_eq!(stdout, "/usr|\n/opt|/etc\n");
+    assert!(installed("6", "opt/bin/b"));
+    assert!(installed("6", "opt/share/locale/a/LC_MESSAGES/tool.mo"));
+    assert!(installed("6", "usr/local/sbin/b"));
+    assert!(installed("6", "var/b"));
+
+    let (ok, stdout) = run(
+        "8",
+        "printf '%s\\n' \"${DESTTREE-unset}\"\ninto /opt\ndomo a.mo\nDESTTREE=/x; dobin b",
+    );
+    assert!(ok);
+    assert_eq!(stdout, "unset\n");
+    assert!(installed("8", "usr/share/locale/a/LC_MESSAGES/tool.mo"));
+    assert!(installed("8", "opt/bin/b"));
+    let (ok, _) = run("8", "export DESTTREE=/x; dobin b");
+    assert!(!ok);
+}

@@ -24,6 +24,7 @@ impl PhaseSpawner for EnvironmentSpawner {
             self.package_env_seen = true;
         }
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

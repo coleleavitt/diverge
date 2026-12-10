@@ -228,6 +228,7 @@ impl PhaseSpawner for BuildSpawner {
                 .unwrap_or_default()
         ));
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -742,6 +743,78 @@ fn binary_merge_cleans_first_and_runs_from_the_binary_environment() {
     assert_eq!(
         temp_dirs[preinst].as_deref().map(PathBuf::from),
         Some(root.join("var/tmp/portage").join(CPV).join("temp"))
+    );
+}
+
+// config.setcpv puts UseManager.getPUSE's flags into the package's config
+// layer as PKGUSE (config.py:2000-2004): the user's package.use entries
+// for the package (UseManager.py:563-579), in ordered_by_atom_specificity
+// order with USE_EXPAND prefixes expanded (:337-366), without the `*/*`
+// ones, which extract_global_USE_changes moves to USE (:581-594).
+// __dyn_install saves it to build-info (phase-functions.sh:736-748).
+#[cfg(unix)]
+#[test]
+fn the_phase_environment_carries_the_users_package_use_as_pkguse() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = root.join("var/db/repos/gentoo");
+    write(&repo.join("profiles/repo_name"), "gentoo\n");
+    write(
+        &repo.join("app-misc/tool/tool-2.ebuild"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=\"foo bar\"\n",
+    );
+    write(
+        &repo.join("metadata/md5-cache/app-misc/tool-2"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=foo bar\n",
+    );
+    write(
+        &root.join("etc/portage/repos.conf"),
+        format!("[gentoo]\nlocation = {}\n", repo.display()),
+    );
+    write(
+        &root.join("etc/portage/make.conf"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\n",
+    );
+    write(
+        &repo.join("profiles/test/make.defaults"),
+        "ARCH=amd64\nACCEPT_KEYWORDS=amd64\n",
+    );
+    std::os::unix::fs::symlink(
+        repo.join("profiles/test"),
+        root.join("etc/portage/make.profile"),
+    )
+    .unwrap();
+    write(
+        &root.join("etc/portage/package.use"),
+        "=app-misc/tool-2 VIDEO_CARDS: radeon\napp-misc/tool -foo\n\
+         app-misc/* bar\n*/* foo\napp-misc/other baz\n",
+    );
+    let mut phases = tool_build();
+    let pkguse: Rc<RefCell<Vec<Option<String>>>> = Rc::default();
+    let mut recorded = RecordVariable {
+        inner: &mut phases,
+        name: "PKGUSE",
+        values: Rc::clone(&pkguse),
+    };
+
+    diverge::session::Session::load(root, root)
+        .unwrap()
+        .merge_action_with_post_transaction_runner(
+            &EmergeRequest::parse(["=app-misc/tool-2"]).unwrap(),
+            &mut recorded,
+            &mut NoCommands,
+            |_| None,
+        )
+        .expect("merge");
+
+    let events = phases.events.borrow();
+    let install = events
+        .iter()
+        .position(|event| event == "src_install")
+        .unwrap();
+    assert_eq!(
+        pkguse.borrow()[install].as_deref(),
+        Some("bar -foo video_cards_radeon")
     );
 }
 

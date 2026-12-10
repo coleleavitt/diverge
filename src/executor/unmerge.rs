@@ -39,6 +39,10 @@ pub struct UnmergeResult {
     pub kept_dirs: Vec<String>,
     /// Files whose current type, mtime, or digest no longer matches CONTENTS.
     pub kept_files: Vec<String>,
+    /// What `_unmerge_pkgfiles` logs with `_elog("elog", "postrm", ...)`
+    /// about directory symlinks (vartree.py:3197-3215, 3256-3295):
+    /// (class, line) pairs of phase postrm.
+    pub elog: Vec<super::collision::ElogLine>,
 }
 
 /// Removes the files/symlinks listed in `contents` from `root`, then removes
@@ -56,6 +60,21 @@ pub fn unmerge_with_owners(
     root: impl AsRef<Path>,
     contents: &[ContentEntry],
     owned_by_others: &[&str],
+) -> Result<UnmergeResult, UnmergeError> {
+    unmerge_replaced(root, contents, owned_by_others, &[], &[])
+}
+
+/// [`unmerge_with_owners`] for an instance another one replaces:
+/// `others_in_slot` are the paths of the package instances left in its slot
+/// (dblink.unmerge's `others_in_slot`), and `orphaned_symlinks` the
+/// directory symlinks [`orphaned_dir_symlinks`] found among the entries the
+/// caller already left out because those instances claim them.
+pub fn unmerge_replaced(
+    root: impl AsRef<Path>,
+    contents: &[ContentEntry],
+    owned_by_others: &[&str],
+    others_in_slot: &[&str],
+    orphaned_symlinks: &[String],
 ) -> Result<UnmergeResult, UnmergeError> {
     let root = root.as_ref().canonicalize().map_err(|e| {
         UnmergeError::Io(format!(
@@ -75,25 +94,55 @@ pub fn unmerge_with_owners(
     let mut removed = Vec::new();
     let mut kept_dirs = Vec::new();
     let mut kept_files = Vec::new();
+    let own_paths: BTreeSet<&str> = contents.iter().map(ContentEntry::path).collect();
+    let mut protected_symlinks: BTreeSet<String> = orphaned_symlinks.iter().cloned().collect();
 
-    // Portage processes symlinks second-to-last and directories last.
-    let mut nondirs: Vec<_> = contents
-        .iter()
-        .filter(|entry| !matches!(entry, ContentEntry::Dir { .. }))
-        .collect();
+    // Portage processes symlinks second-to-last and directories last. A
+    // "dir" entry that is a symlink on disk is unmerged as one (`elif
+    // file_type == "sym" or (file_type == "dir" and islink)`,
+    // vartree.py:3079).
+    let is_symlink = |path: &str| -> Result<bool, UnmergeError> {
+        Ok(
+            match std::fs::symlink_metadata(safe_contents_path(&root, path)?) {
+                Ok(metadata) => metadata.file_type().is_symlink(),
+                Err(_) => false,
+            },
+        )
+    };
+    let mut nondirs = Vec::new();
+    for entry in contents {
+        if !matches!(entry, ContentEntry::Dir { .. }) || is_symlink(entry.path())? {
+            nondirs.push(entry);
+        }
+    }
     nondirs.sort_by_key(|entry| {
         matches!(
             entry,
             ContentEntry::Symlink { .. } | ContentEntry::RecordedSymlink { .. }
         )
     });
-    for entry in nondirs {
+    for &entry in &nondirs {
+        // The directory-symlink check of the "sym" branch (vartree.py:3083-3134)
+        // comes before the port's other-owner rule, so a symlink another
+        // package installed files through is reported as protected.
+        if matches!(
+            entry,
+            ContentEntry::Symlink { .. }
+                | ContentEntry::RecordedSymlink { .. }
+                | ContentEntry::Dir { .. }
+        ) && keeps_directory_symlink(&root, entry.path(), &own_paths)?
+        {
+            protected_symlinks.insert(entry.path().to_string());
+            continue;
+        }
         if owned_by_others.contains(entry.path()) {
             kept_files.push(entry.path().to_string());
             continue;
         }
         match entry {
-            ContentEntry::File { path, .. } | ContentEntry::Symlink { path, .. } => {
+            ContentEntry::File { path, .. }
+            | ContentEntry::Symlink { path, .. }
+            | ContentEntry::Dir { path } => {
                 if remove_path(&safe_contents_path(&root, path)?, false)? {
                     removed.push(path.clone());
                 }
@@ -137,13 +186,13 @@ pub fn unmerge_with_owners(
                     }
                 }
             }
-            ContentEntry::Dir { .. } => {}
         }
     }
 
     // Remove owned directories deepest-first if now empty.
     let mut dirs: Vec<&String> = contents
         .iter()
+        .filter(|entry| !nondirs.contains(entry))
         .filter_map(|e| match e {
             ContentEntry::Dir { path } => Some(path),
             _ => None,
@@ -164,11 +213,214 @@ pub fn unmerge_with_owners(
         }
     }
 
+    let mut elog = Vec::new();
+    if !protected_symlinks.is_empty() {
+        unmerge_protected_symlinks(
+            &root,
+            &mut protected_symlinks,
+            &owned_by_others,
+            others_in_slot,
+            &mut removed,
+            &mut elog,
+        )?;
+    }
+    if !protected_symlinks.is_empty() {
+        // vartree.py:3197-3215
+        let mut lines = crate::session::python_textwrap(
+            "One or more symlinks to directories have been preserved in order to ensure \
+             that files installed via these symlinks remain accessible. This indicates that \
+             the mentioned symlink(s) may be obsolete remnants of an old install, and it may \
+             be appropriate to replace a given symlink with the directory that it points to.",
+            72,
+        );
+        lines.push(String::new());
+        lines.extend(
+            protected_symlinks
+                .iter()
+                .map(|path| format!("\t{}", root.join(path).display())),
+        );
+        lines.push(String::new());
+        elog.extend(lines.into_iter().map(|line| ("LOG", line)));
+    }
+
     Ok(UnmergeResult {
         removed,
         kept_dirs,
         kept_files,
+        elog,
     })
+}
+
+/// The entries of a replaced instance's CONTENTS that are symlinks to
+/// directories on disk while an instance left in the slot lists them as a
+/// "dir": those it installed files through. dblink._unmerge_pkgfiles keeps
+/// such a path (it is owned by the other instance) and adds it to
+/// `protected_symlinks` (vartree.py:3029-3061):
+///
+/// ```python
+/// if (is_owned and islink and file_type in ("sym", "dir")
+///         and statobj and stat.S_ISDIR(statobj.st_mode)):
+///     symlink_orphan = False
+///     for dblnk in others_in_slot:
+///         parent_contents_key = dblnk._match_contents(relative_path)
+///         ...
+///         if dblnk.getcontents()[parent_contents_key][0] == "dir":
+///             symlink_orphan = True
+/// ```
+pub fn orphaned_dir_symlinks(
+    root: impl AsRef<Path>,
+    contents: &[ContentEntry],
+    others_in_slot: &[ContentEntry],
+) -> Result<Vec<String>, UnmergeError> {
+    let root = root.as_ref();
+    let other_dirs: BTreeSet<&str> = others_in_slot
+        .iter()
+        .filter(|entry| matches!(entry, ContentEntry::Dir { .. }))
+        .map(ContentEntry::path)
+        .collect();
+    let mut orphaned = Vec::new();
+    for entry in contents {
+        if !matches!(
+            entry,
+            ContentEntry::Symlink { .. }
+                | ContentEntry::RecordedSymlink { .. }
+                | ContentEntry::Dir { .. }
+        ) || !other_dirs.contains(entry.path())
+        {
+            continue;
+        }
+        let path = safe_contents_path(root, entry.path())?;
+        let is_link = std::fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if is_link && path.is_dir() {
+            orphaned.push(entry.path().to_string());
+        }
+    }
+    Ok(orphaned)
+}
+
+/// Whether dblink._unmerge_pkgfiles keeps the symlink at `path` because it
+/// points to a directory holding something other than regular files this
+/// package owns (vartree.py:3083-3134, bug #326685):
+///
+/// ```python
+/// if islink and statobj and stat.S_ISDIR(statobj.st_mode) and obj.startswith(real_root):
+///     ...
+///     if target_dir_contents:
+///         all_owned = True
+///         for child in target_dir_contents:
+///             child = os.path.join(relative_path, child)
+///             if not self.isowner(child):
+///                 all_owned = False; break
+///             try: child_lstat = os.lstat(...)
+///             except OSError: continue
+///             if not stat.S_ISREG(child_lstat.st_mode):
+///                 all_owned = False; break
+///         if not all_owned:
+///             protected_symlinks.setdefault(...).append(relative_path)
+/// ```
+fn keeps_directory_symlink(
+    root: &Path,
+    path: &str,
+    own_paths: &BTreeSet<&str>,
+) -> Result<bool, UnmergeError> {
+    let destination = safe_contents_path(root, path)?;
+    let is_link = std::fs::symlink_metadata(&destination)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+    if !is_link || !destination.is_dir() {
+        return Ok(false);
+    }
+    let Ok(children) = std::fs::read_dir(&destination) else {
+        return Ok(false);
+    };
+    for child in children {
+        let Ok(child) = child else {
+            continue;
+        };
+        let relative = format!("{path}/{}", child.file_name().to_string_lossy());
+        if !own_paths.contains(relative.as_str()) {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(child.path()) {
+            Ok(metadata) if !metadata.file_type().is_file() => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// dblink._unmerge_protected_symlinks (vartree.py:3229-3321): keep every
+/// protected symlink when an instance left in the slot owns one of them;
+/// otherwise log the search, and when no other installed package owns
+/// them, remove them and then the parent directories they leave empty.
+fn unmerge_protected_symlinks(
+    root: &Path,
+    protected_symlinks: &mut BTreeSet<String>,
+    owned_by_others: &BTreeSet<&str>,
+    others_in_slot: &[&str],
+    removed: &mut Vec<String>,
+    elog: &mut Vec<super::collision::ElogLine>,
+) -> Result<(), UnmergeError> {
+    if protected_symlinks
+        .iter()
+        .any(|path| others_in_slot.contains(&path.as_str()))
+    {
+        return Ok(());
+    }
+    let mut msg = vec![
+        String::new(),
+        "Directory symlink(s) may need protection:".to_string(),
+        String::new(),
+    ];
+    msg.extend(
+        protected_symlinks
+            .iter()
+            .map(|path| format!("\t{}", root.join(path).display())),
+    );
+    msg.extend(
+        [
+            "",
+            "Use the UNINSTALL_IGNORE variable to exempt specific symlinks",
+            "from the following search (see the make.conf man page).",
+            "",
+            "Searching all installed packages for files installed via above symlink(s)...",
+            "",
+        ]
+        .map(str::to_string),
+    );
+    elog.extend(msg.into_iter().map(|line| ("LOG", line)));
+    if protected_symlinks
+        .iter()
+        .any(|path| owned_by_others.contains(path.as_str()))
+    {
+        return Ok(());
+    }
+    elog.extend(
+        [
+            "The above directory symlink(s) are all safe to remove. Removing them now...",
+            "",
+        ]
+        .map(|line| ("LOG", line.to_string())),
+    );
+    let mut parents = BTreeSet::new();
+    for path in std::mem::take(protected_symlinks) {
+        let mut parent = Path::new(&path).parent();
+        while let Some(dir) = parent.filter(|dir| !dir.as_os_str().is_empty()) {
+            parents.insert(dir.to_string_lossy().into_owned());
+            parent = dir.parent();
+        }
+        if remove_path(&safe_contents_path(root, &path)?, false)? {
+            removed.push(path);
+        }
+    }
+    // _unmerge_dirs pops the sorted set from its end: the deepest first.
+    for dir in parents.iter().rev() {
+        let destination = safe_contents_path(root, dir)?;
+        if is_empty_dir(&destination) && remove_path(&destination, true)? {
+            removed.push(dir.clone());
+        }
+    }
+    Ok(())
 }
 
 fn recorded_file_matches(
@@ -233,12 +485,22 @@ fn safe_contents_path(root: &Path, path: &str) -> Result<PathBuf, UnmergeError> 
 
         if components.peek().is_some() {
             match std::fs::symlink_metadata(&destination) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
+                // A package may install through a directory symlink it
+                // found in ROOT (dblink.mergeme keeps "a symlink to an
+                // existing directory", vartree.py:5755-5760), so CONTENTS
+                // lists paths below it; it must still resolve inside ROOT.
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        && !destination
+                            .canonicalize()
+                            .is_ok_and(|target| target.starts_with(root) && target.is_dir()) =>
+                {
                     return Err(unsafe_contents_path(
                         path,
                         "symlinked parent is not allowed",
                     ));
                 }
+                Ok(metadata) if metadata.file_type().is_symlink() => {}
                 Ok(metadata) if !metadata.is_dir() => {
                     return Err(unsafe_contents_path(path, "parent is not a directory"));
                 }

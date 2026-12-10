@@ -101,6 +101,7 @@ struct GoodSpawner;
 impl PhaseSpawner for GoodSpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -113,6 +114,7 @@ impl PhaseSpawner for BadCompileFails {
         let pf = env.get("PF").map(String::as_str).unwrap_or_default();
         let success = !(pf == "bad-1" && phase == Phase::SrcCompile);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: (!success).then(|| "bad compile failed".to_string()),
@@ -125,6 +127,7 @@ impl PhaseSpawner for BadPreinstFails {
         let pf = env.get("PF").map(String::as_str).unwrap_or_default();
         let success = !((pf == "bad-1" || pf == "better-1") && phase == Phase::PkgPreinst);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: (!success).then(|| "bad preinst failed".to_string()),

@@ -22,6 +22,7 @@ impl PhaseSpawner for UseRecordingFailure {
         self.use_values
             .push(environment.get("USE").cloned().unwrap_or_default());
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: false,
             message: Some("stop after observing USE".to_string()),

@@ -1036,6 +1036,12 @@ __E_DESTTREE="/usr"
 __E_INSDESTTREE=""
 __E_EXEDESTTREE=""
 __E_DOCDESTTREE=""
+# phase-helpers.sh:6-14: EAPIs 0-6 (___eapi_has_DESTTREE_INSDESTTREE) keep
+# the destination trees in the exported DESTTREE and INSDESTTREE.
+if [[ ${EAPI:-0} == [0-6] ]]; then
+	export DESTTREE=/usr
+	export INSDESTTREE=""
+fi
 : "${INSOPTIONS:=-m0644}"
 : "${EXEOPTIONS:=-m0755}"
 : "${LIBOPTIONS:=-m0644}"
@@ -1397,8 +1403,30 @@ inherit() {
 	ECLASS_DEPTH=$((ECLASS_DEPTH - 1))
 }
 
-into() { if [ "$1" = "/" ]; then __E_DESTTREE=""; else __E_DESTTREE="$1"; fi; }
-insinto() { if [ "$1" = "/" ]; then __E_INSDESTTREE=""; else __E_INSDESTTREE="$1"; fi; }
+# phase-helpers.sh:39-85: in EAPIs 0-6 into and insinto set DESTTREE and
+# INSDESTTREE too.
+into() {
+	if [ "$1" = "/" ]; then __E_DESTTREE=""; else __E_DESTTREE="$1"; fi
+	if [[ ${EAPI:-0} == [0-6] ]]; then export DESTTREE=${__E_DESTTREE}; fi
+}
+insinto() {
+	if [ "$1" = "/" ]; then __E_INSDESTTREE=""; else __E_INSDESTTREE="$1"; fi
+	if [[ ${EAPI:-0} == [0-6] ]]; then export INSDESTTREE=${__E_INSDESTTREE}; fi
+}
+# ebuild-helpers/dobin, dosbin, dolib, domo (:16-22) and doins (:21-27): in
+# EAPIs 0-6 the tree is DESTTREE or INSDESTTREE ("backwards
+# compatibility"), later ones die when the ebuild set either. The helpers
+# are programs, so they see the variable only when it is exported. The
+# callers hold their own local copy of the __E_ variable.
+__diverge_compat_tree() {
+	local var=$1 value=
+	[[ ${!var@a} == *x* ]] && value=${!var}
+	if [[ ${EAPI:-0} == [0-6] ]]; then
+		printf -v "__E_${var}" '%s' "${value}"
+	elif [[ -n ${value} ]]; then
+		die "${FUNCNAME[1]}: \${${var}} has been banned for EAPI '${EAPI}'; use 'into' instead"
+	fi
+}
 exeinto() { if [ "$1" = "/" ]; then __E_EXEDESTTREE=""; else __E_EXEDESTTREE="$1"; fi; }
 docinto() { if [ "$1" = "/" ]; then __E_DOCDESTTREE=""; else __E_DOCDESTTREE="/${1#/}"; fi; }
 
@@ -1406,11 +1434,12 @@ dodir() { mkdir -p $DIROPTIONS "${__DIVERGE_ED}/${1#/}" || die "dodir $1"; while
 # Portage bin/ebuild-helpers/keepdir: the marker is .keep_<category>_<PN>-<SLOT>.
 keepdir() { local d; for d in "$@"; do dodir "$d"; : >> "${__DIVERGE_ED}/${d#/}/.keep_${CATEGORY}_${PN}-${SLOT%/*}" || die "keepdir $d"; done; }
 
-dobin() { local f; dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
-dosbin() { local f; dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
+dobin() { local f __E_DESTTREE=${__E_DESTTREE}; __diverge_compat_tree DESTTREE; dodir "${__E_DESTTREE}/bin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/bin/" || die "dobin $f"; done; }
+dosbin() { local f __E_DESTTREE=${__E_DESTTREE}; __diverge_compat_tree DESTTREE; dodir "${__E_DESTTREE}/sbin"; for f in "$@"; do install -m0755 "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/sbin/" || die "dosbin $f"; done; }
 doexe() { local f; dodir "${__E_EXEDESTTREE}"; for f in "$@"; do install $EXEOPTIONS "$f" "${__DIVERGE_ED}/${__E_EXEDESTTREE#/}/" || die "doexe $f"; done; }
 doins() {
-	local recur= f
+	local recur= f __E_INSDESTTREE=${__E_INSDESTTREE}
+	__diverge_compat_tree INSDESTTREE
 	if [ "$1" = "-r" ]; then recur=1; shift; fi
 	dodir "${__E_INSDESTTREE}"
 	for f in "$@"; do
@@ -1421,7 +1450,7 @@ doins() {
 		fi
 	done
 }
-dolib() { local f; dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
+dolib() { local f __E_DESTTREE=${__E_DESTTREE}; __diverge_compat_tree DESTTREE; dodir "${__E_DESTTREE}/lib"; for f in "$@"; do install $LIBOPTIONS "$f" "${__DIVERGE_ED}/${__E_DESTTREE#/}/lib/" || die "dolib $f"; done; }
 dolib_so() { dolib "$@"; }
 dolib_a() { dolib "$@"; }
 # Portage bin/ebuild-helpers/dosym; -r (EAPI 8) makes the target relative.
@@ -1549,6 +1578,8 @@ __diverge_fixed_doins() {
 	(( $# >= 1 )) || die "${FUNCNAME[1]}: at least one argument needed"
 	(
 		__E_INSDESTTREE=${tree}
+		# doconfd, doenvd, doheader (:12-15): EAPIs 0-6 export INSDESTTREE.
+		if [[ ${EAPI:-0} == [0-6] ]]; then export INSDESTTREE=${tree}; fi
 		if (( ${EAPI:-0} >= 8 )); then INSOPTIONS=-m0644; DIROPTIONS=; fi
 		doins "$@"
 	)
@@ -1575,8 +1606,12 @@ doinfo() {
 domo() {
 	(( ${EAPI:-0} <= 8 )) || die "'domo' has been banned for EAPI '${EAPI}'"
 	(( $# >= 1 )) || die "domo: at least one argument needed"
-	local tree=${__E_DESTTREE:-/usr} x dir ret=0
-	(( ${EAPI:-0} >= 7 )) || tree=/usr
+	local __E_DESTTREE=${__E_DESTTREE} x dir ret=0
+	__diverge_compat_tree DESTTREE
+	# ebuild-helpers/domo:30-33: from EAPI 7 on (no
+	# ___eapi_domo_respects_into, eapi.sh:63) the tree is always /usr.
+	local tree=${__E_DESTTREE}
+	[[ ${EAPI:-0} == [0-6] ]] || tree=/usr
 	for x in "$@"; do
 		if [[ -e ${x} ]]; then
 			dir="${__DIVERGE_ED}/${tree#/}/share/locale/$(basename "${x%.*}")/LC_MESSAGES"
@@ -3506,6 +3541,7 @@ impl EbuildSpawner {
         match prepare_fd_pipes(fd_pipes) {
             Ok(fd_pipes) => self.run_phase_inner(phase, env, fd_pipes),
             Err(error) => PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(error),
@@ -4879,6 +4915,7 @@ impl EbuildSpawner {
         let eapi = env.get("EAPI").map(String::as_str).unwrap_or("0");
         if eapi_number(eapi).is_none() {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(format!("unsupported EAPI {eapi}")),
@@ -4886,6 +4923,7 @@ impl EbuildSpawner {
         }
         if !phase.available_in(eapi) {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(format!("phase {func} is not available in EAPI {eapi}")),
@@ -4894,11 +4932,13 @@ impl EbuildSpawner {
         if phase == Phase::Clean {
             return match Self::clean_phase(env) {
                 Ok(()) => PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: true,
                     message: None,
                 },
                 Err(error) => PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -4909,6 +4949,7 @@ impl EbuildSpawner {
             Ok(execution) => execution,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -4921,6 +4962,7 @@ impl EbuildSpawner {
                 != Some(std::ffi::OsStr::new("1"))
         {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(
@@ -4931,6 +4973,7 @@ impl EbuildSpawner {
         }
         let Some(ebuild) = Self::ebuild_path(env) else {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some("no EBUILD in phase environment".to_string()),
@@ -4938,6 +4981,7 @@ impl EbuildSpawner {
         };
         if !ebuild.is_file() {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(format!(
@@ -4952,6 +4996,7 @@ impl EbuildSpawner {
             Ok(build_dir) => build_dir,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -4965,6 +5010,7 @@ impl EbuildSpawner {
         ) && let Err(error) = self.write_setup_header(&phase_env, phase == Phase::PkgSetup)
         {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(error),
@@ -4974,6 +5020,7 @@ impl EbuildSpawner {
             Ok(path) => path,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -4988,6 +5035,7 @@ impl EbuildSpawner {
             Ok(path) => path,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -5002,6 +5050,7 @@ impl EbuildSpawner {
             Ok(path) => path,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -5017,6 +5066,7 @@ impl EbuildSpawner {
                 Ok(fakeroot) => Some(fakeroot),
                 Err(error) => {
                     return PhaseOutcome {
+                        exit_code: None,
                         phase,
                         success: false,
                         message: Some(error),
@@ -5030,6 +5080,7 @@ impl EbuildSpawner {
             Ok(bash) => bash,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -5038,6 +5089,7 @@ impl EbuildSpawner {
         };
         if let Err(error) = self.prepare_saved_environment(phase, &phase_env, &ebuild) {
             return PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(error),
@@ -5053,6 +5105,7 @@ impl EbuildSpawner {
                 Ok(proxy) => {
                     if let Err(error) = grant_proxy_access(&proxy, execution.privilege) {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(format!(
@@ -5062,6 +5115,7 @@ impl EbuildSpawner {
                     }
                     let Some(socket_path) = proxy.socket_path().to_str() else {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(format!(
@@ -5076,6 +5130,7 @@ impl EbuildSpawner {
                 }
                 Err(error) => {
                     return PhaseOutcome {
+                        exit_code: None,
                         phase,
                         success: false,
                         message: Some(format!(
@@ -5471,6 +5526,7 @@ __diverge_record_exit
             Ok(driver) => driver,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(error),
@@ -5491,6 +5547,7 @@ __diverge_record_exit
                     Ok(command) => command,
                     Err(error) => {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(error),
@@ -5521,6 +5578,7 @@ __diverge_record_exit
         match std::fs::symlink_metadata(&capture_path) {
             Ok(metadata) if metadata.is_dir() => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(format!(
@@ -5532,6 +5590,7 @@ __diverge_record_exit
             Ok(_) => {
                 if let Err(error) = std::fs::remove_file(&capture_path) {
                     return PhaseOutcome {
+                        exit_code: None,
                         phase,
                         success: false,
                         message: Some(format!("could not reset phase output: {error}")),
@@ -5541,6 +5600,7 @@ __diverge_record_exit
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(format!("could not inspect phase output: {error}")),
@@ -5556,6 +5616,7 @@ __diverge_record_exit
             Ok(file) => file,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(format!("could not create phase output: {error}")),
@@ -5566,6 +5627,7 @@ __diverge_record_exit
             Ok(file) => file,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(format!("could not duplicate phase output: {error}")),
@@ -5576,6 +5638,7 @@ __diverge_record_exit
             Ok(file) => file,
             Err(error) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(format!("could not duplicate phase output: {error}")),
@@ -5598,6 +5661,7 @@ __diverge_record_exit
         }) {
             Some(Err(error)) => {
                 return PhaseOutcome {
+                    exit_code: None,
                     phase,
                     success: false,
                     message: Some(format!("could not start the ebuild query FIFOs: {error}")),
@@ -5641,6 +5705,7 @@ __diverge_record_exit
                         Ok(logs) => logs,
                         Err(error) => {
                             return PhaseOutcome {
+                                exit_code: None,
                                 phase,
                                 success: false,
                                 message: Some(format!("phase {func} log error: {error}")),
@@ -5652,6 +5717,7 @@ __diverge_record_exit
                 if out.status.success() && completed {
                     if let Err(error) = self.save_phase_environment(&phase_env) {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(error),
@@ -5659,6 +5725,7 @@ __diverge_record_exit
                     }
                     if let Err(error) = Self::mark_phase_complete(phase, &phase_env) {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(error),
@@ -5668,12 +5735,14 @@ __diverge_record_exit
                         Self::remove_control_file(&death_hook_file, "ebuild death-hook file")
                     {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(error),
                         };
                     }
                     return PhaseOutcome {
+                        exit_code: None,
                         phase,
                         success: true,
                         message: None,
@@ -5685,6 +5754,7 @@ __diverge_record_exit
                 {
                     if let Err(error) = Self::mark_tested(&phase_env) {
                         return PhaseOutcome {
+                            exit_code: None,
                             phase,
                             success: false,
                             message: Some(error),
@@ -5697,6 +5767,7 @@ __diverge_record_exit
                     let _ = self.append_build_log(&phase_env, &build_log, &message);
                     let _ = Self::remove_control_file(&death_hook_file, "ebuild death-hook file");
                     return PhaseOutcome {
+                        exit_code: None,
                         phase,
                         success: true,
                         message: Some(message),
@@ -5743,12 +5814,14 @@ __diverge_record_exit
                     summary.push_str(&format!(" fail-clean error: {error}"));
                 }
                 PhaseOutcome {
+                    exit_code: out.status.code(),
                     phase,
                     success: false,
                     message: Some(summary),
                 }
             }
             Err(err) => PhaseOutcome {
+                exit_code: None,
                 phase,
                 success: false,
                 message: Some(format!("failed to spawn bash for {func}: {err}")),

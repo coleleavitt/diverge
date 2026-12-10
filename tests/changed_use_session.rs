@@ -18,6 +18,7 @@ struct OkSpawner;
 impl PhaseSpawner for OkSpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

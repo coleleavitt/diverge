@@ -114,6 +114,10 @@ pub struct MergeResult {
     pub contents: Vec<ContentEntry>,
     /// Updated Portage config-memory mapping (`root-relative path -> incoming MD5`).
     pub config_memory: BTreeMap<String, String>,
+    /// Each non-directory that blocked the installation of a directory and
+    /// was renamed out of its way (dblink.mergeme, vartree.py:5761-5785):
+    /// (the path, its backup name), in merge order.
+    pub blocked_directories: Vec<(PathBuf, PathBuf)>,
 }
 
 impl MergeResult {
@@ -161,6 +165,7 @@ enum Undo {
 struct MergeJournal {
     undo: Vec<Undo>,
     cleanup: Vec<PathBuf>,
+    visible_backups: Vec<(PathBuf, PathBuf)>,
     next_path: u64,
 }
 
@@ -222,6 +227,8 @@ impl MergeJournal {
             destination: destination.to_path_buf(),
             backup: backup.to_path_buf(),
         });
+        self.visible_backups
+            .push((destination.to_path_buf(), backup.to_path_buf()));
         Ok(())
     }
 
@@ -568,6 +575,11 @@ impl<'a> MergeTransaction<'a> {
             let destination = self.root.join(&rel);
             if kind.is_dir() {
                 match std::fs::symlink_metadata(&destination) {
+                    // _collision_protect checks only the image's files and
+                    // symlinks (vartree.py:3986-3988); lstat of a file below a
+                    // directory symlink succeeds, so the symlink itself is
+                    // no collision.
+                    Ok(metadata) if metadata.file_type().is_symlink() && destination.is_dir() => {}
                     Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
                         self.check_existing_collision(&rel)?;
                         continue;
@@ -660,6 +672,7 @@ impl<'a> MergeTransaction<'a> {
             Ok(MergeResult {
                 contents,
                 config_memory,
+                blocked_directories: journal.visible_backups.clone(),
             })
         })();
 
@@ -722,14 +735,15 @@ impl<'a> MergeTransaction<'a> {
         journal: &mut MergeJournal,
     ) -> Result<(), MergeError> {
         let dest = self.root.join(rel);
+        // dblink.mergeme (vartree.py:5755-5760): "a symlink to an existing
+        // directory will work for us; keep it", the package merges through
+        // it. Any other non-directory is renamed out of the way.
         let dest_existed = match std::fs::symlink_metadata(&dest) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(MergeError::Io(format!(
-                    "{} is a symlink in merge root",
-                    dest.display()
-                )));
+            Ok(metadata) if metadata.file_type().is_symlink() && dest.is_dir() => {
+                directory_symlink_in_root(&self.root, &dest)?;
+                true
             }
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
+            Ok(metadata) if metadata.is_dir() => true,
             Ok(_) => {
                 let backup = new_backup_path(&dest)?;
                 journal.move_to_visible_backup(&dest, &backup)?;
@@ -1287,10 +1301,7 @@ fn ensure_dir(root: &Path, dir: &Path, journal: &mut MergeJournal) -> Result<(),
         )));
     }
     match std::fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(MergeError::Io(format!(
-            "{} is a symlink in merge root",
-            dir.display()
-        ))),
+        Ok(metadata) if metadata.file_type().is_symlink() => directory_symlink_in_root(root, dir),
         Ok(metadata) if metadata.is_dir() => ensure_under_root(root, dir),
         Ok(_) => Err(MergeError::Io(format!(
             "{} exists and is not a directory",
@@ -1316,6 +1327,21 @@ fn ensure_dir(root: &Path, dir: &Path, journal: &mut MergeJournal) -> Result<(),
             ensure_under_root(root, dir)
         }
         Err(e) => Err(MergeError::Io(format!("{}: {e}", dir.display()))),
+    }
+}
+
+/// A directory symlink in ROOT that a merge writes through, as dblink.mergeme
+/// does for "a symlink to an existing directory" (vartree.py:5755-5760).
+/// mergeme follows it wherever it points; diverge refuses one that does
+/// not resolve to a directory inside ROOT, so no merge escapes it.
+fn directory_symlink_in_root(root: &Path, link: &Path) -> Result<(), MergeError> {
+    if link.is_dir() && ensure_under_root(root, link).is_ok() {
+        Ok(())
+    } else {
+        Err(MergeError::Io(format!(
+            "{} is a symlink in merge root that does not resolve to a directory inside it",
+            link.display()
+        )))
     }
 }
 
