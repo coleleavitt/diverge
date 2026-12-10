@@ -315,12 +315,11 @@ pub struct EmergeOptions {
     pub autounmask_keep_keywords: YesNo,
     pub autounmask_keep_masks: YesNo,
     pub autounmask_write: YesNo,
-    /// Internal state, not a command-line option: set by the merge action once
-    /// `--autounmask-continue` has written the keyword changes, so the
-    /// resolution that follows sees them (actions.py action_build re-runs the
-    /// depgraph with the changed config). backtrack_depgraph itself never
-    /// applies autounmask changes.
-    pub autounmask_continue_applied: bool,
+    /// Internal state, not a command-line option: the depgraph's
+    /// `_displayed_autounmask` (depgraph.py:10787-10790). Set once
+    /// --autounmask-continue's `_display_autounmask(autounmask_continue=True)`
+    /// ran in _resolve (:5809-5818), so display_problems shows nothing more.
+    pub autounmask_displayed: bool,
     pub getbinpkg: YesNo,
     pub getbinpkgonly: YesNo,
     pub usepkg_value: YesNo,

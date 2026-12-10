@@ -29,6 +29,7 @@ pub mod runtime;
 pub mod runtime_baseline;
 mod search;
 pub mod session;
+mod session_autounmask_write;
 mod session_binpkg;
 mod session_binpkg_archive;
 mod session_build_info;

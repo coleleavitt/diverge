@@ -178,6 +178,15 @@ fn read_optional_recursive_inner(
     entries.sort_by_key(|entry| entry.file_name());
     let mut combined = String::new();
     for entry in entries {
+        // _recursive_file_list (util/__init__.py:648-665): a directory named
+        // in VCS_DIRS, and any dot file or `~` backup, is skipped.
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !crate::util::recursive_basename_filter(&name)
+            || (crate::util::VCS_DIRS.contains(&name.as_ref()) && entry.path().is_dir())
+        {
+            continue;
+        }
         if let Some(text) = read_optional_recursive_inner(&entry.path(), visited)? {
             combined.push_str(&text);
             if !text.ends_with('\n') {
