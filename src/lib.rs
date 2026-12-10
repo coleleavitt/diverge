@@ -138,6 +138,7 @@ where
 
 /// [`run`] for the collected arguments, inside one emerge run.
 fn run_argv(argv: Vec<String>) -> Result<i32, RunError> {
+    search::set_locale_from_environment();
     // emerge_main's first, silent parse_opts pass: only the options that
     // locate the config matter here. The search-term and target checks belong
     // to run_action/action_search, after the second pass below.

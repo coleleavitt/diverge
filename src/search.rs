@@ -143,13 +143,26 @@ fn group_digits(digits: &str, thousands_sep: &str, grouping: &[u8]) -> String {
     groups.join(thousands_sep)
 }
 
-/// The environment's LC_NUMERIC thousands separator and grouping
-/// (`localeconv()` after `setlocale(LC_NUMERIC, "")`), read once; the
-/// process's own locale is put back to "C" afterwards.
+/// The LC_NUMERIC thousands separator and grouping in effect: the
+/// environment's once [`set_locale_from_environment`] ran, as emerge_main
+/// sets it, else the C locale's (no grouping), which is what Python uses
+/// until a program calls setlocale.
 fn numeric_locale() -> (&'static str, &'static [u8]) {
-    static NUMERIC: std::sync::OnceLock<(String, Vec<u8>)> = std::sync::OnceLock::new();
-    let (sep, grouping) = NUMERIC.get_or_init(read_numeric_locale);
-    (sep, grouping)
+    NUMERIC_LOCALE
+        .get()
+        .map_or(("", &[][..]), |(sep, grouping)| {
+            (sep.as_str(), grouping.as_slice())
+        })
+}
+
+static NUMERIC_LOCALE: std::sync::OnceLock<(String, Vec<u8>)> = std::sync::OnceLock::new();
+
+/// emerge_main's `locale.setlocale(locale.LC_ALL, "")` (_emerge/main.py:
+/// 1247-1251), for what diverge formats by locale: the environment's
+/// LC_NUMERIC thousands separator and grouping (`localeconv()`), read once;
+/// the process's own C library locale is put back to "C" afterwards.
+pub(crate) fn set_locale_from_environment() {
+    NUMERIC_LOCALE.get_or_init(read_numeric_locale);
 }
 
 #[cfg(unix)]
