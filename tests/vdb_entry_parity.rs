@@ -228,6 +228,7 @@ impl PhaseSpawner for BuildSpawner {
                 .unwrap_or_default()
         ));
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,

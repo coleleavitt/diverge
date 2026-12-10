@@ -24,6 +24,7 @@ impl PhaseSpawner for FakeSpawner {
         self.ran.push((pf.clone(), phase));
         let success = !self.fail.iter().any(|(p, ph)| *p == pf && *ph == phase);
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: if success {

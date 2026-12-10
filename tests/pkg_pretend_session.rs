@@ -60,6 +60,7 @@ impl PhaseSpawner for Recorder {
         }
         self.runs.push((pf, phase));
         PhaseOutcome {
+            exit_code: None,
             phase,
             success,
             message: (!success).then(|| "pretend failed".to_string()),

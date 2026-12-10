@@ -246,6 +246,7 @@ impl Session {
                 .collect()
         };
         let mut cleanlist: Vec<String> = Vec::new();
+        let mut elog = Vec::new();
         for cpv in &candidates {
             if !graph.required.contains(cpv) {
                 if !cleanlist.contains(cpv) {
@@ -321,7 +322,7 @@ impl Session {
                         index + 1
                     ));
                     if let Err(error) =
-                        self.unmerge_action_with_deselect(&[format!("={cpv}")], false)
+                        self.unmerge_action_with_deselect(&[format!("={cpv}")], false, &mut elog)
                     {
                         err.push_str(&format!("!!! {error}\n"));
                         return (out, err, 1);
@@ -329,7 +330,11 @@ impl Session {
                 }
             }
         }
+        // post_emerge flushes mod_echo (_flush_elog_mod_echo) after the
+        // action's own report.
+        let elog = crate::session::render_elog_summary(&elog);
         if prune || (cleanlist.is_empty() && quiet) {
+            out.push_str(&elog);
             return (out, err, 0);
         }
         // action_depclean counts vardb.cpv_all() after the unmerge.
@@ -349,6 +354,7 @@ impl Session {
             out.push_str(&format!("Number to remove:     {}\n", cleanlist.len()));
         } else {
             out.push_str(&format!("Number removed:       {}\n", cleanlist.len()));
+            out.push_str(&elog);
             out.push_str(&self.post_emerge_report(request, !cleanlist.is_empty()));
         }
         (out, err, 0)

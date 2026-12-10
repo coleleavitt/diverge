@@ -325,6 +325,7 @@ impl PhaseSpawner for SuccessfulSpawner {
         _env: &std::collections::BTreeMap<String, String>,
     ) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: true,
             message: None,
@@ -392,6 +393,7 @@ impl PhaseSpawner for InstalledDependencySpawner {
             && env.get("CATEGORY").map(String::as_str) == Some("app-misc")
             && !self.root.join("var/db/pkg/dev-build/tool-1").is_dir();
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: !target_needs_dependency,
             message: target_needs_dependency.then(|| "build dependency is not installed".into()),

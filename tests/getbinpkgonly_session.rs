@@ -14,6 +14,7 @@ struct BinaryOnlySpawner;
 impl PhaseSpawner for BinaryOnlySpawner {
     fn run_phase(&mut self, phase: Phase, _env: &BTreeMap<String, String>) -> PhaseOutcome {
         PhaseOutcome {
+            exit_code: None,
             phase,
             success: matches!(phase, Phase::PkgPreinst | Phase::PkgPostinst),
             message: Some("source build must not run".to_string()),
