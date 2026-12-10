@@ -595,6 +595,10 @@ struct SessionResolveOutcome {
     /// The dep chain of each USE-changed package in this run's graph
     /// (`ResolvePlanOutcome::use_change_chains`).
     use_change_chains: BTreeMap<String, crate::depgraph::MissingChain>,
+    /// The dep chain of each package in this run's graph with a keyword,
+    /// package.mask or license change
+    /// (`ResolvePlanOutcome::unmask_change_chains`).
+    unmask_change_chains: BTreeMap<String, crate::depgraph::MissingChain>,
     /// The tasks and unsolvable blockers of a run that failed on blockers
     /// (`ResolvePlanOutcome::blocked`).
     blocked: Option<crate::depgraph::BlockedSerialization>,
@@ -782,9 +786,10 @@ struct NodeConfig {
 }
 
 /// A `_BacktrackNode`: its parameter's runtime_pkg_mask, its `mask_steps`
-/// and the USE, keyword and package.mask changes and config
+/// and the USE, keyword, package.mask and license changes and config
 /// `_feedback_config` carried into it (`needed_use_config_changes`,
-/// `needed_unstable_keywords`, `needed_p_mask_changes`).
+/// `needed_unstable_keywords`, `needed_p_mask_changes`,
+/// `needed_license_changes`).
 #[derive(Debug, Clone)]
 struct BacktrackNode {
     masks: Vec<BacktrackMask>,
@@ -792,6 +797,7 @@ struct BacktrackNode {
     use_changes: crate::depgraph::UseChanges,
     unstable_keywords: Vec<String>,
     p_mask_changes: Vec<String>,
+    license_changes: Vec<crate::depgraph::LicenseChange>,
     config: NodeConfig,
 }
 
@@ -853,6 +859,11 @@ impl BacktrackNode {
         self.use_changes == other.use_changes
             && same_set(&self.unstable_keywords, &other.unstable_keywords)
             && same_set(&self.p_mask_changes, &other.p_mask_changes)
+            && self.license_changes.len() == other.license_changes.len()
+            && self
+                .license_changes
+                .iter()
+                .all(|change| other.license_changes.contains(change))
             && self.config == other.config
             && self.masks.len() == other.masks.len()
             && self.masks.iter().all(|mask| {
@@ -1426,6 +1437,7 @@ impl Session {
             .with_autounmask(autounmask.autounmask)
             .with_autounmask_keep_keywords(autounmask.keep_keywords)
             .with_autounmask_keep_masks(autounmask.keep_masks)
+            .with_autounmask_keep_license(autounmask.keep_license)
             .with_autounmask_backtrack(request.options.autounmask_backtrack.is_yes())
             // _autounmask_levels yields the USE level only when
             // `_autounmask is True` and `not autounmask_keep_use`
@@ -2023,6 +2035,7 @@ impl Session {
                         error: Some(ResolveFailure::InvalidPolicy(error)),
                         unstable_keywords: Vec::new(),
                         p_mask_changes: Vec::new(),
+                        license_changes: Vec::new(),
                         force_reinstall: BTreeSet::new(),
                         forced_rebuilds: Vec::new(),
                     },
@@ -2055,6 +2068,7 @@ impl Session {
                     conflict_graph: None,
                     graph_packages: Vec::new(),
                     use_change_chains: BTreeMap::new(),
+                    unmask_change_chains: BTreeMap::new(),
                     blocked: None,
                     circular_report: None,
                     unsatisfied_for_display: Vec::new(),
@@ -2084,6 +2098,7 @@ impl Session {
                         error: Some(error),
                         unstable_keywords: Vec::new(),
                         p_mask_changes: Vec::new(),
+                        license_changes: Vec::new(),
                         force_reinstall: BTreeSet::new(),
                         forced_rebuilds: Vec::new(),
                     },
@@ -2116,6 +2131,7 @@ impl Session {
                     conflict_graph: None,
                     graph_packages: Vec::new(),
                     use_change_chains: BTreeMap::new(),
+                    unmask_change_chains: BTreeMap::new(),
                     blocked: None,
                     circular_report: None,
                     unsatisfied_for_display: Vec::new(),
@@ -2257,6 +2273,7 @@ impl Session {
         let conflict_graph = resolved.conflict_graph.clone();
         let graph_packages = resolved.graph_packages.clone();
         let use_change_chains = resolved.use_change_chains.clone();
+        let unmask_change_chains = resolved.unmask_change_chains.clone();
         let blocked = resolved.blocked.clone();
         let circular_report = resolved.circular_report.clone();
         let missing_parent = resolved.missing_parent;
@@ -2403,6 +2420,7 @@ impl Session {
             conflict_graph,
             graph_packages,
             use_change_chains,
+            unmask_change_chains,
             blocked,
             circular_report,
         }
@@ -2454,6 +2472,7 @@ impl Session {
                 use_changes: crate::depgraph::UseChanges::new(),
                 unstable_keywords: Vec::new(),
                 p_mask_changes: Vec::new(),
+                license_changes: Vec::new(),
                 config: NodeConfig::default(),
             },
             max_depth,
@@ -2468,6 +2487,7 @@ impl Session {
             use_changes: first_use_changes.clone(),
             unstable_keywords: first_outcome.unstable_keywords.clone(),
             p_mask_changes: first_outcome.p_mask_changes.clone(),
+            license_changes: first_outcome.license_changes.clone(),
             config: first_config.config,
         };
         let mut backtracked = first_config.steps;
@@ -2526,6 +2546,18 @@ impl Session {
                     }
                 }
             }
+            // `_needed_license_changes.setdefault(pkg, set()).update(...)`
+            // (depgraph.py:7685-7687).
+            for recorded in &rerun.outcome.license_changes {
+                match current
+                    .license_changes
+                    .iter_mut()
+                    .find(|carried| carried.cpv == recorded.cpv)
+                {
+                    Some(carried) => carried.licenses.extend(recorded.licenses.iter().cloned()),
+                    None => current.license_changes.push(recorded.clone()),
+                }
+            }
             // _backtrack_depgraph: `if success or mydepgraph.need_config_change():
             // break`. A rerun that recorded an autounmask change is the
             // result as it is; get_best_run never replaces it.
@@ -2538,6 +2570,7 @@ impl Session {
                 rerun.use_changes_recorded = current.use_changes;
                 rerun.outcome.unstable_keywords = current.unstable_keywords;
                 rerun.outcome.p_mask_changes = current.p_mask_changes;
+                rerun.outcome.license_changes = current.license_changes;
                 return (backtracked, Some(rerun));
             }
             // The rerun's own config restarts (circular_dependency,
@@ -4712,6 +4745,11 @@ impl Session {
             // display_problems after _show_slot_collision_notice: the
             // `_masked_installed` report (depgraph.py:11414-11433).
             render_masked_installed(&mut stderr, self, &resolved.masked_installed);
+        } else {
+            // The relaxed run that needs_config_change stopped: its
+            // _display_autounmask (:11296) comes before the missing
+            // arguments render_plan_streams wrote (:11332-11346).
+            stderr.insert_str(0, &self.display_unmask_changes(request, &resolved));
         }
         render_abi_rebuild_info(
             &mut stdout,
@@ -4721,6 +4759,35 @@ impl Session {
         );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
+    }
+
+    /// `_display_autounmask` (display_problems, depgraph.py:11296) for the
+    /// keyword, package.mask and license changes of a run that has no USE
+    /// change; empty when no package of the graph needs one.
+    fn display_unmask_changes(
+        &self,
+        request: &EmergeRequest,
+        resolved: &SessionResolveOutcome,
+    ) -> String {
+        if !resolved.outcome.needs_autounmask() {
+            return String::new();
+        }
+        let params = self.resolve_params(request);
+        let available = self.resolver_available(request);
+        let installed = self.resolver_installed(request);
+        let resolver = Resolver::new(&available, &installed, params.clone());
+        let arguments = AtomArguments::new(self, request);
+        let sections = unmask_change_sections(
+            request,
+            self,
+            &resolver,
+            &available,
+            &params,
+            &arguments,
+            &resolved.outcome,
+            &resolved.unmask_change_chains,
+        );
+        sections.before_use + &sections.license + &sections.notes
     }
 
     /// `depgraph._display_problems` for a run that resolved, in its order:
@@ -4753,6 +4820,7 @@ impl Session {
             &resolved.ignored_binaries,
             &resolved.plan,
         );
+        stderr.push_str(&self.display_unmask_changes(request, resolved));
         render_argument_problems(&mut stderr, request, &resolved.argument_problems);
         render_masked_installed(&mut stderr, self, &resolved.masked_installed);
         render_unsatisfied_set_members(
@@ -7596,33 +7664,41 @@ impl Session {
         if !outcome.needs_autounmask() {
             return Ok(None);
         }
-        let keywords: Vec<String> = outcome.graph_unstable_keywords().cloned().collect();
-        let path = self.write_autounmask_keywords(&keywords)?;
+        let paths = self.write_autounmask_changes(request, &outcome)?;
         if request.options.autounmask_continue.is_yes() {
             request.options.autounmask_continue_applied = true;
             return Ok(None);
         }
         let mut output = render_plan(request, &outcome, self);
-        output.push_str(&format!(
-            ">>> Autounmask changes written to {}.\n",
-            path.display()
-        ));
+        for path in paths {
+            output.push_str(&format!(
+                ">>> Autounmask changes written to {}.\n",
+                path.display()
+            ));
+        }
         Ok(Some(output))
     }
 
     fn autounmask_only_action(&self, request: &EmergeRequest) -> String {
-        let outcome = self.autounmask_probe(request);
+        let (resolved, _, _) = self.resolve_with_autounmask_use(request);
+        let outcome = resolved.outcome.clone();
         let mut output = render_plan(request, &outcome, self);
+        // `if "--autounmask-only" in myopts: mydepgraph.display_problems()`
+        // (actions.py:337-338), whose _display_autounmask lists the changes.
+        output.push_str(&self.display_unmask_changes(request, &resolved));
         if !request.options.pretend
             && request.options.autounmask_write.is_yes()
             && outcome.needs_autounmask()
         {
-            let keywords: Vec<String> = outcome.graph_unstable_keywords().cloned().collect();
-            match self.write_autounmask_keywords(&keywords) {
-                Ok(path) => output.push_str(&format!(
-                    ">>> Autounmask changes written to {}.\n",
-                    path.display()
-                )),
+            match self.write_autounmask_changes(request, &outcome) {
+                Ok(paths) => {
+                    for path in paths {
+                        output.push_str(&format!(
+                            ">>> Autounmask changes written to {}.\n",
+                            path.display()
+                        ));
+                    }
+                }
                 Err(error) => return format!("!!! {error}\n"),
             }
         }
@@ -7638,14 +7714,68 @@ impl Session {
         self.resolve(request)
     }
 
-    fn write_autounmask_keywords(&self, cpvs: &[String]) -> Result<PathBuf, SessionError> {
+    /// `_display_autounmask`'s writes (depgraph.py:11192-11226) of the
+    /// keyword, package.mask and license changes of packages in the graph,
+    /// each kind to its file (`package.accept_keywords`, `package.unmask`,
+    /// `package.license`, :11060-11084), skipping a line the file already
+    /// holds. Returns the files written.
+    fn write_autounmask_changes(
+        &self,
+        request: &EmergeRequest,
+        outcome: &ResolveOutcome,
+    ) -> Result<Vec<PathBuf>, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
                 "refusing to write autounmask changes for ROOT=/ (set DIVERGE_ALLOW_ROOT to override)"
                     .to_string(),
             ));
         }
-        let base = self.config_root.join("etc/portage/package.accept_keywords");
+        let in_graph = |cpv: &String| outcome.mergelist.contains(cpv);
+        let keywords: Vec<String> = outcome
+            .graph_unstable_keywords()
+            .map(|cpv| format!("={cpv} ~{}", self.arch()))
+            .collect();
+        let unmasks: Vec<String> = outcome
+            .p_mask_changes
+            .iter()
+            .filter(|cpv| in_graph(cpv))
+            .map(|cpv| format!("={cpv}"))
+            .collect();
+        let available = self.resolver_available(request);
+        let installed = self.resolver_installed(request);
+        let resolver = Resolver::new(&available, &installed, self.resolve_params(request));
+        let licenses: Vec<String> = outcome
+            .license_changes
+            .iter()
+            .filter(|change| in_graph(&change.cpv))
+            .map(|change| {
+                let licenses: Vec<&str> = change.licenses.iter().map(String::as_str).collect();
+                format!(
+                    "{} {}",
+                    latest_atom(self, &resolver, &change.cpv, false),
+                    licenses.join(" ")
+                )
+            })
+            .collect();
+        let mut written = Vec::new();
+        for (file, lines) in [
+            ("package.accept_keywords", keywords),
+            ("package.unmask", unmasks),
+            ("package.license", licenses),
+        ] {
+            if !lines.is_empty() {
+                written.push(self.write_autounmask_lines(file, &lines)?);
+            }
+        }
+        Ok(written)
+    }
+
+    fn write_autounmask_lines(
+        &self,
+        file: &str,
+        lines: &[String],
+    ) -> Result<PathBuf, SessionError> {
+        let base = self.config_root.join("etc/portage").join(file);
         let path = if base.is_dir() {
             base.join("zz-diverge-autounmask")
         } else {
@@ -7655,10 +7785,9 @@ impl Session {
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }
-        for cpv in cpvs {
-            let line = format!("={cpv} ~{}", self.arch());
+        for line in lines {
             if !content.lines().any(|existing| existing.trim() == line) {
-                content.push_str(&line);
+                content.push_str(line);
                 content.push('\n');
             }
         }
@@ -9688,6 +9817,7 @@ impl Session {
                     error: None,
                     unstable_keywords: Vec::new(),
                     p_mask_changes: Vec::new(),
+                    license_changes: Vec::new(),
                     force_reinstall: BTreeSet::new(),
                     forced_rebuilds: Vec::new(),
                 },
@@ -9737,6 +9867,7 @@ impl Session {
                     error: None,
                     unstable_keywords: outcome.unstable_keywords,
                     p_mask_changes: outcome.p_mask_changes,
+                    license_changes: outcome.license_changes,
                     force_reinstall: outcome.force_reinstall,
                     forced_rebuilds: outcome.forced_rebuilds,
                 },
@@ -9985,6 +10116,7 @@ impl Session {
                     error: None,
                     unstable_keywords: Vec::new(),
                     p_mask_changes: Vec::new(),
+                    license_changes: Vec::new(),
                     force_reinstall: BTreeSet::new(),
                     forced_rebuilds: Vec::new(),
                 },
@@ -10850,6 +10982,7 @@ impl Session {
             error: None,
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            license_changes: Vec::new(),
             force_reinstall: BTreeSet::new(),
             forced_rebuilds: Vec::new(),
         };
@@ -10893,6 +11026,7 @@ impl Session {
             error: None,
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            license_changes: Vec::new(),
             force_reinstall: BTreeSet::new(),
             forced_rebuilds: Vec::new(),
         };
@@ -13444,6 +13578,9 @@ struct AutounmaskParams {
     keep_keywords: bool,
     /// `myparams["autounmask_keep_masks"]`.
     keep_masks: bool,
+    /// `myparams["autounmask_keep_license"]`: no `allow_license_changes`
+    /// level (depgraph.py:7509).
+    keep_license: bool,
 }
 
 /// create_depgraph_params.py:47-95, line by line:
@@ -13467,6 +13604,7 @@ struct AutounmaskParams {
 ///     else:
 ///         autounmask = True
 /// myparams["autounmask_keep_use"] = True if autounmask_use == "n" else False
+/// myparams["autounmask_keep_license"] = False if autounmask_license == "y" else True
 /// myparams["autounmask_keep_keywords"] = (
 ///     False if autounmask_keep_keywords in (None, "n") else True)
 /// ```
@@ -13508,6 +13646,7 @@ fn autounmask_params(options: &EmergeOptions) -> AutounmaskParams {
         keep_use: autounmask_use == YesNo::No,
         keep_keywords: keep_keywords.is_yes(),
         keep_masks: keep_masks.is_yes(),
+        keep_license: !autounmask_license.is_yes(),
     }
 }
 
@@ -13566,7 +13705,6 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             "--autounmask-backtrack",
             options.autounmask_backtrack.is_yes(),
         ),
-        ("--autounmask-license", options.autounmask_license.is_yes()),
         (
             "--autounmask-unrestricted-atoms",
             options.autounmask_unrestricted_atoms.is_yes(),
@@ -14924,12 +15062,6 @@ fn render_plan_streams(
         out.push_str(&format!("\n{}\n", display.counters));
     }
 
-    if outcome.needs_autounmask() {
-        out.push_str("\nThe following keyword changes are necessary to proceed:\n");
-        for cpv in outcome.graph_unstable_keywords() {
-            out.push_str(&format!("  ={cpv} ~{}\n", session.arch()));
-        }
-    }
     // depgraph.display_problems writes the missing set atoms ("Ebuilds for
     // the following packages are either all masked or don't exist") with
     // writemsg, i.e. to stderr, after display() printed the merge list.
@@ -15597,14 +15729,27 @@ fn render_use_change_streams(
             resolved.conflict_graph.as_ref(),
         ));
     }
-    problems.push_str("\nThe following USE changes are necessary to proceed:\n");
-    problems.push_str(" (see \"package.use\" in the portage(5) man page for more details)\n");
     let available = session.resolver_available(request);
     let installed = session.resolver_installed(request);
     let resolver = Resolver::new(&available, &installed, params.clone());
     let arguments = AtomArguments::new(session, request);
+    // `_display_autounmask` writes the keyword and package.mask sections
+    // before the USE section and the license section after it
+    // (depgraph.py:11118-11132).
+    let unmask = unmask_change_sections(
+        request,
+        session,
+        &resolver,
+        &available,
+        params,
+        &arguments,
+        &resolved.outcome,
+        &resolved.unmask_change_chains,
+    );
+    problems.push_str(&unmask.before_use);
+    problems.push_str("\nThe following USE changes are necessary to proceed:\n");
+    problems.push_str(" (see \"package.use\" in the portage(5) man page for more details)\n");
     for change in changes {
-        let mut comment = Vec::new();
         // _display_autounmask reads the chain from the graph it displays
         // (`_get_dep_chain_as_comment(pkg, unsatisfied_dependency=True)`,
         // depgraph.py:10950-10952), not from the run that recorded the
@@ -15613,31 +15758,17 @@ fn render_use_change_streams(
             .use_change_chains
             .get(&change.package.cpv)
             .unwrap_or(&change.chain);
-        // _get_dep_chain(pkg): every node is a parent, named through
-        // `patom.unevaluated_atom`.
-        for parent in &chain.parents {
-            comment.push(format!(
-                "required by {}",
-                dep_chain_package_name(
-                    &resolver,
-                    &available,
-                    params,
-                    &parent.cpv,
-                    &parent.unevaluated,
-                    false
-                )
-            ));
-        }
-        // An AtomArg node is named `str(node)`, its argument as typed.
-        if let Some(target) = &chain.target {
-            let argument = arguments
-                .get(target)
-                .map_or_else(|| target.clone(), str::to_string);
-            comment.push(format!("required by {argument} (argument)"));
-        }
-        problems.push_str(&format!("# {}\n", comment.join("\n# ")));
+        problems.push_str(&dep_chain_comment(
+            &resolver,
+            &available,
+            params,
+            &arguments,
+            Some(chain),
+        ));
         problems.push_str(&use_change_line(session, &resolver, change));
     }
+    problems.push_str(&unmask.license);
+    problems.push_str(&unmask.notes);
 
     match &resolved.outcome.error {
         Some(ResolveFailure::AutounmaskUseRequired) | None => {
@@ -15779,9 +15910,8 @@ fn render_use_change_streams(
     }
 }
 
-/// The package.use line `_display_autounmask` suggests: `>=cpv` when no
-/// visible version is newer, `>=cpv:slot` when none is newer in its slot,
-/// else `=cpv` (`check_if_latest(pkg, check_visibility=True)`).
+/// The package.use line `_display_autounmask` suggests (depgraph.py:
+/// 10940-10964), with `check_if_latest(pkg, check_visibility=True)`.
 fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUseChange) -> String {
     let adjustments: Vec<String> = change
         .changes
@@ -15794,8 +15924,23 @@ fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUs
             }
         })
         .collect();
-    let adjustments = adjustments.join(" ");
-    let cpv = change.package.cpv.as_str();
+    let atom = latest_atom(session, resolver, &change.package.cpv, true);
+    format!("{atom} {}\n", adjustments.join(" "))
+}
+
+/// `_display_autounmask`'s `check_if_latest(pkg, check_visibility)`
+/// (depgraph.py:10805-10834) as the atom its lines start with: `>=cpv` when
+/// no version of the cp is newer, `>=cpv:slot` when none is newer in its
+/// slot, else `=cpv`. check_if_latest walks every db of the depgraph's
+/// `_filtered_trees` ("dbs": the ebuilds and the installed packages); with
+/// `check_visibility` it keeps only the packages `_pkg_visibility_check`
+/// accepts (an installed package is visible whatever its keywords).
+fn latest_atom(
+    session: &Session,
+    resolver: &Resolver<'_>,
+    cpv: &str,
+    check_visibility: bool,
+) -> String {
     let slot_of = |metadata: Option<&crate::dbapi::PackageMetadata>| {
         metadata
             .and_then(|metadata| metadata.slot.as_deref())
@@ -15803,37 +15948,205 @@ fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUs
             .to_string()
     };
     let cp = crate::version::split_cpv(cpv).0;
-    // check_if_latest walks every db of the depgraph's _filtered_trees
-    // ("dbs": the ebuilds and the installed packages), keeping the packages
-    // _pkg_visibility_check accepts; an installed package is visible
-    // whatever its keywords.
     let mut newer_slots: Vec<String> = Vec::new();
     if let Ok(atom) = Atom::parse_with_options(&cp, SESSION_DEPENDENCY_ATOM_OPTIONS) {
-        let ebuilds = resolver
-            .visible_matches(&atom)
+        let (ebuilds, installed) = if check_visibility {
+            (
+                resolver.visible_matches(&atom),
+                resolver.installed_visible_matches(&atom),
+            )
+        } else {
+            (
+                session.available.match_atom(&atom),
+                session.installed.match_atom(&atom),
+            )
+        };
+        let ebuilds = ebuilds
             .into_iter()
             .map(|other| (slot_of(session.available.metadata(&other)), other));
-        let installed = resolver
-            .installed_visible_matches(&atom)
+        let installed = installed
             .into_iter()
             .map(|other| (slot_of(session.installed.metadata(&other)), other));
         newer_slots.extend(
             ebuilds
                 .chain(installed)
-                .filter(|(_, other)| {
-                    crate::version::cpv_cmp(other, cpv) == std::cmp::Ordering::Greater
-                })
+                .filter(|(_, other)| crate::version::cpv_cmp(other, cpv).is_gt())
                 .map(|(slot, _)| slot),
         );
     }
     let slot = slot_of(session.available.metadata(cpv));
     if newer_slots.is_empty() {
-        format!(">={cpv} {adjustments}\n")
+        format!(">={cpv}")
     } else if newer_slots.iter().all(|other| *other != slot) {
-        format!(">={cpv}:{slot} {adjustments}\n")
+        format!(">={cpv}:{slot}")
     } else {
-        format!("={cpv} {adjustments}\n")
+        format!("={cpv}")
     }
+}
+
+/// `depgraph._get_dep_chain_as_comment` (depgraph.py:6472-6484) for a
+/// chain the resolver recorded: `# required by <node>` per node, an
+/// argument as `required by <atom> (argument)`; `# ` alone for an empty
+/// chain. `_get_dep_chain(pkg)` names every node a parent, through
+/// `patom.unevaluated_atom`; an AtomArg node is `str(node)`, its argument as
+/// typed.
+fn dep_chain_comment(
+    resolver: &Resolver<'_>,
+    available: &PackageDb,
+    params: &ResolveParams,
+    arguments: &AtomArguments<'_>,
+    chain: Option<&crate::depgraph::MissingChain>,
+) -> String {
+    let mut comment = Vec::new();
+    if let Some(chain) = chain {
+        for parent in &chain.parents {
+            comment.push(format!(
+                "required by {}",
+                dep_chain_package_name(
+                    resolver,
+                    available,
+                    params,
+                    &parent.cpv,
+                    &parent.unevaluated,
+                    false
+                )
+            ));
+        }
+        if let Some(target) = &chain.target {
+            let argument = arguments
+                .get(target)
+                .map_or_else(|| target.clone(), str::to_string);
+            comment.push(format!("required by {argument} (argument)"));
+        }
+    }
+    format!("# {}\n", comment.join("\n# "))
+}
+
+/// `depgraph._display_autounmask`'s keyword, package.mask and license
+/// sections and the notes after them (depgraph.py:10839-10923,
+/// 10966-10990, 11118-11132, 11176-11185, 11240-11247), split around the
+/// USE section the caller writes. `before_use` holds the keyword and mask
+/// sections, `license` the license section, `notes` the
+/// --autounmask-keep-masks note and the --autounmask-write hint.
+struct UnmaskChangeSections {
+    before_use: String,
+    license: String,
+    notes: String,
+}
+
+/// `_display_autounmask` for the keyword, package.mask and license
+/// changes `outcome` records, each only for a package in the graph (`if
+/// pkg in self._dynamic_config.digraph`, :10843, :10883, :10972), with the
+/// dep chain the run recorded for it (`chains`, `_get_dep_chain_as_comment`).
+/// Every root is the one ROOT, so no "For <config>:" line is written
+/// (:11108-11109).
+#[allow(clippy::too_many_arguments)]
+fn unmask_change_sections(
+    request: &EmergeRequest,
+    session: &Session,
+    resolver: &Resolver<'_>,
+    available: &PackageDb,
+    params: &ResolveParams,
+    arguments: &AtomArguments<'_>,
+    outcome: &ResolveOutcome,
+    chains: &BTreeMap<String, crate::depgraph::MissingChain>,
+) -> UnmaskChangeSections {
+    let options = &request.options;
+    let in_graph = |cpv: &String| outcome.mergelist.contains(cpv);
+    let comment =
+        |cpv: &String| dep_chain_comment(resolver, available, params, arguments, chains.get(cpv));
+    let header = |reason: &str, file: &str| {
+        format!(
+            "\nThe following {reason} are necessary to proceed:\n \
+             (see \"{file}\" in the portage(5) man page for more details)\n"
+        )
+    };
+    let mut sections = UnmaskChangeSections {
+        before_use: String::new(),
+        license: String::new(),
+        notes: String::new(),
+    };
+    // :10839-10878, without --autounmask-unrestricted-atoms (unwired).
+    let mut masked_by_missing_keywords = false;
+    let mut keyword_lines = String::new();
+    for cpv in outcome.unstable_keywords.iter().filter(|cpv| in_graph(cpv)) {
+        let Some(keyword) = resolver.unstable_keyword_hint(cpv) else {
+            continue;
+        };
+        masked_by_missing_keywords |= keyword == "**";
+        keyword_lines.push_str(&comment(cpv));
+        keyword_lines.push_str(&format!("={cpv} {keyword}\n"));
+    }
+    if !keyword_lines.is_empty() {
+        sections
+            .before_use
+            .push_str(&header("keyword changes", "package.accept_keywords"));
+        sections.before_use.push_str(&keyword_lines);
+    }
+    // :10880-10923: the `getmaskingreason` location and comment lines.
+    let mut mask_lines = String::new();
+    for cpv in outcome.p_mask_changes.iter().filter(|cpv| in_graph(cpv)) {
+        let Some(mask_atom) = resolver.package_mask_atom(cpv) else {
+            continue;
+        };
+        mask_lines.push_str(&comment(cpv));
+        let repo = available
+            .metadata(cpv)
+            .and_then(|metadata| metadata.repo.clone())
+            .unwrap_or_default();
+        if let Some((reason, location)) = package_mask_comment(session, &mask_atom, &repo) {
+            mask_lines.push_str(&format!("# {location}:\n"));
+            for line in reason.lines().filter(|line| !line.is_empty()) {
+                mask_lines.push_str(&format!("{line}\n"));
+            }
+        }
+        mask_lines.push_str(&format!("={cpv}\n"));
+    }
+    if !mask_lines.is_empty() {
+        sections
+            .before_use
+            .push_str(&header("mask changes", "package.unmask"));
+        sections.before_use.push_str(&mask_lines);
+    }
+    // :10966-10990: `check_if_latest(pkg)`, the licenses sorted.
+    let mut license_lines = String::new();
+    for change in outcome
+        .license_changes
+        .iter()
+        .filter(|change| in_graph(&change.cpv))
+    {
+        license_lines.push_str(&comment(&change.cpv));
+        let licenses: Vec<&str> = change.licenses.iter().map(String::as_str).collect();
+        license_lines.push_str(&format!(
+            "{} {}\n",
+            latest_atom(session, resolver, &change.cpv, false),
+            licenses.join(" ")
+        ));
+    }
+    if !license_lines.is_empty() {
+        sections
+            .license
+            .push_str(&header("license changes", "package.license"));
+        sections.license.push_str(&license_lines);
+    }
+    // :11176-11185.
+    if !options.quiet.is_yes() && (!mask_lines.is_empty() || masked_by_missing_keywords) {
+        sections.notes.push_str(
+            "\nNOTE: The --autounmask-keep-masks option will prevent emerge\n      \
+             from creating package.unmask or ** keyword changes.\n",
+        );
+    }
+    // :11240-11247: `elif not pretend and not autounmask_write and roots`.
+    let any = !keyword_lines.is_empty() || !mask_lines.is_empty() || !license_lines.is_empty();
+    if any && !options.pretend && !options.autounmask_write.is_yes() {
+        sections.notes.push_str(
+            "\nUse --autounmask-write to write changes to config files (honoring\n\
+             CONFIG_PROTECT). Carefully examine the list of proposed changes,\n\
+             paying special attention to mask or keyword changes that may expose\n\
+             experimental or unstable packages.\n",
+        );
+    }
+    sections
 }
 
 /// `resolver/output.py` `PackageCounters`, printed after the merge list at
@@ -19406,6 +19719,7 @@ mod backtracker_tests {
             use_changes: UseChanges::new(),
             unstable_keywords: Vec::new(),
             p_mask_changes: Vec::new(),
+            license_changes: Vec::new(),
             config: NodeConfig::default(),
         }
     }
