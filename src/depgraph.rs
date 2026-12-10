@@ -4923,32 +4923,6 @@ impl<'a> Resolver<'a> {
         if self.params.autounmask_strict_accept_keywords.is_none() || atom.blocker.is_some() {
             return;
         }
-        let mut structural = atom.clone();
-        structural.use_deps = None;
-        let use_deps = atom.parsed_use_deps();
-        let full: BTreeSet<String> = self
-            .matching_visible_for(atom, required_iuse)
-            .into_iter()
-            .collect();
-        let candidates: Vec<String> = self
-            .matching_visible_for(&structural, &BTreeSet::new())
-            .into_iter()
-            .rev()
-            .filter(|cpv| {
-                let key = package_slot_key(self.available, cpv);
-                pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
-                    && rejected
-                        .get(&key)
-                        .is_none_or(|versions| !versions.contains(cpv))
-            })
-            .collect();
-        let selectable = |cpv: &String, level: Option<AutounmaskLevel>| {
-            full.contains(cpv)
-                || (level.is_some()
-                    && use_deps
-                        .as_ref()
-                        .is_some_and(|use_deps| self.use_adjustable(cpv, use_deps)))
-        };
         // The level-less call also finds an installed package matching the
         // atom; it is accepted while no visible ebuild matches
         // (depgraph.py:8024-8036).
@@ -4958,15 +4932,91 @@ impl<'a> Resolver<'a> {
         // `_select_pkg_highest_available_imp` (depgraph.py:7540-7588) tries
         // the level-less call, then each `_autounmask_levels` level.
         for level in [None].into_iter().chain(self.autounmask_levels()) {
-            for cpv in &candidates {
-                if !self.autounmask_visibility_check(cpv, level) {
-                    continue;
-                }
-                if selectable(cpv, level) {
-                    return;
-                }
+            if self
+                .autounmask_level_walk(atom, required_iuse, pins, rejected, level)
+                .is_some()
+            {
+                return;
             }
         }
+    }
+
+    /// The ebuild walk of one `_wrapped_select_pkg_highest_available_imp`
+    /// call at `autounmask_level` (None: the level-less call), over the
+    /// ebuilds matching `atom` without its USE deps, highest first
+    /// (depgraph.py:7885-8385), in source order per candidate:
+    /// - a lower version of an ebuild rejected for its USE configuration is
+    ///   skipped (`higher_version_rejected`, :7983-8011);
+    /// - `if not self._pkg_visibility_check(pkg, autounmask_level):
+    ///   continue` (:8035), which records the keyword or package.mask change
+    ///   the level allows (:7655-7682, `autounmask_visibility_check`);
+    /// - a missing IUSE flag of the atom skips it (:8139-8146);
+    /// - the USE deps: matched as the package is; with `allow_use_changes`
+    ///   (every level unless --autounmask-use=n, :7503-7538) after
+    ///   `_pkg_use_enabled(pkg, target_use)` changes its USE (:8148-8161,
+    ///   `use_change_among`); a mismatch the user could adjust puts it in
+    ///   `packages_with_invalid_use_config` (:8202-8213).
+    ///
+    /// Returns the ebuild the walk matches (`break`, :8385) with the USE
+    /// change it was matched with. License masks have no level in
+    /// [`Self::autounmask_levels`], so none is recorded here.
+    fn autounmask_level_walk(
+        &self,
+        atom: &Atom,
+        required_iuse: &BTreeSet<String>,
+        pins: &Pins,
+        rejected: &BTreeMap<SlotKey, BTreeSet<String>>,
+        level: Option<AutounmaskLevel>,
+    ) -> Option<(String, Option<BTreeMap<String, bool>>)> {
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        let use_deps = atom.parsed_use_deps();
+        let full: BTreeSet<String> = self
+            .matching_visible_for(atom, required_iuse)
+            .into_iter()
+            .collect();
+        let with_iuse: BTreeSet<String> = self
+            .matching_visible_for(&structural, required_iuse)
+            .into_iter()
+            .collect();
+        let candidates = self
+            .matching_visible_for(&structural, &BTreeSet::new())
+            .into_iter()
+            .rev()
+            .filter(|cpv| {
+                let key = package_slot_key(self.available, cpv);
+                pins.get(&key).is_none_or(|pinned| *cpv == pinned.cpv)
+                    && rejected
+                        .get(&key)
+                        .is_none_or(|versions| !versions.contains(cpv))
+            });
+        let allow_use_changes = level.is_some() && self.params.autounmask_use_changes;
+        let mut higher_version_rejected = false;
+        for cpv in candidates {
+            if higher_version_rejected {
+                continue;
+            }
+            if !self.autounmask_visibility_check(&cpv, level) || !with_iuse.contains(&cpv) {
+                continue;
+            }
+            if full.contains(&cpv) {
+                return Some((cpv, None));
+            }
+            let Some(use_deps) = use_deps.as_ref() else {
+                continue;
+            };
+            if !self.use_adjustable(&cpv, use_deps) {
+                continue;
+            }
+            if allow_use_changes {
+                if let Some((_, changes)) = self.use_change_among(atom, vec![cpv.clone()]) {
+                    return Some((cpv, Some(changes)));
+                }
+            } else {
+                higher_version_rejected = true;
+            }
+        }
+        None
     }
 
     /// The levels `depgraph._autounmask_levels` (depgraph.py:7503-7538)
@@ -11002,8 +11052,7 @@ impl GraphBuilder<'_> {
         else {
             return InstalledChoice::Kept { use_change: None };
         };
-        let levels =
-            self.autounmask_level_loop(atom, required_iuse, is_target, depth, owner, &installed);
+        let levels = self.autounmask_level_loop(atom, required_iuse, depth, owner, &installed);
         match (levels.need_restart, levels.use_change, levels.selected) {
             (true, Some(use_change), _) => InstalledChoice::Restart { use_change },
             (_, _, Some(_)) => InstalledChoice::Replaced,
@@ -11046,7 +11095,6 @@ impl GraphBuilder<'_> {
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
-        is_target: bool,
         depth: usize,
         owner: Option<&PackageInstance>,
         installed: &str,
@@ -11077,7 +11125,7 @@ impl GraphBuilder<'_> {
                 return result;
             }
             if let LevelPick::Ebuild =
-                self.level_selection(atom, is_target, depth, owner, installed, &cpv, level)
+                self.level_selection(atom, depth, owner, installed, &cpv, level)
             {
                 result.selected = Some(cpv);
                 return result;
@@ -11112,20 +11160,24 @@ impl GraphBuilder<'_> {
         if !self.trace.tracker.contains(&package) {
             return false;
         }
-        let (Some(metadata), Some(old_use)) = (
-            self.resolver.available.metadata(cpv),
-            self.resolver.selected_use(cpv),
-        ) else {
+        let Some(metadata) = self.resolver.available.metadata(cpv) else {
             return false;
         };
-        let mut new_use = old_use.clone();
-        for (flag, enabled) in changes {
-            if *enabled {
-                new_use.insert(flag.clone());
-            } else {
-                new_use.remove(flag);
-            }
+        // `_needed_use_config_changes[pkg]` once the change is recorded
+        // (:7718-7745, :7774): the changes the session's earlier reruns
+        // carry (`use_overrides`), those this pass recorded, then `changes`.
+        let mut all_changes = self.resolver.use_override_changes(cpv);
+        if let Some(recorded) = self.trace.use_changes_recorded.get(cpv) {
+            all_changes.extend(recorded.iter().map(|(flag, on)| (flag.clone(), *on)));
         }
+        all_changes.extend(changes.iter().map(|(flag, on)| (flag.clone(), *on)));
+        // `pkg.use.enabled`, without any autounmask change, and `new_use`.
+        let old_use = self
+            .resolver
+            .effective_use_with_overrides(cpv, metadata, None);
+        let new_use = self
+            .resolver
+            .effective_use_with_overrides(cpv, metadata, Some(&all_changes));
         let valid = self.resolver.params.valid_iuse_flags(metadata);
         let is_valid_flag = |flag: &str| valid.contains(flag);
         let reduced = |use_flags: &BTreeSet<String>, value: &str| -> Option<BTreeSet<String>> {
@@ -11153,7 +11205,7 @@ impl GraphBuilder<'_> {
             .iter()
             .filter_map(|entry| entry.atom.use_dep())
             .any(|use_dep| {
-                changes.iter().any(|(flag, enabled)| {
+                all_changes.iter().any(|(flag, enabled)| {
                     let want_enabled = use_dep.enabled.contains(flag);
                     (want_enabled || use_dep.disabled.contains(flag)) && want_enabled != *enabled
                 })
@@ -11161,31 +11213,27 @@ impl GraphBuilder<'_> {
     }
 
     /// The ebuild the walk of `_wrapped_select_pkg_highest_available_imp`
-    /// matches at `level` (depgraph.py:7885-8385): the highest ebuild the
-    /// level makes visible (`_pkg_visibility_check(pkg, autounmask_level)`,
-    /// :8035) that matches the atom as it is (the one the level-less call
-    /// matched too, `select_with_iuse`), or, with `allow_use_changes`, once
-    /// `_pkg_use_enabled(pkg, target_use)` changes its USE (:8148-8161,
-    /// `use_change_candidate`); the change it needs comes with it.
+    /// matches at `level` under this pass's pins and rejected versions
+    /// ([`Resolver::autounmask_level_walk`]: every matching ebuild, highest
+    /// first, through `_pkg_visibility_check(pkg, autounmask_level)`,
+    /// :8035, which records the level's keyword or package.mask change),
+    /// with the USE change `_pkg_use_enabled(pkg, target_use)` matched it
+    /// with (:8148-8161).
     fn level_walk_ebuild(
         &self,
         atom: &Atom,
         required_iuse: &BTreeSet<String>,
         level: AutounmaskLevel,
     ) -> Option<(String, Option<(String, BTreeMap<String, bool>)>)> {
-        let visible = |cpv: &str| level.allows(self.resolver.autounmask_level_needed(cpv));
-        if let Some(cpv) = self.select_with_iuse(atom, required_iuse)
-            && visible(&cpv)
-        {
-            return Some((cpv, None));
-        }
-        if !self.resolver.params.autounmask_use_changes {
-            return None;
-        }
         self.resolver
-            .use_change_candidate(atom)
-            .filter(|(cpv, _)| visible(cpv))
-            .map(|(cpv, changes)| (cpv.clone(), Some((cpv, changes))))
+            .autounmask_level_walk(
+                atom,
+                required_iuse,
+                &self.pins,
+                &self.rejected_versions,
+                Some(level),
+            )
+            .map(|(cpv, changes)| (cpv.clone(), changes.map(|changes| (cpv, changes))))
     }
 
     /// What one level's `_wrapped_select_pkg_highest_available_imp` returns
@@ -11196,8 +11244,15 @@ impl GraphBuilder<'_> {
     ///   a `:=` atom without a sub-slot, the installed package is dropped when
     ///   `_want_update_pkg(parent, highest_installed)` holds and the ebuild
     ///   is a higher version.
-    /// - :8496-8501: a parent's installed child it does not want updated
-    ///   (`_want_update_pkg`, `Resolver::reconsider_at_depth`) is returned.
+    /// - :8496-8501: a parent's installed child it does not want updated is
+    ///   returned.
+    ///
+    /// Both ask `_want_update_pkg(parent, inst_pkg)` (:7332-7362), which is
+    /// [`Self::want_update_at`] at the child's depth (`parent.depth + 1`,
+    /// `depth` here): --exclude, the arguments matching the package with
+    /// their `reset_depth`, and `_too_deep`; the GraphBuilder never selects
+    /// in complete mode. Arguments are selected with no parent, so neither
+    /// applies to them.
     /// - :8503-8508: without --update (`avoid_update`, :7854) a visible
     ///   installed package is returned (`_pkg_visibility_check(pkg,
     ///   autounmask_level)`, the package in the digraph counting as visible,
@@ -11215,14 +11270,13 @@ impl GraphBuilder<'_> {
     fn level_selection(
         &self,
         atom: &Atom,
-        is_target: bool,
         depth: usize,
         owner: Option<&PackageInstance>,
         installed: &str,
         ebuild: &str,
         level: AutounmaskLevel,
     ) -> LevelPick {
-        let want_update = self.resolver.reconsider_at_depth(atom, is_target, depth);
+        let want_update = self.want_update_at(depth, installed, true);
         let newer = crate::version::cpv_cmp(ebuild, installed).is_gt();
         if let Some(owner) = owner
             && atom.slot_operator() == Some("=")
@@ -14407,7 +14461,23 @@ impl GraphBuilder<'_> {
             (wildcard || cp == Some((atom.category.as_str(), atom.package.as_str())))
                 && db.cpv_matches_atom(cpv, atom)
         });
-        argument || (self.resolver.params.update && self.resolver.within_depth(child_depth))
+        // `@__auto_slot_operator_replace_installed__` is a SetArg with
+        // `reset_depth=False` (depgraph.py:5486-5498): a package it matches
+        // has `arg_atoms` (so `update` is not needed) but keeps its depth
+        // (:7350-7354), so `not self._too_deep(depth)` still applies.
+        let reset_depth_false_argument = || {
+            !self.resolver.auto_replace_atoms.borrow().is_empty()
+                && self
+                    .resolver
+                    .arguments_for_package(cpv, installed, &self.greedy_argument_atoms, &|atom| {
+                        self.visible_packages(atom)
+                    })
+                    .iter()
+                    .any(|(_, argument)| is_force_reinstall(argument))
+        };
+        argument
+            || ((self.resolver.params.update || reset_depth_false_argument())
+                && self.resolver.within_depth(child_depth))
     }
 
     /// Portage `dep_zapdeps`' promotion loop over its first bin

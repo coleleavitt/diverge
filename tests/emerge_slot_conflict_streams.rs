@@ -1588,6 +1588,41 @@ fn an_autounmask_level_selecting_the_ebuild_after_an_abi_restart_keeps_its_count
     assert!(!stderr.contains("USE changes"), "{stderr}");
 }
 
+/// The --deep tree with zlib-2 keyworded ~x86 only, under --autounmask=y.
+/// After the abi restart the refused installed zlib-1 (:7549-7551) sends
+/// util's `zlib:=[-ssl]` through the levels: the USE level's walk skips
+/// zlib-2 (`if not self._pkg_visibility_check(pkg, autounmask_level):
+/// continue`, depgraph.py:8035), and the unstable-keyword level's
+/// `_pkg_visibility_check` records its keyword change (:7655-7682) before
+/// its USE deps are checked (:8139). The run stops on that change
+/// (need_config_change) with zlib-2 merged as a keyword-masked update, as
+/// emerge prints it.
+#[test]
+fn an_unstable_keyword_level_after_an_abi_restart_merges_the_masked_ebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    ssl_conflict_tree(dir.path(), false);
+    write(
+        &dir.path()
+            .join("var/db/repos/test_repo/dev-libs/zlib/zlib-2.ebuild"),
+        "EAPI=\"7\"\nKEYWORDS=\"~x86\"\nSLOT=\"0/2\"\nIUSE=\"ssl\"\n",
+    );
+    let (stdout, stderr) = streams(dir.path(), &["-pD", "--autounmask=y", "dev-libs/glib"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 1/20).\n\n\
+         [ebuild     U ~] dev-libs/zlib-2 [1] USE=\"ssl*\" \n\
+         [ebuild  N     ] dev-libs/glib-1 \n"
+    );
+    assert!(
+        stderr.starts_with(
+            "\n!!! Multiple package instances within a single package slot have been pulled\n"
+        ),
+        "{stderr}"
+    );
+}
+
 /// No autounmask level selects anything for util's `zlib:=[-ssl]` after the
 /// abi restart: no zlib ebuild has `ssl` in IUSE, so the walks skip them
 /// (`get_missing_iuse`, depgraph.py:8139-8146) and every level returns the

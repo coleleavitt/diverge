@@ -1029,7 +1029,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg. The port then either kept it without running _select_pkg_highest_available_imp's autounmask levels, or (in the rejected version) guessed what they select. Either way it missed the USE change a level's walk records, or the ebuild a level returns. The session's USE reruns also restarted from the root node with the root's step count, so the backtrack N/20 digit differed.",
+    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg, and _select_pkg_highest_available_imp then walks the autounmask levels. The port kept the installed package without the levels' USE changes or ebuild picks, and its session USE reruns restarted from the root with the root's step count. So the backtrack N/20 digit differed.",
     "case": {
       "kind": "emerge",
       "ebuilds": {
@@ -1080,7 +1080,7 @@
   },
   {
     "thread": "T60",
-    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg. The port then either kept it without running _select_pkg_highest_available_imp's autounmask levels, or (in the rejected version) guessed what they select. Either way it missed the USE change a level's walk records, or the ebuild a level returns. The session's USE reruns also restarted from the root node with the root's step count, so the backtrack N/20 digit differed.",
+    "root_cause": "After a slot_conflict_abi restart, an installed child that the force_reinstall auto set matches is refused by _want_installed_pkg, and _select_pkg_highest_available_imp then walks the autounmask levels. The port kept the installed package without the levels' USE changes or ebuild picks, and its session USE reruns restarted from the root with the root's step count. So the backtrack N/20 digit differed.",
     "case": {
       "kind": "emerge",
       "ebuilds": {
