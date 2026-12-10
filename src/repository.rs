@@ -108,6 +108,32 @@ impl std::error::Error for RepositoryError {}
 /// `cnf/make.globals`).
 pub const DEFAULT_PORTAGE_TMPDIR: &str = "/var/tmp";
 
+/// The directories of the installation a depend phase runs with:
+/// `PORTAGE_TMPDIR`, under which its build directories are named, and the
+/// installed Portage's `PORTAGE_PYM_PATH`, where bin/ebuild.sh runs it
+/// (ebuild.sh:204-213), when there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependPhaseDirs {
+    pub portage_tmpdir: PathBuf,
+    pub portage_pym_path: Option<PathBuf>,
+}
+
+impl From<&Path> for DependPhaseDirs {
+    /// `portage_tmpdir` without an installed Portage.
+    fn from(portage_tmpdir: &Path) -> Self {
+        Self {
+            portage_tmpdir: portage_tmpdir.to_path_buf(),
+            portage_pym_path: None,
+        }
+    }
+}
+
+impl From<&PathBuf> for DependPhaseDirs {
+    fn from(portage_tmpdir: &PathBuf) -> Self {
+        Self::from(portage_tmpdir.as_path())
+    }
+}
+
 /// Selects how uncached ebuild and eclass metadata is evaluated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MetadataBackend {
@@ -170,7 +196,7 @@ impl Repository {
             priority,
             backend,
             false,
-            Path::new(DEFAULT_PORTAGE_TMPDIR),
+            Path::new(DEFAULT_PORTAGE_TMPDIR).into(),
             None,
             None,
         )
@@ -178,8 +204,9 @@ impl Repository {
 
     /// Loads all usable candidates, retrying unsupported bounded metadata in
     /// the sandboxed Bash evaluator and isolating failures to their ebuild
-    /// (kept as [`CorruptMetadata`]). `portage_tmpdir` is `PORTAGE_TMPDIR`,
-    /// which names the depend phase's build directories. With `depcachedir`
+    /// (kept as [`CorruptMetadata`]). `depend_phase` holds the directories
+    /// the depend phase runs with (`PORTAGE_TMPDIR` alone converts into
+    /// them). With `depcachedir`
     /// (`PORTAGE_DEPCACHEDIR`), metadata no current md5-cache entry describes
     /// is read from the dependency cache there and regenerated metadata is
     /// kept in it. `configured` maps the configured repositories' names to
@@ -190,7 +217,7 @@ impl Repository {
         root: impl AsRef<Path>,
         root_role: RootRole,
         priority: i32,
-        portage_tmpdir: &Path,
+        depend_phase: impl Into<DependPhaseDirs>,
         depcachedir: Option<&Path>,
         configured: Option<BTreeMap<String, PathBuf>>,
     ) -> Result<Self, RepositoryError> {
@@ -200,7 +227,7 @@ impl Repository {
             priority,
             MetadataBackend::Bounded,
             true,
-            portage_tmpdir,
+            depend_phase.into(),
             depcachedir,
             configured,
         )
@@ -213,7 +240,7 @@ impl Repository {
         priority: i32,
         backend: MetadataBackend,
         tolerate_metadata_errors: bool,
-        portage_tmpdir: &Path,
+        depend_phase: DependPhaseDirs,
         depcachedir: Option<&Path>,
         configured: Option<BTreeMap<String, PathBuf>>,
     ) -> Result<Self, RepositoryError> {
@@ -230,7 +257,7 @@ impl Repository {
         let mut db = PackageDb::new();
         // The eclass-resolved metadata cache, if the repo ships one.
         let cache_root = root.join("metadata").join("md5-cache");
-        let mut metadata_cache = metadata_eval::MetadataCache::new(root, &name, portage_tmpdir);
+        let mut metadata_cache = metadata_eval::MetadataCache::new(root, &name, depend_phase);
         if let Some(configured) = configured {
             metadata_cache = metadata_cache.with_configured_repositories(configured);
         }
@@ -359,7 +386,7 @@ pub fn regen_md5_cache_with_backend(
     let name = repository_name(root)?;
     let cache_root = root.join("metadata").join("md5-cache");
     let metadata_cache =
-        metadata_eval::MetadataCache::new(root, &name, Path::new(DEFAULT_PORTAGE_TMPDIR));
+        metadata_eval::MetadataCache::new(root, &name, Path::new(DEFAULT_PORTAGE_TMPDIR).into());
     let mut count = 0usize;
 
     for category in read_dir_sorted(root)? {
