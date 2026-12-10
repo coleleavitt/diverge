@@ -1453,6 +1453,101 @@ https://wiki.gentoo.org/wiki/Handbook:X86/Working/Portage#Blocked_packages
     );
 }
 
+/// The tree of the two slot collision node tests: foo pulls bar[ssl]
+/// (bar-2), then baz's `<dev-libs/bar-2` adds bar-1 to the same slot after
+/// it, and bar-1 blocks qux, which foo pulls too.
+fn slot_collision_node_tree(root: &Path, foo_bar_atom: &str) {
+    let foo_rdepend = format!("sys-apps/baz {foo_bar_atom} ssl? ( sys-apps/qux )");
+    tree(
+        root,
+        &[
+            (
+                "dev-libs/foo-1",
+                &[
+                    ("EAPI", "7"),
+                    ("IUSE", "+ssl"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", &foo_rdepend),
+                ],
+            ),
+            (
+                "dev-libs/bar-1",
+                &[
+                    ("EAPI", "7"),
+                    ("IUSE", "ssl"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "!sys-apps/qux"),
+                ],
+            ),
+            (
+                "dev-libs/bar-2",
+                &[("EAPI", "7"), ("IUSE", "ssl"), ("KEYWORDS", "x86")],
+            ),
+            (
+                "sys-apps/baz-1",
+                &[
+                    ("EAPI", "7"),
+                    ("KEYWORDS", "x86"),
+                    ("RDEPEND", "<dev-libs/bar-2"),
+                ],
+            ),
+            (
+                "sys-apps/qux-1",
+                &[("EAPI", "7"), ("SLOT", "1"), ("KEYWORDS", "x86")],
+            ),
+        ],
+        &[],
+    );
+}
+
+/// "Slot collision nodes are not allowed to block other packages since
+/// blocker validation is only able to account for one package per slot"
+/// (`depgraph._add_dep`, depgraph.py:3367-3378): bar-1 joins dev-libs/bar:0
+/// after bar-2 (`conflict.pkgs[1:]`) before its deps are added, so its
+/// `!sys-apps/qux` makes no Blocker. Both bar packages stay
+/// (`_solve_non_slot_operator_slot_conflicts` keeps each: foo's bar[ssl]
+/// matches only bar-2 with its USE change, baz's atom only bar-1), and
+/// `_serialize_tasks` lists the slot conflict's tasks without an unsolvable
+/// blocker (:10434-10451). emerge's own output for the same tree.
+#[test]
+fn a_slot_collision_node_adds_no_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    slot_collision_node_tree(dir.path(), "dev-libs/bar[ssl]");
+    let (stdout, _) = streams(dir.path(), &["-p", "--backtrack=0", "dev-libs/foo"]);
+    assert_eq!(
+        stdout,
+        "\nThese are the packages that would be merged, in order:\n\n\
+         Calculating dependencies ... done!\n\
+         Dependency resolution took ? s (backtrack: 0/0).\n\n\
+         [ebuild  N     ] dev-libs/bar-2  USE=\"ssl\" \n\
+         [ebuild  N     ] sys-apps/qux-1 \n\
+         [ebuild  N     ] dev-libs/bar-1  USE=\"-ssl\" \n\
+         [ebuild  N     ] sys-apps/baz-1 \n\
+         [ebuild  N     ] dev-libs/foo-1  USE=\"ssl\" \n"
+    );
+}
+
+/// The other side of `_add_dep`'s slot collision rule: when
+/// `_solve_non_slot_operator_slot_conflicts` removes the first package of
+/// the slot (foo's plain `dev-libs/bar` is an or_tuple bar-1 already
+/// satisfies, so bar-2 is not forced and `_remove_pkg` drops it,
+/// depgraph.py:2073-2080), the kept bar-1 goes back on `_dep_stack`
+/// (`broken_packages |= forced`, :2082-2100) and `_create_graph` adds its
+/// deps again, now as the only package of its slot, so its `!sys-apps/qux`
+/// is an unsolvable blocker (emerge prints `[blocks B      ] sys-apps/qux`).
+#[test]
+fn a_kept_slot_collision_node_gets_its_blocker_back() {
+    let dir = tempfile::tempdir().unwrap();
+    slot_collision_node_tree(dir.path(), "dev-libs/bar");
+    let (stdout, _) = streams(dir.path(), &["-p", "--backtrack=0", "dev-libs/foo"]);
+    assert!(
+        stdout.contains(
+            "[blocks B      ] sys-apps/qux (\"sys-apps/qux\" is soft blocking dev-libs/bar-1)\n"
+        ),
+        "{stdout}"
+    );
+}
+
 /// Slot conflicts left after backtracking, where base-2 blocks the older
 /// modules: the installed instances stay digraph nodes (blocked or not),
 /// so `_validate_blockers` leaves their blockers unsolved without an

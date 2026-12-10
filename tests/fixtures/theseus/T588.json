@@ -1,0 +1,17 @@
+[
+  {
+    "thread": "T588",
+    "root_cause": "When an exact required-value option had no value left (e.g. a trailing `--exclude` or `-X`), the port printed `argument --exclude: expected one argument`. argparse's ArgumentError names the action by all of its option strings, which is `--exclude/-X`.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {}
+      },
+      "args": [
+        "-p",
+        "app-misc/a",
+        "-X"
+      ]
+    }
+  }
+]
