@@ -250,6 +250,54 @@ fn binary_package_with_changed_deps_is_ignored_and_reported() {
     assert_eq!(stderr, "");
 }
 
+/// `_changed_deps` (depgraph.py:3195-3260) reduces both dependency sets
+/// with `use_reduce(..., uselist=pkg.use.enabled, token_class=Atom)`, which
+/// evaluates each atom's conditional USE deps (dep/__init__.py:984-985,
+/// Atom.evaluate_conditionals :2304-2331). So the ebuild's `C[x?,!y=]`
+/// under the binary's USE=x equals its built `C[x,y]` and the binary is
+/// selected, while a built `C` differs from the evaluated `C[x,y]` and the
+/// binary is passed over for its changed deps.
+#[test]
+fn changed_deps_evaluates_conditional_use_deps_with_the_built_use() {
+    let ebuilds = [
+        (
+            "dev-libs/A-1",
+            "IUSE=\"+x y\"\nRDEPEND=\"dev-libs/C[x?,!y=]\"\n",
+        ),
+        ("dev-libs/C-1", "IUSE=\"+x +y\"\n"),
+    ];
+    let tmp = root(
+        &ebuilds,
+        &["CPV: dev-libs/A-1\nIUSE: +x y\nUSE: x\nRDEPEND: dev-libs/C[x,y]"],
+        &[],
+        "",
+    );
+    let (stdout, stderr) = pretend(tmp.path(), &["-p", "--usepkg", "dev-libs/A"]);
+    assert_eq!(
+        merge_lines(&stdout),
+        [
+            "[ebuild  N     ] dev-libs/C-1  USE=\"x y\" ",
+            "[binary  N     ] dev-libs/A-1  USE=\"x -y\" ",
+        ]
+    );
+    assert_eq!(stderr, "");
+
+    let tmp = root(
+        &ebuilds,
+        &["CPV: dev-libs/A-1\nIUSE: +x y\nUSE: x\nRDEPEND: dev-libs/C"],
+        &[],
+        "",
+    );
+    let (stdout, _) = pretend(tmp.path(), &["-p", "--usepkg", "dev-libs/A"]);
+    assert_eq!(
+        merge_lines(&stdout),
+        [
+            "[ebuild  N     ] dev-libs/C-1  USE=\"x y\" ",
+            "[ebuild  N     ] dev-libs/A-1  USE=\"x -y\" ",
+        ]
+    );
+}
+
 /// Under --usepkgonly the unsatisfied-dependency reports name binary
 /// packages (depgraph.py:7016-7025, 7052-7061), the masked report lists a
 /// binary package passed over for its changed deps as "changed deps"

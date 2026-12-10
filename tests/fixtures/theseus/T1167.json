@@ -1,0 +1,85 @@
+[
+  {
+    "thread": "T1167",
+    "root_cause": "When an ebuild's dependency had a conditional USE dep (e.g. RDEPEND=\"app-misc/bar[x?]\") and its binary package recorded the evaluated built form (app-misc/bar[x]), the port's changed_deps compared the unevaluated token strings, judged the deps changed and passed over the binary, while Portage's _changed_deps reduces both with use_reduce(uselist=pkg.use.enabled, token_class=Atom), which evaluates each atom's conditionals (dep/__init__.py:984-985), so the sets are equal and the [binary] is selected.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "app-misc/foo-10": {
+          "IUSE": "x",
+          "EAPI": "7",
+          "RDEPEND": "app-misc/bar[x?]"
+        },
+        "app-misc/bar-1": {
+          "IUSE": "x",
+          "EAPI": "7"
+        }
+      },
+      "installed": {
+        "app-misc/bar-1": {
+          "IUSE": "x",
+          "USE": "x",
+          "EAPI": "7"
+        }
+      },
+      "binpkgs": [
+        [
+          "app-misc/foo-10",
+          {
+            "IUSE": "x",
+            "USE": "x",
+            "EAPI": "7",
+            "RDEPEND": "app-misc/bar[x]"
+          }
+        ]
+      ],
+      "user_config": {
+        "package.use": [
+          "app-misc/foo x"
+        ]
+      },
+      "args": [
+        "--usepkg",
+        "app-misc/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T1167",
+    "root_cause": "When an ebuild's dependency had a conditional USE dep (e.g. RDEPEND=\"app-misc/bar[x?]\") and its binary package recorded the evaluated built form (app-misc/bar[x]), the port's changed_deps compared the unevaluated token strings, judged the deps changed and passed over the binary, while Portage's _changed_deps reduces both with use_reduce(uselist=pkg.use.enabled, token_class=Atom), which evaluates each atom's conditionals (dep/__init__.py:984-985), so the sets are equal and the [binary] is selected.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/C-1": {
+          "IUSE": "x",
+          "EAPI": "7"
+        },
+        "dev-libs/D-1": {
+          "IUSE": "x",
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/C[x?]"
+        }
+      },
+      "binpkgs": [
+        [
+          "dev-libs/D-1",
+          {
+            "IUSE": "x",
+            "USE": "x",
+            "EAPI": "7",
+            "RDEPEND": "dev-libs/C[x]"
+          }
+        ]
+      ],
+      "user_config": {
+        "package.use": [
+          "dev-libs/D x"
+        ]
+      },
+      "args": [
+        "--usepkg",
+        "dev-libs/D"
+      ]
+    }
+  }
+]

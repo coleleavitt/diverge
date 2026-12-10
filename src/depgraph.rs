@@ -6817,6 +6817,7 @@ impl<'a> Resolver<'a> {
         };
         let libc = self.libc_dep_cps();
         let use_list: Vec<&str> = built.use_enabled.iter().map(String::as_str).collect();
+        let use_set: BTreeSet<String> = built.use_enabled.iter().cloned().collect();
         let options = UseReduceOptions {
             uselist: &use_list,
             ..UseReduceOptions::default()
@@ -6826,6 +6827,7 @@ impl<'a> Resolver<'a> {
                 .map(|key| {
                     let mut reduced =
                         use_reduce(metadata.raw(key).unwrap_or_default(), &options).ok()?;
+                    evaluate_token_conditionals(&mut reduced, &use_set);
                     strip_slots(&mut reduced);
                     reduced.retain(|node| match node {
                         Dep::Token(token) => {
@@ -20112,6 +20114,37 @@ fn binary_config_view(binary: &PackageMetadata) -> PackageMetadata {
         .filter_map(|flag| flag.strip_prefix('+').map(str::to_string))
         .collect();
     view
+}
+
+/// The `token.evaluate_conditionals(uselist)` step of `use_reduce(...,
+/// uselist=pkg.use.enabled, token_class=Atom)` (dep/__init__.py:984-985)
+/// that `_changed_deps` (depgraph.py:3221-3226, :3238-3243) relies on, at
+/// every nesting level: an atom whose USE dep has conditionals (`x?`,
+/// `!x?`, `x=`, `!x=`) is rebuilt by `Atom.evaluate_conditionals`
+/// (:2304-2331) from its USE-less, repo-less form (`remove_slot`), its
+/// slot part and the evaluated `_use_dep`; any other atom is kept as it is
+/// (`if not (self.use and self.use.conditional): return self`, :2312-2313).
+/// So a binary's built `c[x]` equals its ebuild's `c[x?]` under USE=x.
+fn evaluate_token_conditionals(nodes: &mut [Dep], use_enabled: &BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            Dep::Group(inner) => evaluate_token_conditionals(inner, use_enabled),
+            Dep::Token(token) => {
+                let Ok(atom) = Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS) else {
+                    continue;
+                };
+                let Some(use_dep) = atom.use_deps.as_deref().and_then(UseDep::parse) else {
+                    continue;
+                };
+                if use_dep.conditional.is_none() {
+                    continue;
+                }
+                let mut evaluated = atom.with_use_dep(&use_dep.evaluate_conditionals(use_enabled));
+                evaluated.repo = None;
+                *token = evaluated.to_string();
+            }
+        }
+    }
 }
 
 /// Portage's `strip_slots` (dep/_slot_operator.py:11-21): an atom with the
