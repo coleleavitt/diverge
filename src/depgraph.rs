@@ -547,6 +547,11 @@ pub struct ResolveParams {
     pub package_provided: BTreeSet<String>,
     /// Validate retained installed packages against the final selected plan.
     pub complete_graph: bool,
+    /// The "implicit_system_deps" depgraph param (on unless
+    /// --implicit-system-deps=n): `_merge_order_bias` sorts the graph only
+    /// with it (depgraph.py:9322-9323), and `_serialize_tasks` refuses the
+    /// uninstall of an @system package only with it (:10111-10118).
+    pub implicit_system_deps: bool,
     /// The conditions under which `_complete_graph` turns complete mode on
     /// by itself (see `with_complete_if_new`).
     pub complete_if_new: CompleteIfNew,
@@ -763,6 +768,7 @@ impl Default for ResolveParams {
             soname_provided: BTreeSet::new(),
             package_provided: BTreeSet::new(),
             complete_graph: false,
+            implicit_system_deps: true,
             complete_if_new: CompleteIfNew {
                 use_change: true,
                 version: true,
@@ -1204,6 +1210,13 @@ impl ResolveParams {
 
     pub fn with_complete_graph(mut self, enabled: bool) -> Self {
         self.complete_graph = enabled;
+        self
+    }
+
+    /// `myparams["implicit_system_deps"] = myopts.get("--implicit-system-deps",
+    /// "y") != "n"` (create_depgraph_params.py:120).
+    pub fn with_implicit_system_deps(mut self, enabled: bool) -> Self {
+        self.implicit_system_deps = enabled;
         self
     }
 
@@ -14117,7 +14130,7 @@ impl GraphBuilder<'_> {
             let blocked_world = tasks
                 .iter()
                 .filter_map(|task| match &task.refusal {
-                    Some((installed, Refusal::World(Some(atom)))) => {
+                    Some((installed, Refusal::World(atom))) => {
                         Some((installed.clone(), atom.clone()))
                     }
                     _ => None,
@@ -16756,9 +16769,8 @@ impl GraphBuilder<'_> {
     /// scope (_emerge/_find_deep_system_runtime_deps.py:31-82): the graph's
     /// packages an @system atom matches (`findAtomForPackage`), and
     /// everything they reach through runtime or runtime_post edges.
-    /// `_merge_order_bias` runs it when implicit_system_deps is on, which
-    /// diverge does not let the user turn off (`--implicit-system-deps` is
-    /// reported unwired).
+    /// `_merge_order_bias` runs it only when implicit_system_deps is on
+    /// (depgraph.py:9322-9328, see [`Self::serialization_order`]).
     fn deep_system_runtime_deps(
         &self,
         nomerge: &BTreeSet<String>,
@@ -16832,6 +16844,27 @@ impl GraphBuilder<'_> {
         edges: &DependencyEdges,
         complete: &[String],
     ) -> BTreeMap<GraphNode, usize> {
+        // The packages complete mode adds join the digraph after every node
+        // of the main graph, in the order `complete_mode_walk` meets them.
+        let mut insertion = self.digraph_insertion_order();
+        let next = insertion.values().max().map_or(0, |last| last + 1);
+        for (offset, cpv) in complete.iter().enumerate() {
+            insertion.insert(PackageInstance::installed(cpv.clone()), next + offset);
+        }
+        let mut nodes: Vec<(&GraphNode, usize)> = insertion
+            .iter()
+            .map(|(node, index)| (node, *index))
+            .collect();
+        // `if not self._dynamic_config.myparams["implicit_system_deps"]:
+        // return` (depgraph.py:9322-9323): the order stays unsorted.
+        if !self.resolver.params.implicit_system_deps {
+            nodes.sort_by_key(|(_, index)| *index);
+            return nodes
+                .into_iter()
+                .enumerate()
+                .map(|(rank, (node, _))| (node.clone(), rank))
+                .collect();
+        }
         // Parents in the graph: the merges and the installed (nomerge)
         // packages that depend on a node (argument nodes are pruned as root
         // nodes before the count).
@@ -16845,17 +16878,6 @@ impl GraphBuilder<'_> {
             }
         }
         let deep_system = self.deep_system_runtime_deps(nomerge, edges);
-        // The packages complete mode adds join the digraph after every node
-        // of the main graph, in the order `complete_mode_walk` meets them.
-        let mut insertion = self.digraph_insertion_order();
-        let next = insertion.values().max().map_or(0, |last| last + 1);
-        for (offset, cpv) in complete.iter().enumerate() {
-            insertion.insert(PackageInstance::installed(cpv.clone()), next + offset);
-        }
-        let mut nodes: Vec<(&GraphNode, usize)> = insertion
-            .iter()
-            .map(|(node, index)| (node, *index))
-            .collect();
         // cmp_merge_preference (depgraph.py:9330-9348): deep system runtime
         // dependencies first, then more parents first.
         nodes.sort_by_key(|(node, index)| {
@@ -16928,17 +16950,13 @@ impl GraphBuilder<'_> {
                 };
                 planned.insert(owner.clone());
                 // The uninstall selection refuses the task for a strong
-                // blocker (forbid_overlap, :10069-10073) or a package
-                // portage needs (heuristic_overlap, :10075-10106). The world
-                // check (:10137-10169) is satisfied by the replacement: a
-                // @selected atom names a cp, optionally with a slot, which
-                // the merge in the same slot matches.
-                let refusal = if task.strong {
-                    Some(Refusal::ForbidOverlap)
-                } else {
-                    self.portage_essential(owner, std::slice::from_ref(owner))
-                        .then_some(Refusal::Essential)
-                };
+                // blocker (forbid_overlap, :10069-10073), a package portage
+                // needs or an @system package (heuristic_overlap,
+                // :10075-10128). The world check (:10137-10169) is satisfied
+                // by the replacement: a @selected atom names a cp,
+                // optionally with a slot, which the merge in the same slot
+                // matches.
+                let refusal = self.overlap_refusal(owner, task.strong, std::slice::from_ref(owner));
                 tasks.push(UninstallTask {
                     blocker_order,
                     owners: task.blocked,
@@ -16995,7 +17013,7 @@ impl GraphBuilder<'_> {
                         });
                     self.push_refused_task(
                         owner,
-                        (strong, essential, std::slice::from_ref(owner)),
+                        (strong, std::slice::from_ref(owner)),
                         blocker_order,
                         waiting,
                         first_pass_item,
@@ -17085,7 +17103,7 @@ impl GraphBuilder<'_> {
                         let owners = self.blocking_owners(&installed);
                         self.push_refused_task(
                             &installed,
-                            (strong, essential, &owners),
+                            (strong, &owners),
                             blocker_order,
                             owners.clone(),
                             None,
@@ -17165,7 +17183,7 @@ impl GraphBuilder<'_> {
                     };
                     self.push_refused_task(
                         &installed,
-                        (strong, essential, &owners),
+                        (strong, &owners),
                         blocker_order,
                         owners.clone(),
                         Some(first_pass_item),
@@ -17178,15 +17196,15 @@ impl GraphBuilder<'_> {
                 // The owners wait for the uninstall task (depends_on_order,
                 // depgraph.py:9216-9220, 9269-9289). _serialize_tasks never
                 // schedules it for a strong blocker (forbid_overlap,
-                // :10069-10073) or a package portage needs (heuristic_overlap,
-                // :10075-10106); a merge in the package's slot removes it
-                // (:10345-10377, `replaced_by`), listing its blocker when it
-                // was scheduled (:10381-10388).
-                let refusal = if self.task_forbids_overlap(&installed) {
-                    Some(Refusal::ForbidOverlap)
-                } else {
-                    essential.then_some(Refusal::Essential)
-                };
+                // :10069-10073), a package portage needs or an @system
+                // package (heuristic_overlap, :10075-10128); a merge in the
+                // package's slot removes it (:10345-10377, `replaced_by`),
+                // listing its blocker when it was scheduled (:10381-10388).
+                let refusal = self.overlap_refusal(
+                    &installed,
+                    self.task_forbids_overlap(&installed),
+                    &self.blocking_owners(&installed),
+                );
                 tasks.push(UninstallTask {
                     blocker_order,
                     owners: self.blocking_owners(&installed),
@@ -17352,26 +17370,34 @@ impl GraphBuilder<'_> {
     /// Records the uninstall task of `installed` that `_serialize_tasks`
     /// refuses (see [`Self::serialize_refusal`]), once per package: a task
     /// with no item whose owners wait until it is dropped. `checks` holds
-    /// whether a strong blocker matches it, whether it is essential, and
-    /// the owners of the blockers behind the task (their EAPIs decide
-    /// heuristic_overlap).
+    /// whether a strong blocker matches it and the owners of the blockers
+    /// behind the task (their EAPIs decide heuristic_overlap).
+    /// The caller has found that the final graph keeps the package, so when
+    /// the walk lets the first serialization schedule the task, the
+    /// complete-mode retry refuses it (`Refusal::FinalGraph`); in complete
+    /// mode there is no retry and `_validate_blockers` already left the
+    /// blocker unsolved without a task. An `InGraph` package has no task.
     /// `first_pass_item` is the task's `[uninstall]` entry where the caller
     /// knows it (see [`UninstallTask::first_pass_item`]).
     fn push_refused_task(
         &self,
         installed: &str,
-        checks: (bool, bool, &[String]),
+        checks: (bool, &[String]),
         blocker_order: (bool, usize),
         owners: Vec<String>,
         first_pass_item: Option<ResolverPlanItem>,
         refused: &mut BTreeSet<String>,
         tasks: &mut Vec<UninstallTask>,
     ) {
-        let (strong, essential, blocker_owners) = checks;
-        if let Some(refusal) = self.serialize_refusal(installed, strong, essential, blocker_owners)
-            && refused.insert(installed.to_string())
-        {
-            let first_pass_item = matches!(refusal, Refusal::World(None))
+        let (strong, blocker_owners) = checks;
+        let refusal = match self.serialize_refusal(installed, strong, blocker_owners) {
+            Some(Refusal::InGraph) => return,
+            Some(refusal) => refusal,
+            None if self.complete_mode() => return,
+            None => Refusal::FinalGraph,
+        };
+        if refused.insert(installed.to_string()) {
+            let first_pass_item = matches!(refusal, Refusal::FinalGraph)
                 .then_some(first_pass_item)
                 .flatten();
             tasks.push(UninstallTask {
@@ -17385,52 +17411,51 @@ impl GraphBuilder<'_> {
         }
     }
 
-    /// Whether an unsolved blocker against `installed` still has an uninstall
-    /// task in the graph that `_serialize_tasks` refuses to schedule, rather
-    /// than none at all. `_validate_blockers` marks the blocker unresolved
-    /// without a task only when the package was pulled into the graph ("Make
-    /// sure we don't unmerge any package that have been pulled into the
-    /// graph": `digraph.contains(inst_pkg) and digraph.parent_nodes(inst_pkg)`).
-    /// Otherwise the task exists and _serialize_tasks' uninstall selection
-    /// skips it:
+    /// Why `_serialize_tasks`' uninstall selection skips the task of
+    /// `installed` (depgraph.py:10042-10169), walked in source order; None
+    /// when it may schedule the task. `strong` says whether a strong blocker
+    /// matches the package (forbid_overlap) and `blocker_owners` are the
+    /// packages holding the task's blockers (their `Blocker.eapi` decides
+    /// heuristic_overlap):
     ///
     /// ```text
-    /// for task in myblocker_uninstalls.leaf_nodes():
-    ///     ...
-    ///     if self._dynamic_config.digraph.contains(inst_pkg):
+    /// if self._dynamic_config.digraph.contains(inst_pkg):
+    ///     continue
+    /// forbid_overlap = False
+    /// heuristic_overlap = False
+    /// for blocker in myblocker_uninstalls.parent_nodes(task):
+    ///     if not eapi_has_strong_blocks(blocker.eapi):
+    ///         heuristic_overlap = True
+    ///     elif blocker.atom.blocker.overlap.forbid:
+    ///         forbid_overlap = True
+    ///         break
+    /// if forbid_overlap and running_root == task.root:
+    ///     continue
+    /// if heuristic_overlap and running_root == task.root:
+    ///     ...  # runtime_deps: the only installed portage dependency
+    ///     if skip:
     ///         continue
-    ///     forbid_overlap = False
-    ///     heuristic_overlap = False
-    ///     for blocker in myblocker_uninstalls.parent_nodes(task):
-    ///         if not eapi_has_strong_blocks(blocker.eapi):
-    ///             heuristic_overlap = True
-    ///         elif blocker.atom.blocker.overlap.forbid:
-    ///             forbid_overlap = True
-    ///             break
-    ///     if forbid_overlap and running_root == task.root:
+    ///     skip = False
+    ///     if self._dynamic_config.myparams["implicit_system_deps"] and any(
+    ///         root_config.sets["system"].iterAtomsForPackage(task)):
+    ///         skip = True
+    ///     if skip:
     ///         continue
-    ///     if heuristic_overlap and running_root == task.root:
-    ///         ...  # portage_essential
+    /// if not (complete or ignore_world):
+    ///     ...  # the world check, see blocked_world_atom
     /// ```
     ///
-    /// then the system-set and, when the graph is not complete, the world
-    /// checks. So it refuses a strong blocker (`strong`, forbid_overlap), a
-    /// package `portage_essential` keeps (`essential`, heuristic_overlap), or
-    /// a package a required set needs (the world check; a complete graph
-    /// holds the required sets' packages, so `_validate_blockers` already
-    /// refused those without a task). `digraph.contains(inst_pkg)` is the
-    /// `in_graph` test: the installed package is in the graph when a
-    /// dependency selected it or an argument matches it.
-    ///
-    /// In complete mode `_complete_graph` has put the @system and @selected
-    /// packages in the digraph, so `digraph.contains(inst_pkg)` (:10061-10062)
-    /// already skips the packages the @system and world checks would refuse;
-    /// a weak blocker's task is then not refused here.
+    /// `digraph.contains(inst_pkg)` is the `in_graph` test: the installed
+    /// package is in the graph when a dependency selected it or an argument
+    /// matches it. `ignore_world` (:9562) is never set: the port refuses
+    /// --ignore-world before it resolves (`session_option_unwired`), and
+    /// create_depgraph_params sets the param only from that option
+    /// (create_depgraph_params.py:128-129). `complete` is the run-time
+    /// complete mode (`complete_mode`).
     fn serialize_refusal(
         &self,
         installed: &str,
         strong: bool,
-        essential: bool,
         blocker_owners: &[String],
     ) -> Option<Refusal> {
         let node = PackageInstance::installed(installed);
@@ -17441,28 +17466,48 @@ impl GraphBuilder<'_> {
             .iter()
             .any(|atom| package_matches_atom(self.resolver.vardb, installed, atom));
         if in_graph {
-            return None;
+            return Some(Refusal::InGraph);
         }
+        if let Some(refusal) = self.overlap_refusal(installed, strong, blocker_owners) {
+            return Some(refusal);
+        }
+        if !self.complete_mode() {
+            return self.blocked_world_atom(installed).map(Refusal::World);
+        }
+        None
+    }
+
+    /// The forbid_overlap and heuristic_overlap part of
+    /// [`Self::serialize_refusal`] (depgraph.py:10064-10128): a strong
+    /// blocker, then, when a blocker's EAPI has no strong blocks, the only
+    /// installed package satisfying portage's runtime deps
+    /// ([`Self::portage_essential`]) and, under implicit_system_deps, an
+    /// @system package. `running_root == task.root` holds: under
+    /// PORTAGE_OVERRIDE_EPREFIX the running root is the target root.
+    fn overlap_refusal(
+        &self,
+        installed: &str,
+        strong: bool,
+        blocker_owners: &[String],
+    ) -> Option<Refusal> {
         if strong {
             return Some(Refusal::ForbidOverlap);
         }
-        if essential {
-            return Some(Refusal::Essential);
-        }
-        // Complete mode is decided at run time (`_complete_graph`, see
-        // `complete_mode`), not only by --complete-graph.
-        if self.complete_mode() {
-            return None;
-        }
         // `if not eapi_has_strong_blocks(blocker.eapi): heuristic_overlap =
-        // True` (:10066-10068); the @system check runs only then.
+        // True` (:10066-10068).
         let heuristic_overlap = blocker_owners
             .iter()
             .any(|owner| !eapi_has_strong_blocks(&self.blocker_eapi(owner)));
-        if heuristic_overlap && self.system_refuses_uninstall(installed) {
-            return Some(Refusal::System);
+        if heuristic_overlap {
+            if self.portage_essential(installed, blocker_owners) {
+                return Some(Refusal::Essential);
+            }
+            if self.resolver.params.implicit_system_deps && self.system_refuses_uninstall(installed)
+            {
+                return Some(Refusal::System);
+            }
         }
-        Some(Refusal::World(self.blocked_world_atom(installed)))
+        None
     }
 
     /// The world check's atom (depgraph.py:10137-10159):
@@ -18534,20 +18579,27 @@ impl BlockedSerialization {
 /// checks run (depgraph.py:10061-10169).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Refusal {
+    /// `if self._dynamic_config.digraph.contains(inst_pkg): continue`
+    /// (:10061-10062).
+    InGraph,
     /// `if forbid_overlap and running_root == task.root: continue`
     /// (:10072-10073): a strong blocker.
     ForbidOverlap,
     /// The heuristic_overlap runtime-deps check (:10075-10106): the only
     /// installed package satisfying an essential portage dependency.
     Essential,
-    /// The heuristic_overlap @system check (:10108-10128).
+    /// The heuristic_overlap @system check, under implicit_system_deps
+    /// (:10108-10128).
     System,
-    /// The world check (:10137-10169), outside complete mode. The atom is
-    /// the @selected atom no other graph package satisfies, which
-    /// `_blocked_world_pkgs[inst_pkg] = atom` records; None when no
-    /// @selected atom names the package and the final-graph walk
-    /// (`final_graph_needs`) is what keeps it.
-    World(Option<String>),
+    /// The world check (:10137-10169), outside complete mode: the @selected
+    /// atom no other graph package satisfies, which
+    /// `_blocked_world_pkgs[inst_pkg] = atom` records.
+    World(String),
+    /// The walk lets the first serialization schedule the task, but the
+    /// final-graph walk (`final_graph_needs`) keeps the package: the
+    /// uninstall sets "complete" and retries (:10400-10416), and the
+    /// completed graph holds the package (see `settle_first_pass_tasks`).
+    FinalGraph,
 }
 
 /// Portage's `Package._runtime_keys`: the keys `_validate_blockers` reads
@@ -19705,7 +19757,7 @@ struct UninstallTask {
     item: Option<ResolverPlanItem>,
     /// For a refused task: the installed package and why it is refused.
     refusal: Option<(String, Refusal)>,
-    /// For a task refused as `World(None)`: the `[uninstall]` entry the
+    /// For a task refused as `FinalGraph`: the `[uninstall]` entry the
     /// first, incomplete serialization schedules when `_serialize_tasks`
     /// does not retry in complete mode (see `settle_first_pass_tasks`).
     first_pass_item: Option<ResolverPlanItem>,
@@ -19739,11 +19791,11 @@ impl UninstallTask {
     /// A task the first serialization would schedule for a package only the
     /// completed graph keeps (see `GraphBuilder::retried_complete`).
     fn retried_away(&self) -> bool {
-        matches!(&self.refusal, Some((_, Refusal::World(None))))
+        matches!(&self.refusal, Some((_, Refusal::FinalGraph)))
     }
 
     fn retried_away_for(&self, installed: &str) -> bool {
-        matches!(&self.refusal, Some((cpv, Refusal::World(None))) if cpv == installed)
+        matches!(&self.refusal, Some((cpv, Refusal::FinalGraph)) if cpv == installed)
     }
 }
 

@@ -1,0 +1,67 @@
+[
+  {
+    "thread": "T726",
+    "root_cause": "The port refused --implicit-system-deps as unwired (so `-p --implicit-system-deps=n` printed '!!! ... not yet wired' where emerge prints the merge list), and its uninstall-refusal walk did not follow depgraph.py:10061-10159: the @system check sat outside heuristic_overlap and ignored implicit_system_deps, and the world check was a second copy of the walk comparing cpv strings.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "0",
+          "RDEPEND": "!dev-libs/C"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "0"
+        }
+      },
+      "installed": {
+        "dev-libs/C-1": {
+          "EAPI": "0",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/C"
+      ],
+      "profile": {
+        "packages": [
+          "*dev-libs/C"
+        ]
+      },
+      "args": [
+        "-p",
+        "--implicit-system-deps=n",
+        "dev-libs/A"
+      ]
+    }
+  },
+  {
+    "thread": "T726",
+    "root_cause": "The port refused --implicit-system-deps as unwired (so `-p --implicit-system-deps=n` printed '!!! ... not yet wired' where emerge prints the merge list), and its uninstall-refusal walk did not follow depgraph.py:10061-10159: the @system check sat outside heuristic_overlap and ignored implicit_system_deps, and the world check was a second copy of the walk comparing cpv strings.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "dev-libs/X-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/P dev-libs/Q dev-libs/W"
+        },
+        "dev-libs/W-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/Q"
+        },
+        "dev-libs/P-1": {
+          "EAPI": "7"
+        },
+        "dev-libs/Q-1": {
+          "EAPI": "7"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "args": [
+        "-p",
+        "--implicit-system-deps=n",
+        "dev-libs/X"
+      ]
+    }
+  }
+]

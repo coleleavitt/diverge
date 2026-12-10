@@ -252,7 +252,6 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
     let session = session(root.path(), &["app-misc/a-1"]);
     let options = [
         ("--ignore-world=y", "--ignore-world"),
-        ("--implicit-system-deps=n", "--implicit-system-deps"),
         ("--with-bdeps-auto=y", "--with-bdeps-auto"),
         ("--sysroot=/tmp/sysroot", "--sysroot"),
         ("--autounmask-backtrack=y", "--autounmask-backtrack"),
@@ -299,6 +298,9 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
         "--useoldpkg-atoms=app-misc/a",
         "--rebuild-if-new-slot=n",
         "--autounmask-keep-keywords=y",
+        // create_depgraph_params.py:120, read by _merge_order_bias
+        // (depgraph.py:9322) and _serialize_tasks (:10112-10118).
+        "--implicit-system-deps=n",
     ];
     for option in wired {
         let output =

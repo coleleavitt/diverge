@@ -256,6 +256,193 @@ fn complete_mode_parents_of_a_blocked_package_are_listed() {
     );
 }
 
+/// An ebuild of `cat_pkg_ver` with the given EAPI, SLOT 0, KEYWORDS amd64.
+fn add_ebuild_eapi(root: &Path, cat_pkg_ver: &str, eapi: &str, rdepend: &str) {
+    let (cp, ver) = cat_pkg_ver.rsplit_once('-').unwrap();
+    let pkg = cp.rsplit_once('/').unwrap().1;
+    write(
+        &root
+            .join("var/db/repos/gentoo")
+            .join(cp)
+            .join(format!("{pkg}-{ver}.ebuild")),
+        &format!("EAPI=\"{eapi}\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nRDEPEND=\"{rdepend}\"\n"),
+    );
+}
+
+/// dev-libs/A-1 (EAPI `eapi`) weakly blocks the installed dev-libs/C-1,
+/// which is in both @system (the profile's packages file) and @selected.
+fn system_and_world_blocked(root: &Path, eapi: &str) {
+    base(root, "dev-libs/C\n");
+    write(
+        &root.join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    );
+    write(
+        &root.join("etc/portage/make.profile/packages"),
+        "*dev-libs/C\n",
+    );
+    add_ebuild_eapi(root, "dev-libs/A-1", eapi, "!dev-libs/C");
+    add_ebuild_eapi(root, "dev-libs/C-1", eapi, "");
+    add_installed(root, "dev-libs/C-1");
+}
+
+const A_PULLED_IN: &str = "\n  (dev-libs/A-1:0/0::gentoo, ebuild scheduled for merge) pulled in by\n    \
+                           dev-libs/A\n\n";
+
+/// `_serialize_tasks`' uninstall selection (depgraph.py:10064-10159): the
+/// @system check runs only inside `if heuristic_overlap` (a blocker whose
+/// EAPI has no strong blocks, :10066-10068, :10075) and only under
+/// implicit_system_deps (:10112-10118). An EAPI 5 blocker skips it, so the
+/// world check records `_blocked_world_pkgs[inst_pkg] = atom`
+/// (:10137-10159) and C is listed as required by @selected.
+#[test]
+fn a_strong_blocks_eapi_skips_the_system_check_and_reaches_the_world_check() {
+    let dir = tempfile::tempdir().unwrap();
+    system_and_world_blocked(dir.path(), "5");
+
+    let (_, stderr) = streams(dir.path(), &["-pq", "dev-libs/A"]);
+    assert_eq!(
+        stderr,
+        format!(
+            "{ERROR}\n  (dev-libs/C-1:0/0::gentoo, installed) pulled in by\n    \
+             dev-libs/C required by @selected \n{A_PULLED_IN}"
+        )
+    );
+}
+
+/// Under EAPI 0 the blocker sets heuristic_overlap, so the @system check
+/// (depgraph.py:10108-10128) refuses the uninstall before the world check
+/// (:10137-10159): nothing records C in `_blocked_world_pkgs` and only A is
+/// listed.
+#[test]
+fn a_heuristic_overlap_blocker_is_refused_by_the_system_check() {
+    let dir = tempfile::tempdir().unwrap();
+    system_and_world_blocked(dir.path(), "0");
+
+    let (stdout, stderr) = streams(dir.path(), &["-pq", "dev-libs/A"]);
+    assert_eq!(
+        stdout,
+        "[ebuild  N    ] dev-libs/A-1 \n\
+         [blocks B     ] dev-libs/C (\"dev-libs/C\" is soft blocking dev-libs/A-1)\n"
+    );
+    assert_eq!(stderr, format!("{ERROR}{A_PULLED_IN}"));
+}
+
+/// --implicit-system-deps=n turns the @system check off
+/// (`self._dynamic_config.myparams["implicit_system_deps"] and ...`,
+/// depgraph.py:10112-10118; create_depgraph_params.py:120), so the EAPI 0
+/// blocker reaches the world check (:10137-10159) and C is listed as
+/// required by @selected.
+#[test]
+fn without_implicit_system_deps_the_world_check_lists_the_package() {
+    let dir = tempfile::tempdir().unwrap();
+    system_and_world_blocked(dir.path(), "0");
+
+    let (_, stderr) = streams(
+        dir.path(),
+        &["-pq", "--implicit-system-deps=n", "dev-libs/A"],
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{ERROR}\n  (dev-libs/C-1:0/0::gentoo, installed) pulled in by\n    \
+             dev-libs/C required by @selected \n{A_PULLED_IN}"
+        )
+    );
+}
+
+/// `_merge_order_bias` returns before sorting under --implicit-system-deps=n
+/// (depgraph.py:9322-9323), so the leaves keep digraph insertion order (P
+/// before Q); by default cmp_merge_preference puts Q, with two parents,
+/// first (:9348-9350).
+#[test]
+fn without_implicit_system_deps_the_merge_order_is_not_biased() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path(), "");
+    add_ebuild(
+        dir.path(),
+        "dev-libs/X-1",
+        "dev-libs/P dev-libs/Q dev-libs/W",
+    );
+    add_ebuild(dir.path(), "dev-libs/W-1", "dev-libs/Q");
+    add_ebuild(dir.path(), "dev-libs/P-1", "");
+    add_ebuild(dir.path(), "dev-libs/Q-1", "");
+
+    let (stdout, _) = streams(
+        dir.path(),
+        &["-pq", "--implicit-system-deps=n", "dev-libs/X"],
+    );
+    assert_eq!(
+        stdout,
+        "[ebuild  N    ] dev-libs/P-1 \n[ebuild  N    ] dev-libs/Q-1 \n\
+         [ebuild  N    ] dev-libs/W-1 \n[ebuild  N    ] dev-libs/X-1 \n"
+    );
+    let (stdout, _) = streams(dir.path(), &["-pq", "dev-libs/X"]);
+    assert_eq!(
+        stdout,
+        "[ebuild  N    ] dev-libs/Q-1 \n[ebuild  N    ] dev-libs/P-1 \n\
+         [ebuild  N    ] dev-libs/W-1 \n[ebuild  N    ] dev-libs/X-1 \n"
+    );
+}
+
+/// A run with both a slot conflict and an unsolvable blocker:
+/// `_serialize_tasks` raises on the blockers first (depgraph.py:10434-10445,
+/// before the slot conflict check at :10447-10451), caching the list with
+/// the blockers appended (:10425). display_problems then shows the slot
+/// collision notice and `_show_unsatisfied_blockers` (:11274-11281), so the
+/// list ends with the `[blocks B]` line and stderr ends with the blocker
+/// report. The installed X built against D:0/1= has no visible ebuild to
+/// rebuild with, so the update to D-2 leaves the conflict unsolved.
+#[test]
+fn a_slot_conflict_run_with_a_blocker_shows_the_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path(), "dev-libs/X\ndev-libs/C\n");
+    let repo = dir.path().join("var/db/repos/gentoo");
+    write(
+        &repo.join("dev-libs/A/A-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nIUSE=\"+foo\"\n\
+         RDEPEND=\">=dev-libs/D-2 foo? ( !dev-libs/C )\"\n",
+    );
+    write(
+        &repo.join("dev-libs/D/D-2.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0/2\"\nKEYWORDS=\"amd64\"\n",
+    );
+    write(
+        &repo.join("dev-libs/D/D-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0/1\"\nKEYWORDS=\"amd64\"\n",
+    );
+    add_ebuild(dir.path(), "dev-libs/C-1", "");
+    write(
+        &repo.join("dev-libs/X/X-1.ebuild"),
+        "EAPI=\"7\"\nSLOT=\"0\"\nKEYWORDS=\"~amd64\"\nRDEPEND=\"dev-libs/D:=\"\n",
+    );
+    add_installed(dir.path(), "dev-libs/C-1");
+    let x = dir.path().join("var/db/pkg/dev-libs/X-1");
+    add_installed(dir.path(), "dev-libs/X-1");
+    write(&x.join("RDEPEND"), "dev-libs/D:0/1=\n");
+    let d = dir.path().join("var/db/pkg/dev-libs/D-1");
+    add_installed(dir.path(), "dev-libs/D-1");
+    write(&d.join("SLOT"), "0/1\n");
+
+    let (stdout, stderr) = streams(dir.path(), &["-pN", "dev-libs/A"]);
+    assert!(
+        stdout.ends_with(
+            "[ebuild  N     ] dev-libs/A-1  USE=\"foo\" \n\
+             [blocks B      ] dev-libs/C (\"dev-libs/C\" is soft blocking dev-libs/A-1)\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("] !dev-libs/C"), "{stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "{ERROR}\n  (dev-libs/C-1:0/0::gentoo, installed) pulled in by\n    \
+             dev-libs/C required by @selected \n\n"
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.ends_with(DOCS), "{stderr}");
+}
+
 /// A strong blocker is refused before the world check (forbid_overlap,
 /// :10072-10073), so nothing records the installed package in
 /// `_blocked_world_pkgs` and only the merge holding the blocker is listed.

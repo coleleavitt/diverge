@@ -1372,6 +1372,9 @@ impl Session {
             .with_test_deps(request.options.with_test_deps.is_yes())
             .with_soname_deps(request.options.ignore_soname_deps == crate::cli::YesNo::No)
             .with_complete_graph(complete_graph_param(&request.options))
+            .with_implicit_system_deps(
+                request.options.implicit_system_deps != crate::cli::YesNo::No,
+            )
             .with_complete_if_new(
                 request.options.complete_graph_if_new_use != crate::cli::YesNo::No,
                 request.options.complete_graph_if_new_ver != crate::cli::YesNo::No,
@@ -12690,10 +12693,6 @@ fn session_option_unwired(options: &EmergeOptions) -> Vec<&'static str> {
             options.ignore_world != crate::cli::YesNo::Unset,
         ),
         (
-            "--implicit-system-deps",
-            options.implicit_system_deps != crate::cli::YesNo::Unset,
-        ),
-        (
             "--with-bdeps-auto",
             options.with_bdeps_auto != crate::cli::YesNo::Unset,
         ),
@@ -14514,9 +14513,13 @@ fn render_use_change_streams(
     stats: ResolutionStats,
 ) -> (String, String) {
     // display_problems runs _show_unsatisfied_blockers (depgraph.py:
-    // 11277-11281) before _display_autounmask (:11296).
+    // 11277-11281) before _display_autounmask (:11296), also after the slot
+    // collision notice of a run whose _serialize_tasks raised on the
+    // blockers before the slot conflict (:10434-10451).
     let blocked = match (&resolved.outcome.error, &resolved.blocked) {
-        (Some(ResolveFailure::Blocked { .. }), Some(blocked)) => Some(blocked),
+        (Some(ResolveFailure::Blocked { .. } | ResolveFailure::SlotConflict), Some(blocked)) => {
+            Some(blocked)
+        }
         _ => None,
     };
     let mut problems = blocked
@@ -14599,17 +14602,33 @@ fn render_use_change_streams(
             // _show_slot_collision_notice (:11274-11276) shows that list first
             // (_show_merge_list, :1738); the caller writes the conflict itself
             // ahead of these _display_autounmask (:11296) lines.
-            let (stdout, missing) = render_plan_streams(
-                request,
-                &resolved.outcome,
-                session,
-                &resolved.argument_problems,
-                Some(&resolved.plan),
-                stats,
-                None,
-                Some(params),
-                Some(&resolved.display_graph),
-            );
+            let (stdout, missing) = match blocked {
+                // The list cached with the unsolvable blockers appended
+                // (:10425, :10437-10445).
+                Some(blocked) => {
+                    let mut missing = String::new();
+                    render_argument_problems(&mut missing, request, &resolved.argument_problems);
+                    let stdout = render_blocked_merge_list(
+                        request,
+                        session,
+                        blocked,
+                        &resolved.outcome,
+                        stats,
+                    );
+                    (stdout, missing)
+                }
+                None => render_plan_streams(
+                    request,
+                    &resolved.outcome,
+                    session,
+                    &resolved.argument_problems,
+                    Some(&resolved.plan),
+                    stats,
+                    None,
+                    Some(params),
+                    Some(&resolved.display_graph),
+                ),
+            };
             // need_config_change (:11849-11863) returns True without the
             // note when the slot conflict handler suggests changes; otherwise
             // its autounmask branch (:11865-11883) sets
