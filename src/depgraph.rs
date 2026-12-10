@@ -7088,27 +7088,14 @@ impl<'a> Resolver<'a> {
             || self.params.rebuilt_binaries
             || self.params.binary.buildpkg_proactive
             // A `:=` dependency below the depth limit is reconsidered only
-            // when Portage's slot-operator probes look at it: an installed
+            // when Portage's slot-operator probe looks at it: an installed
             // parent's built `:slot/sub-slot=` atom
-            // (_slot_operator_update_probe), or an installed child whose
-            // ebuild changed SLOT/sub-slot without a revbump
-            // (_slot_change_probe). Otherwise it is subject to _too_deep like
-            // any other dependency (_want_update_pkg), so the installed
-            // child is kept.
-            || (atom.slot_operator() == Some("=")
-                && (atom.sub_slot().is_some() || self.slot_change_probe(atom)))
-    }
-
-    /// Portage's `depgraph._slot_change_probe`: an installed package
-    /// matching `atom` whose same-version ebuild now has a different SLOT
-    /// or sub-slot (a slot change without revbump, bug 456208) must be
-    /// rebuilt.
-    fn slot_change_probe(&self, atom: &Atom) -> bool {
-        self.installed.match_atom(atom).iter().any(|cpv| {
-            self.available.metadata(cpv).is_some()
-                && package_slot_identity(self.installed, cpv)
-                    != package_slot_identity(self.available, cpv)
-        })
+            // (_slot_operator_update_probe). Otherwise it is subject to
+            // _too_deep like any other dependency (_want_update_pkg), so the
+            // installed child is kept; an unbuilt `:=` atom's child whose
+            // ebuild changed SLOT/sub-slot is replaced by the restart
+            // `_slot_change_backtrack` records (GraphBuilder::slot_change_probe).
+            || (atom.slot_operator() == Some("=") && atom.sub_slot().is_some())
     }
 
     fn installed_deps_changed(&self, atom: &Atom) -> bool {
@@ -7373,7 +7360,7 @@ impl<'a> Resolver<'a> {
     /// `find_libc_deps(vardb, False)` (dep/libc.py:10-46): the atoms
     /// `expand_new_virt(vardb, LIBC_PACKAGE_ATOM)` yields, as cps.
     fn libc_dep_cps(&self) -> BTreeSet<String> {
-        expand_new_virt(self.vardb, "virtual/libc")
+        expand_new_virt(self.vardb, LIBC_PACKAGE_ATOM)
             .into_iter()
             .map(|atom| atom.cp())
             .collect()
@@ -7445,14 +7432,12 @@ impl<'a> Resolver<'a> {
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
         want_update: &dyn Fn(&str) -> bool,
     ) -> bool {
-        let follows_slot = atom.slot_operator() == Some("=");
         if !(self.params.update
             || self.params.newuse
             || self.params.deep
             || self.params.changed_deps
             || self.params.rebuilt_binaries
-            || self.params.binary.buildpkg_proactive
-            || follows_slot)
+            || self.params.binary.buildpkg_proactive)
         {
             return false;
         }
@@ -7475,18 +7460,6 @@ impl<'a> Resolver<'a> {
             && installed.iter().any(|cpv| cpv == &available_cpv)
             && self.binpkg_wanted(&available_cpv)
             && !self.compatible_cached_binary_exists(&available_cpv)
-        {
-            return true;
-        }
-
-        // Portage replaces an installed package when the repository changes
-        // SLOT/sub-slot metadata for the same CPV without a revision bump.
-        if follows_slot
-            && installed.iter().any(|installed_cpv| {
-                installed_cpv == &available_cpv
-                    && package_slot_identity(self.installed, installed_cpv)
-                        != package_slot_identity(self.available, &available_cpv)
-            })
         {
             return true;
         }
@@ -8906,6 +8879,32 @@ impl<'a> Resolver<'a> {
                         config
                             .replace_atoms
                             .extend(trace.replace_atoms.iter().cloned());
+                        // `_slot_conflict_backtrack_abi` handled every
+                        // conflict package (no `_slot_confict_backtrack`,
+                        // :2207-2218) and `_slot_operator_update_backtrack`
+                        // masked binary packages ("slot_operator_mask_built",
+                        // :2438-2446): `_backtrack_depgraph` restarts from a
+                        // node that carries the masks (`_feedback_config`,
+                        // backtracking.py:218-222), together with the
+                        // slot_operator_replace_installed atoms of the same
+                        // run.
+                        if conflict_data.is_empty()
+                            && may_backtrack(attempt, &trace)
+                            && trace
+                                .mask_built
+                                .iter()
+                                .any(|mask| !config.mask_built.contains(mask))
+                        {
+                            for mask in &trace.mask_built {
+                                if !config.mask_built.contains(mask) {
+                                    config.mask_built.push(mask.clone());
+                                }
+                            }
+                            config.steps += 1;
+                            let mut outcome = ResolvePlanOutcome::success(Vec::new());
+                            outcome.mask_built_restart = true;
+                            return outcome;
+                        }
                         if config.replace_atoms.len() > known_atoms
                             && conflict_data.is_empty()
                             && may_backtrack(attempt, &trace)
@@ -16069,6 +16068,7 @@ impl GraphBuilder<'_> {
             cross: self.resolver.params.cross_root,
             built: &graph.built,
             hashes: &graph.hashes,
+            libc_asap: &graph.libc_asap,
         };
         let range = PriorityRange::Satisfied;
         graph
@@ -16101,6 +16101,7 @@ impl GraphBuilder<'_> {
             nodes,
             built,
             hashes,
+            libc_asap,
         } = graph;
         let inputs = SerializeInputs {
             insertion,
@@ -16108,6 +16109,7 @@ impl GraphBuilder<'_> {
             cross: self.resolver.params.cross_root,
             built,
             hashes,
+            libc_asap,
         };
         topological_order(nodes, edges, tasks, &inputs).map_err(|mut failure| {
             if let Some(unbroken) = failure.unbroken.take() {
@@ -16346,12 +16348,14 @@ impl GraphBuilder<'_> {
             .iter()
             .map(|node| (node.clone(), self.resolver.package_hash(node)))
             .collect();
+        let libc_asap = self.implicit_libc_asap(&hashes);
         SerializeGraph {
             ordering,
             insertion,
             nodes,
             built,
             hashes,
+            libc_asap,
         }
     }
 
@@ -17184,6 +17188,11 @@ impl GraphBuilder<'_> {
     /// installed one's with its built USE): each key of `pkg._dep_keys`
     /// that is set.
     fn reduced_dependencies(&self, package: &PackageInstance) -> Vec<Dep> {
+        self.reduced_dependency_keys(package, PACKAGE_DEP_KEYS)
+    }
+
+    /// [`Self::reduced_dependencies`] of the dependency `keys` only.
+    fn reduced_dependency_keys(&self, package: &PackageInstance, keys: &[&str]) -> Vec<Dep> {
         let (metadata, use_enabled) = if package.installed {
             let Some(metadata) = self
                 .resolver
@@ -17194,14 +17203,19 @@ impl GraphBuilder<'_> {
             let use_enabled: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
             (metadata, Rc::new(use_enabled))
         } else {
-            return self.available_dependencies(&package.cpv, false);
+            return self.available_dependency_keys(&package.cpv, false, keys);
         };
-        reduce_dependency_keys(&metadata, &use_enabled)
+        reduce_dependency_keys(&metadata, &use_enabled, keys)
     }
 
     /// [`Self::reduced_dependencies`] of the available package `cpv`, or of
     /// its ebuild when `ebuild` holds.
     fn available_dependencies(&self, cpv: &str, ebuild: bool) -> Vec<Dep> {
+        self.available_dependency_keys(cpv, ebuild, PACKAGE_DEP_KEYS)
+    }
+
+    /// [`Self::available_dependencies`] of the dependency `keys` only.
+    fn available_dependency_keys(&self, cpv: &str, ebuild: bool, keys: &[&str]) -> Vec<Dep> {
         let metadata = if ebuild {
             ebuild_metadata(self.resolver.available, cpv)
         } else {
@@ -17211,7 +17225,7 @@ impl GraphBuilder<'_> {
             return Vec::new();
         };
         let use_enabled = self.resolver.effective_use_for(cpv, metadata);
-        reduce_dependency_keys(metadata, &use_enabled)
+        reduce_dependency_keys(metadata, &use_enabled, keys)
     }
 
     /// `depgraph._flatten_atoms(pkg, use)` (depgraph.py:2987-3028): every
@@ -18500,8 +18514,8 @@ impl GraphBuilder<'_> {
     /// against another package of the slot
     /// (`_slot_operator_update_probe_slot_conflict(dep)`, which retries the
     /// probe at each autounmask level), which `_slot_operator_update_backtrack`
-    /// records as `slot_operator_replace_installed` atoms ("config":
-    /// "slot_conflict_abi"). Only installed parents are built here.
+    /// records as `slot_operator_replace_installed` atoms or
+    /// "slot_operator_mask_built" masks ("config": "slot_conflict_abi").
     /// `_accept_blocker_conflicts()` is False whenever backtracking is
     /// allowed (:9308-9309).
     fn slot_conflict_backtrack_abi(&mut self, complete_added_only: bool) {
@@ -18585,10 +18599,15 @@ impl GraphBuilder<'_> {
             for package in conflict_pkgs {
                 let mut found_update = false;
                 for (entry, packages) in &conflict_atoms {
+                    // `if not isinstance(parent, Package): continue`, `if not
+                    // parent.built: continue` (depgraph.py:2308-2312): an
+                    // installed or a binary parent; then its atom must be a
+                    // built slot operator one (`atom.slot_operator_built`,
+                    // :2314).
                     let ConflictParent::Package(parent) = &entry.parent else {
                         continue;
                     };
-                    if !parent.installed
+                    if !(parent.installed || self.is_binary_node(&parent.cpv))
                         || !(entry.atom.slot_operator() == Some("=")
                             && entry.atom.sub_slot().is_some())
                     {
@@ -18674,6 +18693,62 @@ impl GraphBuilder<'_> {
         }
     }
 
+    /// `depgraph._slot_change_probe(dep)` (depgraph.py:2332-2374): whether
+    /// the built `child` of an ebuild `parent`'s unbuilt `:=` atom must be
+    /// rebuilt because the ebuild of its version, the first one that is
+    /// not runtime-masked, not --exclude'd and visible (the available db
+    /// leaves out the runtime-masked and excluded ones), has another SLOT
+    /// or sub-slot (a change without revbump, bug #456208).
+    fn slot_change_probe(&self, parent: &PackageInstance, child: &PackageInstance) -> bool {
+        // `isinstance(dep.parent, Package) and not dep.parent.built and
+        // dep.child.built` (:2338-2341).
+        if parent.installed || self.is_binary_node(&parent.cpv) {
+            return false;
+        }
+        if !(child.installed || self.is_binary_node(&child.cpv)) {
+            return false;
+        }
+        let Some(unbuilt_child) = ebuild_metadata(self.resolver.available, &child.cpv)
+            .filter(|ebuild| self.resolver.ebuild_copy_visible(&child.cpv, ebuild))
+        else {
+            return false;
+        };
+        let child_db = if child.installed {
+            self.resolver.vardb
+        } else {
+            self.resolver.available
+        };
+        let slot = unbuilt_child
+            .slot
+            .clone()
+            .unwrap_or_else(|| "0".to_string());
+        let sub_slot = unbuilt_child
+            .sub_slot
+            .clone()
+            .unwrap_or_else(|| slot.clone());
+        (slot, sub_slot) != package_slot_identity(child_db, &child.cpv)
+    }
+
+    /// `depgraph._slot_change_backtrack(dep, new_child_slot)`
+    /// (depgraph.py:2376-2413): a child that is not installed (a binary
+    /// package) gets "slot_operator_mask_built", an installed one its
+    /// `_replace_installed_atom` in `slot_operator_replace_installed`.
+    fn record_slot_change_backtrack(&mut self, child: &PackageInstance) {
+        if !child.installed {
+            let mask = (
+                child.cpv.clone(),
+                resolved_package_source(self.resolver.available, &child.cpv),
+            );
+            if !self.trace.mask_built.contains(&mask) {
+                self.trace.mask_built.push(mask);
+            }
+        } else if let Some(atom) = self.replace_installed_atom(child)
+            && !self.trace.replace_atoms.contains(&atom)
+        {
+            self.trace.replace_atoms.push(atom);
+        }
+    }
+
     /// `depgraph._slot_operator_trigger_reinstalls` (depgraph.py:3104-3147),
     /// which `_process_slot_conflicts` runs when backtracking is allowed:
     /// for each dependency with a built slot operator atom
@@ -18682,10 +18757,8 @@ impl GraphBuilder<'_> {
     /// `dep.want_update` holds (`not _complete_mode and (arg_atoms or update)
     /// and not _too_deep(depth)`, :3820-3824), probe for an update to a new
     /// child slot (with `rebuild_if_new_slot`), then within the child's slot,
-    /// and record each one found. Only installed parents are built here: a
-    /// binary parent's "slot_operator_mask_built" is not modeled. The
-    /// `:=` atoms that are not built (`_slot_change_probe`, :3118-3122) are
-    /// reconsidered in the pass itself ([`Resolver::slot_change_probe`]).
+    /// and record each one found. The `:=` atoms that are not built go to
+    /// `_slot_change_probe` (:3118-3122) first.
     fn slot_operator_trigger_reinstalls(&mut self) {
         if !self.resolver.params.allow_backtracking {
             return;
@@ -18722,6 +18795,27 @@ impl GraphBuilder<'_> {
                     deps.push((parent.clone(), child.clone()));
                 }
             }
+        }
+        // `if not (atom.soname or atom.slot_operator_built): new_child_slot =
+        // self._slot_change_probe(dep); if new_child_slot is not None:
+        // self._slot_change_backtrack(dep, new_child_slot); continue`
+        // (depgraph.py:3118-3122): a `:=` atom without a sub-slot.
+        let mut slot_changes: Vec<PackageInstance> = Vec::new();
+        for (child, entries) in self.trace.tracker.all_parent_atoms() {
+            for entry in entries {
+                let ConflictParent::Package(parent) = &entry.parent else {
+                    continue;
+                };
+                if entry.atom.slot_operator() == Some("=")
+                    && entry.atom.sub_slot().is_none()
+                    && self.slot_change_probe(parent, child)
+                {
+                    slot_changes.push(child.clone());
+                }
+            }
+        }
+        for child in &slot_changes {
+            self.record_slot_change_backtrack(child);
         }
         // A dependency `_add_dep` met in complete mode has `want_update`
         // False, so only the main graph's dependencies are probed here.
@@ -19400,6 +19494,119 @@ impl GraphBuilder<'_> {
             }
         }
         deep
+    }
+
+    /// The packages of the package tracker `atom` matches
+    /// (`_package_tracker.match(root, atom)`), in the order they were
+    /// added, each read from the db it comes from.
+    fn tracker_match(&self, atom: &Atom) -> Vec<&PackageInstance> {
+        self.trace
+            .tracker
+            .packages_of(&atom.cp())
+            .filter(|package| {
+                let db = if package.installed {
+                    self.resolver.installed
+                } else {
+                    self.resolver.available
+                };
+                package_matches_atom(db, &package.cpv, atom)
+            })
+            .collect()
+    }
+
+    /// `depgraph._expand_virt_from_graph(root, atom)` (depgraph.py:
+    /// 6183-6221): a non-virtual atom itself; else, for every package of
+    /// the package tracker the virtual atom matches, the atoms
+    /// `_select_atoms_from_graph` keeps from its RDEPEND (reduced with its
+    /// USE), without the virtual atoms dep_check expanded (`if
+    /// getattr(atom, "orig_atom", False): continue`, :6212-6215), whose
+    /// packages' atoms come in their place (dep_check._expand_new_virtuals,
+    /// dep_check.py:195-215); the atom itself when no package matches
+    /// (:6220-6221).
+    fn expand_virt_from_graph(&self, atom: Atom) -> Vec<Atom> {
+        let mut expanded = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![atom];
+        while let Some(atom) = stack.pop() {
+            if atom.category != "virtual" {
+                expanded.push(atom);
+                continue;
+            }
+            let matched = self.tracker_match(&atom);
+            if matched.is_empty() {
+                expanded.push(atom);
+                continue;
+            }
+            for package in matched {
+                if !visited.insert(package.clone()) {
+                    continue;
+                }
+                let rdepend = self.reduced_dependency_keys(package, &["RDEPEND"]);
+                let mut atoms: Vec<Atom> = self
+                    .select_atoms_probe_in(&rdepend)
+                    .iter()
+                    .filter_map(|token| {
+                        Atom::parse_with_options(token, DEPENDENCY_ATOM_OPTIONS).ok()
+                    })
+                    .collect();
+                atoms.reverse();
+                stack.extend(atoms);
+            }
+        }
+        expanded
+    }
+
+    /// The asap nodes `_serialize_tasks` starts with: "Merge libc asap, in
+    /// order to account for implicit dependencies. See bug #303567."
+    /// (depgraph.py:9639-9668). For the running root only
+    /// (`implicit_libc_roots = (running_root,)`), so none for a cross root.
+    /// The libc packages are the merges (`pkg.operation == "merge"`) of the
+    /// package tracker an `_expand_virt_from_graph(root, LIBC_PACKAGE_ATOM)`
+    /// atom matches whose cpv is not installed (`not
+    /// vardb.cpv_exists(pkg.cpv)`); when there are any, the os-headers
+    /// merges found the same way (OS_HEADERS_PACKAGE_ATOM, "If there's also
+    /// an os-headers upgrade, we need to pull that in first. See bug
+    /// #328317.") come first, then the libc packages in the order Python
+    /// iterates the `libc_pkgs` set. `_serialize_tasks` keeps only those
+    /// still in its graph.
+    fn implicit_libc_asap(&self, hashes: &BTreeMap<GraphNode, i64>) -> Vec<GraphNode> {
+        if self.resolver.params.cross_root {
+            return Vec::new();
+        }
+        let merges = |virtual_atom: &str| -> Vec<GraphNode> {
+            let Ok(atom) = Atom::parse_with_options(virtual_atom, DEPENDENCY_ATOM_OPTIONS) else {
+                return Vec::new();
+            };
+            let mut found: Vec<GraphNode> = Vec::new();
+            for atom in self.expand_virt_from_graph(atom) {
+                if atom.blocker.is_some() {
+                    continue;
+                }
+                for package in self.tracker_match(&atom) {
+                    if !package.installed
+                        && !self.onlydeps_node(&package.cpv)
+                        && self.resolver.vardb.metadata(&package.cpv).is_none()
+                    {
+                        found.push(package.clone());
+                    }
+                }
+            }
+            found
+        };
+        let mut libc_pkgs = crate::pyset::PySet::new();
+        for package in merges(LIBC_PACKAGE_ATOM) {
+            let hash = hashes
+                .get(&package)
+                .copied()
+                .unwrap_or_else(|| self.resolver.package_hash(&package));
+            libc_pkgs.add(hash, package);
+        }
+        if libc_pkgs.is_empty() {
+            return Vec::new();
+        }
+        let mut asap = merges(OS_HEADERS_PACKAGE_ATOM);
+        asap.extend(libc_pkgs.iter().cloned());
+        asap
     }
 
     /// The nodes of the digraph `_serialize_tasks` orders: the selected
@@ -21642,16 +21849,27 @@ pub(crate) fn metadata_has_required_iuse(
         .all(|flag| valid.contains(flag.as_str()))
 }
 
-/// The dependency keys of `pkg._dep_keys` that `metadata` sets, reduced with
-/// `use_enabled`.
-fn reduce_dependency_keys(metadata: &PackageMetadata, use_enabled: &BTreeSet<String>) -> Vec<Dep> {
+/// `portage.const.LIBC_PACKAGE_ATOM` (const.py:118).
+const LIBC_PACKAGE_ATOM: &str = "virtual/libc";
+/// `portage.const.OS_HEADERS_PACKAGE_ATOM` (const.py:119).
+const OS_HEADERS_PACKAGE_ATOM: &str = "virtual/os-headers";
+
+/// `Package._dep_keys` (Package.py:113): every dependency key.
+const PACKAGE_DEP_KEYS: &[&str] = &["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"];
+
+/// The dependency `keys` that `metadata` sets, reduced with `use_enabled`.
+fn reduce_dependency_keys(
+    metadata: &PackageMetadata,
+    use_enabled: &BTreeSet<String>,
+    keys: &[&str],
+) -> Vec<Dep> {
     let use_list: Vec<&str> = use_enabled.iter().map(String::as_str).collect();
     let options = UseReduceOptions {
         uselist: &use_list,
         ..UseReduceOptions::default()
     };
     let mut reduced = Vec::new();
-    for key in ["BDEPEND", "DEPEND", "IDEPEND", "PDEPEND", "RDEPEND"] {
+    for key in keys {
         if let Some(Ok(nodes)) = metadata.raw(key).map(|value| use_reduce(value, &options)) {
             reduced.extend(nodes);
         }
@@ -22924,18 +23142,22 @@ struct SerializeGraph {
     built: BTreeSet<GraphNode>,
     /// Each node's `Package.__hash__` (`Resolver::package_hash`).
     hashes: BTreeMap<GraphNode, i64>,
+    /// See `GraphBuilder::implicit_libc_asap`.
+    libc_asap: Vec<GraphNode>,
 }
 
 /// What `_serialize_tasks` reads besides the graph: the order `leaf_nodes`
 /// lists nodes in (`insertion`, see `serialization_order`), `--tree`,
-/// whether the root is cross, the built packages and each node's
-/// `Package.__hash__` (for the order Python iterates sets of nodes in).
+/// whether the root is cross, the built packages, each node's
+/// `Package.__hash__` (for the order Python iterates sets of nodes in) and
+/// the asap nodes it starts with.
 struct SerializeInputs<'a> {
     insertion: &'a BTreeMap<GraphNode, usize>,
     tree_mode: bool,
     cross: bool,
     built: &'a BTreeSet<GraphNode>,
     hashes: &'a BTreeMap<GraphNode, i64>,
+    libc_asap: &'a [GraphNode],
 }
 
 /// Each node's place in the order `leaf_nodes` lists nodes in: by
@@ -23027,7 +23249,11 @@ fn topological_order(
 
     let mut emitted = Vec::new();
     let mut dropped = Vec::new();
-    let mut asap_nodes: Vec<usize> = Vec::new();
+    let mut asap_nodes: Vec<usize> = inputs
+        .libc_asap
+        .iter()
+        .filter_map(|node| graph.names.binary_search(&node).ok())
+        .collect();
     let mut prefer_asap = true;
     let mut drop_satisfied = false;
 

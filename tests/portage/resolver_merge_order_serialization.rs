@@ -766,3 +766,102 @@ fn a_parent_of_an_installed_package_the_conflict_solver_removed_counts_for_its_r
         ]
     );
 }
+
+/// `_serialize_tasks` starts with the libc merges as asap nodes: "Merge libc
+/// asap, in order to account for implicit dependencies. See bug #303567."
+/// (depgraph.py:9639-9668): the merges an
+/// `_expand_virt_from_graph(root, LIBC_PACKAGE_ATOM)` atom matches whose cpv
+/// is not installed, after the os-headers merges found the same way when
+/// there are any. Without it the ready packages pop in digraph order
+/// (dev-libs/a, the first @world member, first). Every merge list below is
+/// emerge's on the same tree (ARCH=x86, the installed virtual/libc pruned as
+/// a nomerge root node).
+#[test]
+fn libc_upgrade_merges_first() {
+    use crate::resolver_fixture::playground_resolve;
+    let libc = || pkg(&[("RDEPEND", "sys-libs/glibc")]);
+    let os_headers = || pkg(&[("RDEPEND", "sys-kernel/linux-headers")]);
+    let installed = |extra: &[(&str, diverge::dbapi::PackageMetadata)]| {
+        let mut entries = vec![("virtual/libc-1", libc()), ("dev-libs/a-1", pkg(&[]))];
+        entries.extend(extra.iter().cloned());
+        db(&entries)
+    };
+    let world = ["dev-libs/a", "virtual/os-headers", "virtual/libc"];
+    let args = ["-puDN", "@world"];
+
+    // A glibc upgrade merges before the dev-libs/a upgrade.
+    let available = db(&[
+        ("virtual/libc-1", libc()),
+        ("sys-libs/glibc-1", pkg(&[])),
+        ("sys-libs/glibc-2", pkg(&[])),
+        ("dev-libs/a-1", pkg(&[])),
+        ("dev-libs/a-2", pkg(&[])),
+    ]);
+    let outcome = playground_resolve(
+        available,
+        installed(&[("sys-libs/glibc-1", pkg(&[]))]),
+        &["dev-libs/a", "virtual/libc"],
+        &args,
+    );
+    assert_eq!(outcome.mergelist, ["sys-libs/glibc-2", "dev-libs/a-2"]);
+
+    // "If there's also an os-headers upgrade, we need to pull that in
+    // first. See bug #328317."
+    let with_headers = |glibc_upgrade: bool| {
+        let mut entries = vec![
+            ("virtual/libc-1", libc()),
+            ("virtual/os-headers-0", os_headers()),
+            ("sys-kernel/linux-headers-1", pkg(&[])),
+            ("sys-kernel/linux-headers-2", pkg(&[])),
+            ("sys-libs/glibc-1", pkg(&[])),
+            ("dev-libs/a-1", pkg(&[])),
+            ("dev-libs/a-2", pkg(&[])),
+        ];
+        if glibc_upgrade {
+            entries.push(("sys-libs/glibc-2", pkg(&[])));
+        }
+        db(&entries)
+    };
+    let headers_installed = || {
+        installed(&[
+            ("virtual/os-headers-0", os_headers()),
+            ("sys-kernel/linux-headers-1", pkg(&[])),
+            ("sys-libs/glibc-1", pkg(&[])),
+        ])
+    };
+    let outcome = playground_resolve(with_headers(true), headers_installed(), &world, &args);
+    assert_eq!(
+        outcome.mergelist,
+        [
+            "sys-kernel/linux-headers-2",
+            "sys-libs/glibc-2",
+            "dev-libs/a-2"
+        ]
+    );
+    // os-headers merges are asap only along with a libc merge.
+    let outcome = playground_resolve(with_headers(false), headers_installed(), &world, &args);
+    assert_eq!(
+        outcome.mergelist,
+        ["dev-libs/a-2", "sys-kernel/linux-headers-2"]
+    );
+
+    // A rebuild of the installed glibc cpv (--newuse) is no libc asap node
+    // (`not vardb.cpv_exists(pkg.cpv)`).
+    let mut glibc_foo = pkg(&[]);
+    glibc_foo.iuse = vec!["+foo".to_string()];
+    let mut glibc_installed = pkg(&[]);
+    glibc_installed.iuse = vec!["foo".to_string()];
+    let available = db(&[
+        ("virtual/libc-1", libc()),
+        ("sys-libs/glibc-2", glibc_foo),
+        ("dev-libs/a-1", pkg(&[])),
+        ("dev-libs/a-2", pkg(&[])),
+    ]);
+    let outcome = playground_resolve(
+        available,
+        installed(&[("sys-libs/glibc-2", glibc_installed)]),
+        &["dev-libs/a", "virtual/libc"],
+        &args,
+    );
+    assert_eq!(outcome.mergelist, ["dev-libs/a-2", "sys-libs/glibc-2"]);
+}

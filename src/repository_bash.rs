@@ -87,6 +87,8 @@ pub(crate) struct BashRequest<'a> {
     /// doebuild_environment's `PORTAGE_BUILDDIR`, from which `WORKDIR`, `T`,
     /// `D` and `S` derive; it is only named, never created.
     pub(crate) builddir: &'a Path,
+    /// `PORTAGE_PYM_PATH` of the installed Portage, when there is one.
+    pub(crate) portage_pym_path: Option<&'a Path>,
 }
 
 /// Runs the ebuild's global scope in the sandbox; the wait for the sandboxed
@@ -198,6 +200,25 @@ async fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Rep
             root.as_os_str().to_owned(),
         ]);
     }
+    // ebuild.sh:204-213 "Ensure that ${PWD} is sane": `cd
+    // "${PORTAGE_BUILDDIR}/empty"` when that is a directory, else `cd
+    // "${PORTAGE_PYM_PATH}"`, the directory a `die` report names as its
+    // "Working directory". Without an installed Portage there is no such
+    // directory to name, and the driver stays in its private /tmp.
+    let empty = request.builddir.join("empty");
+    let working_directory = if empty.is_dir() {
+        Some(empty)
+    } else {
+        request.portage_pym_path.map(Path::to_path_buf)
+    }
+    .filter(|directory| mountable(directory) && directory.is_dir());
+    if let Some(directory) = &working_directory {
+        args.extend([
+            OsString::from("--ro-bind"),
+            directory.as_os_str().to_owned(),
+            directory.as_os_str().to_owned(),
+        ]);
+    }
     let mut environment: Vec<(OsString, OsString)> = [
         ("HOME", "/tmp"),
         ("LC_ALL", "C"),
@@ -239,7 +260,7 @@ async fn evaluate_platform(request: BashRequest<'_>) -> Result<BashMetadata, Rep
         OsString::from("--hostname"),
         OsString::from("diverge-metadata"),
         OsString::from("--chdir"),
-        OsString::from("/tmp"),
+        working_directory.map_or_else(|| OsString::from("/tmp"), PathBuf::into_os_string),
         OsString::from("--remount-ro"),
         OsString::from("/proc"),
         OsString::from("--remount-ro"),
@@ -468,7 +489,7 @@ impl TempScript {
                     options.mode(0o600);
                     let result = options
                         .open(&path)
-                        .and_then(|mut file| file.write_all(BASH_DRIVER.as_bytes()));
+                        .and_then(|mut file| file.write_all(bash_driver().as_bytes()));
                     if let Err(error) = result {
                         let _ = std::fs::remove_dir_all(&directory);
                         return Err(RepositoryError::Io(format!("{}: {error}", path.display())));
@@ -501,11 +522,52 @@ impl Drop for TempScript {
     }
 }
 
-const BASH_DRIVER: &str = r#"#!/bin/bash
+/// The depend-phase driver: [`DRIVER_TEMPLATE`] with each `#@line N`
+/// marker replaced by the blank lines that put the line after it on line N.
+fn bash_driver() -> &'static str {
+    static DRIVER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DRIVER.get_or_init(|| layout_driver(DRIVER_TEMPLATE))
+}
+
+/// Pads `template` at its `#@line N` markers. A marker the text before it
+/// has already passed adds nothing (the layout test catches that).
+fn layout_driver(template: &str) -> String {
+    let mut script = String::with_capacity(template.len() + 1024);
+    let mut line = 1usize;
+    for text in template.lines() {
+        if let Some(target) = text
+            .strip_prefix(LINE_MARKER)
+            .and_then(|target| target.parse::<usize>().ok())
+        {
+            while line < target {
+                script.push('\n');
+                line += 1;
+            }
+            continue;
+        }
+        script.push_str(text);
+        script.push('\n');
+        line += 1;
+    }
+    script
+}
+
+const LINE_MARKER: &str = "#@line ";
+
+/// A `die` call stack names the line of each call site in the ebuild.sh
+/// frames (isolated-functions.sh `__dump_trace`, `BASH_LINENO`), so the
+/// driver keeps those call sites on Portage's bin/ebuild.sh lines (Portage
+/// 3.0.83, identical to the installed /usr/lib/portage/python3.13/ebuild.sh):
+/// `__qa_source() {` at 127, so its `source "$@"` is at 130; inherit's
+/// "could not be found" `die` at 282, its `__qa_source "${location}"` at
+/// 317 and its EXPORT_FUNCTIONS `declare -F ... || \` / `die` at 377-378;
+/// `EXPORT_FUNCTIONS() {` at 402, its `die` at 404; and the ebuild's
+/// `source "${EBUILD}"` at 693.
+const DRIVER_TEMPLATE: &str = r#"#!/bin/bash
 # diverge's depend phase: the part of Portage's bin/ebuild.sh and
-# bin/isolated-functions.sh that sources an ebuild for its metadata. A
-# failure reports like Portage's `die` (the same banner, eerror lines, call
-# stack and snippet), so the caller can replay the report as emerge prints it.
+# bin/isolated-functions.sh that sources an ebuild for its metadata, laid
+# out so that the call sites a `die` call stack names sit on bin/ebuild.sh's
+# own lines. A failure reports like Portage's `die`.
 
 __dv_limit() {
     ulimit -S "$1" "$2" && ulimit -H "$1" "$2" || {
@@ -627,6 +689,20 @@ __dump_trace() {
 	done
 }
 
+#@line 127
+__qa_source() {
+	local bashopts="${BASHOPTS:?}" OLDIFS="${IFS}"
+	local retval
+	builtin source "$@"
+	retval=$?
+	set +e
+	[[ "${BASHOPTS}" != "${bashopts}" ]] &&
+		eqawarn "QA Notice: Global shell options changed and were not restored while sourcing '$*'"
+	[[ "${IFS}" != "${OLDIFS}" ]] &&
+		eqawarn "QA Notice: Global IFS changed and was not restored while sourcing '$*'"
+	return ${retval}
+}
+
 die() {
 	local retval=$?
 
@@ -741,12 +817,108 @@ einfo() {
 	return 0
 }
 
+# ebuild.sh: inherit, EXPORT_FUNCTIONS and __qa_source (above).
+#@line 260
+inherit() {
+	local location x size index probe active key value
+	local -A saved=() saved_set=()
+	local -a incremental=(IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND)
+	(( __dv_eapi_number >= 8 )) && incremental+=(PROPERTIES RESTRICT)
+	local -x ECLASS
+	local __dv_export_functions
+	while [[ "${1}" ]]; do
+		location=""
+		ECLASS="${1}"
+		__dv_export_functions=
+		[[ ${ECLASS} =~ ^[[:alnum:]][[:alnum:]_+.-]*$ ]] || __dv_die "invalid eclass name: ${ECLASS}"
+		(( ECLASS_DEPTH < 64 )) || __dv_die 'eclass inheritance depth exceeds 64'
+		for active in "${__dv_active[@]}"; do
+			[[ ${active} == "${ECLASS}" ]] && __dv_die "cyclic eclass inheritance: ${ECLASS}"
+		done
+		for (( index=${#__dv_roots[@]}-1; index>=0; index-- )); do
+			if [[ -f ${__dv_roots[index]}/eclass/${1}.eclass ]]; then
+				location=${__dv_roots[index]}/eclass/${1}.eclass
+				break
+			fi
+		done
+#@line 282
+		[[ -z ${location} ]] && die "${1}.eclass could not be found by inherit()"
+		probe=
+		IFS= read -r -N 4194305 probe < "${location}" || :
+		size=${#probe}
+		probe=
+		(( size <= 4194304 )) || __dv_die "eclass exceeds 4194304-byte limit: ${ECLASS}"
+		(( ++__dv_source_count <= 1024 )) || __dv_die 'eclass source count exceeds 1024'
+		(( __dv_source_bytes += size, __dv_source_bytes <= 67108864 )) || __dv_die 'eclass source bytes exceed 67108864'
+
+		saved=()
+		saved_set=()
+		for key in "${incremental[@]}"; do
+			if [[ -v ${key} ]]; then
+				saved_set[${key}]=1
+				saved[${key}]=${!key}
+			fi
+			unset "${key}"
+		done
+
+		(( ECLASS_DEPTH++ ))
+		__dv_active+=("${ECLASS}")
+#@line 317
+		__qa_source "${location}" || die "died sourcing ${location} in inherit()"
+		unset '__dv_active[-1]'
+		(( ECLASS_DEPTH-- ))
+
+		for key in "${incremental[@]}"; do
+			if [[ -v ${key} ]]; then
+				value=${!key}
+				[[ -z ${value} ]] || __dv_accum[${key}]+="${__dv_accum[${key}]:+ }${value}"
+			fi
+			if [[ ${saved_set[${key}]-} ]]; then
+				printf -v "${key}" %s "${saved[${key}]}"
+			else
+				unset "${key}"
+			fi
+		done
+
+		if [[ -n ${__dv_export_functions} ]] ; then
+			for x in ${__dv_export_functions} ; do
+				debug-print "EXPORT_FUNCTIONS: ${x} -> ${ECLASS}_${x}"
+#@line 377
+					declare -F "${ECLASS}_${x}" >/dev/null || \
+						die "EXPORT_FUNCTIONS: ${ECLASS}_${x} is not defined"
+				eval "$x() { ${ECLASS}_${x} \"\$@\" ; }" > /dev/null
+			done
+		fi
+		__dv_append_unique __dv_inherited "${ECLASS}"
+		# ebuild.sh inherit: an eclass is in INHERITED as soon as it is
+		# sourced, so a later eclass of the chain can test for it.
+		contains_word "${ECLASS}" "${INHERITED-}" || INHERITED+=" ${ECLASS}"
+		(( ECLASS_DEPTH == 0 )) && __dv_append_unique __dv_explicit "${ECLASS}"
+
+		shift
+	done
+	return 0
+}
+
 ewarn() {
 	__elog_base WARN "$*"
 	echo -e "$@" | while read -r ; do
 		echo " ${PORTAGE_COLOR_WARN}*${PORTAGE_COLOR_NORMAL} ${RC_INDENTATION}${REPLY}"
 	done >&2
 	return 0
+}
+
+# ebuild.sh: EXPORT_FUNCTIONS.
+#@line 402
+EXPORT_FUNCTIONS() {
+	if [[ -z "${ECLASS}" ]]; then
+		die "EXPORT_FUNCTIONS without a defined ECLASS"
+	fi
+	local phase
+	for phase; do
+		[[ ${phase} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || __dv_die "invalid exported phase: ${phase}"
+		__dv_export_functions+=" ${phase}"
+	done
 }
 
 eerror() {
@@ -756,7 +928,6 @@ eerror() {
 	done >&2
 	return 0
 }
-
 has() {
     local needle=$1 item
     shift || return 1
@@ -782,7 +953,6 @@ usev() { use "$1" && printf '%s\n' "${2:-${1#!}}"; }
 usex() { use "$1" && printf '%s%s\n' "${2-yes}" "$4" || printf '%s%s\n' "${3-no}" "$5"; }
 use_with() { use "$1" && printf '%s\n' "--with-${2:-$1}${3:+=$3}" || printf '%s\n' "--without-${2:-$1}"; }
 use_enable() { use "$1" && printf '%s\n' "--enable-${2:-$1}${3:+=$3}" || printf '%s\n' "--disable-${2:-$1}"; }
-
 __dv_forbidden() {
     printf "metadata phase forbids external effect '%s'\n" "$1" >&2
     return 127
@@ -802,7 +972,6 @@ eval 'g++ () { __dv_forbidden g++; }'
 python() { __dv_forbidden python; }
 perl() { __dv_forbidden perl; }
 pkg-config() { __dv_forbidden pkg-config; }
-
 declare -a __dv_inherited=()
 declare -a __dv_explicit=()
 declare -a __dv_active=()
@@ -810,14 +979,12 @@ declare -A __dv_accum=()
 declare -i ECLASS_DEPTH=0
 declare -i __dv_source_count=0
 declare -i __dv_source_bytes=0
-
 __dv_append_unique() {
     local array_name=$1 value=$2 item
     local -n array=${array_name}
     for item in "${array[@]}"; do [[ ${item} == "${value}" ]] && return 0; done
     array+=("${value}")
 }
-
 # isolated-functions.sh sources bin/version-functions.sh (ver_cut, ver_rs,
 # ver_test) when eapi.sh's ___eapi_has_version_functions holds: EAPI is not
 # a single digit 0-6. The functions below are that file's, verbatim.
@@ -1031,112 +1198,9 @@ if ___eapi_has_ver_replacing; then
 	}
 fi
 fi
-
-# ebuild.sh: __qa_source, inherit and EXPORT_FUNCTIONS.
-__qa_source() {
-	local bashopts="${BASHOPTS:?}" OLDIFS="${IFS}"
-	local retval
-	builtin source "$@"
-	retval=$?
-	set +e
-	[[ "${BASHOPTS}" != "${bashopts}" ]] &&
-		eqawarn "QA Notice: Global shell options changed and were not restored while sourcing '$*'"
-	[[ "${IFS}" != "${OLDIFS}" ]] &&
-		eqawarn "QA Notice: Global IFS changed and was not restored while sourcing '$*'"
-	return ${retval}
-}
-
-EXPORT_FUNCTIONS() {
-	if [[ -z "${ECLASS}" ]]; then
-		die "EXPORT_FUNCTIONS without a defined ECLASS"
-	fi
-	local phase
-	for phase; do
-		[[ ${phase} =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || __dv_die "invalid exported phase: ${phase}"
-		__dv_export_functions+=" ${phase}"
-	done
-}
-
-inherit() {
-	local location x size index probe active key value
-	local -A saved=() saved_set=()
-	local -a incremental=(IUSE REQUIRED_USE DEPEND RDEPEND PDEPEND BDEPEND IDEPEND)
-	(( __dv_eapi_number >= 8 )) && incremental+=(PROPERTIES RESTRICT)
-	local -x ECLASS
-	local __dv_export_functions
-	while [[ "${1}" ]]; do
-		location=""
-		ECLASS="${1}"
-		__dv_export_functions=
-		[[ ${ECLASS} =~ ^[[:alnum:]][[:alnum:]_+.-]*$ ]] || __dv_die "invalid eclass name: ${ECLASS}"
-		(( ECLASS_DEPTH < 64 )) || __dv_die 'eclass inheritance depth exceeds 64'
-		for active in "${__dv_active[@]}"; do
-			[[ ${active} == "${ECLASS}" ]] && __dv_die "cyclic eclass inheritance: ${ECLASS}"
-		done
-		for (( index=${#__dv_roots[@]}-1; index>=0; index-- )); do
-			if [[ -f ${__dv_roots[index]}/eclass/${1}.eclass ]]; then
-				location=${__dv_roots[index]}/eclass/${1}.eclass
-				break
-			fi
-		done
-		[[ -z ${location} ]] && die "${1}.eclass could not be found by inherit()"
-		probe=
-		IFS= read -r -N 4194305 probe < "${location}" || :
-		size=${#probe}
-		probe=
-		(( size <= 4194304 )) || __dv_die "eclass exceeds 4194304-byte limit: ${ECLASS}"
-		(( ++__dv_source_count <= 1024 )) || __dv_die 'eclass source count exceeds 1024'
-		(( __dv_source_bytes += size, __dv_source_bytes <= 67108864 )) || __dv_die 'eclass source bytes exceed 67108864'
-
-		saved=()
-		saved_set=()
-		for key in "${incremental[@]}"; do
-			if [[ -v ${key} ]]; then
-				saved_set[${key}]=1
-				saved[${key}]=${!key}
-			fi
-			unset "${key}"
-		done
-
-		(( ECLASS_DEPTH++ ))
-		__dv_active+=("${ECLASS}")
-		__qa_source "${location}" || die "died sourcing ${location} in inherit()"
-		unset '__dv_active[-1]'
-		(( ECLASS_DEPTH-- ))
-
-		for key in "${incremental[@]}"; do
-			if [[ -v ${key} ]]; then
-				value=${!key}
-				[[ -z ${value} ]] || __dv_accum[${key}]+="${__dv_accum[${key}]:+ }${value}"
-			fi
-			if [[ ${saved_set[${key}]-} ]]; then
-				printf -v "${key}" %s "${saved[${key}]}"
-			else
-				unset "${key}"
-			fi
-		done
-
-		if [[ -n ${__dv_export_functions} ]] ; then
-			for x in ${__dv_export_functions} ; do
-				debug-print "EXPORT_FUNCTIONS: ${x} -> ${ECLASS}_${x}"
-					declare -F "${ECLASS}_${x}" >/dev/null || \
-						die "EXPORT_FUNCTIONS: ${ECLASS}_${x} is not defined"
-				eval "$x() { ${ECLASS}_${x} \"\$@\" ; }" > /dev/null
-			done
-		fi
-		__dv_append_unique __dv_inherited "${ECLASS}"
-		# ebuild.sh inherit: an eclass is in INHERITED as soon as it is
-		# sourced, so a later eclass of the chain can test for it.
-		contains_word "${ECLASS}" "${INHERITED-}" || INHERITED+=" ${ECLASS}"
-		(( ECLASS_DEPTH == 0 )) && __dv_append_unique __dv_explicit "${ECLASS}"
-
-		shift
-	done
-	return 0
-}
-
 unset EAPI DEPEND RDEPEND PDEPEND BDEPEND IDEPEND PROPERTIES RESTRICT
 unset INHERITED IUSE REQUIRED_USE ECLASS
+#@line 693
 source "${EBUILD}" >&2 || die "error sourcing ebuild"
 [[ -v EAPI ]] || EAPI=0
 [[ ${EAPI} == "${__dv_expected_eapi}" ]] || __dv_die "EAPI changed during metadata evaluation"
@@ -1184,3 +1248,58 @@ for key in DEPEND RDEPEND SLOT SRC_URI RESTRICT HOMEPAGE LICENSE DESCRIPTION KEY
 done
 printf '\0' || exit 125
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A depend-phase `die` call stack names the ebuild.sh line of each call
+    /// site (isolated-functions.sh `__dump_trace`/`die`: `BASH_LINENO`), so
+    /// the driver's call sites are on Portage's bin/ebuild.sh lines:
+    /// `__qa_source() {` (ebuild.sh:127) and its `source "$@"` (:130),
+    /// inherit's "could not be found" die (:282), its `__qa_source
+    /// "${location}"` (:317), its EXPORT_FUNCTIONS check (:377-378),
+    /// `EXPORT_FUNCTIONS() {` and its die (:402, :404), and `source
+    /// "${EBUILD}"` (:693).
+    #[test]
+    fn die_call_sites_sit_on_portage_ebuild_sh_lines() {
+        let driver = bash_driver();
+        let lines: Vec<&str> = driver.lines().collect();
+        for (line, text) in [
+            (127, "__qa_source() {"),
+            (130, "\tbuiltin source \"$@\""),
+            (
+                282,
+                "\t\t[[ -z ${location} ]] && die \"${1}.eclass could not be found by inherit()\"",
+            ),
+            (
+                317,
+                "\t\t__qa_source \"${location}\" || die \"died sourcing ${location} in inherit()\"",
+            ),
+            (
+                377,
+                "\t\t\t\t\tdeclare -F \"${ECLASS}_${x}\" >/dev/null || \\",
+            ),
+            (
+                378,
+                "\t\t\t\t\t\tdie \"EXPORT_FUNCTIONS: ${ECLASS}_${x} is not defined\"",
+            ),
+            (402, "EXPORT_FUNCTIONS() {"),
+            (404, "\t\tdie \"EXPORT_FUNCTIONS without a defined ECLASS\""),
+            (
+                693,
+                "source \"${EBUILD}\" >&2 || die \"error sourcing ebuild\"",
+            ),
+        ] {
+            assert_eq!(lines[line - 1], text, "driver line {line}");
+        }
+        assert!(!driver.contains(LINE_MARKER));
+    }
+
+    #[test]
+    fn layout_pads_to_each_marker() {
+        assert_eq!(layout_driver("a\n#@line 4\nb\n"), "a\n\n\nb\n");
+        // A marker already passed adds nothing.
+        assert_eq!(layout_driver("a\nb\n#@line 1\nc\n"), "a\nb\nc\n");
+    }
+}

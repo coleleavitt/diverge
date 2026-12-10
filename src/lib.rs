@@ -17,6 +17,7 @@ pub mod manifest;
 pub mod matching;
 pub mod news;
 mod parallel;
+mod portage_install;
 pub mod preserved_libs;
 pub mod profile;
 mod pyregex;

@@ -227,9 +227,8 @@ pub(super) struct MetadataCache {
     repo_root: PathBuf,
     /// `PORTAGE_REPO_NAME` in the depend phase.
     repo_name: String,
-    /// `PORTAGE_TMPDIR`, under which the depend phase's build directories
-    /// are named.
-    portage_tmpdir: PathBuf,
+    /// The directories the depend phase runs with.
+    depend_phase: crate::repository::DependPhaseDirs,
     canonical_root: Mutex<Option<PathBuf>>,
     lookup: Mutex<Option<EclassLookup>>,
     depcache: Option<depcache::DepCache>,
@@ -240,11 +239,15 @@ pub(super) struct MetadataCache {
 }
 
 impl MetadataCache {
-    pub(super) fn new(repo_root: &Path, repo_name: &str, portage_tmpdir: &Path) -> Self {
+    pub(super) fn new(
+        repo_root: &Path,
+        repo_name: &str,
+        depend_phase: crate::repository::DependPhaseDirs,
+    ) -> Self {
         Self {
             repo_root: repo_root.to_path_buf(),
             repo_name: repo_name.to_string(),
-            portage_tmpdir: portage_tmpdir.to_path_buf(),
+            depend_phase,
             canonical_root: Mutex::new(None),
             lookup: Mutex::new(None),
             depcache: None,
@@ -501,10 +504,10 @@ fn evaluate_bash(
         .ok_or_else(|| metadata_error(&canonical_ebuild, 0, "PORTDIR root is not mounted"))?;
     // doebuild_environment: PORTAGE_BUILDDIR is
     // realpath(PORTAGE_TMPDIR)/portage/CATEGORY/PF.
-    let builddir = cache
-        .portage_tmpdir
+    let portage_tmpdir = &cache.depend_phase.portage_tmpdir;
+    let builddir = portage_tmpdir
         .canonicalize()
-        .unwrap_or_else(|_| cache.portage_tmpdir.clone())
+        .unwrap_or_else(|_| portage_tmpdir.clone())
         .join("portage")
         .join(category)
         .join(format!("{package}-{version}"));
@@ -519,6 +522,7 @@ fn evaluate_bash(
             eapi: &eapi,
             repo_name: &cache.repo_name,
             builddir: &builddir,
+            portage_pym_path: cache.depend_phase.portage_pym_path.as_deref(),
         },
     ))?
     .vars;

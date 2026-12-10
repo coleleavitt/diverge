@@ -1130,6 +1130,17 @@ impl Session {
             || PathBuf::from(crate::repository::DEFAULT_PORTAGE_TMPDIR),
             PathBuf::from,
         );
+        // ebuild.sh runs the depend phase in the PORTAGE_PYM_PATH of the
+        // running Portage. diverge reads only the configured root, so it
+        // finds that installation only when the target root is the running
+        // root; for another ROOT the running root's Portage is not looked up.
+        let depend_phase = crate::repository::DependPhaseDirs {
+            portage_tmpdir,
+            portage_pym_path: match root_role {
+                RootRole::Running => crate::portage_install::portage_pym_path(&eroot),
+                RootRole::Target => None,
+            },
+        };
         let depcachedir = depcachedir
             .or_else(|| {
                 variables
@@ -1138,7 +1149,7 @@ impl Session {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| eroot.join("var/cache/edb/dep"));
-        let available = load_repositories(&repos, root_role, &portage_tmpdir, &depcachedir)?;
+        let available = load_repositories(&repos, root_role, &depend_phase, &depcachedir)?;
         let installed = vardb::load(vardb::vdb_path(&eroot))
             .map(|db| package_db_for_root(db, root_role, crate::dbapi::DbKind::Installed))
             .map_err(|e| SessionError::Vardb(e.to_string()))?;
@@ -4575,6 +4586,7 @@ impl Session {
             request,
             self,
             &resolved.outcome.forced_rebuilds,
+            &resolved.plan,
         );
         render_ignored_binaries(
             &mut stderr,
@@ -4720,6 +4732,7 @@ impl Session {
                 request,
                 self,
                 &resolved.outcome.forced_rebuilds,
+                &resolved.plan,
             );
             render_ignored_binaries(
                 &mut stderr,
@@ -4789,6 +4802,7 @@ impl Session {
             request,
             self,
             &resolved.outcome.forced_rebuilds,
+            &resolved.plan,
         );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
@@ -14340,7 +14354,7 @@ const MOO: &str = concat!(
 fn load_repositories(
     repos: &[RepoConfig],
     root_role: RootRole,
-    portage_tmpdir: &Path,
+    depend_phase: &crate::repository::DependPhaseDirs,
     depcachedir: &Path,
 ) -> Result<PackageDb, SessionError> {
     let indexed = repos.iter().enumerate().collect::<Vec<_>>();
@@ -14362,7 +14376,7 @@ fn load_repositories(
                     &repo.location,
                     root_role,
                     i32::try_from(*index).unwrap_or(i32::MAX),
-                    portage_tmpdir,
+                    depend_phase.clone(),
                     Some(depcachedir),
                     Some(configured.clone()),
                 )
@@ -17847,13 +17861,17 @@ fn render_abi_rebuild_info(
     request: &EmergeRequest,
     session: &Session,
     forced_rebuilds: &[crate::depgraph::ForcedRebuild],
+    plan: &[ResolverPlanItem],
 ) {
     if forced_rebuilds.is_empty() || request.options.verbose_slot_rebuilds == crate::cli::YesNo::No
     {
         return;
     }
     out.push_str("\nThe following packages are causing rebuilds:\n\n");
-    let available = session.resolver_available(request);
+    // The packages are the graph's nodes (`_compute_abi_rebuild_info`,
+    // depgraph.py:931-1144): the package type each merge of the plan has.
+    let mut available = session.resolver_available(request);
+    prefer_plan_sources(&mut available, plan);
     for rebuild in forced_rebuilds {
         out.push_str(&format!(
             "  {} causes rebuilds for:\n",
