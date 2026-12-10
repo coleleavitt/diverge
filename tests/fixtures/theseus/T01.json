@@ -1132,5 +1132,46 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T01",
+    "root_cause": "Session::autounmask_use_changes set AutounmaskUseRequired whenever a USE change was needed. Portage's _have_autounmask_changes only counts a _needed_use_config_changes entry whose ebuild Package is itself in digraph_nodes. So when the graph merges a --usepkg binary of that cpv already built with the flag (upstream test_autounmask_binpkg_use, bug 619626), emerge succeeds and the port failed.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "6",
+          "DEPEND": "dev-libs/B[foo]",
+          "RDEPEND": "dev-libs/B[foo]"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "6",
+          "IUSE": "foo"
+        }
+      },
+      "binpkgs": [
+        [
+          "dev-libs/A-1",
+          {
+            "EAPI": "6",
+            "DEPEND": "dev-libs/B[foo]",
+            "RDEPEND": "dev-libs/B[foo]"
+          }
+        ],
+        [
+          "dev-libs/B-1",
+          {
+            "EAPI": "6",
+            "IUSE": "foo",
+            "USE": "foo"
+          }
+        ]
+      ],
+      "installed": {},
+      "args": [
+        "--usepkg",
+        "dev-libs/A"
+      ]
+    }
   }
 ]

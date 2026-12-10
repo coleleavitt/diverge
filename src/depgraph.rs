@@ -2731,6 +2731,63 @@ pub fn merge_use_changes(into: &mut UseChanges, from: &UseChanges) {
     }
 }
 
+/// An unbuilt (ebuild) package, the only kind `_needed_use_config_changes`
+/// holds: `_pkg_use_enabled` returns early for built packages (`if
+/// pkg.built: return pkg.use.enabled`, depgraph.py:7707-7708). Its
+/// Package._gen_hash_key (Package.py:299-318) is type "ebuild", root, cpv,
+/// operation and repo; root is the one target root, and a merge node's
+/// operation is "merge", so the cpv and repo tell the ebuilds apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EbuildIdentity {
+    pub(crate) cpv: String,
+    pub(crate) repo: Option<String>,
+}
+
+/// The identity of the ebuild of `cpv` the resolver reads from `available`
+/// (the ebuild candidate beside a binary package standing in for it).
+pub(crate) fn ebuild_identity(available: &PackageDb, cpv: &str) -> EbuildIdentity {
+    EbuildIdentity {
+        cpv: cpv.to_string(),
+        repo: ebuild_metadata(available, cpv).and_then(|metadata| metadata.repo.clone()),
+    }
+}
+
+/// The ebuild nodes of a resolved plan's digraph: its merges of unbuilt
+/// packages. A binary merge or an installed package kept in the graph
+/// (`already_installed`, a nomerge installed node) is a built Package with
+/// another hash key.
+pub(crate) fn digraph_ebuilds(
+    available: &PackageDb,
+    plan: &[ResolverPlanItem],
+) -> BTreeSet<EbuildIdentity> {
+    plan.iter()
+        .filter_map(|item| match item {
+            ResolverPlanItem::Merge(merge)
+                if !merge.already_installed && !merge.source.is_binary() =>
+            {
+                Some(ebuild_identity(available, &merge.cpv))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `_have_autounmask_changes`' USE term (depgraph.py:11897-11900): `any(x in
+/// digraph_nodes for x in self._dynamic_config._needed_use_config_changes)`.
+/// A change counts only when the changed ebuild itself is a node of the
+/// graph; when the graph holds a binary or an installed instance of that
+/// cpv, another version, or nothing of it (e.g. bug 619626,
+/// tests/resolver/test_autounmask_binpkg_use.py), `_resolve` succeeds
+/// (:5806-5819) and the change is still reported.
+pub(crate) fn use_changes_in_digraph<'a>(
+    changed: impl IntoIterator<Item = &'a EbuildIdentity>,
+    digraph_ebuilds: &BTreeSet<EbuildIdentity>,
+) -> bool {
+    changed
+        .into_iter()
+        .any(|package| digraph_ebuilds.contains(package))
+}
+
 /// Adds one package's changed flags to `into`; a package's flags
 /// accumulate like `_needed_use_config_changes` entries.
 pub fn add_use_change(into: &mut UseChanges, cpv: String, changes: BTreeMap<String, bool>) {
@@ -2780,6 +2837,25 @@ pub struct CandidateResolveOutcome {
 impl CandidateResolveOutcome {
     pub fn is_success(&self) -> bool {
         self.outcome.is_success()
+    }
+
+    /// A plan's outcome with its merges as resolved packages.
+    fn from_plan(resolved: ResolvePlanOutcome) -> Self {
+        let mergelist = resolved
+            .plan
+            .iter()
+            .filter_map(|item| match item {
+                ResolverPlanItem::Merge(item) => Some(ResolvedPackage {
+                    cpv: item.cpv.clone(),
+                    source: item.source.clone(),
+                }),
+                ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. } => None,
+            })
+            .collect();
+        CandidateResolveOutcome {
+            outcome: resolved.outcome,
+            mergelist,
+        }
     }
 }
 
@@ -4149,22 +4225,7 @@ impl<'a> Resolver<'a> {
     /// Resolves while retaining source/binary identity and BUILD_ID metadata.
     /// The ordinary [`Self::resolve`] method projects this result back to CPVs.
     pub fn resolve_candidates(&self, targets: &[&str]) -> CandidateResolveOutcome {
-        let resolved = self.resolve_plan(targets);
-        let mergelist = resolved
-            .plan
-            .iter()
-            .filter_map(|item| match item {
-                ResolverPlanItem::Merge(item) => Some(ResolvedPackage {
-                    cpv: item.cpv.clone(),
-                    source: item.source.clone(),
-                }),
-                ResolverPlanItem::Uninstall { .. } | ResolverPlanItem::SolvedBlocker { .. } => None,
-            })
-            .collect();
-        CandidateResolveOutcome {
-            outcome: resolved.outcome,
-            mergelist,
-        }
+        CandidateResolveOutcome::from_plan(self.resolve_plan(targets))
     }
 
     /// The available packages with the binary packages selection takes in
@@ -7421,18 +7482,18 @@ impl<'a> Resolver<'a> {
                 let trial = Resolver::new(self.available, self.installed, params)
                     .with_vardb(self.vardb)
                     .with_portdb(self.portdb);
-                let mut resolved = trial.resolve_candidates(targets);
+                let planned = trial.resolve_plan(targets);
+                let digraph = digraph_ebuilds(self.available, &planned.plan);
+                let mut resolved = CandidateResolveOutcome::from_plan(planned);
                 if !resolved.is_success() {
                     continue;
                 }
 
-                let changed_packages_are_binary = changes.keys().all(|cpv| {
-                    resolved
-                        .mergelist
-                        .iter()
-                        .any(|package| package.cpv == *cpv && package.source.is_binary())
-                });
-                if !changed_packages_are_binary {
+                let changed: Vec<EbuildIdentity> = changes
+                    .keys()
+                    .map(|cpv| ebuild_identity(self.available, cpv))
+                    .collect();
+                if use_changes_in_digraph(&changed, &digraph) {
                     resolved.outcome.error = Some(ResolveFailure::AutounmaskUseRequired);
                 }
 
@@ -22458,6 +22519,70 @@ mod circular_feedback_tests {
             Some(vec![s])
         );
         assert_eq!(bfs_shortest_path(e, s, &tie_children, &hashes(5, 2)), None);
+    }
+}
+
+#[cfg(test)]
+mod autounmask_digraph_tests {
+    use super::*;
+
+    fn merge(cpv: &str, already_installed: bool, binary: bool) -> ResolverPlanItem {
+        ResolverPlanItem::Merge(MergeItem {
+            cpv: cpv.to_string(),
+            already_installed,
+            onlydeps_argument: false,
+            source: if binary {
+                ResolvedPackageSource::Binary {
+                    build_id: None,
+                    build_time: None,
+                    remote: false,
+                }
+            } else {
+                ResolvedPackageSource::Source
+            },
+        })
+    }
+
+    /// `_have_autounmask_changes` (depgraph.py:11897-11900) counts a
+    /// `_needed_use_config_changes` entry only when that ebuild Package is in
+    /// `digraph_nodes`; its hash key holds type, cpv and repo
+    /// (Package.py:299-318). Only a merge of the same ebuild counts: not a
+    /// binary or a kept installed instance of the cpv, another version, or
+    /// the cpv's ebuild from another repository.
+    #[test]
+    fn a_use_change_counts_only_for_the_ebuild_node_itself() {
+        const CHANGED: &str = "app-misc/lib-3";
+        const OTHER_VERSION: &str = "app-misc/lib-4";
+        let mut available = PackageDb::new();
+        for cpv in [CHANGED, OTHER_VERSION] {
+            let metadata = PackageMetadata {
+                repo: Some("main_repo".to_string()),
+                ..PackageMetadata::default()
+            };
+            available.insert(cpv, metadata);
+        }
+        let changed = [ebuild_identity(&available, CHANGED)];
+        let counts = |plan: &[ResolverPlanItem]| {
+            use_changes_in_digraph(&changed, &digraph_ebuilds(&available, plan))
+        };
+        // The changed ebuild is merged.
+        assert!(counts(&[merge(CHANGED, false, false)]));
+        // A binary of the cpv (bug 619626), or the installed instance kept
+        // as a nomerge node.
+        assert!(!counts(&[merge(CHANGED, false, true)]));
+        assert!(!counts(&[merge(CHANGED, true, false)]));
+        // Another version, or nothing of the cp.
+        assert!(!counts(&[merge(OTHER_VERSION, false, false)]));
+        assert!(!counts(&[]));
+        // The same cpv's ebuild from another repository is another Package.
+        let other_repo = [EbuildIdentity {
+            cpv: CHANGED.to_string(),
+            repo: Some("other_repo".to_string()),
+        }];
+        assert!(!use_changes_in_digraph(
+            &other_repo,
+            &digraph_ebuilds(&available, &[merge(CHANGED, false, false)])
+        ));
     }
 }
 

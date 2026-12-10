@@ -958,9 +958,10 @@ struct RunFeedback<'a> {
 }
 
 /// One entry of Portage's `_needed_use_config_changes`: the package, its
-/// USE adjustments and the dependency path that required them.
+/// USE adjustments and the dependency path that required them. The entry is
+/// keyed by the ebuild Package it was recorded for, not a bare cpv.
 struct NeededUseChange {
-    cpv: String,
+    package: crate::depgraph::EbuildIdentity,
     changes: BTreeMap<String, bool>,
     chain: crate::depgraph::MissingChain,
 }
@@ -1595,7 +1596,7 @@ impl Session {
         // from the runs backtracking went through.
         let mut use_changes = resolved.use_changes_recorded.clone();
         for change in needed {
-            crate::depgraph::add_use_change(&mut use_changes, change.cpv, change.changes);
+            crate::depgraph::add_use_change(&mut use_changes, change.package.cpv, change.changes);
         }
         // A merge list `_serialize_tasks` cached before it failed (blockers)
         // has no plan: its packages are the ones the depgraph's db shows.
@@ -4622,11 +4623,13 @@ impl Session {
                 );
             }
             entry.extend(changes.clone());
-            if let Some(existing) = needed.iter_mut().find(|change| change.cpv == cpv) {
+            // The entry is the ebuild Package the change was recorded for.
+            let package = crate::depgraph::ebuild_identity(available, &cpv);
+            if let Some(existing) = needed.iter_mut().find(|change| change.package == package) {
                 existing.changes.extend(changes);
             } else {
                 needed.push(NeededUseChange {
-                    cpv,
+                    package,
                     changes,
                     chain: resolved.missing_chain.clone(),
                 });
@@ -4681,7 +4684,16 @@ impl Session {
                 return (Vec::new(), crate::depgraph::UseChanges::new());
             }
         }
-        if !needed.is_empty() && resolved.outcome.error.is_none() {
+        // _resolve fails on `_have_autounmask_changes()` (depgraph.py:5806-5819)
+        // only when a changed ebuild is itself a node of the digraph
+        // (:11897-11900).
+        if resolved.outcome.error.is_none()
+            && let Some(dbs) = &dbs
+            && crate::depgraph::use_changes_in_digraph(
+                needed.iter().map(|change| &change.package),
+                &crate::depgraph::digraph_ebuilds(&dbs.0, &resolved.plan),
+            )
+        {
             resolved.outcome.error = Some(ResolveFailure::AutounmaskUseRequired);
         }
         (needed, overrides)
@@ -15118,7 +15130,7 @@ fn render_use_change_streams(
         // change; the recorded one stands in when the walk met a SetArg.
         let chain = resolved
             .use_change_chains
-            .get(&change.cpv)
+            .get(&change.package.cpv)
             .unwrap_or(&change.chain);
         // _get_dep_chain(pkg): every node is a parent, named through
         // `patom.unevaluated_atom`.
@@ -15297,7 +15309,7 @@ fn use_change_line(session: &Session, resolver: &Resolver<'_>, change: &NeededUs
         })
         .collect();
     let adjustments = adjustments.join(" ");
-    let cpv = change.cpv.as_str();
+    let cpv = change.package.cpv.as_str();
     let slot_of = |metadata: Option<&crate::dbapi::PackageMetadata>| {
         metadata
             .and_then(|metadata| metadata.slot.as_deref())

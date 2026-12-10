@@ -422,6 +422,51 @@ fn usepkgonly_newuse_keeps_the_installed_argument() {
     assert_eq!(stderr, "");
 }
 
+/// Bug 619626 (tests/resolver/test_autounmask_binpkg_use.py): autounmask
+/// records `+foo` for the ebuild dev-libs/B-1, but the graph merges the
+/// binary B-1 built with foo. `_have_autounmask_changes`
+/// (depgraph.py:11887-11904) counts a `_needed_use_config_changes` entry only
+/// `in digraph_nodes` (by Package identity; `_pkg_use_enabled` records only
+/// unbuilt packages, :7707-7708), so `_resolve` (:5806-5819) succeeds and
+/// still reports the change. When the binary lacks foo, the ebuild is merged
+/// with the change and the resolution fails.
+#[test]
+fn use_change_of_an_ebuild_replaced_by_its_binary_does_not_fail() {
+    let ebuilds = [
+        (
+            "dev-libs/A-1",
+            "DEPEND=\"dev-libs/B[foo]\"\nRDEPEND=\"dev-libs/B[foo]\"\n",
+        ),
+        ("dev-libs/B-1", "IUSE=\"foo\"\n"),
+    ];
+    let a_binary = "CPV: dev-libs/A-1\nDEPEND: dev-libs/B[foo]\nRDEPEND: dev-libs/B[foo]";
+    let resolve = |b_binary: &str| {
+        let tmp = root(&ebuilds, &[a_binary, b_binary], &[], "");
+        let session = Session::load(tmp.path(), tmp.path()).unwrap();
+        let request = EmergeRequest::parse(["--usepkg", "dev-libs/A"]).unwrap();
+        let state = session.resolve_with_autounmask_state(&request);
+        let changes: Vec<String> = state
+            .use_changes
+            .iter()
+            .map(|(cpv, flags)| format!("{cpv} {flags:?}"))
+            .collect();
+        (
+            state.outcome.error.is_none(),
+            state.outcome.mergelist,
+            changes,
+        )
+    };
+
+    let (success, mergelist, changes) = resolve("CPV: dev-libs/B-1\nIUSE: foo\nUSE: foo");
+    assert!(success);
+    assert_eq!(mergelist, ["dev-libs/B-1", "dev-libs/A-1"]);
+    assert_eq!(changes, ["dev-libs/B-1 {\"foo\": true}"]);
+
+    let (success, _, changes) = resolve("CPV: dev-libs/B-1\nIUSE: foo");
+    assert!(!success);
+    assert_eq!(changes, ["dev-libs/B-1 {\"foo\": true}"]);
+}
+
 /// A @world member with an installed package and no binary package is not
 /// listed as missing under --usepkgonly (`and not usepkgonly`,
 /// depgraph.py:5561-5575); its unsatisfied dependency is reported.
