@@ -17450,10 +17450,12 @@ fn render_unsatisfied_target(
     // `_show_unsatisfied_dep` judges each package by `_pkg_use_enabled`,
     // which includes the USE changes the run recorded: for an argument whose
     // installed match was refused, the change computed for the best ebuild.
+    // The packages every report below reads, built once: building them
+    // resolves the visibility of every binary package under --usepkg.
+    let available = session.resolver_available(request);
+    let installed = session.resolver_installed(request);
     let report_params = {
         let params = session.resolve_params(request);
-        let available = session.resolver_available(request);
-        let installed = session.resolver_installed(request);
         let recorded = parent
             .is_none()
             .then(|| Atom::parse_with_options(target, SESSION_DEPENDENCY_ATOM_OPTIONS).ok())
@@ -17477,8 +17479,6 @@ fn render_unsatisfied_target(
         .and_then(|chain| chain.atom.as_deref())
         .unwrap_or(target);
     let missing_use = unsatisfied.and_then(|_| {
-        let available = session.resolver_available(request);
-        let installed = session.resolver_installed(request);
         Resolver::new(&available, &installed, report_params.clone()).missing_use_report(
             target,
             unevaluated,
@@ -17526,8 +17526,6 @@ fn render_unsatisfied_target(
     }
     // The `masked_packages` branch: every match is masked.
     let masked = {
-        let available = session.resolver_available(request);
-        let installed = session.resolver_installed(request);
         let ebuilds = session.resolver_ebuilds(request);
         Resolver::new(&available, &installed, report_params)
             .with_portdb(&ebuilds)

@@ -133,6 +133,11 @@ where
     S: Into<String>,
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
+    binrepo::in_emerge_run(|| run_argv(argv))
+}
+
+/// [`run`] for the collected arguments, inside one emerge run.
+fn run_argv(argv: Vec<String>) -> Result<i32, RunError> {
     // emerge_main's first, silent parse_opts pass: only the options that
     // locate the config matter here. The search-term and target checks belong
     // to run_action/action_search, after the second pass below.

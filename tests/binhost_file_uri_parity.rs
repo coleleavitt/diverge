@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use diverge::binrepo::{acquire_package, load_binrepos};
+use diverge::binrepo::{acquire_package, in_emerge_run, load_binrepos, populate_remote_index};
 use diverge::manifest::checksum_str;
 use diverge::session::Session;
 
@@ -366,4 +366,75 @@ fn a_frozen_binhost_without_a_cached_index_reads_the_binhost() {
     .unwrap();
 
     assert_eq!(index.packages.len(), 1);
+}
+
+// _populate_remote_repo reads an http(s) index itself, with
+// If-Modified-Since, when the binrepos.conf entry has no fetchcommand
+// (`repo.fetchcommand is None`, bintree.py:1544-1561); make.conf's
+// FETCHCOMMAND is used for the index only when it cannot (:1658-1666), and
+// for the packages.
+#[test]
+fn only_a_binrepos_conf_fetchcommand_fetches_the_index() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("etc/portage/binrepos.conf"),
+        b"[plain]\nsync-uri = https://binhost.invalid/a\n\n\
+          [own]\nsync-uri = https://binhost.invalid/b\nfetchcommand = curl -o ${DISTDIR}/${FILE} ${URI}\n",
+    );
+    let variables = HashMap::from([(
+        "FETCHCOMMAND".to_string(),
+        "wget -O ${DISTDIR}/${FILE} ${URI}".to_string(),
+    )]);
+    let repos = load_binrepos(root.path(), root.path(), &variables).unwrap();
+    let repo = |name: &str| repos.iter().find(|repo| repo.name == name).unwrap();
+
+    assert_eq!(repo("plain").index_fetch_command, None);
+    assert_eq!(
+        repo("plain")
+            .fetch_command
+            .as_ref()
+            .map(|argv| argv[0].as_str()),
+        Some("wget")
+    );
+    assert_eq!(
+        repo("own")
+            .index_fetch_command
+            .as_ref()
+            .map(|argv| argv[0].as_str()),
+        Some("curl")
+    );
+    assert_eq!(repo("own").fetch_command, repo("own").index_fetch_command);
+}
+
+// run_action populates the bintree once per emerge (actions.py:3997-4029,
+// bintree.populate's `_populating` guard, bintree.py:893-894): within one
+// run a binhost's index is read once, however many resolutions read it.
+#[test]
+fn a_binhost_index_is_read_once_per_emerge_run() {
+    let root = tempfile::tempdir().unwrap();
+    let binhost = root.path().join("binhost");
+    write_binhost(&binhost, b"package\n");
+    write(
+        &root.path().join("etc/portage/binrepos.conf"),
+        format!("[local]\nsync-uri = file://{}\n", binhost.display()).as_bytes(),
+    );
+    let repos = load_binrepos(root.path(), root.path(), &HashMap::new()).unwrap();
+    let packages = || {
+        populate_remote_index(&repos[0], true)
+            .index
+            .map(|index| index.packages.len())
+    };
+    let empty_index = || {
+        write(
+            &binhost.join("Packages"),
+            b"VERSION: 0\nTIMESTAMP: 1710000001\nPACKAGES: 0\n\n",
+        )
+    };
+
+    in_emerge_run(|| {
+        assert_eq!(packages(), Some(1));
+        empty_index();
+        assert_eq!(packages(), Some(1));
+    });
+    assert_eq!(packages(), Some(0));
 }

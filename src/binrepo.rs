@@ -51,6 +51,13 @@ pub struct BinRepo {
     pub gpg_verify_command: String,
     pub gpg_home: PathBuf,
     pub index_cache: PathBuf,
+    /// The binrepos.conf `fetchcommand` (BinRepoConfig.fetchcommand): with
+    /// none, _populate_remote_repo reads an http(s) index itself, with
+    /// If-Modified-Since (bintree.py:1544-1561), and runs FETCHCOMMAND only
+    /// when it cannot (:1658-1666).
+    pub index_fetch_command: Option<Vec<String>>,
+    /// The command that fetches files: the binrepos.conf `fetchcommand`,
+    /// else FETCHCOMMAND(_<PROTOCOL>).
     pub fetch_command: Option<Vec<String>>,
     pub resume_command: Option<Vec<String>>,
 }
@@ -445,11 +452,16 @@ pub fn load_binrepos(
         let sync_uri = normalize_uri(&sync_uri);
         uris.insert(sync_uri.clone());
         let index_cache = index_cache_path(eroot, &sync_uri);
-        let fetch_command = value("fetch-command")
+        let index_fetch_command = value("fetch-command")
             .or_else(|| value("fetchcommand"))
-            .or_else(|| configured_fetch_command(&sync_uri, variables))
             .map(|command| parse_fetch_command(&command))
             .transpose()?;
+        let fetch_command = match &index_fetch_command {
+            Some(command) => Some(command.clone()),
+            None => configured_fetch_command(&sync_uri, variables)
+                .map(|command| parse_fetch_command(&command))
+                .transpose()?,
+        };
         let resume_command = value("resume-command")
             .or_else(|| value("resumecommand"))
             .or_else(|| configured_resume_command(&sync_uri, variables))
@@ -465,6 +477,7 @@ pub fn load_binrepos(
             gpg_verify_command: gpg_verify_command.clone(),
             gpg_home: gpg_home.clone(),
             index_cache,
+            index_fetch_command,
             fetch_command,
             resume_command,
         });
@@ -515,6 +528,7 @@ pub fn load_binrepos(
                 gpg_verify_command: gpg_verify_command.clone(),
                 gpg_home: gpg_home.clone(),
                 index_cache,
+                index_fetch_command: None,
                 fetch_command,
                 resume_command,
             });
@@ -1769,6 +1783,48 @@ pub struct PopulatedRemoteIndex {
 /// cached copy. `extra_info` of an up-to-date cache under --verbose (the
 /// local and remote times, :1593-1601) is not written.
 pub fn populate_remote_index(repo: &BinRepo, pretend: bool) -> PopulatedRemoteIndex {
+    let key = (repo.sync_uri.clone(), repo.index_cache.clone(), pretend);
+    if let Some(populated) = RUN_REMOTE_INDEXES
+        .lock()
+        .ok()
+        .and_then(|indexes| indexes.as_ref()?.get(&key).cloned())
+    {
+        return populated;
+    }
+    let populated = read_remote_index(repo, pretend);
+    if let Ok(mut indexes) = RUN_REMOTE_INDEXES.lock()
+        && let Some(indexes) = indexes.as_mut()
+    {
+        indexes.insert(key, populated.clone());
+    }
+    populated
+}
+
+/// The binhosts [`populate_remote_index`] read during the current emerge
+/// run, by (sync-uri, index cache, --pretend); `None` outside a run.
+static RUN_REMOTE_INDEXES: std::sync::Mutex<
+    Option<HashMap<(String, PathBuf, bool), PopulatedRemoteIndex>>,
+> = std::sync::Mutex::new(None);
+
+/// Runs `action` as one emerge run, in which each binhost's index is read
+/// once. run_action populates the bintree once (actions.py:3997-4029,
+/// bintree.populate's `_populating` guard, bintree.py:893-894), and every
+/// depgraph the run builds reads that tree; diverge reads the binary
+/// packages again for each resolution, so without this every resolution
+/// asked the binhost and parsed its index again.
+pub fn in_emerge_run<T>(action: impl FnOnce() -> T) -> T {
+    if let Ok(mut indexes) = RUN_REMOTE_INDEXES.lock() {
+        *indexes = Some(HashMap::new());
+    }
+    let result = action();
+    if let Ok(mut indexes) = RUN_REMOTE_INDEXES.lock() {
+        *indexes = None;
+    }
+    result
+}
+
+/// [`populate_remote_index`] without the run's memory.
+fn read_remote_index(repo: &BinRepo, pretend: bool) -> PopulatedRemoteIndex {
     match load_index_with_source(repo, IndexRefresh::IfExpired) {
         Ok((index, source)) => PopulatedRemoteIndex {
             index: Some(index),
@@ -2132,7 +2188,7 @@ fn read_index_uri(
     conditional_cache: Option<&Path>,
     cached_validators: Option<&CachedHttpValidators>,
 ) -> Result<IndexRead, BinRepoError> {
-    if repo.fetch_command.is_none()
+    if repo.index_fetch_command.is_none()
         && (base_uri.starts_with("http://") || base_uri.starts_with("https://"))
     {
         let uri = joined_uri(base_uri, relative);
