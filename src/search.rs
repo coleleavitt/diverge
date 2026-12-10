@@ -332,6 +332,20 @@ impl<'s> Search<'s> {
         let _ = write!(out, "\x08\x08  \n[ Results for search key : {key} ]\n");
         out.push_str("Searching...\n\n");
         let found = self.iter_search(key)?;
+        self.output_found(found, out);
+        Ok(())
+    }
+
+    /// `search.output()` when `addCP` specified the results
+    /// (`_results_specified`, search.py:388-394): the header, then the
+    /// given matches, without `_iter_search`'s "Searching..." line.
+    fn output_matches(&self, key: &str, found: Vec<(&'static str, String)>, out: &mut String) {
+        let _ = write!(out, "\x08\x08  \n[ Results for search key : {key} ]\n");
+        self.output_found(found, out);
+    }
+
+    /// `search.output()`'s loop over the matches and its footer.
+    fn output_found(&self, found: Vec<(&'static str, String)>, out: &mut String) {
         let mut count = 0;
         for (kind, name) in found {
             count += 1;
@@ -359,7 +373,6 @@ impl<'s> Search<'s> {
             self.package_entry(&name, &full_package, masked, out);
         }
         let _ = write!(out, "[ Applications found : {count} ]\n\n");
-        Ok(())
     }
 
     fn package_entry(&self, cp: &str, full_package: &str, masked: bool, out: &mut String) {
@@ -475,6 +488,86 @@ impl Session {
     /// order. An invalid explicit regular expression stops the run (Portage
     /// raises its `re.error` out of `output()`).
     pub(crate) fn search_streams(&self, request: &EmergeRequest) -> (String, String) {
+        let search = self.searcher(request);
+        let mut stdout = String::new();
+        for key in &request.raw_targets {
+            if let Err(message) = search.output(key, &mut stdout) {
+                return (
+                    stdout,
+                    format!("!!! Regular expression error in \"{key}\": {message}\n"),
+                );
+            }
+        }
+        (stdout, String::new())
+    }
+
+    /// depgraph.ambiguous_package_name (depgraph.py:12173-12213) for the
+    /// argument `arg` that `_dep_expand` expanded into the categories of
+    /// `cps` (sorted): `spinner.cancel_notice()` ends the pending
+    /// "Calculating dependencies" notice (STATIC mode writes "\n",
+    /// stdout_spinner.py:141-159). Under --quiet the names go to stderr
+    /// with writemsg; otherwise a `search` with `addCP` for each cp writes
+    /// its `output()` to stdout (writemsg_stdout, search.py:372-382) and the
+    /// two `!!!` lines go to stderr. Returns (stdout, stderr).
+    pub(crate) fn ambiguous_package_name_streams(
+        &self,
+        request: &EmergeRequest,
+        arg: &str,
+        cps: &[String],
+    ) -> (String, String) {
+        let mut stdout = crate::session::resolution_notice_start(request);
+        if crate::session::shows_dependency_spinner(&request.options) {
+            // interrupt_notice of the pending notice.
+            stdout.push('\n');
+        }
+        let mut stderr = String::new();
+        if request.options.quiet.is_yes() {
+            stderr.push_str("\n\n");
+            let _ = writeln!(
+                stderr,
+                "!!! The short ebuild name \"{arg}\" is ambiguous. Please specify"
+            );
+            stderr.push_str("!!! one of the following fully-qualified ebuild names instead:\n\n");
+            for cp in cps {
+                let _ = writeln!(stderr, "    {cp}");
+            }
+            return (stdout, stderr);
+        }
+        // search(root_config, "--searchdesc" in myopts, "--quiet" not in
+        // myopts, ...): verbose here, since --quiet returned above.
+        let search = self.searcher(request);
+        // null_cp = dep_getkey(insert_category_into_atom(arg, "null")).
+        let searchkey = crate::atom::insert_category_into_atom(arg, "null")
+            .and_then(|null_atom| {
+                crate::atom::Atom::parse_with_options(
+                    &null_atom,
+                    crate::session::SESSION_DEPENDENCY_ATOM_OPTIONS,
+                )
+                .ok()
+            })
+            .map_or_else(
+                || arg.to_string(),
+                |atom| atom.cp().rsplit('/').next().unwrap_or_default().to_string(),
+            );
+        // addCP keeps a cp only when `_xmatch("match-all", cp)` has a match.
+        let matches: Vec<(&'static str, String)> = cps
+            .iter()
+            .filter(|cp| !search.match_all(cp).is_empty())
+            .map(|cp| ("pkg", cp.clone()))
+            .collect();
+        search.output_matches(&searchkey, matches, &mut stdout);
+        let _ = writeln!(
+            stderr,
+            "!!! The short ebuild name \"{arg}\" is ambiguous. Please specify"
+        );
+        stderr.push_str("!!! one of the above fully-qualified ebuild names instead.\n\n");
+        (stdout, stderr)
+    }
+
+    /// `search.__init__` with action_search's options (actions.py:2728-2738;
+    /// ambiguous_package_name passes the same searchdesc, verbose and
+    /// usepkg values, depgraph.py:12193-12200).
+    fn searcher(&self, request: &EmergeRequest) -> Search<'_> {
         let params = self.resolve_params(request);
         let options = &request.options;
         let profile = self
@@ -491,7 +584,7 @@ impl Session {
                 (*name, description)
             })
             .collect();
-        let search = Search {
+        Search {
             session: self,
             resolver: Resolver::new(&self.available, &self.installed, params.clone()),
             params,
@@ -502,17 +595,7 @@ impl Session {
             regex_auto: options.regex_search_auto != YesNo::No,
             cutoff: options.search_similarity.unwrap_or(80.0) / 100.0,
             sets,
-        };
-        let mut stdout = String::new();
-        for key in &request.raw_targets {
-            if let Err(message) = search.output(key, &mut stdout) {
-                return (
-                    stdout,
-                    format!("!!! Regular expression error in \"{key}\": {message}\n"),
-                );
-            }
         }
-        (stdout, String::new())
     }
 }
 

@@ -117,5 +117,76 @@
         "@world"
       ]
     }
+  },
+  {
+    "thread": "T10",
+    "root_cause": "When a @selected/@world atom had no ebuild at all but matched an installed package, Session::resolution_targets dropped the target after listing it in _missing_args, so --deep never walked the installed package's deps; Portage's _select_package returns the installed pkg, appends the atom to _missing_args and still adds it to the graph (depgraph.py:5541-5575). Only `if not pkg:` (:5581, :5618-5619) skips it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": "foo",
+          "RDEPEND": "foo? ( dev-libs/B )"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "@world"
+      ]
+    }
+  },
+  {
+    "thread": "T10",
+    "root_cause": "When a @selected/@world atom had no ebuild at all but matched an installed package, Session::resolution_targets dropped the target after listing it in _missing_args, so --deep never walked the installed package's deps; Portage's _select_package returns the installed pkg, appends the atom to _missing_args and still adds it to the graph (depgraph.py:5541-5575). Only `if not pkg:` (:5581, :5618-5619) skips it.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "1",
+          "IUSE": "bar",
+          "KEYWORDS": "~x86"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "2",
+          "IUSE": "bar"
+        },
+        "dev-libs/C-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "IUSE": "foo",
+          "USE": "foo",
+          "RDEPEND": "foo? ( dev-libs/B[bar] !dev-libs/C ) dev-libs/C"
+        },
+        "dev-libs/C-1": {
+          "EAPI": "5"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "args": [
+        "--update",
+        "--deep",
+        "--autounmask=y",
+        "@world"
+      ]
+    }
   }
 ]
