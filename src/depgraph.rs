@@ -4240,6 +4240,17 @@ impl<'a> Resolver<'a> {
                 .get(&cpv)
                 .cloned()
                 .unwrap_or_default();
+            // _pkg_use_enabled never reverts a change it already recorded:
+            // `if new_changes.get(flag) == False: return old_use` and
+            // `if new_changes.get(flag) == True: return old_use`
+            // (depgraph.py:7734-7744), so the package keeps its changed USE,
+            // fails the atom, and the walk goes on to the next candidate.
+            if changes
+                .iter()
+                .any(|(flag, wanted)| overrides.get(flag) == Some(&!*wanted))
+            {
+                continue;
+            }
             overrides.extend(changes.clone());
             let changed = self.effective_use_with_overrides(&cpv, metadata, Some(&overrides));
             if self.matches_with_use(&cpv, atom, &changed) {
@@ -4247,6 +4258,42 @@ impl<'a> Resolver<'a> {
             }
         }
         None
+    }
+
+    /// `_show_unsatisfied_dep(..., check_autounmask_breakage=True)` for an
+    /// unsatisfied `atom` (depgraph.py:6535-6640, 6725-6729): whether an
+    /// ebuild matching `atom.without_use` (`match-all-cpv-only`, masked ones
+    /// included, depgraph.py:6543) with valid metadata of a supported EAPI
+    /// (:6573-6599) fails the atom's USE deps with its autounmask-changed
+    /// USE (`violated_conditionals(self._pkg_use_enabled(pkg), ...)`,
+    /// :6625-6633) while `atom.match(pkg)` holds with its own USE
+    /// (:6635-6636). Only a package autounmask changed can differ between
+    /// the two, and `_pkg_use_enabled` returns a built package's own USE
+    /// (:7707-7708).
+    pub fn autounmask_broke_use_dep(&self, atom: &Atom) -> bool {
+        if atom.use_deps.is_none() {
+            return false;
+        }
+        let mut structural = atom.clone();
+        structural.use_deps = None;
+        self.available
+            .match_atom(&structural)
+            .into_iter()
+            .any(|cpv| {
+                let Some(changes) = self.params.use_overrides.get(&cpv) else {
+                    return false;
+                };
+                let Some(metadata) = self.available.metadata(&cpv) else {
+                    return false;
+                };
+                if metadata.is_binary() || !self.params.invalid_metadata(metadata).is_empty() {
+                    return false;
+                }
+                let own = self.effective_use_with_overrides(&cpv, metadata, None);
+                let changed = self.effective_use_with_overrides(&cpv, metadata, Some(changes));
+                self.matches_with_use(&cpv, atom, &own)
+                    && !self.matches_with_use(&cpv, atom, &changed)
+            })
     }
 
     /// The autounmask USE change Portage records for an argument it then

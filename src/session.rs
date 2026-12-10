@@ -122,6 +122,28 @@ pub(crate) struct ResolutionCache {
     masked_dbs: std::cell::RefCell<Option<(Vec<RuntimeMask>, Rc<(PackageDb, PackageDb)>)>>,
 }
 
+impl ResolutionCache {
+    /// The cache of the depgraph backtrack_depgraph builds after
+    /// `autounmask_breakage_detected()` (depgraph.py:12449-12458): the same
+    /// frozen config, its params with `myparams["autounmask"] = False`, so
+    /// `_autounmask_levels` yields no level (depgraph.py:7492-7493).
+    /// `resolve` and `error` are this cache's params.
+    fn without_autounmask(&self, resolve: ResolveParams, error: Option<String>) -> Self {
+        let params = std::cell::OnceCell::from((
+            resolve
+                .with_autounmask(false)
+                .with_autounmask_use_changes(false),
+            error,
+        ));
+        Self {
+            resolver: self.resolver.clone(),
+            params,
+            dbs: self.dbs.clone(),
+            masked_dbs: std::cell::RefCell::default(),
+        }
+    }
+}
+
 /// One repository's configuration from `repos.conf`: its name, on-disk
 /// `location`, and optional sync settings (`sync-type`, `sync-uri`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4580,6 +4602,42 @@ impl Session {
             self.finish_backtracked_run(request, resolved, &masks, steps);
             crate::depgraph::merge_use_changes(&mut carried, &resolved.use_changes_recorded);
             resolved.use_changes_recorded = carried;
+        }
+        // backtrack_depgraph (depgraph.py:12441-12459): `if not success and
+        // mydepgraph.autounmask_breakage_detected()`, i.e. an unsatisfied
+        // dependency fails only because of a USE change autounmask recorded,
+        // `myparams["autounmask"] = False` and one more depgraph runs with
+        // `allow_backtracking=False` and fresh backtrack parameters; its
+        // result (no autounmask changes) is the one returned, with the
+        // backtrack count reached so far.
+        if !overrides.is_empty()
+            && let Some(ResolveFailure::Unsatisfied(atom)) = resolved.outcome.error.as_ref()
+            && let Ok(parsed) = Atom::parse_with_options(atom, SESSION_DEPENDENCY_ATOM_OPTIONS)
+        {
+            let (available, installed) =
+                &**dbs.get_or_insert_with(|| self.masked_dbs(request, &runtime_masks, cache));
+            let (params, policy_error) = self.cached_resolve_params(request, cache);
+            if Resolver::with_cache(
+                available,
+                installed,
+                params.clone().with_use_overrides(&overrides),
+                cache.resolver.clone(),
+            )
+            .autounmask_broke_use_dep(&parsed)
+            {
+                let backtracked = resolved.backtracked;
+                *resolved = self.resolve_with_use_overrides(
+                    request,
+                    &[],
+                    &NodeConfig::default(),
+                    &BTreeMap::new(),
+                    false,
+                    &cache.without_autounmask(params, policy_error),
+                );
+                resolved.backtracked = backtracked;
+                resolved.backtrack_steps = backtracked;
+                return (Vec::new(), crate::depgraph::UseChanges::new());
+            }
         }
         if !needed.is_empty() && resolved.outcome.error.is_none() {
             resolved.outcome.error = Some(ResolveFailure::AutounmaskUseRequired);
