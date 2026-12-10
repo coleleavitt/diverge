@@ -1897,10 +1897,15 @@ __diverge_install_qa_prebuilt() {
 	eval "[[ -n \${QA_PRESTRIPPED_${ARCH/-/_}} ]] && \
 		export QA_PRESTRIPPED_${ARCH/-/_}"
 }
+# The phase functions' own status is not the phase's: __ebuild_phase
+# (phase-functions.sh:261-268) ends with its ebegin/eend check, so it drops
+# __qa_call's status, the __dyn_* functions never test it, and ebuild.sh runs
+# `__ebuild_main ${EBUILD_SH_ARGS}; exit 0` (ebuild.sh:850-851). Only die
+# (or a helper that dies) fails a phase.
 __diverge_phase_with_hooks() {
 	local ___diverge_phase=$1  # ___* stays out of a saved environment
 	[[ ${___diverge_phase} != src_install ]] || __diverge_install_qa_prebuilt
-	__diverge_phase_call "pre_${___diverge_phase}" || return $?
+	__diverge_phase_call "pre_${___diverge_phase}"
 	case ${___diverge_phase} in
 		src_unpack) __vecho ">>> Unpacking source..." ;;
 		src_prepare) __vecho ">>> Preparing source in ${PWD} ..." ;;
@@ -1912,7 +1917,7 @@ __diverge_phase_with_hooks() {
 			__vecho ">>> Install ${CATEGORY}/${PF} into ${D}"
 			;;
 	esac
-	__diverge_phase_call "${___diverge_phase}" || return $?
+	__diverge_phase_call "${___diverge_phase}"
 	case ${___diverge_phase} in
 		src_unpack) __vecho ">>> Source unpacked in ${WORKDIR}" ;;
 		src_prepare) __vecho ">>> Source prepared." ;;
@@ -1924,10 +1929,14 @@ __diverge_phase_with_hooks() {
 			__vecho
 			;;
 	esac
-	__diverge_phase_call "post_${___diverge_phase}" || return $?
+	__diverge_phase_call "post_${___diverge_phase}"
 	# phase-functions.sh:673-729: __dyn_install records the sizes of
 	# WORKDIR and D after post_src_install.
-	[[ ${___diverge_phase} != src_install ]] || { __diverge_install_sizes && __diverge_install_build_info; }
+	if [[ ${___diverge_phase} == src_install ]]; then
+		__diverge_install_sizes && __diverge_install_build_info
+		return
+	fi
+	return 0
 }
 # phase-functions.sh:731-784, as written: __dyn_install stores these
 # variables in build-info for the binary package and the vdb, with the

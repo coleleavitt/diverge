@@ -215,5 +215,41 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "Merges whose phase functions end with a non-zero status (e.g. `use doc && einfo doc` with doc off, `false`) failed in the port with exit 1 while Portage's __ebuild_phase drops that status and ebuild.sh exits 0, and a binary package whose ebuild is gone never ran its pkg_pretend (the port read EAPI/DEFINED_PHASES only from the ebuild repo), so a failing binary pkg_pretend merged with exit 0 where emerge exits 1.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/foo-1": {
+          "EAPI": "8",
+          "IUSE": "doc",
+          "MISC_CONTENT": "S=\"${WORKDIR}\"\npkg_setup() { use doc && einfo doc; }\nsrc_compile() { [[ -e nothing ]] && einfo x; }\nsrc_install() { dodir /usr/share/foo; use doc && dodoc /dev/null; }\npkg_preinst() { false; }\npkg_postinst() { use doc && elog doc; }"
+        }
+      },
+      "args": [
+        "--quiet-build=y",
+        "--oneshot",
+        "app-misc/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T21",
+    "root_cause": "Merges whose phase functions end with a non-zero status (e.g. `use doc && einfo doc` with doc off, `false`) failed in the port with exit 1 while Portage's __ebuild_phase drops that status and ebuild.sh exits 0, and a binary package whose ebuild is gone never ran its pkg_pretend (the port read EAPI/DEFINED_PHASES only from the ebuild repo), so a failing binary pkg_pretend merged with exit 0 where emerge exits 1.",
+    "case": {
+      "kind": "merge",
+      "ebuilds": {
+        "app-misc/foo-1": {
+          "EAPI": "8",
+          "MISC_CONTENT": "pkg_pretend() { einfo pretend; false; }"
+        }
+      },
+      "args": [
+        "--quiet-build=y",
+        "app-misc/foo"
+      ]
+    }
   }
 ]

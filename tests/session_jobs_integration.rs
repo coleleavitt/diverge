@@ -122,7 +122,7 @@ fn parallel_keep_going_merges_independent_work_and_resumes_blocked_dependents() 
     write(&repo.join("profiles/repo_name"), "gentoo\n");
     write(
         &repo.join("app-misc/fail/fail-1.ebuild"),
-        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nsrc_compile() { return 1; }\n",
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nsrc_compile() { die 'compile failed'; }\n",
     );
     write(
         &repo.join("metadata/md5-cache/app-misc/fail-1"),
