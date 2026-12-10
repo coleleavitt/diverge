@@ -11804,9 +11804,8 @@ impl GraphBuilder<'_> {
     ///   (`_package_tracker.add_pkg(pkg)`), a slot conflict when another
     ///   package holds the slot;
     /// - `(dep.parent, dep.atom)` goes into the package's `_parent_atoms`
-    ///   unless the package is its own parent. The `(arg, atom)` pairs of
-    ///   `_iter_atoms_for_pkg(pkg)` it adds too are only read for a
-    ///   conflicting package, so `record_conflict_graph` adds them there.
+    ///   unless the package is its own parent, followed by the `(arg, atom)`
+    ///   pairs of `_iter_atoms_for_pkg(pkg)` (:3789-3793).
     fn track_package(
         &mut self,
         package: PackageInstance,
@@ -11899,6 +11898,20 @@ impl GraphBuilder<'_> {
         {
             self.trace.tracker.add_parent_atom(&package, entry);
         }
+        // `if arg_atoms: for parent_atom in arg_atoms: ...
+        // self._add_parent_atom(pkg, parent_atom)` (depgraph.py:3656-3659,
+        // :3789-3793): every `_add_pkg` call adds the `_iter_atoms_for_pkg`
+        // pairs of the package it settled on (the reused node, :3682-3686).
+        for (argument_atom, argument) in self.argument_parents_for(&package) {
+            self.trace.tracker.add_parent_atom(
+                &package,
+                crate::slot_conflict::ParentAtom {
+                    parent: ConflictParent::Argument(argument),
+                    atom: argument_atom.clone(),
+                    unevaluated: argument_atom,
+                },
+            );
+        }
         (!required_use_failed).then_some(package)
     }
 
@@ -11912,7 +11925,9 @@ impl GraphBuilder<'_> {
 
     /// `_parent_atoms[pkg]`: the pairs the tracker recorded, plus the
     /// `_iter_atoms_for_pkg` argument pairs `_add_pkg` records on every call
-    /// (`_emerge/depgraph.py:3789-3793`).
+    /// (`_emerge/depgraph.py:3789-3793`). `track_package` records them for
+    /// the packages it adds; this adds them for the packages the complete
+    /// walk adds (`add_complete_walk_to_graph`).
     fn parent_atoms_with_arguments(
         &self,
         package: &PackageInstance,
@@ -18709,8 +18724,43 @@ impl GraphBuilder<'_> {
             // unresolved_blocks (depgraph.py:9250-9252), so none of the
             // blocker's depends_on_order pairs becomes an uninstall task
             // (`if not unresolved_blocks and depends_on_order`, :9269).
-            if let Some(blocked) = self.blocked_merge(blocker, owner, false) {
-                unsolved.push(self.unsolved_blocker(blocker.to_string(), owner, blocked, false));
+            // Every package of blocked_final goes into `_blocked_pkgs`
+            // (`for pkg in blocked_final: ... self._dynamic_config.
+            // _blocked_pkgs.add(pkg, blocker)`, depgraph.py:9224-9240), in
+            // the order Python iterates that set.
+            let blocked_final = self.blocked_merges(blocker, owner, false);
+            if !blocked_final.is_empty() {
+                // `blocked_initial` comes first (:9196-9214): the installed
+                // packages the blocker matches, less those in its parent's
+                // slot unless it is strong; a merge parent adds each of them.
+                let mut bare = blocker.clone();
+                bare.blocker = None;
+                let owner_slot = package_slot_key(self.resolver.available, owner);
+                let strong = blocker.blocker == Some(Blocker::Strong);
+                let mut blocked_initial = crate::pyset::PySet::new();
+                for installed in self.resolver.vardb.match_atom(&bare) {
+                    if !strong && package_slot_key(self.resolver.vardb, &installed) == owner_slot {
+                        continue;
+                    }
+                    let package = PackageInstance {
+                        cpv: installed,
+                        installed: true,
+                    };
+                    blocked_initial.add(self.resolver.package_hash(&package), package);
+                }
+                let mut blocked_final_set = crate::pyset::PySet::new();
+                for cpv in blocked_final {
+                    let package = PackageInstance::available(cpv);
+                    blocked_final_set.add(self.resolver.package_hash(&package), package);
+                }
+                for blocked in blocked_initial.iter().chain(blocked_final_set.iter()) {
+                    unsolved.push(self.unsolved_blocker(
+                        blocker.to_string(),
+                        owner,
+                        &blocked.cpv,
+                        blocked.installed,
+                    ));
+                }
                 continue;
             }
             let mut bare = blocker.clone();

@@ -146,5 +146,114 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "_show_unsatisfied_blockers lists every package of _blocked_pkgs.child_nodes(blocker) with its _parent_atoms; the port recorded only the first merge a blocker between merges blocked (not every blocked_final package, nor the installed blocked_initial ones), and recorded the _iter_atoms_for_pkg argument pairs only for slot conflicts, so it dropped blocked packages and SetArg parents from the report.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "app-misc/p1",
+        "app-misc/p2",
+        "app-misc/blk"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "app-misc/p1-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo:1"
+        },
+        "app-misc/p2-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/foo"
+        },
+        "app-misc/blk-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/foo"
+        }
+      },
+      "installed": {},
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "_show_unsatisfied_blockers lists every package of _blocked_pkgs.child_nodes(blocker) with its _parent_atoms; the port recorded only the first merge a blocker between merges blocked (not every blocked_final package, nor the installed blocked_initial ones), and recorded the _iter_atoms_for_pkg argument pairs only for slot conflicts, so it dropped blocked packages and SetArg parents from the report.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "app-misc/p3",
+        "dev-libs/bar:2",
+        "app-misc/blk"
+      ],
+      "ebuilds": {
+        "dev-libs/bar-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        },
+        "dev-libs/bar-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        },
+        "app-misc/p3-1": {
+          "EAPI": "7",
+          "RDEPEND": "dev-libs/bar:1"
+        },
+        "app-misc/blk-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/bar"
+        }
+      },
+      "installed": {
+        "dev-libs/bar-1": {
+          "EAPI": "7",
+          "SLOT": "1"
+        }
+      },
+      "world": [],
+      "user_config": {}
+    }
+  },
+  {
+    "thread": "T65",
+    "root_cause": "_show_unsatisfied_blockers lists every package of _blocked_pkgs.child_nodes(blocker) with its _parent_atoms; the port recorded only the first merge a blocker between merges blocked (not every blocked_final package, nor the installed blocked_initial ones), and recorded the _iter_atoms_for_pkg argument pairs only for slot conflicts, so it dropped blocked packages and SetArg parents from the report.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "app-misc/blk",
+        "@world",
+        "dev-libs/foo"
+      ],
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7"
+        },
+        "app-misc/blk-1": {
+          "EAPI": "7",
+          "RDEPEND": "!dev-libs/foo"
+        },
+        "app-misc/w-1": {
+          "EAPI": "7",
+          "RDEPEND": "app-misc/blk"
+        }
+      },
+      "installed": {},
+      "world": [
+        "app-misc/blk",
+        "app-misc/w"
+      ],
+      "user_config": {}
+    }
   }
 ]
