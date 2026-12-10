@@ -161,6 +161,11 @@ impl PackageTracker {
             .max_by(|left, right| crate::version::cpv_cmp(&left.cpv, &right.cpv))
     }
 
+    /// Every package added (the package nodes of the digraph), by cp.
+    pub fn packages(&self) -> impl Iterator<Item = &PackageInstance> {
+        self.cp_pkgs.values().flatten().map(|(package, _)| package)
+    }
+
     /// The packages added for `cp`, in add order (what
     /// `PackageTracker.match` filters).
     pub fn packages_of(&self, cp: &str) -> impl Iterator<Item = &PackageInstance> {

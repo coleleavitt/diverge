@@ -257,7 +257,6 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
         ("--with-bdeps-auto=y", "--with-bdeps-auto"),
         ("--sysroot=/tmp/sysroot", "--sysroot"),
         ("--autounmask-backtrack=y", "--autounmask-backtrack"),
-        ("--autounmask-license=y", "--autounmask-license"),
         (
             "--autounmask-unrestricted-atoms=y",
             "--autounmask-unrestricted-atoms",
@@ -300,6 +299,9 @@ fn only_genuine_remaining_session_options_report_as_unwired() {
         "--useoldpkg-atoms=app-misc/a",
         "--rebuild-if-new-slot=n",
         "--autounmask-keep-keywords=y",
+        // create_depgraph_params.py:89 (`autounmask_keep_license`), read by
+        // _autounmask_levels (depgraph.py:7509-7511).
+        "--autounmask-license=y",
         // create_depgraph_params.py:120, read by _merge_order_bias
         // (depgraph.py:9322) and _serialize_tasks (:10112-10118).
         "--implicit-system-deps=n",
