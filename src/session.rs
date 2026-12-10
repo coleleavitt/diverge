@@ -15709,15 +15709,21 @@ impl MergeListDisplay {
     }
 
     /// An uninstall task: `"[" + "uninstall".ljust(13) + mask + "] " +
-    /// pkg_str + " " + oldbest`, then at verbosity 3 the USE string compared
-    /// against the installed package itself (`_get_installed_best` finds
-    /// it installed, so nothing is old). `Display.__call__` skips it under
-    /// --columns.
+    /// pkg_str + " " + oldbest`, then the USE string compared against the
+    /// installed package itself (`_get_installed_best` finds it installed,
+    /// so nothing is old). `Display.__call__` calls `_display_use` for every
+    /// package (resolver/output.py:822), so the USE string follows the same
+    /// `print_use_string`/`all_flags` gates as a merge entry
+    /// (output_helpers.py:196-199, 273-274), and `forced_flags` is the
+    /// installed package's own `pkg.use.force | pkg.use.mask` (output.py:
+    /// 194-196, Package.py:675-684, read from the profile for every package
+    /// type). `Display.__call__` skips it under --columns.
     fn uninstall_line(
         &mut self,
         out: &mut String,
         cpv: &str,
         session: &Session,
+        params: &ResolveParams,
         options: &crate::cli::EmergeOptions,
         depth: usize,
     ) {
@@ -15733,22 +15739,25 @@ impl MergeListDisplay {
             pkg_str.push_str(&slot_suffix(false, &pkg_slot, &[]));
             pkg_str.push_str("::");
             pkg_str.push_str(metadata.and_then(|m| m.repo.as_deref()).unwrap_or_default());
-            if let Some(metadata) = metadata {
-                let iuse: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
-                let used: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
-                verboseadd = display_use(
-                    UseStringConfig {
-                        all_flags: true,
-                        alphabetical: options.alphabetical,
-                    },
-                    &UseExpandConfig::for_session(session),
-                    &iuse,
-                    &BTreeSet::new(),
-                    &used,
-                    Some((iuse.clone(), used.clone())),
-                    None,
-                );
-            }
+        }
+        let quiet = options.quiet.is_yes();
+        if let Some(metadata) = metadata
+            && (!quiet || options.verbose)
+        {
+            let iuse: BTreeSet<String> = metadata.iuse.iter().cloned().collect();
+            let used: BTreeSet<String> = metadata.use_enabled.iter().cloned().collect();
+            verboseadd = display_use(
+                UseStringConfig {
+                    all_flags: quiet || self.verbosity == 3,
+                    alphabetical: options.alphabetical,
+                },
+                &UseExpandConfig::for_session(session),
+                &iuse,
+                &params.forced_flags_for(cpv, metadata),
+                &used,
+                Some((iuse.clone(), used.clone())),
+                None,
+            );
         }
         // `pkg_info.operation.ljust(13)`.
         let mut line = format!(
@@ -15829,7 +15838,7 @@ impl MergeListDisplay {
                     );
                 }
                 TreeNode::Uninstall(cpv) => {
-                    self.uninstall_line(out, &cpv, session, options, depth);
+                    self.uninstall_line(out, &cpv, session, params, options, depth);
                 }
                 TreeNode::Blocker(blocker) => {
                     let parent = tree_blocker_parents(plan, &blocker)
@@ -15866,7 +15875,7 @@ impl MergeListDisplay {
                     blocker_parent,
                     ..
                 } => {
-                    self.uninstall_line(out, cpv, session, options, 0);
+                    self.uninstall_line(out, cpv, session, params, options, 0);
                     self.satisfied_blocker_line(out, blocker, blocker_parent, options, 0);
                 }
                 ResolverPlanItem::SolvedBlocker {
@@ -16192,24 +16201,15 @@ impl MergeListDisplay {
                     .or_else(|| installed.last().map(String::as_str))
             }
             .and_then(|other| session.installed.metadata(other));
-            // A built package's USE is its own; forced flags as the
-            // uninstall entry reads them.
-            let (forced, cur_use) = if position.installed {
-                (
-                    BTreeSet::new(),
-                    metadata.use_enabled.iter().cloned().collect(),
-                )
-            } else if binary {
-                // `_pkg_use_enabled` of a built package is its built USE.
-                (
-                    params.forced_flags_for(cpv, metadata),
-                    metadata.use_enabled.iter().cloned().collect(),
-                )
+            // `_display_use`'s `forced_flags = pkg.use.force | pkg.use.mask`
+            // (resolver/output.py:194-196) is read from the profile for
+            // every package type (Package.py:675-684); a built package's
+            // USE is its own (`_pkg_use_enabled`).
+            let forced = params.forced_flags_for(cpv, metadata);
+            let cur_use = if position.installed || binary {
+                metadata.use_enabled.iter().cloned().collect()
             } else {
-                (
-                    params.forced_flags_for(cpv, metadata),
-                    params.effective_use_for(cpv, metadata),
-                )
+                params.effective_use_for(cpv, metadata)
             };
             // `self.conf.reinstall_nodes.get(pkg)`: `_select_pkg_highest_available_imp`
             // stores `_reinstall_for_flags` for an ebuild whose cpv is

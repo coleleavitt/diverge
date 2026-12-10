@@ -1,0 +1,90 @@
+[
+  {
+    "thread": "T589",
+    "root_cause": "For [uninstall] tasks and installed [nomerge] --tree parents the port rendered the USE string with no forced flags (so profile use.force/use.mask flags lost their parentheses) and, for uninstalls, only at verbosity 3 (so -pqv dropped it), while resolver/output.py Display.__call__ runs _display_use for every package with forced_flags = pkg.use.force | pkg.use.mask and gates only on print_use_string.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "!app-misc/b"
+        }
+      },
+      "installed": {
+        "app-misc/b-1": {
+          "EAPI": "5",
+          "IUSE": "x86 foo",
+          "USE": "x86"
+        }
+      },
+      "args": [
+        "-pv",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T589",
+    "root_cause": "For [uninstall] tasks and installed [nomerge] --tree parents the port rendered the USE string with no forced flags (so profile use.force/use.mask flags lost their parentheses) and, for uninstalls, only at verbosity 3 (so -pqv dropped it), while resolver/output.py Display.__call__ runs _display_use for every package with forced_flags = pkg.use.force | pkg.use.mask and gates only on print_use_string.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "RDEPEND": "!app-misc/b"
+        }
+      },
+      "installed": {
+        "app-misc/b-1": {
+          "EAPI": "5",
+          "IUSE": "bar foo",
+          "USE": "bar"
+        }
+      },
+      "args": [
+        "-pqv",
+        "app-misc/a"
+      ]
+    }
+  },
+  {
+    "thread": "T589",
+    "root_cause": "For [uninstall] tasks and installed [nomerge] --tree parents the port rendered the USE string with no forced flags (so profile use.force/use.mask flags lost their parentheses) and, for uninstalls, only at verbosity 3 (so -pqv dropped it), while resolver/output.py Display.__call__ runs _display_use for every package with forced_flags = pkg.use.force | pkg.use.mask and gates only on print_use_string.",
+    "case": {
+      "kind": "emerge",
+      "ebuilds": {
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "IUSE": "x86",
+          "RDEPEND": "app-misc/c"
+        },
+        "app-misc/c-1": {
+          "EAPI": "5"
+        },
+        "app-misc/c-2": {
+          "EAPI": "5"
+        }
+      },
+      "installed": {
+        "app-misc/c-1": {
+          "EAPI": "5",
+          "KEYWORDS": "x86"
+        },
+        "app-misc/a-1": {
+          "EAPI": "5",
+          "IUSE": "x86",
+          "USE": "x86",
+          "RDEPEND": "app-misc/c",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "app-misc/a"
+      ],
+      "args": [
+        "-pvtuD",
+        "@world"
+      ]
+    }
+  }
+]
