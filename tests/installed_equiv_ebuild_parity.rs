@@ -136,6 +136,43 @@ fn without_update_or_below_the_depth_limit_the_installed_package_is_kept() {
     assert_eq!(outcome.mergelist, ["net-misc/server-1"]);
 }
 
+/// `_want_installed_pkg` (depgraph.py:7308-7330) refuses an installed
+/// package a `force_reinstall` argument yields (:7319-7323) before its
+/// `if "selective" in myparams: return True`. Merging lib-2 (sub-slot 0/2)
+/// breaks the installed viewer's built `net-misc/lib:0/1=`, so
+/// `_slot_operator_update_backtrack` puts viewer's slot in
+/// `@__auto_slot_operator_replace_installed__` (a force_reinstall SetArg),
+/// and the rerun rebuilds viewer even under --noreplace / --selective.
+/// Nothing is forced when no new sub-slot is merged.
+#[test]
+fn a_selective_run_rebuilds_a_slot_operator_consumer_the_auto_set_names() {
+    let dir = tempfile::tempdir().unwrap();
+    base(dir.path());
+    add_ebuild(dir.path(), "net-misc/lib-1", "0/1", "");
+    add_ebuild(dir.path(), "net-misc/lib-2", "0/2", "");
+    add_ebuild(dir.path(), "net-misc/viewer-1", "0", "net-misc/lib:=");
+    add_installed(dir.path(), "net-misc/lib-1", "0/1", "");
+    add_installed(dir.path(), "net-misc/viewer-1", "0", "net-misc/lib:0/1=");
+    write(
+        &dir.path().join("var/lib/portage/world"),
+        "net-misc/viewer\n",
+    );
+
+    for option in ["--noreplace", "--selective", "--update"] {
+        let outcome = resolve(dir.path(), &[option, "=net-misc/lib-2"]);
+        assert_eq!(outcome.error, None, "{option}");
+        assert_eq!(
+            outcome.mergelist,
+            ["net-misc/lib-2", "net-misc/viewer-1"],
+            "{option}"
+        );
+    }
+
+    let outcome = resolve(dir.path(), &["--noreplace", "net-misc/lib"]);
+    assert_eq!(outcome.error, None);
+    assert!(outcome.mergelist.is_empty(), "{:?}", outcome.mergelist);
+}
+
 #[test]
 fn an_installed_slot_with_no_selectable_package_adds_no_greedy_slot_atom() {
     let dir = tempfile::tempdir().unwrap();

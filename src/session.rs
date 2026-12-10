@@ -1004,7 +1004,7 @@ impl Session {
     }
 
     /// `ROOT`: `eroot` without the `EPREFIX` at its end.
-    fn target_root(&self) -> PathBuf {
+    pub(crate) fn target_root(&self) -> PathBuf {
         let prefix = Path::new(self.eprefix.trim_start_matches('/'));
         if self.eprefix.is_empty() {
             return self.eroot.clone();
@@ -2978,7 +2978,7 @@ impl Session {
     fn binary_candidates(
         &self,
         request: &EmergeRequest,
-    ) -> Result<Vec<crate::depgraph::BinaryPackageCandidate>, SessionError> {
+    ) -> Result<crate::depgraph::BinaryPackages, SessionError> {
         let include_remote = request.options.getbinpkg.is_yes();
         let signature = self.binary_signature_policy();
         let mut candidates = crate::session_binpkg::binary_candidates(
@@ -3006,7 +3006,7 @@ impl Session {
     fn binary_selection_policy(
         &self,
         request: &EmergeRequest,
-        candidates: Vec<crate::depgraph::BinaryPackageCandidate>,
+        candidates: crate::depgraph::BinaryPackages,
     ) -> crate::depgraph::BinarySelectionPolicy {
         use crate::depgraph::{
             BinaryChangedDeps,
@@ -4149,14 +4149,17 @@ impl Session {
                 Ok(null_atom.replacen("null/", "virtual/", 1))
             }
             [] => Ok(null_atom),
-            _ => Err(ResolveFailure::Unsatisfied(format!(
-                "ambiguous package name {target}: {}",
-                expanded
+            // depgraph.py:5332-5341; ambiguous_package_name lists
+            // `sorted({portage.dep_getkey(atom) for atom in atoms})`.
+            _ => Err(ResolveFailure::AmbiguousPackageName {
+                arg: target.to_string(),
+                cps: expanded
                     .iter()
-                    .map(|(_, atom)| atom.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))),
+                    .map(|(category, _)| format!("{category}/{atom_pn}"))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            }),
         }
     }
 
@@ -4325,6 +4328,10 @@ impl Session {
             crate::depgraph::UseChanges,
         ),
     ) -> (String, String, bool) {
+        if let Some(ResolveFailure::AmbiguousPackageName { arg, cps }) = &resolved.outcome.error {
+            let (stdout, stderr) = self.ambiguous_package_name_streams(request, arg, cps);
+            return (stdout, stderr, true);
+        }
         if !use_changes.is_empty() {
             let stats = ResolutionStats {
                 elapsed: started.elapsed(),
@@ -4689,14 +4696,14 @@ impl Session {
         image: &Path,
         oneshot: bool,
     ) -> Result<crate::executor::MergeResult, SessionError> {
-        self.install_image_with_options(cpv, image, oneshot, false, None, None)
+        self.install_image_with_options(cpv, image, oneshot, false, None, None, None)
     }
 
-    /// `built_use` is the USE the image was built with: the package database
-    /// records it (the build's PORTAGE_USE, IUSE_EFFECTIVE-filtered), not the
-    /// ebuild's IUSE defaults. A binary package's vdb entry is its own
-    /// metadata (`binary`, its build-info: dblink.treewalk copies the
-    /// build-info directory, vartree.py), not the ebuild's.
+    /// `inforoot` is the build-info directory of the build or the binary
+    /// package: dblink.treewalk records the package from it
+    /// ([`crate::vardb::record_install_from_build_info`]). Without one (an
+    /// image no build produced), the vdb entry comes from the ebuild's
+    /// metadata, with `built_use`, the USE the image was built with.
     fn install_image_with_options(
         &self,
         cpv: &str,
@@ -4704,7 +4711,8 @@ impl Session {
         oneshot: bool,
         noconfmem: bool,
         built_use: Option<&[String]>,
-        binary: Option<&crate::dbapi::PackageMetadata>,
+        inforoot: Option<&Path>,
+        mut removal_phases: Option<(&mut dyn crate::executor::PhaseSpawner, &mut String)>,
     ) -> Result<crate::executor::MergeResult, SessionError> {
         if !self.mutation_allowed() {
             return Err(SessionError::Io(
@@ -4712,20 +4720,26 @@ impl Session {
             ));
         }
         let _lock = self.package_transaction_lock()?;
-        let mut metadata = binary
-            .or_else(|| self.available.metadata(cpv))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(built_use) = built_use {
-            let mut enabled = built_use.to_vec();
-            enabled.sort();
-            metadata.use_enabled = enabled;
-        }
-        self.add_image_soname_metadata(image, &mut metadata)?;
         let fresh_installed = crate::vardb::load(crate::vardb::vdb_path(&self.eroot))
             .map_err(|error| SessionError::Vardb(error.to_string()))?;
-        self.realize_slot_operator_dependencies(cpv, &fresh_installed, &mut metadata)?;
-        self.inject_libc_dependency(cpv, image, &fresh_installed, &mut metadata)?;
+        let mut metadata = match inforoot {
+            // dblink.treewalk reads the package from its build-info
+            // (inforoot): the build's or the binary package's metadata.
+            Some(inforoot) => crate::vardb::read_package_dir(inforoot),
+            None => {
+                let mut metadata = self.available.metadata(cpv).cloned().unwrap_or_default();
+                if let Some(built_use) = built_use {
+                    let mut enabled = built_use.to_vec();
+                    enabled.sort();
+                    metadata.use_enabled = enabled;
+                }
+                self.add_image_soname_metadata(image, &mut metadata)?;
+                self.realize_slot_operator_dependencies(cpv, &fresh_installed, &mut metadata)?;
+                self.inject_libc_dependency(cpv, image, &fresh_installed, &mut metadata)?;
+                metadata
+            }
+        };
+        let built_needed = metadata.raw("NEEDED.ELF.2").map(str::to_string);
         let slot = metadata.slot.as_deref().unwrap_or("0");
         let vdb = crate::vardb::vdb_path(&self.eroot);
         let replaced = self.replaced_instances(cpv, &metadata, &fresh_installed)?;
@@ -4853,14 +4867,42 @@ impl Session {
             ));
         }
 
-        // Record into the VDB using the available metadata (or a default).
-        if let Err(error) = crate::vardb::record_install_with_prefix(
-            &vdb,
-            &self.eprefix,
-            cpv,
-            &metadata,
-            &pending.result().contents,
-        ) {
+        // dblink.unmerge of each replaced instance runs its pkg_prerm and
+        // pkg_postrm from its own vdb entry, which the new entry may
+        // replace (the same cpv): stage them first.
+        let mut lifecycles = BTreeMap::new();
+        if removal_phases.is_some() {
+            for (old_cpv, old_metadata, _) in &replaced {
+                if let Some(lifecycle) = self.installed_lifecycle_of(old_cpv, old_metadata)? {
+                    lifecycles.insert(old_cpv.clone(), lifecycle);
+                }
+            }
+        }
+        let recorded = match inforoot {
+            Some(inforoot) => {
+                // The libraries preserve-libs keeps belong to the new entry.
+                let needed = metadata
+                    .raw("NEEDED.ELF.2")
+                    .filter(|needed| Some(*needed) != built_needed.as_deref())
+                    .map(|needed| format!("{needed}\n"));
+                crate::vardb::record_install_from_build_info(
+                    &vdb,
+                    &self.eprefix,
+                    cpv,
+                    inforoot,
+                    needed.as_deref(),
+                    &pending.result().contents,
+                )
+            }
+            None => crate::vardb::record_install_with_prefix(
+                &vdb,
+                &self.eprefix,
+                cpv,
+                &metadata,
+                &pending.result().contents,
+            ),
+        };
+        if let Err(error) = recorded {
             let memory_restore = crate::vardb::write_config_memory(&vdb, &original_config_memory)
                 .err()
                 .map(|error| error.to_string());
@@ -4883,7 +4925,41 @@ impl Session {
             .iter()
             .flat_map(|(_, paths)| paths.iter().map(String::as_str))
             .collect();
+        // treewalk unmerges each other instance in the slot with
+        // REPLACED_BY_VERSION set (vartree.py:5123-5143): pkg_prerm, its
+        // files, pkg_postrm (dblink.unmerge, :2622-2665), from the staged
+        // entry. A failed phase does not stop the removal or the merge
+        // (failures += 1 only). Not ported: its report (`!!! FAILED prerm:
+        // <exit value>` and the eerror block of :2669-2715); a
+        // PhaseOutcome does not carry the exit value, so the outcome's own
+        // message is printed.
+        let replaced_by_version = crate::version::split_cpv(cpv).1.unwrap_or_default();
+        let mut removal_phase = |old_cpv: &str, phase: crate::executor::Phase| {
+            let (Some((spawner, console)), Some(lifecycle)) =
+                (removal_phases.as_mut(), lifecycles.get(old_cpv))
+            else {
+                return;
+            };
+            let run = match phase {
+                crate::executor::Phase::PkgPrerm => lifecycle.run_prerm,
+                _ => lifecycle.run_postrm,
+            };
+            if !run {
+                return;
+            }
+            let mut environment = lifecycle.context.environment(phase);
+            environment.insert(
+                "REPLACED_BY_VERSION".to_string(),
+                replaced_by_version.clone(),
+            );
+            let outcome = spawner.run_phase(phase, &environment);
+            console.push_str(&phase_console(&lifecycle.context, &[phase]));
+            if !outcome.success {
+                eprintln!("!!! {}", phase_failure_message(&outcome));
+            }
+        };
         for (old_cpv, _, old_contents) in &replaced {
+            removal_phase(old_cpv, crate::executor::Phase::PkgPrerm);
             let stale: Vec<_> = old_contents
                 .iter()
                 .filter(|entry| {
@@ -4897,6 +4973,7 @@ impl Session {
                 &remaining_owned_paths,
             )
             .map_err(|err| SessionError::Io(err.to_string()))?;
+            removal_phase(old_cpv, crate::executor::Phase::PkgPostrm);
             if old_cpv != cpv {
                 crate::vardb::remove_install(&vdb, old_cpv)
                     .map_err(|err| SessionError::Vardb(err.to_string()))?;
@@ -5274,22 +5351,12 @@ impl Session {
             return Ok(());
         }
 
-        let providers = self.installed_libc_providers(installed)?;
-        let package = crate::version::split_cpv(cpv).0;
-        if providers
-            .iter()
-            .any(|provider| crate::version::split_cpv(provider).0 == package)
-        {
-            return Ok(());
-        }
-
         let mut rdepend = metadata
             .raw("RDEPEND")
             .unwrap_or_default()
             .trim()
             .to_string();
-        for provider in providers {
-            let atom = format!(">={provider}");
+        for atom in crate::session_build_info::libc_dependencies(installed, cpv) {
             if !rdepend.split_whitespace().any(|existing| existing == atom) {
                 if !rdepend.is_empty() {
                     rdepend.push(' ');
@@ -5909,11 +5976,23 @@ impl Session {
     }
 
     fn installed_lifecycle(&self, cpv: &str) -> Result<Option<InstalledLifecycle>, SessionError> {
+        match self.installed.metadata(cpv) {
+            Some(metadata) => self.installed_lifecycle_of(cpv, metadata),
+            None => Ok(None),
+        }
+    }
+
+    /// The removal phases of the installed `cpv` (`metadata`, its vdb
+    /// entry): its vdb ebuild and environment.bz2 staged in a build
+    /// directory of their own, which dblink.unmerge runs pkg_prerm and
+    /// pkg_postrm from (vartree.py:2545-2665).
+    fn installed_lifecycle_of(
+        &self,
+        cpv: &str,
+        metadata: &crate::dbapi::PackageMetadata,
+    ) -> Result<Option<InstalledLifecycle>, SessionError> {
         use crate::executor::{BuildDirs, PhaseContext};
 
-        let Some(metadata) = self.installed.metadata(cpv) else {
-            return Ok(None);
-        };
         let defined = metadata.raw("DEFINED_PHASES").unwrap_or_default();
         let phase_is_defined = |name: &str| {
             defined.trim().is_empty()
@@ -5947,7 +6026,11 @@ impl Session {
             }
         }
 
-        let build_dir = self.eroot.join("var/tmp/portage").join(cpv);
+        // prerm and postrm get a build directory of their own under
+        // PKG_TMPDIR (${PORTAGE_TMPDIR}/portage/._unmerge_), since they may
+        // overlap the preinst and postinst of the package replacing them
+        // (doebuild.py:534-546).
+        let build_dir = self.eroot.join("var/tmp/portage/._unmerge_").join(cpv);
         let staging_dir = create_lifecycle_staging_dir(&build_dir)?;
         let staged_ebuild = staging_dir.join(format!("{pf}.ebuild"));
         if let Err(error) = std::fs::copy(&installed_ebuild, &staged_ebuild) {
@@ -6151,15 +6234,17 @@ impl Session {
             sources: self
                 .available
                 .iter()
-                .filter_map(|(cpv, metadata)| {
-                    let src_uri = metadata.deps.get("SRC_URI")?;
-                    Some((
+                .map(|(cpv, metadata)| {
+                    let raw = |key: &str| metadata.deps.get(key).cloned().unwrap_or_default();
+                    (
                         cpv.to_string(),
                         crate::session_phase_env::PackageSources {
-                            src_uri: src_uri.clone(),
+                            src_uri: raw("SRC_URI"),
+                            properties: raw("PROPERTIES"),
+                            restrict: raw("RESTRICT"),
                             eapi: metadata.eapi.clone().unwrap_or_else(|| "0".to_string()),
                         },
-                    ))
+                    )
                 })
                 .collect(),
             repo_revisions: self.repo_revisions(),
@@ -6275,8 +6360,12 @@ impl Session {
 
     fn phase_environment(&self) -> BTreeMap<String, String> {
         let (default_uid, default_gid) = root_owner_ids(&self.eroot);
+        let features = self.phase_features(None);
         let mut environment = BTreeMap::from([
-            ("FEATURES".to_string(), self.phase_features(None)),
+            // config.environ exports FEATURES as PORTAGE_FEATURES too
+            // (config.py:3285-3289).
+            ("PORTAGE_FEATURES".to_string(), features.clone()),
+            ("FEATURES".to_string(), features),
             (
                 "PORTAGE_BUILD_UID".to_string(),
                 self.configured_value("PORTAGE_BUILD_UID")
@@ -7136,7 +7225,8 @@ impl Session {
         if !outcome.needs_autounmask() {
             return Ok(None);
         }
-        let path = self.write_autounmask_keywords(&outcome.unstable_keywords)?;
+        let keywords: Vec<String> = outcome.graph_unstable_keywords().cloned().collect();
+        let path = self.write_autounmask_keywords(&keywords)?;
         if request.options.autounmask_continue.is_yes() {
             request.options.autounmask_continue_applied = true;
             return Ok(None);
@@ -7156,7 +7246,8 @@ impl Session {
             && request.options.autounmask_write.is_yes()
             && outcome.needs_autounmask()
         {
-            match self.write_autounmask_keywords(&outcome.unstable_keywords) {
+            let keywords: Vec<String> = outcome.graph_unstable_keywords().cloned().collect();
+            match self.write_autounmask_keywords(&keywords) {
                 Ok(path) => output.push_str(&format!(
                     ">>> Autounmask changes written to {}.\n",
                     path.display()
@@ -7224,9 +7315,25 @@ impl Session {
         &self,
         request: &EmergeRequest,
     ) -> (String, String, Option<i32>) {
-        if let Some((stdout, stderr, status)) = run_action_prechecks(request) {
+        if let Some((stdout, stderr, status)) = self.run_action_prechecks(request) {
             return (stdout, stderr, Some(status));
         }
+        self.dispatch_checked_streams_status(request)
+    }
+
+    /// run_action's checks that end emerge before any action runs, in
+    /// source order (actions.py:4129-4198, :4378-4384): what they write to
+    /// stdout and stderr and the exit status, or `None` to go on.
+    pub fn run_action_prechecks(&self, request: &EmergeRequest) -> Option<(String, String, i32)> {
+        run_action_prechecks(request, || self.configured_set_names())
+    }
+
+    /// [`Self::dispatch_streams_status`] once [`Self::run_action_prechecks`]
+    /// passed.
+    pub fn dispatch_checked_streams_status(
+        &self,
+        request: &EmergeRequest,
+    ) -> (String, String, Option<i32>) {
         let populate_warnings = self.run_action_populate_bintree(request);
         let (stdout, stderr, status) = self.dispatch_after_prechecks(request);
         (stdout, format!("{populate_warnings}{stderr}"), status)
@@ -7654,9 +7761,8 @@ impl Session {
                     unsupported.join(", ")
                 )
             }
-        } else if request.options.ask.is_yes() && !std::io::stdin().is_terminal() {
-            ask_requires_terminal()
         } else if request.options.ask.is_yes() {
+            // run_action_prechecks already refused --ask without a terminal.
             let unsupported = self.unsupported_merge_options(request, true);
             if !unsupported.is_empty() {
                 return (
@@ -7704,9 +7810,7 @@ impl Session {
                     | EmergeAction::RageClean
             )
         {
-            if !std::io::stdin().is_terminal() {
-                return ask_requires_terminal();
-            }
+            // run_action_prechecks already refused --ask without a terminal.
             match ask_user_to_continue(request) {
                 Ok(true) => {}
                 Ok(false) => return "\nQuitting.\n".to_string(),
@@ -9666,7 +9770,6 @@ impl Session {
                     buildpkgonly,
                     oneshot,
                     &request.options,
-                    binary_image(binary_images.get(cpv)).map(|binary| &binary.metadata),
                     spawner,
                     command_runner,
                     &mut report,
@@ -10274,7 +10377,6 @@ impl Session {
                     buildpkgonly,
                     oneshot,
                     &request.options,
-                    binary_image(binary_images.get(&cpv)).map(|binary| &binary.metadata),
                     merge_spawner,
                     command_runner,
                     report,
@@ -10787,7 +10889,6 @@ impl Session {
         buildpkgonly: bool,
         oneshot: bool,
         options: &EmergeOptions,
-        binary: Option<&crate::dbapi::PackageMetadata>,
         spawner: &mut dyn crate::executor::PhaseSpawner,
         command_runner: &mut dyn PostTransactionCommandRunner,
         report: &mut MergeReport,
@@ -10801,20 +10902,54 @@ impl Session {
         // gets what doebuild writes after src_install, and a binary package
         // made from it takes that directory as its metadata.
         let built = image == context.dirs.image_dir;
+        // Binpkg runs the clean phase on the build directory before it
+        // merges a binary package (Binpkg.py:306-315), so nothing an
+        // earlier build left there (its ${T}/environment) is used.
+        if !built {
+            spawner.run_phase(
+                crate::executor::Phase::Clean,
+                &context.environment(crate::executor::Phase::Clean),
+            );
+        }
         if built {
             crate::session_build_info::write_post_install_metadata(self, cpv, context)?;
+            let messages = crate::session_build_info::write_soname_metadata(self, cpv, context)?;
+            let console = &mut report.console.entry(cpv.to_string()).or_default().install;
+            for line in messages {
+                console.push_str(&format!("{line}\n"));
+            }
         }
+        // EbuildBinpkg sets BUILD_ID in the settings under
+        // binpkg-multi-instance (EbuildBinpkg.py:47-48), which every later
+        // phase of the package gets.
+        let mut build_id = None;
         if buildpkg {
             let build_info = crate::session_build_info::build_info_dir(context);
-            crate::session_binpkg::write_binary_package_with_format(
+            let emitted = crate::session_binpkg::write_binary_package_with_format(
                 self,
                 cpv,
                 image,
                 pkg_format,
                 built.then_some(build_info.as_path()),
             )?;
+            if built {
+                crate::session_build_info::record_binpkg_info(&build_info, &emitted)?;
+            }
+            build_id = emitted.build_id;
             report.packaged.push(cpv.to_string());
         }
+        let phase_environment = |phase: crate::executor::Phase| {
+            let mut environment = context.environment(phase);
+            if let Some(build_id) = build_id {
+                environment.insert("BUILD_ID".to_string(), build_id.to_string());
+            }
+            // doebuild_environment marks a binary package's phases
+            // (doebuild.py:1310-1313): they start from its saved environment.
+            if !built {
+                environment.insert("EMERGE_FROM".to_string(), "binary".to_string());
+            }
+            environment
+        };
         if buildpkgonly {
             return Ok(true);
         }
@@ -10839,7 +10974,7 @@ impl Session {
         }
         let preinst = spawner.run_phase(
             crate::executor::Phase::PkgPreinst,
-            &context.environment(crate::executor::Phase::PkgPreinst),
+            &phase_environment(crate::executor::Phase::PkgPreinst),
         );
         report
             .console
@@ -10856,6 +10991,7 @@ impl Session {
         let cp = crate::version::split_cpv(cpv).0;
         let record_world = !(oneshot || !requested_cps.contains(&cp)) && !self.world_contains(&cp);
         let symlinks = crate::executor::merge::image_symlinks_in_merge_order(image, &self.eprefix);
+        let mut removal_console = String::new();
         // The image holds the files under ${D}${EPREFIX} (ED), which
         // dblink.treewalk merges into ${ROOT}${EPREFIX} (EROOT).
         let merged = self.install_image_with_options(
@@ -10864,8 +11000,17 @@ impl Session {
             oneshot || !requested_cps.contains(&cp),
             noconfmem,
             Some(&context.use_flags),
-            binary,
+            Some(&image.with_file_name("build-info"))
+                .filter(|inforoot| inforoot.is_dir())
+                .map(PathBuf::as_path),
+            Some((&mut *spawner, &mut removal_console)),
         )?;
+        report
+            .console
+            .entry(cpv.to_string())
+            .or_default()
+            .install
+            .push_str(&removal_console);
         // dblink.mergeme, once it merged a symlink (vartree.py:5676-5691):
         //
         //     if not (os.path.lexists(myrealto)
@@ -10895,10 +11040,26 @@ impl Session {
         if record_world {
             report.world_recorded.push((cpv.to_string(), cp.clone()));
         }
-        let postinst = spawner.run_phase(
-            crate::executor::Phase::PkgPostinst,
-            &context.environment(crate::executor::Phase::PkgPostinst),
+        // dblink.merge runs pkg_postinst with PORTAGE_UPDATE_ENV naming the
+        // new entry's environment.bz2 (vartree.py:5264-5280): the phase
+        // saves its environment there (phase-functions.sh:1091-1101).
+        let mut postinst_environment = phase_environment(crate::executor::Phase::PkgPostinst);
+        let update_environment = crate::vardb::vdb_path(&self.eroot)
+            .join(cpv)
+            .join("environment.bz2");
+        postinst_environment.insert(
+            "PORTAGE_UPDATE_ENV".to_string(),
+            update_environment.to_string_lossy().into_owned(),
         );
+        let postinst =
+            spawner.run_phase(crate::executor::Phase::PkgPostinst, &postinst_environment);
+        if postinst.success {
+            crate::session_build_info::update_installed_environment(
+                self,
+                context,
+                &update_environment,
+            )?;
+        }
         report
             .console
             .entry(cpv.to_string())
@@ -10920,6 +11081,20 @@ impl Session {
             return Err(SessionError::Io(format!(
                 "{cpv} was merged into the filesystem and VDB; post-transaction hook failed: {error}"
             )));
+        }
+        // dblink.merge cleans the build directory once the package is
+        // merged, unless pkg_postinst failed (bug #704866) or FEATURES has
+        // noclean (vartree.py:6136-6154).
+        if postinst.success
+            && !self
+                .configured_tokens("FEATURES")
+                .iter()
+                .any(|feature| feature == "noclean")
+        {
+            spawner.run_phase(
+                crate::executor::Phase::Clean,
+                &context.environment(crate::executor::Phase::Clean),
+            );
         }
         Ok(postinst.success)
     }
@@ -11381,7 +11556,16 @@ impl Session {
     /// `emerge --list-sets` (_emerge/actions.py:4111-4115): the names of
     /// `root_config.sets`, which is `setconfig.getSets()`, sorted.
     pub fn list_sets(&self) -> String {
-        let names = crate::sets_conf::set_names(&crate::sets_conf::SetConfigInputs {
+        self.configured_set_names()
+            .into_iter()
+            .map(|name| format!("{name}\n"))
+            .collect()
+    }
+
+    /// The names of `setconfig.getSets()` (`root_config.sets`), in
+    /// `sorted()` order.
+    fn configured_set_names(&self) -> std::collections::BTreeSet<String> {
+        crate::sets_conf::set_names(&crate::sets_conf::SetConfigInputs {
             config_root: &self.config_root,
             eprefix: &self.eprefix,
             eroot: &self.eroot,
@@ -11391,8 +11575,7 @@ impl Session {
                 .map(|repo| (repo.name.clone(), repo.location.clone()))
                 .collect(),
             installed: &self.installed,
-        });
-        names.into_iter().map(|name| format!("{name}\n")).collect()
+        })
     }
 
     /// Port of a minimal `emerge --info`: key configuration variables.
@@ -12280,11 +12463,14 @@ fn resume_unexpected_arguments(request: &EmergeRequest) -> String {
 /// --fetch-all-uri, --skipfirst, and the --ask terminal check, which --pretend
 /// disables by popping --ask) cannot fail a --pretend run.
 ///
-/// Known gap: `expand_set_arguments` (its "There are no sets to satisfy"
-/// error and "no targets left after set expansion") is not ported here; the
-/// port's set configuration does not yet list Portage's configured sets, so
-/// unknown or empty sets are still reported later by the action itself.
-fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)> {
+/// Of `expand_set_arguments` (actions.py:3722-3851), the unknown-set return
+/// (:3785-3790, see [`missing_set_argument`]) runs here, in its place between
+/// the --resume and --tree checks; `set_names` is `setconfig.getSets()`'s
+/// names, read only when an argument names a set.
+fn run_action_prechecks(
+    request: &EmergeRequest,
+    set_names: impl FnOnce() -> std::collections::BTreeSet<String>,
+) -> Option<(String, String, i32)> {
     if matches!(
         request.action,
         EmergeAction::Version
@@ -12299,6 +12485,24 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
     if request.action == EmergeAction::Merge && is_resume_with_arguments(request) {
         return Some((String::new(), resume_unexpected_arguments(request), 1));
     }
+    // "only expand sets for actions taking package arguments"
+    // (actions.py:4140-4156).
+    if matches!(
+        request.action,
+        EmergeAction::Clean
+            | EmergeAction::Config
+            | EmergeAction::Depclean
+            | EmergeAction::Info
+            | EmergeAction::Prune
+            | EmergeAction::Unmerge
+            | EmergeAction::RageClean
+            | EmergeAction::Merge
+    ) {
+        let do_not_expand = request.action == EmergeAction::Merge;
+        if let Some(stderr) = missing_set_argument(&request.raw_args, set_names, do_not_expand) {
+            return Some((String::new(), stderr, 1));
+        }
+    }
     if options.tree && options.columns {
         return Some((
             "emerge: can't specify both of \"--tree\" and \"--columns\".\n".to_string(),
@@ -12310,6 +12514,15 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
         return Some((
             String::new(),
             "emerge: can't specify both of \"--emptytree\" and \"--noreplace\".\n".to_string(),
+            1,
+        ));
+    }
+    // "Allow -p to remove --ask" and "forbid --ask when not in a terminal"
+    // (actions.py:4188-4198): portage.writemsg, so stderr, and return 1.
+    if ask_without_terminal(options, std::io::stdin().is_terminal()) {
+        return Some((
+            String::new(),
+            "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string(),
             1,
         ));
     }
@@ -12330,6 +12543,93 @@ fn run_action_prechecks(request: &EmergeRequest) -> Option<(String, String, i32)
             ),
             1,
         ));
+    }
+    None
+}
+
+/// The ewarn `expand_set_arguments` writes for an `@installed` argument
+/// (actions.py:3791-3800: EOutput.ewarn, one " * " line per textwrap(msg, 57)
+/// line, on stderr).
+pub(crate) fn installed_set_warning() -> String {
+    let warning = "The @installed set is not recommended when updating packages \
+                   because it will often introduce unsolved blocker conflicts. \
+                   Please refer to bug #387059 for details.";
+    python_textwrap(warning, 57)
+        .into_iter()
+        .map(|line| format!(" * {line}\n"))
+        .collect()
+}
+
+/// `expand_set_arguments`' return on an argument naming no configured set
+/// (actions.py:3785-3790): the stderr it writes, or `None` when every set
+/// argument exists (or the walk reaches what this does not model).
+///
+/// Bare "system"/"world" become `@system`/`@world` (:3734-3739). Walking the
+/// arguments in order, an `@installed` argument first ewarns
+/// ([`installed_set_warning`], :3791-3800); for the merge action
+/// (`do_not_expand = myaction is None`, :3732) the walk then continues
+/// (:3803-3808), and an unknown set writes `display_missing_pkg_set`
+/// (:3224-3236: the error line, a blank line, `"    <name>"` for each of
+/// `sorted(root_config.sets)`, a blank line; writemsg_level, so stderr) and
+/// returns status 1. Not modelled here, so this returns `None` and leaves the
+/// arguments to the actions: a set configuration missing a required set
+/// (ensure_required_sets' fallback), an argument with a `{...}` part, which
+/// `setconfig.update(namepart, options)` (:3753-3771) turns into a new
+/// sets.conf section, and for the other actions a known set reached first,
+/// whose `getSetAtoms` messages (:3810-3848: nested missing sets, unmerge
+/// support, "is an empty set") come before a later argument's error.
+fn missing_set_argument(
+    raw_args: &[String],
+    set_names: impl FnOnce() -> std::collections::BTreeSet<String>,
+    do_not_expand: bool,
+) -> Option<String> {
+    let set_arguments: Vec<&str> = raw_args
+        .iter()
+        .filter_map(|argument| match argument.as_str() {
+            "system" | "world" => Some(argument.as_str()),
+            other => other.strip_prefix('@'),
+        })
+        .collect();
+    if set_arguments.is_empty() {
+        return None;
+    }
+    // ARG_START/ARG_END (:3744-3756): `start > 0 and start < end`.
+    if set_arguments.iter().any(|set| {
+        matches!((set.find('{'), set.find('}')), (Some(start), Some(end)) if start > 0 && start < end)
+    }) {
+        return None;
+    }
+    let names = set_names();
+    // ensure_required_sets (actions.py:4127, :3711-3719) runs before this:
+    // with "selected", "system" or "world" missing it writes
+    // missing_sets_warning and setconfig_fallback adds the default sets,
+    // which this does not model.
+    if !["selected", "system", "world"]
+        .iter()
+        .all(|required| names.contains(*required))
+    {
+        return None;
+    }
+    let mut stderr = String::new();
+    for set in set_arguments {
+        if !names.contains(set) {
+            stderr.push_str(&format!(
+                "{}: There are no sets to satisfy '{set}'. The following sets exist:\n\n",
+                crate::cli::program_name()
+            ));
+            // A BTreeSet iterates in the byte order `sorted()` gives str.
+            for name in &names {
+                stderr.push_str(&format!("    {name}\n"));
+            }
+            stderr.push('\n');
+            return Some(stderr);
+        }
+        if set == "installed" {
+            stderr.push_str(&installed_set_warning());
+        }
+        if !do_not_expand {
+            return None;
+        }
     }
     None
 }
@@ -12364,8 +12664,10 @@ fn nothing_to_resume() -> String {
     "emerge: It seems we have nothing to resume...\n".to_string()
 }
 
-fn ask_requires_terminal() -> String {
-    "!!! \"--ask\" should only be used in a terminal. Exiting.\n".to_string()
+/// run_action's `--ask` gate (actions.py:4188-4198): --pretend removes
+/// --ask, and a remaining --ask with stdin not a tty aborts.
+fn ask_without_terminal(options: &EmergeOptions, stdin_is_terminal: bool) -> bool {
+    options.ask.is_yes() && !options.pretend && !stdin_is_terminal
 }
 
 /// A failed package with where it failed and its build log; the first
@@ -13891,7 +14193,7 @@ pub(crate) const DEPCLEAN_DEP_KEYS: [&str; 5] =
 /// Whether emerge shows the "Calculating dependencies" spinner and its
 /// timing line (depgraph.py `_spinner_start`: not with --quiet or
 /// --nodeps).
-fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
+pub(crate) fn shows_dependency_spinner(options: &EmergeOptions) -> bool {
     !options.quiet.is_yes() && !options.nodeps
 }
 
@@ -13917,6 +14219,36 @@ fn merge_list_displayed_before_merge(options: &EmergeOptions) -> bool {
 /// `_start_resolution_display` and `_show_resolution_report`;
 /// stdout_spinner's STATIC mode, which a non-tty stdout gets).
 fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> String {
+    let options = &request.options;
+    let mut out = resolution_notice_start(request);
+    if options.quiet.is_yes() {
+        return out;
+    }
+    if shows_dependency_spinner(options) {
+        let max_retries = options.backtrack.unwrap_or(20);
+        out.push_str(" done!\n");
+        if stats.resume {
+            out.push_str(&format!(
+                "Dependency resolution took {:.2} s.\n\n",
+                stats.elapsed.as_secs_f64()
+            ));
+        } else {
+            out.push_str(&format!(
+                "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
+                stats.elapsed.as_secs_f64(),
+                stats.backtracked,
+            ));
+        }
+    }
+    out
+}
+
+/// What emerge writes to stdout once the dependency calculation starts:
+/// the header of `_start_resolution_display` (depgraph.py:12216-12245) and
+/// the spinner's `begin_notice` in STATIC mode, `"Calculating dependencies
+/// ..."` (stdout_spinner.py:105-111), which `end_notice` completes with
+/// `" done!\n"` (:126-134) or `interrupt_notice` with `"\n"` (:141-150).
+pub(crate) fn resolution_notice_start(request: &EmergeRequest) -> String {
     let options = &request.options;
     let mut out = String::new();
     if options.quiet.is_yes() {
@@ -13944,20 +14276,7 @@ fn resolution_preamble(request: &EmergeRequest, stats: ResolutionStats) -> Strin
         ));
     }
     if shows_dependency_spinner(options) {
-        let max_retries = options.backtrack.unwrap_or(20);
-        out.push_str("Calculating dependencies ... done!\n");
-        if stats.resume {
-            out.push_str(&format!(
-                "Dependency resolution took {:.2} s.\n\n",
-                stats.elapsed.as_secs_f64()
-            ));
-        } else {
-            out.push_str(&format!(
-                "Dependency resolution took {:.2} s (backtrack: {}/{max_retries}).\n\n",
-                stats.elapsed.as_secs_f64(),
-                stats.backtracked,
-            ));
-        }
+        out.push_str("Calculating dependencies ...");
     }
     out
 }
@@ -14075,7 +14394,7 @@ fn render_plan_streams(
 
     if outcome.needs_autounmask() {
         out.push_str("\nThe following keyword changes are necessary to proceed:\n");
-        for cpv in &outcome.unstable_keywords {
+        for cpv in outcome.graph_unstable_keywords() {
             out.push_str(&format!("  ={cpv} ~{}\n", session.arch()));
         }
     }
@@ -17712,8 +18031,8 @@ impl Session {
             cpvs.extend(
                 self.binary_candidates(request)
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|candidate| candidate.cpv),
+                    .iter()
+                    .map(|candidate| candidate.cpv.clone()),
             );
         }
         cpvs

@@ -910,5 +910,78 @@
         "dev-libs/a"
       ]
     }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Under --noreplace --deep --with-test-deps, an argument that keeps its installed package (e.g. foo-1:1) had its test deps dropped because the port's _visible_pkgs model always held the best ebuild of the argument atom (foo-2:2, never selected), so _iter_atoms_for_pkg's higher_slot skip made _is_argument false and the run succeeded where Portage adds the test dep and fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "test",
+          "RDEPEND": "test? ( dev-libs/missing )"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2",
+          "RDEPEND": "dev-libs/gone"
+        }
+      },
+      "installed": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "KEYWORDS": "x86",
+          "IUSE": "test",
+          "USE": "",
+          "RDEPEND": "test? ( dev-libs/missing )"
+        }
+      },
+      "world": [],
+      "args": [
+        "--noreplace",
+        "--deep",
+        "--with-test-deps=y",
+        "dev-libs/foo"
+      ]
+    }
+  },
+  {
+    "thread": "T02",
+    "root_cause": "Under --noreplace --deep --with-test-deps, an argument that keeps its installed package (e.g. foo-1:1) had its test deps dropped because the port's _visible_pkgs model always held the best ebuild of the argument atom (foo-2:2, never selected), so _iter_atoms_for_pkg's higher_slot skip made _is_argument false and the run succeeded where Portage adds the test dep and fails.",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "IUSE": "test",
+          "RDEPEND": "test? ( dev-libs/missing )"
+        },
+        "dev-libs/foo-2": {
+          "EAPI": "7",
+          "SLOT": "2"
+        }
+      },
+      "installed": {
+        "dev-libs/foo-1": {
+          "EAPI": "7",
+          "SLOT": "1",
+          "KEYWORDS": "x86",
+          "IUSE": "test",
+          "USE": "",
+          "RDEPEND": "test? ( dev-libs/missing )"
+        }
+      },
+      "world": [],
+      "args": [
+        "--noreplace",
+        "--deep",
+        "--with-test-deps=y",
+        "dev-libs/foo"
+      ]
+    }
   }
 ]

@@ -48,5 +48,100 @@
         "dev-libs/A"
       ]
     }
+  },
+  {
+    "thread": "T14",
+    "root_cause": "With --autounmask=y, when a slot conflict's built := parent was probed for an update, Portage's _slot_operator_update_probe_slot_conflict (depgraph.py:2468-2483) retries the probe at each autounmask level, and _iter_similar_available's _pkg_visibility_check records the keyword or package.mask change of every ~arch/masked replacement parent it reaches (:7670-7682, carried by _feedback_config) even when that parent is no update; the port probed only without a level, so it reported no unstable_keywords (or p_mask_changes).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "<dev-libs/B-2:="
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "KEYWORDS": "~x86",
+          "RDEPEND": "dev-libs/B:="
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "0/2"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "<dev-libs/B-2:0/1=",
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {},
+      "args": [
+        "--autounmask=y",
+        "dev-libs/B"
+      ]
+    }
+  },
+  {
+    "thread": "T14",
+    "root_cause": "With --autounmask=y, when a slot conflict's built := parent was probed for an update, Portage's _slot_operator_update_probe_slot_conflict (depgraph.py:2468-2483) retries the probe at each autounmask level, and _iter_similar_available's _pkg_visibility_check records the keyword or package.mask change of every ~arch/masked replacement parent it reaches (:7670-7682, carried by _feedback_config) even when that parent is no update; the port probed only without a level, so it reported no unstable_keywords (or p_mask_changes).",
+    "case": {
+      "kind": "resolve",
+      "ebuilds": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "<dev-libs/B-2:="
+        },
+        "dev-libs/A-2": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/B:="
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1"
+        },
+        "dev-libs/B-2": {
+          "EAPI": "5",
+          "SLOT": "0/2"
+        }
+      },
+      "installed": {
+        "dev-libs/A-1": {
+          "EAPI": "5",
+          "RDEPEND": "<dev-libs/B-2:0/1=",
+          "KEYWORDS": "x86"
+        },
+        "dev-libs/B-1": {
+          "EAPI": "5",
+          "SLOT": "0/1",
+          "KEYWORDS": "x86"
+        }
+      },
+      "world": [
+        "dev-libs/A"
+      ],
+      "user_config": {
+        "package.mask": [
+          "=dev-libs/A-2"
+        ]
+      },
+      "args": [
+        "--autounmask=y",
+        "dev-libs/B"
+      ]
+    }
   }
 ]

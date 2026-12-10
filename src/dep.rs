@@ -621,6 +621,23 @@ impl UseReduceCtx<'_> {
     }
 }
 
+/// use_reduce's `flat=True` result: the reduced tree's tokens in order,
+/// groups dissolved.
+pub fn flatten(nodes: &[Dep]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack: Vec<std::slice::Iter<'_, Dep>> = vec![nodes.iter()];
+    while let Some(iter) = stack.last_mut() {
+        match iter.next() {
+            Some(Dep::Token(token)) => out.push(token.clone()),
+            Some(Dep::Group(children)) => stack.push(children.iter()),
+            None => {
+                stack.pop();
+            }
+        }
+    }
+    out
+}
+
 /// Port of `portage.dep.use_reduce` (core subset): reduces a dependency
 /// string by evaluating USE conditionals against the enabled flags.
 pub fn use_reduce(depstr: &str, options: &UseReduceOptions<'_>) -> Result<Vec<Dep>, DepError> {

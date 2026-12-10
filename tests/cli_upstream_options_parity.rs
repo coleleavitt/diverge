@@ -967,6 +967,22 @@ fn abbreviated_argument_options_do_not_gain_exact_name_defaults() {
         );
     }
 
+    // An exact required-value option with no value left: argparse's
+    // ArgumentError names the action by all its option strings
+    // ("/".join(option_strings)), and _emerge/main.py:809-814 registers the
+    // shortopt with it, so --exclude reads "--exclude/-X".
+    for (args, label) in [
+        (&["dev-libs/A", "-X"][..], "--exclude/-X"),
+        (&["dev-libs/A", "--exclude"][..], "--exclude/-X"),
+        (&["dev-libs/A", "--root"][..], "--root"),
+    ] {
+        let error = EmergeRequest::parse(args.iter().copied()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("argument {label}: expected one argument")
+        );
+    }
+
     let exact = EmergeRequest::parse(["--deep", "--getbinpkgonly", "dev-libs/A"]).unwrap();
     assert!(exact.options.deep);
     assert_eq!(exact.options.getbinpkgonly, YesNo::Yes);

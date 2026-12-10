@@ -592,14 +592,23 @@ impl DependPhaseLog {
 /// query, as Portage skips a cpv whose `aux_get` raises; only
 /// [`PackageDb::corrupt_matches`] and [`PackageDb::corrupt_ebuild`] see it.
 ///
-/// Lazy candidates are repository ebuilds; their metadata never carries the
-/// built-package `PROVIDES` key, which lets SONAME matching skip them without
-/// evaluating them.
+/// Lazy candidates made with [`Self::new`] are repository ebuilds; their
+/// metadata never carries the built-package `PROVIDES` key, which lets
+/// SONAME matching skip them without evaluating them. One made with
+/// [`Self::optional`] may be any package, and may turn out not to exist.
 pub struct LazyCandidate {
     source: LazySource,
     /// The loaded candidate, shared: a db [`PackageDb::map_metadata`] derives
     /// whose edit leaves it unchanged holds the same allocation.
-    cell: OnceLock<Result<Arc<PackageCandidate>, Arc<CorruptMetadata>>>,
+    cell: OnceLock<Loaded>,
+}
+
+/// What a lazy candidate's load found.
+enum Loaded {
+    Candidate(Arc<PackageCandidate>),
+    Corrupt(Arc<CorruptMetadata>),
+    /// An optional candidate that does not exist.
+    Absent,
 }
 
 /// Where a lazy candidate's metadata comes from.
@@ -608,6 +617,8 @@ enum LazySource {
     /// a mapped candidate, which every resolution makes for each ebuild,
     /// stays small.
     Read(Box<LazyRead>),
+    /// Decided by its loader, which may find no package.
+    Optional(Box<LazyOptional>),
     /// Another db's lazy candidate with a [`MetadataEdit`] applied, for
     /// [`PackageDb::map_metadata`]: identity and priority are the source's.
     Mapped {
@@ -620,6 +631,12 @@ struct LazyRead {
     identity: PackageIdentity,
     priority: i32,
     load: Box<dyn Fn() -> Result<PackageCandidate, Arc<CorruptMetadata>> + Send + Sync>,
+}
+
+struct LazyOptional {
+    identity: PackageIdentity,
+    priority: i32,
+    load: Box<dyn Fn() -> Option<Arc<PackageCandidate>> + Send + Sync>,
 }
 
 /// An edit [`PackageDb::map_metadata`] applies to each candidate's
@@ -646,6 +663,24 @@ impl LazyCandidate {
         }
     }
 
+    /// A candidate for `identity` that exists only if `load`, run on first
+    /// use, returns it (with that identity); `None` leaves it out of every
+    /// query, as if it had never been stored.
+    pub fn optional(
+        identity: PackageIdentity,
+        priority: i32,
+        load: impl Fn() -> Option<Arc<PackageCandidate>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            source: LazySource::Optional(Box::new(LazyOptional {
+                identity,
+                priority,
+                load: Box::new(load),
+            })),
+            cell: OnceLock::new(),
+        }
+    }
+
     /// `source` with `edit` applied when it is first loaded.
     fn mapped(source: Arc<LazyCandidate>, edit: MetadataEdit) -> Self {
         Self {
@@ -658,6 +693,7 @@ impl LazyCandidate {
     pub fn identity(&self) -> &PackageIdentity {
         match &self.source {
             LazySource::Read(read) => &read.identity,
+            LazySource::Optional(optional) => &optional.identity,
             LazySource::Mapped { source, .. } => source.identity(),
         }
     }
@@ -665,39 +701,65 @@ impl LazyCandidate {
     fn priority(&self) -> i32 {
         match &self.source {
             LazySource::Read(read) => read.priority,
+            LazySource::Optional(optional) => optional.priority,
             LazySource::Mapped { source, .. } => source.priority(),
         }
     }
 
-    /// Loads (once) and returns the candidate, or why its metadata could not
-    /// be generated.
-    pub fn loaded(&self) -> Result<&PackageCandidate, &Arc<CorruptMetadata>> {
-        self.loaded_shared().map(Arc::as_ref)
+    /// Whether this is an [`Self::optional`] candidate (or one mapped from
+    /// it), which is never corrupt and may be any package.
+    fn is_optional(&self) -> bool {
+        match &self.source {
+            LazySource::Read(_) => false,
+            LazySource::Optional(_) => true,
+            LazySource::Mapped { source, .. } => source.is_optional(),
+        }
     }
 
-    fn loaded_shared(&self) -> Result<&Arc<PackageCandidate>, &Arc<CorruptMetadata>> {
-        self.cell
-            .get_or_init(|| match &self.source {
-                LazySource::Read(read) => {
-                    let mut candidate = (read.load)()?;
+    fn state(&self) -> &Loaded {
+        self.cell.get_or_init(|| match &self.source {
+            LazySource::Read(read) => match (read.load)() {
+                Ok(mut candidate) => {
                     candidate.normalize(read.identity.clone());
                     // Lazy candidates are repository ebuilds, which have no
                     // built-package PROVIDES; match_soname relies on that to
                     // skip them unloaded, so a loader cannot add one.
                     candidate.metadata.deps.remove("PROVIDES");
-                    Ok(Arc::new(candidate))
+                    Loaded::Candidate(Arc::new(candidate))
                 }
-                LazySource::Mapped { source, edit } => source
-                    .loaded_shared()
-                    .map(|candidate| edited(candidate, edit))
-                    .map_err(Arc::clone),
-            })
-            .as_ref()
+                Err(corrupt) => Loaded::Corrupt(corrupt),
+            },
+            LazySource::Optional(optional) => {
+                (optional.load)().map_or(Loaded::Absent, Loaded::Candidate)
+            }
+            LazySource::Mapped { source, edit } => match source.state() {
+                Loaded::Candidate(candidate) => Loaded::Candidate(edited(candidate, edit)),
+                Loaded::Corrupt(corrupt) => Loaded::Corrupt(Arc::clone(corrupt)),
+                Loaded::Absent => Loaded::Absent,
+            },
+        })
     }
 
-    /// Loads (once) and returns the candidate, or `None` when it is unusable.
+    fn loaded_shared(&self) -> Option<&Arc<PackageCandidate>> {
+        match self.state() {
+            Loaded::Candidate(candidate) => Some(candidate),
+            Loaded::Corrupt(_) | Loaded::Absent => None,
+        }
+    }
+
+    /// Loads (once) and returns the candidate, or `None` when it is unusable
+    /// or absent.
     pub fn get(&self) -> Option<&PackageCandidate> {
-        self.loaded().ok()
+        self.loaded_shared().map(Arc::as_ref)
+    }
+
+    /// Loads (once) and returns why its metadata could not be generated, if
+    /// it could not.
+    pub fn corrupt(&self) -> Option<&Arc<CorruptMetadata>> {
+        match self.state() {
+            Loaded::Corrupt(corrupt) => Some(corrupt),
+            Loaded::Candidate(_) | Loaded::Absent => None,
+        }
     }
 
     fn is_loaded(&self) -> bool {
@@ -725,7 +787,7 @@ impl std::fmt::Debug for LazyCandidate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LazyCandidate")
             .field("identity", self.identity())
-            .field("loaded", &self.cell.get())
+            .field("loaded", &self.is_loaded())
             .finish()
     }
 }
@@ -756,7 +818,7 @@ impl Entry {
     fn shared(&self) -> Option<&Arc<PackageCandidate>> {
         match self {
             Self::Ready(candidate) => Some(candidate),
-            Self::Lazy(lazy) => lazy.loaded_shared().ok(),
+            Self::Lazy(lazy) => lazy.loaded_shared(),
         }
     }
 
@@ -781,7 +843,7 @@ impl Entry {
     fn corrupt(&self) -> Option<&CorruptMetadata> {
         match self {
             Self::Ready(_) => None,
-            Self::Lazy(lazy) => lazy.loaded().err().map(Arc::as_ref),
+            Self::Lazy(lazy) => lazy.corrupt().map(Arc::as_ref),
         }
     }
 
@@ -795,8 +857,8 @@ impl Entry {
                 Arc::clone(edit),
             ))),
             Self::Lazy(lazy) => match lazy.loaded_shared() {
-                Ok(candidate) => Self::Ready(edited(candidate, edit)),
-                Err(_) => Self::Lazy(Arc::clone(lazy)),
+                Some(candidate) => Self::Ready(edited(candidate, edit)),
+                None => Self::Lazy(Arc::clone(lazy)),
             },
             Self::Ready(candidate) => Self::Ready(edited(candidate, edit)),
         }
@@ -853,9 +915,10 @@ pub struct PackageDb {
     /// Shared with the clones and the [`Self::map_metadata`] results that
     /// store the same packages; copied on the first change.
     index: Arc<PackageIndex>,
-    /// cpv -> the identity `metadata(cpv)` and the cpv-keyed queries show
-    /// instead of the default (highest repository priority) one.
-    preferred: BTreeMap<String, PackageIdentity>,
+    /// cpv -> the identities `metadata(cpv)` and the cpv-keyed queries show
+    /// instead of the default (highest repository priority) one: the first
+    /// that exists.
+    preferred: BTreeMap<String, Vec<PackageIdentity>>,
     depend_phase_log: DependPhaseLog,
 }
 
@@ -1065,8 +1128,25 @@ impl PackageDb {
     /// stored and listed by [`Self::candidates_for_cpv`].
     pub fn prefer_candidate(&mut self, identity: PackageIdentity) {
         if self.position(&identity).is_some() {
-            self.preferred.insert(identity.cpv.clone(), identity);
+            self.preferred.insert(identity.cpv.clone(), vec![identity]);
         }
+    }
+
+    /// Makes the first of `identities` (all of one cpv) that exists when
+    /// queried the candidate the cpv-keyed queries show, ahead of the one
+    /// they showed before: for [`LazyCandidate::optional`] entries, only
+    /// one of which may turn out to exist.
+    pub fn prefer_first_present(&mut self, identities: Vec<PackageIdentity>) {
+        let mut identities: Vec<PackageIdentity> = identities
+            .into_iter()
+            .filter(|identity| self.position(identity).is_some())
+            .collect();
+        let Some(first) = identities.first() else {
+            return;
+        };
+        let preferred = self.preferred.entry(first.cpv.clone()).or_default();
+        identities.append(preferred);
+        *preferred = identities;
     }
 
     /// Returns true while some entry for `cpv` is a lazy candidate whose
@@ -1189,6 +1269,21 @@ impl PackageDb {
             .into_iter()
             .flatten()
             .filter_map(|index| self.entries[*index].shared().cloned())
+            .collect()
+    }
+
+    /// The identities stored for `cpv` with their repository priorities, in
+    /// insertion order, without loading lazy metadata.
+    pub fn identities_for_cpv(&self, cpv: &str) -> Vec<(PackageIdentity, i32)> {
+        self.index
+            .by_cpv
+            .get(cpv)
+            .into_iter()
+            .flatten()
+            .map(|index| {
+                let entry = &self.entries[*index];
+                (entry.identity().clone(), entry.priority())
+            })
             .collect()
     }
 
@@ -1348,7 +1443,10 @@ impl PackageDb {
                 let Entry::Lazy(lazy) = &self.entries[*index] else {
                     continue;
                 };
-                let Err(corrupt) = lazy.loaded() else {
+                if lazy.is_optional() {
+                    continue;
+                }
+                let Some(corrupt) = lazy.corrupt() else {
                     continue;
                 };
                 let identity = lazy.identity();
@@ -1418,7 +1516,7 @@ impl PackageDb {
         repo: Option<&str>,
     ) -> Option<(&PackageIdentity, &CorruptMetadata)> {
         let ebuild = |entry: &&Entry| match entry {
-            Entry::Lazy(_) => true,
+            Entry::Lazy(lazy) => !lazy.is_optional(),
             Entry::Ready(candidate) => !candidate.metadata.is_binary(),
         };
         let entry = self
@@ -1481,9 +1579,9 @@ impl PackageDb {
             // A cpv stored only as lazy repository ebuilds selects an ebuild
             // (or nothing), and ebuild metadata has no PROVIDES.
             let only_lazy = self.index.by_cpv.get(cpv).is_some_and(|indexes| {
-                indexes
-                    .iter()
-                    .all(|index| matches!(self.entries[*index], Entry::Lazy(_)))
+                indexes.iter().all(|index| {
+                    matches!(&self.entries[*index], Entry::Lazy(lazy) if !lazy.is_optional())
+                })
             });
             if only_lazy {
                 continue;
@@ -1541,7 +1639,9 @@ impl PackageDb {
         if let Some(candidate) = self
             .preferred
             .get(cpv)
-            .and_then(|identity| self.candidate(identity))
+            .into_iter()
+            .flatten()
+            .find_map(|identity| self.candidate(identity))
         {
             return Some(candidate);
         }
