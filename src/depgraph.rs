@@ -435,6 +435,11 @@ pub struct ResolveParams {
     use_disabled_prefixes: BTreeSet<String>,
     /// USE flags generated from configured `USE_EXPAND` variables.
     pub use_expand_flags: BTreeSet<String>,
+    /// The "conf" layer's operations (make.conf USE, its `*/*` package.use
+    /// tokens and USE_EXPAND variables), applied again above a package's
+    /// profile package.use: USE_ORDER stacks "conf" over "defaults", where
+    /// setcpv puts the profiles' package.use (config.py:1963-1990).
+    use_conf_tokens: Vec<String>,
     /// Profile-forced USE flags.
     pub use_force: BTreeSet<String>,
     /// Profile-masked USE flags.
@@ -730,6 +735,7 @@ impl Default for ResolveParams {
             use_defaults_cleared: false,
             use_disabled_prefixes: BTreeSet::new(),
             use_expand_flags: BTreeSet::new(),
+            use_conf_tokens: Vec::new(),
             use_force: BTreeSet::new(),
             use_mask: BTreeSet::new(),
             noreplace: false,
@@ -1309,6 +1315,17 @@ impl ResolveParams {
         self
     }
 
+    /// Sets the "conf" layer operations, which must also be the tail of the
+    /// tokens given to [`Self::with_use_tokens`].
+    pub fn with_conf_use_tokens<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.use_conf_tokens = tokens.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn with_use_expand<I, S>(mut self, name: &str, values: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -1672,7 +1689,15 @@ impl ResolveParams {
                 .filter(|flag| !filtered || declared.contains(flag.as_str()))
                 .cloned(),
         );
+        // USE_ORDER (lowest first) "defaults" (the profiles' package.use),
+        // "conf", then "pkg" (/etc/portage/package.use): config.regenerate
+        // walks uvlist in that order (config.py:2875).
         apply_use_tokens(&mut flags, policy.flag_tokens.iter().map(String::as_str));
+        apply_use_tokens(&mut flags, self.use_conf_tokens.iter().map(String::as_str));
+        apply_use_tokens(
+            &mut flags,
+            policy.user_flag_tokens.iter().map(String::as_str),
+        );
         // Autounmask USE changes go on top of the configured USE, package.use
         // included: Portage's depgraph._pkg_use_enabled starts from
         // pkg.use.enabled (make.conf, profile and /etc/portage/package.use
@@ -1734,9 +1759,14 @@ impl ResolveParams {
                 );
             }
         }
+        let mut user_flag_tokens = Vec::new();
         for layer in &self.profile_policy.use_policy {
             apply_use_policy_layer(
-                &mut flag_tokens,
+                if layer.user_config {
+                    &mut user_flag_tokens
+                } else {
+                    &mut flag_tokens
+                },
                 &mut force,
                 &mut masked,
                 layer,
@@ -1779,6 +1809,7 @@ impl ResolveParams {
         }
         PackageUsePolicy {
             flag_tokens,
+            user_flag_tokens,
             force: Rc::new(force),
             masked: Rc::new(masked),
         }
@@ -2726,7 +2757,10 @@ impl std::fmt::Display for ResolveFailure {
 /// tokens stacked on its flags, then its forced and masked flags.
 #[derive(Debug)]
 struct PackageUsePolicy {
+    /// The repository and profile layers' package.use and use.stable tokens.
     flag_tokens: Vec<String>,
+    /// /etc/portage/package.use, USE_ORDER's "pkg" layer above "conf".
+    user_flag_tokens: Vec<String>,
     /// Most packages share their forced and masked flags (the profile's
     /// use.force and use.mask, hundreds of flags): the cached policies hold
     /// one copy of each distinct set (see [`UsePolicies`]).
@@ -3911,6 +3945,7 @@ impl<'a> Resolver<'a> {
             force: policies.intern(policy.force),
             masked: policies.intern(policy.masked),
             flag_tokens: policy.flag_tokens,
+            user_flag_tokens: policy.user_flag_tokens,
         });
         policies.by_package.insert(key, Rc::clone(&policy));
         policy

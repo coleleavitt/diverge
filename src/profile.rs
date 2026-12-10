@@ -322,6 +322,9 @@ pub struct UsePolicyLayer {
     pub use_stable_mask: Vec<String>,
     pub package_use_mask: Vec<PackageRule>,
     pub package_use_stable_mask: Vec<PackageRule>,
+    /// Whether this is /etc/portage/package.use, USE_ORDER's "pkg" layer
+    /// above make.conf, rather than a profile's "defaults" one.
+    pub user_config: bool,
 }
 
 impl UsePolicyLayer {
@@ -948,6 +951,7 @@ impl StackedProfile {
             self.package_use = stack_package_dict(&[self.package_use, values]);
             self.use_policy.push(UsePolicyLayer {
                 package_use: parse_package_rules(&package_use_path, &text, false)?,
+                user_config: true,
                 ..UsePolicyLayer::default()
             });
         }
@@ -1151,6 +1155,7 @@ fn load_use_policy_layer(base: &Path, recursive: bool) -> Result<UsePolicyLayer,
         use_stable_mask: values("use.stable.mask")?,
         package_use_mask: rules("package.use.mask")?,
         package_use_stable_mask: rules("package.use.stable.mask")?,
+        user_config: false,
     })
 }
 
