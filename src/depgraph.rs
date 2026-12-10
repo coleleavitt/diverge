@@ -7082,27 +7082,14 @@ impl<'a> Resolver<'a> {
             || self.params.rebuilt_binaries
             || self.params.binary.buildpkg_proactive
             // A `:=` dependency below the depth limit is reconsidered only
-            // when Portage's slot-operator probes look at it: an installed
+            // when Portage's slot-operator probe looks at it: an installed
             // parent's built `:slot/sub-slot=` atom
-            // (_slot_operator_update_probe), or an installed child whose
-            // ebuild changed SLOT/sub-slot without a revbump
-            // (_slot_change_probe). Otherwise it is subject to _too_deep like
-            // any other dependency (_want_update_pkg), so the installed
-            // child is kept.
-            || (atom.slot_operator() == Some("=")
-                && (atom.sub_slot().is_some() || self.slot_change_probe(atom)))
-    }
-
-    /// Portage's `depgraph._slot_change_probe`: an installed package
-    /// matching `atom` whose same-version ebuild now has a different SLOT
-    /// or sub-slot (a slot change without revbump, bug 456208) must be
-    /// rebuilt.
-    fn slot_change_probe(&self, atom: &Atom) -> bool {
-        self.installed.match_atom(atom).iter().any(|cpv| {
-            self.available.metadata(cpv).is_some()
-                && package_slot_identity(self.installed, cpv)
-                    != package_slot_identity(self.available, cpv)
-        })
+            // (_slot_operator_update_probe). Otherwise it is subject to
+            // _too_deep like any other dependency (_want_update_pkg), so the
+            // installed child is kept; an unbuilt `:=` atom's child whose
+            // ebuild changed SLOT/sub-slot is replaced by the restart
+            // `_slot_change_backtrack` records (GraphBuilder::slot_change_probe).
+            || (atom.slot_operator() == Some("=") && atom.sub_slot().is_some())
     }
 
     fn installed_deps_changed(&self, atom: &Atom) -> bool {
@@ -7439,14 +7426,12 @@ impl<'a> Resolver<'a> {
         rejected_versions: &BTreeMap<SlotKey, BTreeSet<String>>,
         want_update: &dyn Fn(&str) -> bool,
     ) -> bool {
-        let follows_slot = atom.slot_operator() == Some("=");
         if !(self.params.update
             || self.params.newuse
             || self.params.deep
             || self.params.changed_deps
             || self.params.rebuilt_binaries
-            || self.params.binary.buildpkg_proactive
-            || follows_slot)
+            || self.params.binary.buildpkg_proactive)
         {
             return false;
         }
@@ -7469,18 +7454,6 @@ impl<'a> Resolver<'a> {
             && installed.iter().any(|cpv| cpv == &available_cpv)
             && self.binpkg_wanted(&available_cpv)
             && !self.compatible_cached_binary_exists(&available_cpv)
-        {
-            return true;
-        }
-
-        // Portage replaces an installed package when the repository changes
-        // SLOT/sub-slot metadata for the same CPV without a revision bump.
-        if follows_slot
-            && installed.iter().any(|installed_cpv| {
-                installed_cpv == &available_cpv
-                    && package_slot_identity(self.installed, installed_cpv)
-                        != package_slot_identity(self.available, &available_cpv)
-            })
         {
             return true;
         }
@@ -8900,6 +8873,32 @@ impl<'a> Resolver<'a> {
                         config
                             .replace_atoms
                             .extend(trace.replace_atoms.iter().cloned());
+                        // `_slot_conflict_backtrack_abi` handled every
+                        // conflict package (no `_slot_confict_backtrack`,
+                        // :2207-2218) and `_slot_operator_update_backtrack`
+                        // masked binary packages ("slot_operator_mask_built",
+                        // :2438-2446): `_backtrack_depgraph` restarts from a
+                        // node that carries the masks (`_feedback_config`,
+                        // backtracking.py:218-222), together with the
+                        // slot_operator_replace_installed atoms of the same
+                        // run.
+                        if conflict_data.is_empty()
+                            && may_backtrack(attempt, &trace)
+                            && trace
+                                .mask_built
+                                .iter()
+                                .any(|mask| !config.mask_built.contains(mask))
+                        {
+                            for mask in &trace.mask_built {
+                                if !config.mask_built.contains(mask) {
+                                    config.mask_built.push(mask.clone());
+                                }
+                            }
+                            config.steps += 1;
+                            let mut outcome = ResolvePlanOutcome::success(Vec::new());
+                            outcome.mask_built_restart = true;
+                            return outcome;
+                        }
                         if config.replace_atoms.len() > known_atoms
                             && conflict_data.is_empty()
                             && may_backtrack(attempt, &trace)
@@ -18509,8 +18508,8 @@ impl GraphBuilder<'_> {
     /// against another package of the slot
     /// (`_slot_operator_update_probe_slot_conflict(dep)`, which retries the
     /// probe at each autounmask level), which `_slot_operator_update_backtrack`
-    /// records as `slot_operator_replace_installed` atoms ("config":
-    /// "slot_conflict_abi"). Only installed parents are built here.
+    /// records as `slot_operator_replace_installed` atoms or
+    /// "slot_operator_mask_built" masks ("config": "slot_conflict_abi").
     /// `_accept_blocker_conflicts()` is False whenever backtracking is
     /// allowed (:9308-9309).
     fn slot_conflict_backtrack_abi(&mut self, complete_added_only: bool) {
@@ -18594,10 +18593,15 @@ impl GraphBuilder<'_> {
             for package in conflict_pkgs {
                 let mut found_update = false;
                 for (entry, packages) in &conflict_atoms {
+                    // `if not isinstance(parent, Package): continue`, `if not
+                    // parent.built: continue` (depgraph.py:2308-2312): an
+                    // installed or a binary parent; then its atom must be a
+                    // built slot operator one (`atom.slot_operator_built`,
+                    // :2314).
                     let ConflictParent::Package(parent) = &entry.parent else {
                         continue;
                     };
-                    if !parent.installed
+                    if !(parent.installed || self.is_binary_node(&parent.cpv))
                         || !(entry.atom.slot_operator() == Some("=")
                             && entry.atom.sub_slot().is_some())
                     {
@@ -18683,6 +18687,62 @@ impl GraphBuilder<'_> {
         }
     }
 
+    /// `depgraph._slot_change_probe(dep)` (depgraph.py:2332-2374): whether
+    /// the built `child` of an ebuild `parent`'s unbuilt `:=` atom must be
+    /// rebuilt because the ebuild of its version, the first one that is
+    /// not runtime-masked, not --exclude'd and visible (the available db
+    /// leaves out the runtime-masked and excluded ones), has another SLOT
+    /// or sub-slot (a change without revbump, bug #456208).
+    fn slot_change_probe(&self, parent: &PackageInstance, child: &PackageInstance) -> bool {
+        // `isinstance(dep.parent, Package) and not dep.parent.built and
+        // dep.child.built` (:2338-2341).
+        if parent.installed || self.is_binary_node(&parent.cpv) {
+            return false;
+        }
+        if !(child.installed || self.is_binary_node(&child.cpv)) {
+            return false;
+        }
+        let Some(unbuilt_child) = ebuild_metadata(self.resolver.available, &child.cpv)
+            .filter(|ebuild| self.resolver.ebuild_copy_visible(&child.cpv, ebuild))
+        else {
+            return false;
+        };
+        let child_db = if child.installed {
+            self.resolver.vardb
+        } else {
+            self.resolver.available
+        };
+        let slot = unbuilt_child
+            .slot
+            .clone()
+            .unwrap_or_else(|| "0".to_string());
+        let sub_slot = unbuilt_child
+            .sub_slot
+            .clone()
+            .unwrap_or_else(|| slot.clone());
+        (slot, sub_slot) != package_slot_identity(child_db, &child.cpv)
+    }
+
+    /// `depgraph._slot_change_backtrack(dep, new_child_slot)`
+    /// (depgraph.py:2376-2413): a child that is not installed (a binary
+    /// package) gets "slot_operator_mask_built", an installed one its
+    /// `_replace_installed_atom` in `slot_operator_replace_installed`.
+    fn record_slot_change_backtrack(&mut self, child: &PackageInstance) {
+        if !child.installed {
+            let mask = (
+                child.cpv.clone(),
+                resolved_package_source(self.resolver.available, &child.cpv),
+            );
+            if !self.trace.mask_built.contains(&mask) {
+                self.trace.mask_built.push(mask);
+            }
+        } else if let Some(atom) = self.replace_installed_atom(child)
+            && !self.trace.replace_atoms.contains(&atom)
+        {
+            self.trace.replace_atoms.push(atom);
+        }
+    }
+
     /// `depgraph._slot_operator_trigger_reinstalls` (depgraph.py:3104-3147),
     /// which `_process_slot_conflicts` runs when backtracking is allowed:
     /// for each dependency with a built slot operator atom
@@ -18691,10 +18751,8 @@ impl GraphBuilder<'_> {
     /// `dep.want_update` holds (`not _complete_mode and (arg_atoms or update)
     /// and not _too_deep(depth)`, :3820-3824), probe for an update to a new
     /// child slot (with `rebuild_if_new_slot`), then within the child's slot,
-    /// and record each one found. Only installed parents are built here: a
-    /// binary parent's "slot_operator_mask_built" is not modeled. The
-    /// `:=` atoms that are not built (`_slot_change_probe`, :3118-3122) are
-    /// reconsidered in the pass itself ([`Resolver::slot_change_probe`]).
+    /// and record each one found. The `:=` atoms that are not built go to
+    /// `_slot_change_probe` (:3118-3122) first.
     fn slot_operator_trigger_reinstalls(&mut self) {
         if !self.resolver.params.allow_backtracking {
             return;
@@ -18731,6 +18789,27 @@ impl GraphBuilder<'_> {
                     deps.push((parent.clone(), child.clone()));
                 }
             }
+        }
+        // `if not (atom.soname or atom.slot_operator_built): new_child_slot =
+        // self._slot_change_probe(dep); if new_child_slot is not None:
+        // self._slot_change_backtrack(dep, new_child_slot); continue`
+        // (depgraph.py:3118-3122): a `:=` atom without a sub-slot.
+        let mut slot_changes: Vec<PackageInstance> = Vec::new();
+        for (child, entries) in self.trace.tracker.all_parent_atoms() {
+            for entry in entries {
+                let ConflictParent::Package(parent) = &entry.parent else {
+                    continue;
+                };
+                if entry.atom.slot_operator() == Some("=")
+                    && entry.atom.sub_slot().is_none()
+                    && self.slot_change_probe(parent, child)
+                {
+                    slot_changes.push(child.clone());
+                }
+            }
+        }
+        for child in &slot_changes {
+            self.record_slot_change_backtrack(child);
         }
         // A dependency `_add_dep` met in complete mode has `want_update`
         // False, so only the main graph's dependencies are probed here.

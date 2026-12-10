@@ -4571,6 +4571,7 @@ impl Session {
             request,
             self,
             &resolved.outcome.forced_rebuilds,
+            &resolved.plan,
         );
         render_ignored_binaries(
             &mut stderr,
@@ -4715,6 +4716,7 @@ impl Session {
                 request,
                 self,
                 &resolved.outcome.forced_rebuilds,
+                &resolved.plan,
             );
             render_ignored_binaries(
                 &mut stderr,
@@ -4779,6 +4781,7 @@ impl Session {
             request,
             self,
             &resolved.outcome.forced_rebuilds,
+            &resolved.plan,
         );
         stdout.push_str(&self.changed_deps_report(request));
         (stdout, stderr, resolved.outcome.error.is_some())
@@ -17844,13 +17847,17 @@ fn render_abi_rebuild_info(
     request: &EmergeRequest,
     session: &Session,
     forced_rebuilds: &[crate::depgraph::ForcedRebuild],
+    plan: &[ResolverPlanItem],
 ) {
     if forced_rebuilds.is_empty() || request.options.verbose_slot_rebuilds == crate::cli::YesNo::No
     {
         return;
     }
     out.push_str("\nThe following packages are causing rebuilds:\n\n");
-    let available = session.resolver_available(request);
+    // The packages are the graph's nodes (`_compute_abi_rebuild_info`,
+    // depgraph.py:931-1144): the package type each merge of the plan has.
+    let mut available = session.resolver_available(request);
+    prefer_plan_sources(&mut available, plan);
     for rebuild in forced_rebuilds {
         out.push_str(&format!(
             "  {} causes rebuilds for:\n",

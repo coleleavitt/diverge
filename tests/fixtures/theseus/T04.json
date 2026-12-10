@@ -358,5 +358,254 @@
         "dev-libs/broken"
       ]
     }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_slot_conflict_backtrack_abi probes binary parents too (`if not parent.built`, depgraph.py:2311) and _slot_operator_trigger_reinstalls sends unbuilt := atoms to _slot_change_probe (:3118-3122, :2332-2374); the port probed only installed parents and never recorded slot_operator_mask_built for a binary child whose ebuild changed sub-slot, so it stopped after one restart with no merge list where Portage restarts twice and resolves to ebuilds.",
+    "case": {
+      "args": [
+        "--update",
+        "--deep",
+        "--usepkg",
+        "@world"
+      ],
+      "binpkgs": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2/2.30=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2/2.30="
+        },
+        "dev-libs/glib-1.2.10": {
+          "SLOT": "1"
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        },
+        "dev-libs/glib-2.32.3": {
+          "EAPI": "5",
+          "SLOT": "2/2.32"
+        }
+      },
+      "ebuilds": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2="
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        },
+        "dev-libs/glib-2.32.3": {
+          "EAPI": "5",
+          "SLOT": "2/2"
+        }
+      },
+      "features": {
+        "kind_upstream": true,
+        "upstream_mut_drop_version": true,
+        "upstream_mut_subslot": true,
+        "upstream_test_slot_abi": true
+      },
+      "installed": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2/2.30=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2/2.30="
+        },
+        "dev-libs/glib-1.2.10": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        }
+      },
+      "kind": "resolve",
+      "upstream": "test_slot_abi.py:449",
+      "user_config": {
+        "make.conf": [
+          "BINPKG_FORMAT=\"xpak\""
+        ]
+      },
+      "world": [
+        "dev-libs/glib:1",
+        "dev-libs/dbus-glib"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_slot_conflict_backtrack_abi probes binary parents too (`if not parent.built`, depgraph.py:2311) and _slot_operator_trigger_reinstalls sends unbuilt := atoms to _slot_change_probe (:3118-3122, :2332-2374); the port probed only installed parents and never recorded slot_operator_mask_built for a binary child whose ebuild changed sub-slot, so it stopped after one restart with no merge list where Portage restarts twice and resolves to ebuilds.",
+    "case": {
+      "args": [
+        "-p",
+        "--update",
+        "--deep",
+        "--usepkg",
+        "@world"
+      ],
+      "binpkgs": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2/2.30=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2/2.30="
+        },
+        "dev-libs/glib-1.2.10": {
+          "SLOT": "1"
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        },
+        "dev-libs/glib-2.32.3": {
+          "EAPI": "5",
+          "SLOT": "2/2.32"
+        }
+      },
+      "ebuilds": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2="
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        },
+        "dev-libs/glib-2.32.3": {
+          "EAPI": "5",
+          "SLOT": "2/2"
+        }
+      },
+      "installed": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2/2.30=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2/2.30="
+        },
+        "dev-libs/glib-1.2.10": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {
+        "make.conf": [
+          "BINPKG_FORMAT=\"xpak\""
+        ]
+      },
+      "world": [
+        "dev-libs/glib:1",
+        "dev-libs/dbus-glib"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_slot_conflict_backtrack_abi probes binary parents too (`if not parent.built`, depgraph.py:2311) and _slot_operator_trigger_reinstalls sends unbuilt := atoms to _slot_change_probe (:3118-3122, :2332-2374); the port probed only installed parents and never recorded slot_operator_mask_built for a binary child whose ebuild changed sub-slot, so it stopped after one restart with no merge list where Portage restarts twice and resolves to ebuilds.",
+    "case": {
+      "args": [
+        "-p",
+        "--update",
+        "--deep",
+        "--usepkg",
+        "@world"
+      ],
+      "binpkgs": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2/2.30=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2/2.30="
+        },
+        "dev-libs/glib-1.2.10": {
+          "SLOT": "1"
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        },
+        "dev-libs/glib-2.32.3": {
+          "EAPI": "5",
+          "SLOT": "2/2.32"
+        }
+      },
+      "ebuilds": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2="
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        },
+        "dev-libs/glib-2.32.3": {
+          "EAPI": "5",
+          "SLOT": "2/2.32"
+        }
+      },
+      "installed": {
+        "dev-libs/dbus-glib-0.98": {
+          "DEPEND": "dev-libs/glib:2/2.30=",
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2/2.30="
+        },
+        "dev-libs/glib-1.2.10": {
+          "EAPI": "5",
+          "SLOT": "1"
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        }
+      },
+      "kind": "emerge",
+      "user_config": {
+        "make.conf": [
+          "BINPKG_FORMAT=\"xpak\""
+        ]
+      },
+      "world": [
+        "dev-libs/glib:1",
+        "dev-libs/dbus-glib"
+      ]
+    }
+  },
+  {
+    "thread": "T04",
+    "root_cause": "_slot_conflict_backtrack_abi probes binary parents too (`if not parent.built`, depgraph.py:2311) and _slot_operator_trigger_reinstalls sends unbuilt := atoms to _slot_change_probe (:3118-3122, :2332-2374); the port probed only installed parents and never recorded slot_operator_mask_built for a binary child whose ebuild changed sub-slot, so it stopped after one restart with no merge list where Portage restarts twice and resolves to ebuilds.",
+    "case": {
+      "kind": "emerge",
+      "args": [
+        "-p",
+        "dev-libs/dbus-glib"
+      ],
+      "ebuilds": {
+        "dev-libs/dbus-glib-0.98": {
+          "EAPI": "5",
+          "RDEPEND": "dev-libs/glib:2=",
+          "DEPEND": "dev-libs/glib:2="
+        },
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.31"
+        }
+      },
+      "installed": {
+        "dev-libs/glib-2.30.2": {
+          "EAPI": "5",
+          "SLOT": "2/2.30"
+        }
+      },
+      "world": [],
+      "user_config": {}
+    }
   }
 ]
