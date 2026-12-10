@@ -22,8 +22,7 @@ use crate::tbz2::{Tbz2, Tbz2Compression};
 const MAX_COMPRESSED_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_XPAK_METADATA_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_HTTP_VALIDATOR_CACHE_BYTES: u64 = 64 * 1024;
-const MAX_HTTP_VALIDATOR_BYTES: usize = 8 * 1024;
+const MAX_HTTP_DATE_BYTES: usize = 8 * 1024;
 const DEFAULT_GPG_VERIFY_COMMAND: &str = "/usr/bin/gpg --verify --batch --no-tty --no-auto-check-trustdb --status-fd 2 [PORTAGE_CONFIG] [SIGNATURE]";
 
 /// A parsed Portage `Packages` index.
@@ -1853,14 +1852,14 @@ fn load_index_with_source(
 }
 
 /// The binhost part of [`load_index_with_source`]: Packages.gz, else
-/// Packages, conditional on the cached copy.
+/// Packages, asked for with `If-Modified-Since` only (the cached TIMESTAMP,
+/// bintree.py:1556-1560). Portage keeps no other validator (no ETag), so a
+/// server that answers 304 only to an exact Last-Modified match answers
+/// 200 here, as it does to Portage.
 fn fetch_index(
     repo: &BinRepo,
     cached: Option<PackagesIndex>,
 ) -> Result<(PackagesIndex, IndexSource), BinRepoError> {
-    let up_to_date = |index| (index, IndexSource::Cached("up-to-date"));
-    let fetched = |index| (index, IndexSource::Fetched);
-
     // `local_timestamp`, the cached index's TIMESTAMP, is the
     // If-Modified-Since of the request (bintree.py:1500, 1556-1560).
     let local_timestamp = cached
@@ -1870,96 +1869,58 @@ fn fetch_index(
     let conditional = cached.as_ref().map(|_| Conditional {
         if_modified_since: local_timestamp,
     });
-    let cached_validators = cached
-        .as_ref()
-        .map(|index| load_http_validators(repo, index))
-        .transpose()?
-        .flatten();
-    let (bytes, body_read, validator_update) = match read_index_uri(
+    let read = match read_index_uri(
         repo,
         &repo.sync_uri,
         "Packages.gz",
         MAX_COMPRESSED_INDEX_BYTES,
         conditional,
-        cached_validators.as_ref(),
     ) {
-        Ok(IndexRead::NotModified {
-            resource,
-            validators,
-        }) => {
-            return refresh_not_modified_cache(
-                repo,
-                cached.unwrap(),
-                &resource,
-                validators,
-                cached_validators.as_ref(),
-            )
-            .map(up_to_date);
-        }
         Ok(IndexRead::Modified {
             bytes,
-            resource,
-            validators,
-        }) => (
-            gunzip(&bytes, MAX_INDEX_BYTES)?,
-            true,
-            Some((resource, validators)),
-        ),
-        Ok(IndexRead::HeaderOnly {
-            header,
-            resource,
-            validators,
-        }) => (header.into_bytes(), false, Some((resource, validators))),
-        Err(BinRepoError::NotFound(_)) => {
-            match read_index_uri(
-                repo,
-                &repo.sync_uri,
-                "Packages",
-                MAX_INDEX_BYTES,
-                conditional,
-                cached_validators.as_ref(),
-            )? {
-                IndexRead::NotModified {
-                    resource,
-                    validators,
-                } => {
-                    return refresh_not_modified_cache(
-                        repo,
-                        cached.unwrap(),
-                        &resource,
-                        validators,
-                        cached_validators.as_ref(),
-                    )
-                    .map(up_to_date);
-                }
-                IndexRead::Modified {
-                    bytes,
-                    resource,
-                    validators,
-                } => (bytes, true, Some((resource, validators))),
-                IndexRead::HeaderOnly {
-                    header,
-                    resource,
-                    validators,
-                } => (header.into_bytes(), false, Some((resource, validators))),
-            }
+            last_modified,
+        }) => IndexRead::Modified {
+            bytes: gunzip(&bytes, MAX_INDEX_BYTES)?,
+            last_modified,
+        },
+        // A 404 for Packages.gz falls back to Packages (bintree.py:1604-1613).
+        Err(BinRepoError::NotFound(_)) => read_index_uri(
+            repo,
+            &repo.sync_uri,
+            "Packages",
+            MAX_INDEX_BYTES,
+            conditional,
+        )?,
+        other => other?,
+    };
+    let (bytes, body_read, last_modified) = match read {
+        // A 304 answer raises UseCachedCopyOfRemoteIndex("up-to-date")
+        // (bintree.py:1589-1603): the cached copy is used as is, with
+        // `changed = False`, so nothing is written (:1766-1774, 1796).
+        IndexRead::NotModified => {
+            return Ok((cached.unwrap(), IndexSource::Cached("up-to-date")));
         }
-        Err(err) => return Err(err),
+        IndexRead::Modified {
+            bytes,
+            last_modified,
+        } => (bytes, true, last_modified),
+        IndexRead::HeaderOnly {
+            header,
+            last_modified,
+        } => (header.into_bytes(), false, last_modified),
     };
     let text = String::from_utf8_lossy(&bytes);
     // rmt_idx.readHeader (bintree.py:1700-1733): the header alone decides
     // whether the body is read. The remote time is the response's
     // Last-Modified, else the header's TIMESTAMP (:1561-1566, 1702-1705); a
-    // cached index at least as new is kept.
+    // cached index at least as new is kept, and since `pkgindex` is then not
+    // `rmt_idx`, the cache is not rewritten (:1796).
     let header = PackagesIndex::parse(index_header(&text))?;
     validate_index(&header)?;
     if let Some(cached) = cached
         && let Some(local_timestamp) = local_timestamp
     {
-        let last_modified = validator_update
-            .as_ref()
-            .and_then(|(_, validators)| validators.last_modified.as_deref())
-            .and_then(http_date_to_timestamp);
+        let last_modified = last_modified.as_deref().and_then(http_date_to_timestamp);
         let remote_timestamp = remote_index_time(last_modified, &header)?;
         // The binhost did not answer If-Modified-Since with 304
         // (bintree.py:1567-1588).
@@ -1968,16 +1929,7 @@ fn fetch_index(
         } else {
             IndexSource::Fetched
         };
-        if local_timestamp > remote_timestamp {
-            return Ok((cached, source));
-        }
-        if local_timestamp == remote_timestamp {
-            let cached = match validator_update {
-                Some((resource, validators)) => {
-                    refresh_revalidated_cache(repo, cached, &resource, &validators)?
-                }
-                None => cached,
-            };
+        if local_timestamp >= remote_timestamp {
             return Ok((cached, source));
         }
     }
@@ -1996,13 +1948,9 @@ fn fetch_index(
     let rendered = render_index(&index)?;
     tolerate_unwritable_cache(repo, || {
         write_atomic(&repo.index_cache, rendered.as_bytes())?;
-        set_modified_time(&repo.index_cache, timestamp)?;
-        if let Some((resource, validators)) = validator_update {
-            persist_http_validators(repo, &resource, timestamp, &validators)?;
-        }
-        Ok(())
+        set_modified_time(&repo.index_cache, timestamp)
     })?;
-    Ok(fetched(index))
+    Ok((index, IndexSource::Fetched))
 }
 
 /// The cache write of `_populate_remote_repo` (bintree.py:1799-1808): a
@@ -2025,180 +1973,26 @@ fn tolerate_unwritable_cache(
     }
 }
 
+/// A binhost's answer to an index request. `last_modified` is the
+/// response's Last-Modified header.
 enum IndexRead {
     Modified {
         bytes: Vec<u8>,
-        resource: String,
-        validators: HttpValidators,
+        last_modified: Option<String>,
     },
-    NotModified {
-        resource: String,
-        validators: HttpValidators,
-    },
+    NotModified,
     /// A 200 answer whose header showed the cached index is at least as
     /// new: the body was not read (`rmt_idx.readHeader` without
     /// `readBody`, bintree.py:1700-1733).
     HeaderOnly {
         header: String,
-        resource: String,
-        validators: HttpValidators,
+        last_modified: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct HttpValidators {
-    etag: Option<String>,
-    last_modified: Option<String>,
-}
-
-impl HttpValidators {
-    fn merge(&mut self, newer: Self) {
-        if newer.etag.is_some() {
-            self.etag = newer.etag;
-        }
-        if newer.last_modified.is_some() {
-            self.last_modified = newer.last_modified;
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.etag.is_none() && self.last_modified.is_none()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CachedHttpValidators {
-    resource: String,
-    index_timestamp: u64,
-    validators: HttpValidators,
-}
-
-fn validator_cache_path(repo: &BinRepo) -> PathBuf {
-    let filename = repo
-        .index_cache
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    repo.index_cache
-        .with_file_name(format!("{filename}.validators"))
-}
-
-fn load_http_validators(
-    repo: &BinRepo,
-    index: &PackagesIndex,
-) -> Result<Option<CachedHttpValidators>, BinRepoError> {
-    let path = validator_cache_path(repo);
-    let bytes = match read_optional_regular_file_bounded(&path, MAX_HTTP_VALIDATOR_CACHE_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) | Err(BinRepoError::DownloadTooLarge { .. }) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(None);
-    };
-    let Some(resource) = value.get("resource").and_then(serde_json::Value::as_str) else {
-        return Ok(None);
-    };
-    if !matches!(resource, "Packages" | "Packages.gz") {
-        return Ok(None);
-    }
-    let Some(index_timestamp) = value
-        .get("index_timestamp")
-        .and_then(serde_json::Value::as_u64)
-    else {
-        return Ok(None);
-    };
-    if index_timestamp != index.cache_metadata()?.timestamp {
-        return Ok(None);
-    }
-    let validators = HttpValidators {
-        etag: value
-            .get("etag")
-            .and_then(serde_json::Value::as_str)
-            .and_then(valid_http_validator),
-        last_modified: value
-            .get("last_modified")
-            .and_then(serde_json::Value::as_str)
-            .and_then(valid_http_validator),
-    };
-    if validators.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(CachedHttpValidators {
-        resource: resource.to_string(),
-        index_timestamp,
-        validators,
-    }))
-}
-
-fn persist_http_validators(
-    repo: &BinRepo,
-    resource: &str,
-    index_timestamp: u64,
-    validators: &HttpValidators,
-) -> Result<(), BinRepoError> {
-    let path = validator_cache_path(repo);
-    if validators.is_empty() {
-        remove_file_checked(&path)?;
-        return Ok(());
-    }
-    let encoded = serde_json::to_vec(&serde_json::json!({
-        "resource": resource,
-        "index_timestamp": index_timestamp,
-        "etag": validators.etag.as_deref(),
-        "last_modified": validators.last_modified.as_deref(),
-    }))
-    .map_err(|err| BinRepoError::Io(format!("{}: {err}", path.display())))?;
-    write_atomic(&path, &encoded)
-}
-
-fn refresh_not_modified_cache(
-    repo: &BinRepo,
-    mut cached: PackagesIndex,
-    resource: &str,
-    response_validators: HttpValidators,
-    cached_validators: Option<&CachedHttpValidators>,
-) -> Result<PackagesIndex, BinRepoError> {
-    let timestamp = cached.cache_metadata()?.timestamp;
-    let mut validators = cached_validators
-        .filter(|cached| cached.resource == resource && cached.index_timestamp == timestamp)
-        .map(|cached| cached.validators.clone())
-        .unwrap_or_default();
-    validators.merge(response_validators);
-    cached
-        .header
-        .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
-    let rendered = render_index(&cached)?;
-    tolerate_unwritable_cache(repo, || {
-        write_atomic(&repo.index_cache, rendered.as_bytes())?;
-        set_modified_time(&repo.index_cache, timestamp)?;
-        persist_http_validators(repo, resource, timestamp, &validators)
-    })?;
-    Ok(cached)
-}
-
-fn refresh_revalidated_cache(
-    repo: &BinRepo,
-    mut cached: PackagesIndex,
-    resource: &str,
-    validators: &HttpValidators,
-) -> Result<PackagesIndex, BinRepoError> {
-    let timestamp = cached.cache_metadata()?.timestamp;
-    cached
-        .header
-        .insert("DOWNLOAD_TIMESTAMP".to_string(), unix_time().to_string());
-    let rendered = render_index(&cached)?;
-    tolerate_unwritable_cache(repo, || {
-        write_atomic(&repo.index_cache, rendered.as_bytes())?;
-        set_modified_time(&repo.index_cache, timestamp)?;
-        persist_http_validators(repo, resource, timestamp, validators)
-    })?;
-    Ok(cached)
-}
-
-fn valid_http_validator(value: &str) -> Option<String> {
+fn valid_http_date(value: &str) -> Option<String> {
     (!value.is_empty()
-        && value.len() <= MAX_HTTP_VALIDATOR_BYTES
+        && value.len() <= MAX_HTTP_DATE_BYTES
         && value.is_ascii()
         && !value.contains(['\r', '\n']))
     .then(|| value.to_string())
@@ -2263,7 +2057,7 @@ impl IndexHeaderProbe {
         validate_index(&index).ok()?;
         let last_modified = http_header(headers, "Last-Modified")
             .as_deref()
-            .and_then(valid_http_validator)
+            .and_then(valid_http_date)
             .as_deref()
             .and_then(http_date_to_timestamp);
         let remote = remote_index_time(last_modified, &index).ok()?;
@@ -2348,28 +2142,17 @@ fn read_index_uri(
     relative: &str,
     limit: u64,
     conditional: Option<Conditional>,
-    cached_validators: Option<&CachedHttpValidators>,
 ) -> Result<IndexRead, BinRepoError> {
     if !repo.index_fetch_command
         && (base_uri.starts_with("http://") || base_uri.starts_with("https://"))
     {
         let uri = joined_uri(base_uri, relative);
-        let validators = cached_validators
-            .filter(|cached| cached.resource == relative)
-            .map(|cached| &cached.validators);
         let if_modified_since = conditional.and_then(|conditional| conditional.if_modified_since);
         let probe = if_modified_since.map(|local_timestamp| IndexHeaderProbe {
             compressed: relative.ends_with(".gz"),
             local_timestamp,
         });
-        let response = curl_http(
-            &uri,
-            limit,
-            None,
-            validators,
-            if_modified_since,
-            probe.as_ref(),
-        )?;
+        let response = curl_http(&uri, limit, None, if_modified_since, probe.as_ref())?;
         if response.status == Some(304) && response.process_status.success() {
             if conditional.is_none() {
                 return Err(BinRepoError::DownloadFailed(format!(
@@ -2377,29 +2160,23 @@ fn read_index_uri(
                     redact_url(&uri)
                 )));
             }
-            return Ok(IndexRead::NotModified {
-                resource: relative.to_string(),
-                validators: response.validators,
-            });
+            return Ok(IndexRead::NotModified);
         }
         if let Some(header) = response.index_header {
             return Ok(IndexRead::HeaderOnly {
                 header,
-                resource: relative.to_string(),
-                validators: response.validators,
+                last_modified: response.last_modified,
             });
         }
         validate_http_response(&uri, &response)?;
         return Ok(IndexRead::Modified {
             bytes: response.bytes,
-            resource: relative.to_string(),
-            validators: response.validators,
+            last_modified: response.last_modified,
         });
     }
     read_uri(repo, base_uri, relative, limit).map(|bytes| IndexRead::Modified {
         bytes,
-        resource: relative.to_string(),
-        validators: HttpValidators::default(),
+        last_modified: None,
     })
 }
 
@@ -2863,7 +2640,7 @@ fn set_modified_time(path: &Path, timestamp: u64) -> Result<(), BinRepoError> {
 }
 
 fn download_http(url: &str, limit: u64) -> Result<Vec<u8>, BinRepoError> {
-    let response = curl_http(url, limit, None, None, None, None)?;
+    let response = curl_http(url, limit, None, None, None)?;
     validate_http_response(url, &response)?;
     Ok(response.bytes)
 }
@@ -2872,7 +2649,7 @@ struct HttpResponse {
     bytes: Vec<u8>,
     status: Option<u16>,
     content_range: Option<String>,
-    validators: HttpValidators,
+    last_modified: Option<String>,
     process_status: std::process::ExitStatus,
     /// The index header a [`IndexHeaderProbe`] stopped the transfer at,
     /// keeping the cached index; `bytes` is then incomplete.
@@ -2883,7 +2660,6 @@ fn curl_http(
     url: &str,
     limit: u64,
     offset: Option<u64>,
-    validators: Option<&HttpValidators>,
     if_modified_since: Option<u64>,
     header_probe: Option<&IndexHeaderProbe>,
 ) -> Result<HttpResponse, BinRepoError> {
@@ -2916,26 +2692,11 @@ fn curl_http(
         range = format!("{offset}-");
         command.args(["--range", &range]);
     }
-    let etag_header;
-    if let Some(etag) = validators.and_then(|validators| validators.etag.as_deref()) {
-        etag_header = format!("If-None-Match: {etag}");
-        command.args(["--header", &etag_header]);
-    }
-    let last_modified_header;
-    let has_last_modified = if let Some(last_modified) =
-        validators.and_then(|validators| validators.last_modified.as_deref())
-    {
-        last_modified_header = format!("If-Modified-Since: {last_modified}");
-        command.args(["--header", &last_modified_header]);
-        true
-    } else {
-        false
-    };
     // _urlopen.urlopen's If-Modified-Since: timestamp_to_http, the time
     // TIMESTAMP_TOLERANCE (5) seconds after the cached TIMESTAMP
     // (util/_urlopen.py:11-13, 48-49, 66-69).
     let if_modified_since_header;
-    if let Some(timestamp) = if_modified_since.filter(|_| !has_last_modified) {
+    if let Some(timestamp) = if_modified_since {
         if_modified_since_header = format!(
             "If-Modified-Since: {}",
             timestamp_to_http_date(timestamp.saturating_add(5))
@@ -3032,19 +2793,14 @@ fn curl_http(
         })
     };
     let content_range = http_header(&response_metadata, "Content-Range");
-    let validators = HttpValidators {
-        etag: http_header(&response_metadata, "ETag")
-            .as_deref()
-            .and_then(valid_http_validator),
-        last_modified: http_header(&response_metadata, "Last-Modified")
-            .as_deref()
-            .and_then(valid_http_validator),
-    };
+    let last_modified = http_header(&response_metadata, "Last-Modified")
+        .as_deref()
+        .and_then(valid_http_date);
     Ok(HttpResponse {
         bytes,
         status: http_status,
         content_range,
-        validators,
+        last_modified,
         process_status: status,
         index_header,
     })
@@ -3122,7 +2878,7 @@ fn download_http_resumable(url: &str, limit: u64, partial: &Path) -> Result<Vec<
         return Ok(existing);
     }
     let offset = (!existing.is_empty()).then_some(existing.len() as u64);
-    let response = curl_http(url, limit, offset, None, None, None)?;
+    let response = curl_http(url, limit, offset, None, None)?;
     if response.status == Some(404) {
         return Err(BinRepoError::NotFound(redact_url(url)));
     }
